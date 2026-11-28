@@ -3,9 +3,9 @@ use flate2::Compression;
 use nle_core::{
     flatten_nested_and_multicam_clips, AlphaMode, BlendMode, Clip, ClipSourceKind, ConversionMessage,
     ConversionOptions, ConversionReport, DataLevels, LumetriData, Marker, MediaAsset, MediaKind,
-    MotionTransform, NleError, NleFormat, NleResult, Project, ProjectWriter, Rational,
-    RetimeInterpolation, Sequence, SequenceKind, Severity, Track, TrackKind, Transition,
-    ADOBE_TICKS_PER_SECOND,
+    MotionTransform, NleError, NleFormat, NleResult, PointKeyframe, Project, ProjectWriter,
+    Rational, RetimeInterpolation, ScalarKeyframe, Sequence, SequenceKind, Severity, Track,
+    TrackKind, Transition, ADOBE_TICKS_PER_SECOND, AUDIO_SILENCE_DB,
 };
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1908,7 +1908,57 @@ impl<'a> PrprojBuilder<'a> {
         let mut head_by_clip: HashMap<usize, u64> = HashMap::new();
         let mut tail_by_clip: HashMap<usize, u64> = HashMap::new();
 
-        for tr in &track.transitions {
+        // Combine explicit track transitions with synthesized head/tail fade transitions
+        // from clip-level fade handles (`fade_in_frames` / `fade_out_frames`).
+        let mut all_transitions = track.transitions.clone();
+        for clip in &track.clips {
+            let clip_dur = clip.duration_frames();
+            if clip_dur <= 1 {
+                continue;
+            }
+            if clip.fade_in_frames > 0 {
+                let has_head = all_transitions.iter().any(|t| {
+                    t.start_frame <= clip.start_frame + 1 && t.end_frame > clip.start_frame
+                });
+                if !has_head {
+                    let dur = clip.fade_in_frames.min(clip_dur);
+                    let (name, eff_id) = if kind == TrackKind::Audio {
+                        ("Constant Power", "Constant Power")
+                    } else {
+                        ("Cross Dissolve", "AE.ADBE Cross Dissolve")
+                    };
+                    all_transitions.push(Transition {
+                        name: name.into(),
+                        effect_id: eff_id.into(),
+                        start_frame: clip.start_frame,
+                        end_frame: clip.start_frame + dur,
+                        alignment: "start".into(),
+                    });
+                }
+            }
+            if clip.fade_out_frames > 0 {
+                let has_tail = all_transitions.iter().any(|t| {
+                    t.end_frame >= clip.end_frame - 1 && t.start_frame < clip.end_frame
+                });
+                if !has_tail {
+                    let dur = clip.fade_out_frames.min(clip_dur);
+                    let (name, eff_id) = if kind == TrackKind::Audio {
+                        ("Constant Power", "Constant Power")
+                    } else {
+                        ("Cross Dissolve", "AE.ADBE Cross Dissolve")
+                    };
+                    all_transitions.push(Transition {
+                        name: name.into(),
+                        effect_id: eff_id.into(),
+                        start_frame: clip.end_frame - dur,
+                        end_frame: clip.end_frame,
+                        alignment: "end".into(),
+                    });
+                }
+            }
+        }
+
+        for tr in &all_transitions {
             if tr.end_frame <= tr.start_frame {
                 continue;
             }
@@ -2150,7 +2200,15 @@ impl<'a> PrprojBuilder<'a> {
             xml_escape(&clip.name)
         ));
 
-        let chain_id = self.emit_video_component_chain(clip, report);
+        let speed_factor = if clip.speed_percent.is_finite() && clip.speed_percent.abs() > 1e-3 {
+            clip.speed_percent.abs() / 100.0
+        } else {
+            1.0
+        };
+        let clip_dur_sec =
+            ((clip.end_frame - clip.start_frame).max(1) as f64) / fps.as_f64().max(1.0);
+        let chain_id =
+            self.emit_video_component_chain(clip, in_ticks, speed_factor, clip_dur_sec, report);
 
         let ti_id = self.alloc_id();
         let start_el = if start_ticks > 0 {
@@ -2287,21 +2345,21 @@ impl<'a> PrprojBuilder<'a> {
             xml_escape(&clip.name)
         ));
 
-        let chain_id = self.alloc_id();
-        self.push(format!(
-            "\t<AudioComponentChain ObjectID=\"{chain_id}\" ClassID=\"3cb131d1-d3c0-47ae-a19a-bdf75ea11674\" Version=\"4\">\n\
-             \t\t<DefaultVol>true</DefaultVol>\n\
-             \t\t<DefaultVolumeComponentID>1</DefaultVolumeComponentID>\n\
-             \t\t<ComponentChain Version=\"3\">\n\
-             \t\t\t<Node Version=\"1\">\n\
-             \t\t\t\t<Properties Version=\"1\">\n\
-             \t\t\t\t\t<MZ.ComponentChain.ActiveComponentID>1</MZ.ComponentChain.ActiveComponentID>\n\
-             \t\t\t\t\t<MZ.ComponentChain.ActiveComponentParamIndex>4294967295</MZ.ComponentChain.ActiveComponentParamIndex>\n\
-             \t\t\t\t</Properties>\n\
-             \t\t\t</Node>\n\
-             \t\t</ComponentChain>\n\
-             \t</AudioComponentChain>"
-        ));
+        let speed_factor = if clip.speed_percent.is_finite() && clip.speed_percent.abs() > 1e-3 {
+            clip.speed_percent.abs() / 100.0
+        } else {
+            1.0
+        };
+        let clip_dur_sec =
+            ((clip.end_frame - clip.start_frame).max(1) as f64) / fps.as_f64().max(1.0);
+        let chain_id = self.emit_audio_component_chain(
+            clip,
+            ch_count >= 2,
+            audio_layout,
+            in_ticks,
+            speed_factor,
+            clip_dur_sec,
+        );
 
         let ti_id = self.alloc_id();
         let start_el = if start_ticks > 0 {
@@ -2473,17 +2531,175 @@ impl<'a> PrprojBuilder<'a> {
         )
     }
 
-    fn emit_video_component_chain(&mut self, clip: &Clip, report: &mut ConversionReport) -> u64 {
+    fn emit_audio_component_chain(
+        &mut self,
+        clip: &Clip,
+        is_stereo: bool,
+        audio_layout: &str,
+        in_ticks: i64,
+        speed_factor: f64,
+        clip_dur_sec: f64,
+    ) -> u64 {
+        let has_volume = clip.volume_db.abs() > 0.05 || clip.volume_keyframes.len() > 1;
+        if !has_volume {
+            let chain_id = self.alloc_id();
+            self.push(format!(
+                "\t<AudioComponentChain ObjectID=\"{chain_id}\" ClassID=\"3cb131d1-d3c0-47ae-a19a-bdf75ea11674\" Version=\"4\">\n\
+                 \t\t<DefaultVol>true</DefaultVol>\n\
+                 \t\t<DefaultVolumeComponentID>1</DefaultVolumeComponentID>\n\
+                 \t\t<ComponentChain Version=\"3\">\n\
+                 \t\t\t<Node Version=\"1\">\n\
+                 \t\t\t\t<Properties Version=\"1\">\n\
+                 \t\t\t\t\t<MZ.ComponentChain.ActiveComponentID>1</MZ.ComponentChain.ActiveComponentID>\n\
+                 \t\t\t\t\t<MZ.ComponentChain.ActiveComponentParamIndex>4294967295</MZ.ComponentChain.ActiveComponentParamIndex>\n\
+                 \t\t\t\t</Properties>\n\
+                 \t\t\t</Node>\n\
+                 \t\t</ComponentChain>\n\
+                 \t</AudioComponentChain>"
+            ));
+            return chain_id;
+        }
+
+        // Verified against live Premiere Pro 2026 (`Keyframe_Test.prproj`):
+        // Clip Volume uses `AudioFilterComponent` (`d77a90a0-6c9e-44bf-9b20-de8c21168fe1`, v4)
+        // with `<FilterMatchName>Internal Volume Stereo|Mono</FilterMatchName>`,
+        // Param[0] = `Mute` (`32657501-3aa4-445f-a49b-d09ecb9fa1ae`),
+        // Param[1] = `Level` (`a714635e-a628-4b27-9d59-77eba47dbc1a`),
+        // where `0 dB = 10^(-15/20) ≈ 0.177827941` and `+15 dB = 1.0`.
+        let mute_param_id = self.alloc_id();
+        self.push(format!(
+            "\t<AudioComponentParam ObjectID=\"{mute_param_id}\" ClassID=\"32657501-3aa4-445f-a49b-d09ecb9fa1ae\" Version=\"10\">\n\
+             \t\t<IsTimeVarying>false</IsTimeVarying>\n\
+             \t\t<Name>Mute</Name>\n\
+             \t\t<RangeLocked>false</RangeLocked>\n\
+             \t</AudioComponentParam>"
+        ));
+
+        let level_param_id = self.alloc_id();
+        if clip.volume_keyframes.len() > 1 {
+            let mut kfs_str = String::new();
+            for kf in &clip.volume_keyframes {
+                let t = in_ticks
+                    + (kf.time_sec.clamp(0.0, clip_dur_sec)
+                        * speed_factor.max(1e-4)
+                        * ADOBE_TICKS_PER_SECOND as f64)
+                        .round() as i64;
+                let amp = db_to_premiere_clip_level(kf.value);
+                kfs_str.push_str(&format!("{t},{amp:.12},0,0,0,0,0,0;"));
+            }
+            let cur_amp = db_to_premiere_clip_level(clip.volume_keyframes[0].value);
+            self.push(format!(
+                "\t<AudioComponentParam ObjectID=\"{level_param_id}\" ClassID=\"a714635e-a628-4b27-9d59-77eba47dbc1a\" Version=\"10\">\n\
+                 \t\t<CurrentValue>{cur_amp:.12}</CurrentValue>\n\
+                 \t\t<Keyframes>{kfs_str}</Keyframes>\n\
+                 \t\t<Name>Level</Name>\n\
+                 \t\t<UnitsString>dB</UnitsString>\n\
+                 \t</AudioComponentParam>"
+            ));
+        } else {
+            let amp = db_to_premiere_clip_level(clip.volume_db);
+            self.push(format!(
+                "\t<AudioComponentParam ObjectID=\"{level_param_id}\" ClassID=\"a714635e-a628-4b27-9d59-77eba47dbc1a\" Version=\"10\">\n\
+                 \t\t<StartKeyframe>{START_KF_SENTINEL},{amp:.12},0,0,0,0,0,0</StartKeyframe>\n\
+                 \t\t<CurrentValue>{amp:.12}</CurrentValue>\n\
+                 \t\t<IsTimeVarying>false</IsTimeVarying>\n\
+                 \t\t<Name>Level</Name>\n\
+                 \t\t<UnitsString>dB</UnitsString>\n\
+                 \t</AudioComponentParam>"
+            ));
+        }
+
+        let (channel_type, filter_match_name, channel_config) = if is_stereo {
+            (
+                1,
+                "Internal Volume Stereo",
+                r#"{"in":[{"layout":[100,101],"name":"Stereo In","type":0}],"out":[{"layout":[100,101],"name":"Stereo Out","type":0}]}"#,
+            )
+        } else {
+            (
+                0,
+                "Internal Volume Mono",
+                r#"{"in":[{"layout":[0],"name":"Mono In","type":0}],"out":[{"layout":[0],"name":"Mono Out","type":0}]}"#,
+            )
+        };
+
+        let vol_comp_id = self.alloc_id();
+        self.push(format!(
+            "\t<AudioFilterComponent ObjectID=\"{vol_comp_id}\" ClassID=\"d77a90a0-6c9e-44bf-9b20-de8c21168fe1\" Version=\"4\">\n\
+             \t\t<AudioComponent Version=\"3\">\n\
+             \t\t\t<Component Version=\"7\">\n\
+             \t\t\t\t<Params Version=\"1\">\n\
+             \t\t\t\t\t<Param Index=\"0\" ObjectRef=\"{mute_param_id}\" />\n\
+             \t\t\t\t\t<Param Index=\"1\" ObjectRef=\"{level_param_id}\" />\n\
+             \t\t\t\t</Params>\n\
+             \t\t\t\t<ID>1</ID>\n\
+             \t\t\t\t<Intrinsic>true</Intrinsic>\n\
+             \t\t\t</Component>\n\
+             \t\t\t<AudioChannelLayout>{audio_layout}</AudioChannelLayout>\n\
+             \t\t\t<AudioComponentType>0</AudioComponentType>\n\
+             \t\t\t<FrameRate>{TICKS_PER_48KHZ_SAMPLE}</FrameRate>\n\
+             \t\t\t<ChannelType>{channel_type}</ChannelType>\n\
+             \t\t</AudioComponent>\n\
+             \t\t<FilterPreset>0</FilterPreset>\n\
+             \t\t<ChannelConfigData>{channel_config}</ChannelConfigData>\n\
+             \t\t<FilterMatchName>{filter_match_name}</FilterMatchName>\n\
+             \t\t<FilterIndex>-1</FilterIndex>\n\
+             \t</AudioFilterComponent>"
+        ));
+
+        let chain_id = self.alloc_id();
+        self.push(format!(
+            "\t<AudioComponentChain ObjectID=\"{chain_id}\" ClassID=\"3cb131d1-d3c0-47ae-a19a-bdf75ea11674\" Version=\"4\">\n\
+             \t\t<DefaultChannelVolumeComponentID>2</DefaultChannelVolumeComponentID>\n\
+             \t\t<ComponentChain Version=\"3\">\n\
+             \t\t\t<Node Version=\"1\">\n\
+             \t\t\t\t<Properties Version=\"1\">\n\
+             \t\t\t\t\t<MZ.ComponentChain.ActiveComponentID>1</MZ.ComponentChain.ActiveComponentID>\n\
+             \t\t\t\t\t<MZ.ComponentChain.ActiveComponentParamIndex>4294967295</MZ.ComponentChain.ActiveComponentParamIndex>\n\
+             \t\t\t\t</Properties>\n\
+             \t\t\t</Node>\n\
+             \t\t\t<Components Version=\"1\">\n\
+             \t\t\t\t<Component Index=\"0\" ObjectRef=\"{vol_comp_id}\" />\n\
+             \t\t\t</Components>\n\
+             \t\t</ComponentChain>\n\
+             \t\t<AudioChannelLayout>{audio_layout}</AudioChannelLayout>\n\
+             \t\t<ChannelType>{channel_type}</ChannelType>\n\
+             \t</AudioComponentChain>"
+        ));
+        chain_id
+    }
+
+    fn emit_video_component_chain(
+        &mut self,
+        clip: &Clip,
+        in_ticks: i64,
+        speed_factor: f64,
+        clip_dur_sec: f64,
+        report: &mut ConversionReport,
+    ) -> u64 {
         let mut comp_ids: Vec<u64> = Vec::new();
-        let has_custom_opacity =
-            (clip.opacity - 100.0).abs() > 1e-3 || !clip.blend_mode.is_normal();
+        let has_custom_opacity = (clip.opacity - 100.0).abs() > 1e-3
+            || !clip.blend_mode.is_normal()
+            || clip.opacity_keyframes.len() > 1;
         let has_custom_motion = !clip.motion.is_identity();
 
         if has_custom_motion {
-            comp_ids.push(self.emit_motion_component(&clip.motion));
+            comp_ids.push(self.emit_motion_component(
+                &clip.motion,
+                in_ticks,
+                speed_factor,
+                clip_dur_sec,
+            ));
         }
         if has_custom_opacity {
-            comp_ids.push(self.emit_opacity_component(clip.opacity, clip.blend_mode));
+            comp_ids.push(self.emit_opacity_component(
+                clip.opacity,
+                &clip.opacity_keyframes,
+                clip.blend_mode,
+                in_ticks,
+                speed_factor,
+                clip_dur_sec,
+            ));
         }
         let mut next_comp_id = 3u32;
         if self.options.include_lumetri_grades {
@@ -2551,30 +2767,168 @@ impl<'a> PrprojBuilder<'a> {
         chain_id
     }
 
-    fn emit_motion_component(&mut self, m: &MotionTransform) -> u64 {
+    fn emit_motion_component(
+        &mut self,
+        m: &MotionTransform,
+        in_ticks: i64,
+        speed_factor: f64,
+        clip_dur_sec: f64,
+    ) -> u64 {
         let px = 0.5 + m.position_x;
         let py = 0.5 - m.position_y;
         let ax = 0.5 + m.anchor_x;
         let ay = 0.5 + m.anchor_y;
-        let uniform = m
-            .scale_y
-            .map(|sy| (sy - m.scale).abs() < 1e-4)
-            .unwrap_or(true);
+        let uniform = m.scale_y_keyframes.len() <= 1
+            && m.scale_y
+                .map(|sy| (sy - m.scale).abs() < 1e-4)
+                .unwrap_or(true);
         let scale_h = m.scale_y.unwrap_or(m.scale);
         let scale_w = m.scale;
 
-        let p_pos = self.emit_point_param("Position", 1, px, py);
-        let p_scale = self.emit_float_param("Scale", 2, scale_h, 0.0, 10000.0, Some(200.0), None);
-        let p_scale_w =
-            self.emit_float_param("Scale Width", 3, scale_w, 0.0, 10000.0, Some(200.0), None);
+        let pos_kfs: Vec<PointKeyframe> = m
+            .position_keyframes
+            .iter()
+            .map(|kf| PointKeyframe {
+                time_sec: kf.time_sec,
+                x: 0.5 + kf.x,
+                y: 0.5 - kf.y,
+            })
+            .collect();
+        let anchor_kfs: Vec<PointKeyframe> = m
+            .anchor_keyframes
+            .iter()
+            .map(|kf| PointKeyframe {
+                time_sec: kf.time_sec,
+                x: 0.5 + kf.x,
+                y: 0.5 + kf.y,
+            })
+            .collect();
+        let scale_h_kfs: &[ScalarKeyframe] = if !uniform && m.scale_y_keyframes.len() > 1 {
+            &m.scale_y_keyframes
+        } else if uniform {
+            &m.scale_keyframes
+        } else {
+            &[]
+        };
+        let scale_w_kfs: &[ScalarKeyframe] = if !uniform {
+            &m.scale_keyframes
+        } else {
+            &[]
+        };
+
+        let p_pos = self.emit_point_param_kf(
+            "Position",
+            1,
+            px,
+            py,
+            &pos_kfs,
+            in_ticks,
+            speed_factor,
+            clip_dur_sec,
+        );
+        let p_scale = self.emit_float_param_kf(
+            "Scale",
+            2,
+            scale_h,
+            0.0,
+            10000.0,
+            Some(200.0),
+            None,
+            scale_h_kfs,
+            in_ticks,
+            speed_factor,
+            clip_dur_sec,
+        );
+        let p_scale_w = self.emit_float_param_kf(
+            "Scale Width",
+            3,
+            scale_w,
+            0.0,
+            10000.0,
+            Some(200.0),
+            None,
+            scale_w_kfs,
+            in_ticks,
+            speed_factor,
+            clip_dur_sec,
+        );
         let p_unif = self.emit_bool_param(" ", 4, uniform);
-        let p_rot = self.emit_float_param("Rotation", 5, m.rotation, -32768.0, 32767.0, None, Some(3));
-        let p_anchor = self.emit_point_param("Anchor Point", 6, ax, ay);
+        let p_rot = self.emit_float_param_kf(
+            "Rotation",
+            5,
+            m.rotation,
+            -32768.0,
+            32767.0,
+            None,
+            Some(3),
+            &m.rotation_keyframes,
+            in_ticks,
+            speed_factor,
+            clip_dur_sec,
+        );
+        let p_anchor = self.emit_point_param_kf(
+            "Anchor Point",
+            6,
+            ax,
+            ay,
+            &anchor_kfs,
+            in_ticks,
+            speed_factor,
+            clip_dur_sec,
+        );
         let p_af = self.emit_double_param("Anti-flicker Filter", 7, 0.0, 0.0, 1.0);
-        let p_cl = self.emit_float_param("Crop Left", 8, m.crop_left, 0.0, 100.0, None, None);
-        let p_ct = self.emit_float_param("Crop Top", 9, m.crop_top, 0.0, 100.0, None, None);
-        let p_cr = self.emit_float_param("Crop Right", 10, m.crop_right, 0.0, 100.0, None, None);
-        let p_cb = self.emit_float_param("Crop Bottom", 11, m.crop_bottom, 0.0, 100.0, None, None);
+        let p_cl = self.emit_float_param_kf(
+            "Crop Left",
+            8,
+            m.crop_left,
+            0.0,
+            100.0,
+            None,
+            None,
+            &m.crop_left_keyframes,
+            in_ticks,
+            speed_factor,
+            clip_dur_sec,
+        );
+        let p_ct = self.emit_float_param_kf(
+            "Crop Top",
+            9,
+            m.crop_top,
+            0.0,
+            100.0,
+            None,
+            None,
+            &m.crop_top_keyframes,
+            in_ticks,
+            speed_factor,
+            clip_dur_sec,
+        );
+        let p_cr = self.emit_float_param_kf(
+            "Crop Right",
+            10,
+            m.crop_right,
+            0.0,
+            100.0,
+            None,
+            None,
+            &m.crop_right_keyframes,
+            in_ticks,
+            speed_factor,
+            clip_dur_sec,
+        );
+        let p_cb = self.emit_float_param_kf(
+            "Crop Bottom",
+            11,
+            m.crop_bottom,
+            0.0,
+            100.0,
+            None,
+            None,
+            &m.crop_bottom_keyframes,
+            in_ticks,
+            speed_factor,
+            clip_dur_sec,
+        );
 
         let params = [
             p_pos, p_scale, p_scale_w, p_unif, p_rot, p_anchor, p_af, p_cl, p_ct, p_cr, p_cb,
@@ -2603,10 +2957,37 @@ impl<'a> PrprojBuilder<'a> {
         cid
     }
 
-    fn emit_opacity_component(&mut self, opacity: f64, blend_mode: BlendMode) -> u64 {
+    fn emit_opacity_component(
+        &mut self,
+        opacity: f64,
+        opacity_keyframes: &[ScalarKeyframe],
+        blend_mode: BlendMode,
+        in_ticks: i64,
+        speed_factor: f64,
+        clip_dur_sec: f64,
+    ) -> u64 {
         let clamped = opacity.clamp(0.0, 100.0);
         let (bm_param2, bm_param3) = blend_mode.to_premiere_params();
-        let p_op = self.emit_float_param("Opacity", 1, clamped, 0.0, 100.0, None, None);
+        let clamped_kfs: Vec<ScalarKeyframe> = opacity_keyframes
+            .iter()
+            .map(|kf| ScalarKeyframe {
+                time_sec: kf.time_sec,
+                value: kf.value.clamp(0.0, 100.0),
+            })
+            .collect();
+        let p_op = self.emit_float_param_kf(
+            "Opacity",
+            1,
+            clamped,
+            0.0,
+            100.0,
+            None,
+            None,
+            &clamped_kfs,
+            in_ticks,
+            speed_factor,
+            clip_dur_sec,
+        );
         let p_bm1 = self.emit_enum_param("Blend Mode", 2, bm_param2 as i32, 0, 27, Some(10));
         let p_bm2 = self.emit_enum_param("Blend Mode", 3, bm_param3 as i32, 0, 31, None);
         let cid = self.alloc_id();
@@ -2757,14 +3138,100 @@ impl<'a> PrprojBuilder<'a> {
         oid
     }
 
-    fn emit_point_param(&mut self, name: &str, param_id: u32, x: f64, y: f64) -> u64 {
+    #[allow(clippy::too_many_arguments)]
+    fn emit_point_param_kf(
+        &mut self,
+        name: &str,
+        param_id: u32,
+        x: f64,
+        y: f64,
+        keyframes: &[PointKeyframe],
+        in_ticks: i64,
+        speed_factor: f64,
+        clip_dur_sec: f64,
+    ) -> u64 {
         let oid = self.alloc_id();
+        let (is_tv_xml, kfs_xml) = if keyframes.len() > 1 {
+            let mut s = String::new();
+            for kf in keyframes {
+                let t = in_ticks
+                    + (kf.time_sec.clamp(0.0, clip_dur_sec)
+                        * speed_factor.max(1e-4)
+                        * ADOBE_TICKS_PER_SECOND as f64)
+                        .round() as i64;
+                s.push_str(&format!("{t},{:.6}:{:.6},0,0,0,0,0,0,5,4,0,0,0,0;", kf.x, kf.y));
+            }
+            (
+                "\t\t<IsTimeVarying>true</IsTimeVarying>\n".to_string(),
+                format!("\t\t<Keyframes>{s}</Keyframes>\n"),
+            )
+        } else {
+            (String::new(), String::new())
+        };
         self.push(format!(
             "\t<PointComponentParam ObjectID=\"{oid}\" ClassID=\"ca81d347-309b-44d2-acc7-1c572efb973c\" Version=\"4\">\n\
              \t\t<Name>{}</Name>\n\
              \t\t<ParameterID>{param_id}</ParameterID>\n\
+             {is_tv_xml}\
              \t\t<StartKeyframe>{START_KF_SENTINEL},{x:.6}:{y:.6},0,0,0,0,0,0,5,4,0,0,0,0</StartKeyframe>\n\
+             {kfs_xml}\
              \t</PointComponentParam>",
+            xml_escape(name)
+        ));
+        oid
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_float_param_kf(
+        &mut self,
+        name: &str,
+        param_id: u32,
+        val: f64,
+        lower: f64,
+        upper: f64,
+        upper_ui: Option<f64>,
+        control_type: Option<u32>,
+        keyframes: &[ScalarKeyframe],
+        in_ticks: i64,
+        speed_factor: f64,
+        clip_dur_sec: f64,
+    ) -> u64 {
+        let oid = self.alloc_id();
+        let ct = control_type
+            .map(|c| format!("\t\t<ParameterControlType>{c}</ParameterControlType>\n"))
+            .unwrap_or_default();
+        let uui = upper_ui
+            .map(|u| format!("\t\t<UpperUIBound>{u}</UpperUIBound>\n"))
+            .unwrap_or_default();
+        let (is_tv_xml, kfs_xml) = if keyframes.len() > 1 {
+            let mut s = String::new();
+            for kf in keyframes {
+                let t = in_ticks
+                    + (kf.time_sec.clamp(0.0, clip_dur_sec)
+                        * speed_factor.max(1e-4)
+                        * ADOBE_TICKS_PER_SECOND as f64)
+                        .round() as i64;
+                s.push_str(&format!("{t},{:.6},0,0,0,0,0,0;", kf.value));
+            }
+            (
+                "\t\t<IsTimeVarying>true</IsTimeVarying>\n".to_string(),
+                format!("\t\t<Keyframes>{s}</Keyframes>\n"),
+            )
+        } else {
+            (String::new(), String::new())
+        };
+        self.push(format!(
+            "\t<VideoComponentParam ObjectID=\"{oid}\" ClassID=\"fe47129e-6c94-4fc0-95d5-c056a517aaf3\" Version=\"10\">\n\
+             \t\t<Name>{}</Name>\n\
+             {ct}\
+             \t\t<ParameterID>{param_id}</ParameterID>\n\
+             {uui}\
+             {is_tv_xml}\
+             \t\t<StartKeyframe>{START_KF_SENTINEL},{val},0,0,0,0,0,0</StartKeyframe>\n\
+             {kfs_xml}\
+             \t\t<LowerBound>{lower}</LowerBound>\n\
+             \t\t<UpperBound>{upper}</UpperBound>\n\
+             \t</VideoComponentParam>",
             xml_escape(name)
         ));
         oid
@@ -2781,26 +3248,19 @@ impl<'a> PrprojBuilder<'a> {
         upper_ui: Option<f64>,
         control_type: Option<u32>,
     ) -> u64 {
-        let oid = self.alloc_id();
-        let ct = control_type
-            .map(|c| format!("\t\t<ParameterControlType>{c}</ParameterControlType>\n"))
-            .unwrap_or_default();
-        let uui = upper_ui
-            .map(|u| format!("\t\t<UpperUIBound>{u}</UpperUIBound>\n"))
-            .unwrap_or_default();
-        self.push(format!(
-            "\t<VideoComponentParam ObjectID=\"{oid}\" ClassID=\"fe47129e-6c94-4fc0-95d5-c056a517aaf3\" Version=\"10\">\n\
-             \t\t<Name>{}</Name>\n\
-             {ct}\
-             \t\t<ParameterID>{param_id}</ParameterID>\n\
-             {uui}\
-             \t\t<StartKeyframe>{START_KF_SENTINEL},{val},0,0,0,0,0,0</StartKeyframe>\n\
-             \t\t<LowerBound>{lower}</LowerBound>\n\
-             \t\t<UpperBound>{upper}</UpperBound>\n\
-             \t</VideoComponentParam>",
-            xml_escape(name)
-        ));
-        oid
+        self.emit_float_param_kf(
+            name,
+            param_id,
+            val,
+            lower,
+            upper,
+            upper_ui,
+            control_type,
+            &[],
+            0,
+            1.0,
+            1.0,
+        )
     }
 
     fn emit_double_param(
@@ -3226,6 +3686,18 @@ fn canonical_meta_to_premiere_column_tag(key: &str) -> Option<&'static str> {
         "angle" => Some("Column.PropertyText.CameraAngle"),
         "camera #" => Some("Column.PropertyText.CameraLabel"),
         _ => None,
+    }
+}
+
+/// Convert canonical dB into Premiere Pro clip `AudioComponentParam` (`Level`) normalized amplitude.
+///
+/// Verified against live Premiere Pro 2026 (`Keyframe_Test.prproj`) and Adobe ExtendScript:
+/// `0.0 dB` maps to `10^(-15/20) ≈ 0.177827941`, and `+15.0 dB` (slider max) maps to `1.0`.
+fn db_to_premiere_clip_level(db: f64) -> f64 {
+    if !db.is_finite() || db <= AUDIO_SILENCE_DB + 0.5 {
+        0.0
+    } else {
+        10.0_f64.powf((db.clamp(AUDIO_SILENCE_DB, 15.0) - 15.0) / 20.0)
     }
 }
 

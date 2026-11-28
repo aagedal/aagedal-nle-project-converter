@@ -90,6 +90,10 @@ impl FcpTime {
         }
     }
 
+    pub fn as_seconds(self) -> f64 {
+        self.as_f64()
+    }
+
     /// Format into canonical reduced FCPXML time syntax (`"0s"`, `"5s"`, `"1001/24000s"`).
     pub fn to_fcpxml_string(self) -> String {
         if self.num == 0 {

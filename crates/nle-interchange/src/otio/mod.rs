@@ -71,6 +71,7 @@ mod tests {
                     lumetri_effects: vec![],
                     effects: vec![],
                     markers: vec![],
+                    ..Default::default()
                 }],
                 transitions: vec![],
                 markers: vec![],
@@ -242,6 +243,7 @@ mod tests {
                                 color: "Green".into(),
                                 scope: MarkerScope::Clip,
                             }],
+                            ..Default::default()
                         },
                         Clip {
                             id: "c2".into(),
@@ -275,6 +277,7 @@ mod tests {
                             lumetri_effects: vec![],
                             effects: vec![],
                             markers: vec![],
+                            ..Default::default()
                         },
                         Clip {
                             id: "c3".into(),
@@ -308,6 +311,7 @@ mod tests {
                             lumetri_effects: vec![],
                             effects: vec![],
                             markers: vec![],
+                            ..Default::default()
                         },
                     ],
                     transitions: vec![Transition {
@@ -361,6 +365,7 @@ mod tests {
                         lumetri_effects: vec![],
                         effects: vec![],
                         markers: vec![],
+                        ..Default::default()
                     }],
                     transitions: vec![],
                     markers: vec![],

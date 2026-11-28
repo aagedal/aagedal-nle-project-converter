@@ -79,32 +79,44 @@ Implemented for both encoding and decoding in `crates/nle-resolve/src/timemap.rs
 
 ---
 
-## 4. Clip Inspector Filters (`EffectFiltersBA`)
+## 4. Clip Inspector Filters, Keyframes & Fade Handles (`EffectFiltersBA`)
 
 Unwrapping `EffectFiltersBA` (`0x80` or `0x81` zstd) yields repeated field `1` filter messages:
 - Filter `f1` (varint) = Filter ID
-- Filter `f9` (repeated bytes) = Parameter entries (`p.f1` = Param ID, `p.f3` = Curve message with repeated `c.f1` keyframes containing `k.f2` `f64le` or `k.f4` enum varint or `k.f5` bool varint).
+- Filter `f9` (repeated bytes) = Parameter entries (`p.f1` = Param ID):
+  - **Static (`p.f3`)**: Protobuf Curve message with repeated `c.f1` keyframes containing `k.f2` (`f64le`) or `k.f4` (enum varint) or `k.f5` (bool varint).
+  - **Animated (`p.f10`)**: Compact binary keyframe array verified live on Resolve 21.2 (`Keyframes_Test.drp`):
+    - `[0..4]`: `-(body_len as u32)` in **big-endian** (e.g. `80 -> ff ff ff b0`, `96 -> ff ff ff a0`).
+    - Followed by packed records with `[0..4] i32le source_frame` (matching `<In>` source-media frame coordinates), `[4..6] u16le 0`, `[6..8] u16le flags`:
+      - `flags = 0x000C` (16 bytes/entry): scalar `f64le` at `[8..16]` (`ZoomX`, `ZoomY`, `Pan`, `Tilt`, `RotationAngle`, `Opacity`, `AudioVolume`).
+      - `flags = 0x0034` (24 bytes/entry): 2D `(f64le x, f64le y)` at `[8..24]` (`AnchorPoint` param `48`, normalized by `(width, height)`, `+right/+up`).
 
 Verified Filter & Parameter IDs from Resolve 21.2:
 
-| Filter ID | Section | Param ID | Meaning | Value encoding |
-|---:|---|---:|---|---|
-| `2` | Composite | `0` | `CompositeMode` | varint enum (`5` = Screen) |
-| `2` | Composite | `1` | `Opacity` | `f64le` (`0.0..=100.0`) |
-| `4` | Transform | `40` | `Pan` | `f64le` (normalized by timeline width) |
-| `4` | Transform | `41` | `Tilt` | `f64le` (normalized by timeline height) |
-| `4` | Transform | `42` | `ZoomX` | `f64le` (1.0 = 100%) |
-| `4` | Transform | `43` | `ZoomY` | `f64le` (1.0 = 100%) |
-| `4` | Transform | `47` | `RotationAngle` | `f64le` (degrees, Resolve sign) |
-| `4` | Transform | `50` | `FlipX` | bool varint (`1`) |
-| `4` | Transform | `51` | `FlipY` | bool varint (`1`) |
-| `6` | Cropping | `54..=57` | `CropLeft`, `CropRight`, `CropTop`, `CropBottom` | `f64le` (normalized by width/height) |
-| `44` | Retime & Scaling | `91` | `RetimeProcess` | varint enum (`2` = Frame Blend, `3` = Optical Flow) |
-| `44` | Retime & Scaling | `92` | `Scaling` | varint enum (`2` = Fit, `3` = Fill) |
-| `44` | Retime & Scaling | `147` | `MotionEstimation` | varint enum (`5` = Speed Warp Better) |
-| `124` | Audio Volume | `95` | `AudioVolume` | `f64le` (dB) |
-| `144` | Audio Pan | `96` | `AudioPan` | `f64le` (`-100..=100`) |
-| `134` | Audio Pitch | `140` | `AudioPitchSemiTones` | `f64le` (semitones) |
+| Filter ID | Section | Slot | Param ID | Meaning | Value encoding |
+|---:|---|---:|---:|---|---|
+| `2` | Composite | `0` | `0` | `CompositeMode` | varint enum (`5` = Screen) |
+| `2` | Composite | `1` | `1` | `Opacity` | `f64le` (`0.0..=100.0`, `f3` or `f10`) |
+| `4` | Transform | `0` | `42` | `ZoomX` | `f64le` (1.0 = 100%, `f3` or `f10`) |
+| `4` | Transform | `1` | `43` | `ZoomY` | `f64le` (1.0 = 100%, `f3` or `f10`) |
+| `4` | Transform | `3` | `40` | `Pan` | `f64le` (normalized by timeline width, `f3` or `f10`) |
+| `4` | Transform | `4` | `41` | `Tilt` | `f64le` (normalized by timeline height, `f3` or `f10`) |
+| `4` | Transform | `5` | `47` | `RotationAngle` | `f64le` (degrees, Resolve CCW sign, `f3` or `f10`) |
+| `4` | Transform | `6` | `48` | `AnchorPoint` | 2D `(f64le, f64le)` (`f10` `0x0034`, normalized by W/H, `+right/+up`) |
+| `4` | Transform | — | `50` | `FlipX` | bool varint (`1`) |
+| `4` | Transform | — | `51` | `FlipY` | bool varint (`1`) |
+| `6` | Cropping | `0..=3` | `54..=57` | `CropLeft`, `CropRight`, `CropTop`, `CropBottom` | `f64le` (fraction `0.0..=1.0` of frame width/height, `f3` or `f10` `0x000C`; e.g. `190.08px / 1920 = 0.099`) |
+| `6` | Cropping | `4` | `58` | `CropSoftness` | `f64le` (direct UI units, `f3` or `f10` `0x000C`, e.g. `-11.45`) |
+| `44` | Retime & Scaling | `0` | `91` | `RetimeProcess` | varint enum (`2` = Frame Blend, `3` = Optical Flow) |
+| `44` | Retime & Scaling | — | `92` | `Scaling` | varint enum (`2` = Fit, `3` = Fill) |
+| `44` | Retime & Scaling | — | `147` | `MotionEstimation` | varint enum (`5` = Speed Warp Better) |
+| `72` | Video Fade Handles | `0` | `137` | `VideoFadeIn` | `f64le` (duration in sequence frames, `f3`) |
+| `72` | Video Fade Handles | `1` | `138` | `VideoFadeOut` | `f64le` (duration in sequence frames, `f3`) |
+| `124` | Audio Volume & Fades | `0` | `95` | `AudioVolume` | `f64le` (dB, `f3` or `f10`) |
+| `124` | Audio Volume & Fades | `1` | `97` | `AudioFadeIn` | `f64le` (duration in sequence frames, `f3`) |
+| `124` | Audio Volume & Fades | `2` | `98` | `AudioFadeOut` | `f64le` (duration in sequence frames, `f3`) |
+| `144` | Audio Pan | `0` | `96` | `AudioPan` | `f64le` (`-100..=100`) |
+| `134` | Audio Pitch | `0` | `140` | `AudioPitchSemiTones` | `f64le` (semitones) |
 
 ---
 

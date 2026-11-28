@@ -437,10 +437,34 @@ fn expand_container_clip(
             flat.reversed = composed_reversed;
             flat.enabled = outer.enabled && inner.enabled;
             flat.opacity = composed_opacity;
+            flat.volume_db = (inner.volume_db + outer.volume_db).clamp(crate::AUDIO_SILENCE_DB, 24.0);
+            if trim_head_inner > 0.5 {
+                let trim_sec = trim_head_inner / inner_fps_f;
+                let max_sec = ((clipped_end - clipped_start).max(1) as f64) / parent_fps_f;
+                shift_scalar_keyframes(&mut flat.opacity_keyframes, trim_sec, max_sec);
+                shift_scalar_keyframes(&mut flat.volume_keyframes, trim_sec, max_sec);
+                flat.fade_in_frames = (flat.fade_in_frames - trim_head_inner.round() as i64).max(0);
+            }
+            if trim_tail_inner > 0.5 {
+                flat.fade_out_frames = (flat.fade_out_frames - trim_tail_inner.round() as i64).max(0);
+            }
             if flat.blend_mode.is_normal() && !outer.blend_mode.is_normal() {
                 flat.blend_mode = outer.blend_mode;
             }
             flat.motion = composed_motion;
+            if trim_head_inner > 0.5 {
+                let trim_sec = trim_head_inner / inner_fps_f;
+                let max_sec = ((clipped_end - clipped_start).max(1) as f64) / parent_fps_f;
+                shift_point_keyframes(&mut flat.motion.position_keyframes, trim_sec, max_sec);
+                shift_scalar_keyframes(&mut flat.motion.scale_keyframes, trim_sec, max_sec);
+                shift_scalar_keyframes(&mut flat.motion.scale_y_keyframes, trim_sec, max_sec);
+                shift_scalar_keyframes(&mut flat.motion.rotation_keyframes, trim_sec, max_sec);
+                shift_point_keyframes(&mut flat.motion.anchor_keyframes, trim_sec, max_sec);
+                shift_scalar_keyframes(&mut flat.motion.crop_left_keyframes, trim_sec, max_sec);
+                shift_scalar_keyframes(&mut flat.motion.crop_right_keyframes, trim_sec, max_sec);
+                shift_scalar_keyframes(&mut flat.motion.crop_top_keyframes, trim_sec, max_sec);
+                shift_scalar_keyframes(&mut flat.motion.crop_bottom_keyframes, trim_sec, max_sec);
+            }
             flat.effects = composed_effects;
             flat.lumetri_effects = composed_lumetri;
             flat.markers = composed_markers;
@@ -516,6 +540,26 @@ fn resolve_multicam_angle_index(active_angle: Option<&str>, tracks: &[Track]) ->
     0
 }
 
+fn shift_scalar_keyframes(kfs: &mut Vec<crate::ScalarKeyframe>, trim_head_sec: f64, max_sec: f64) {
+    if kfs.is_empty() {
+        return;
+    }
+    for kf in kfs.iter_mut() {
+        kf.time_sec = (kf.time_sec - trim_head_sec).clamp(0.0, max_sec);
+    }
+    kfs.dedup_by(|a, b| (a.time_sec - b.time_sec).abs() < 1e-4);
+}
+
+fn shift_point_keyframes(kfs: &mut Vec<crate::PointKeyframe>, trim_head_sec: f64, max_sec: f64) {
+    if kfs.is_empty() {
+        return;
+    }
+    for kf in kfs.iter_mut() {
+        kf.time_sec = (kf.time_sec - trim_head_sec).clamp(0.0, max_sec);
+    }
+    kfs.dedup_by(|a, b| (a.time_sec - b.time_sec).abs() < 1e-4);
+}
+
 fn source_kind_label(kind: ClipSourceKind) -> &'static str {
     match kind {
         ClipSourceKind::Media => "media clip",
@@ -572,6 +616,7 @@ mod tests {
             lumetri_effects: Vec::new(),
             effects: Vec::new(),
             markers: Vec::new(),
+            ..Default::default()
         }
     }
 

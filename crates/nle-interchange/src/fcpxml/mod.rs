@@ -721,6 +721,7 @@ mod tests {
             lumetri_effects: vec![],
             effects: vec![],
             markers: vec![],
+            ..Default::default()
         }
     }
 }

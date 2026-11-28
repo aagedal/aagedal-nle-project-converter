@@ -243,8 +243,10 @@ pub fn analyze_project_effects_with_plugins(
                 let native_supported = matches!(
                     target_format,
                     NleFormat::DaVinciResolve | NleFormat::PremierePro
-                ) || (target_format == NleFormat::FinalCutPro
-                    && rule.category == EffectCategory::Transform);
+                ) || (matches!(
+                    target_format,
+                    NleFormat::FinalCutPro | NleFormat::Fcp7Xml | NleFormat::OpenTimelineIo
+                ) && rule.category == EffectCategory::Transform);
 
                 let default_action = match rule.fidelity {
                     MappingFidelity::NativeAutomatic if native_supported => {
@@ -879,6 +881,7 @@ mod tests {
                         }],
                     }],
                     markers: vec![],
+                    ..Default::default()
                 }],
                 transitions: vec![],
                 markers: vec![],
@@ -984,6 +987,7 @@ mod tests {
                     lumetri_effects: vec![],
                     effects: vec![],
                     markers: vec![],
+                    ..Default::default()
                 }],
                 transitions: vec![],
                 markers: vec![],

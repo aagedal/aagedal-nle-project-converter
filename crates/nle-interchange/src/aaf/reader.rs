@@ -624,6 +624,7 @@ impl<'a> AafBuildCtx<'a> {
                         lumetri_effects: Vec::new(),
                         effects: inherited_effects.to_vec(),
                         markers: Vec::new(),
+                        ..Default::default()
                     });
                     return;
                 }
@@ -698,6 +699,7 @@ impl<'a> AafBuildCtx<'a> {
                     lumetri_effects: Vec::new(),
                     effects: inherited_effects.to_vec(),
                     markers: Vec::new(),
+                    ..Default::default()
                 });
             }
             CLASS_OPERATION_GROUP => {

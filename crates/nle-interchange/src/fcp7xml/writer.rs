@@ -1,8 +1,9 @@
 use crate::fcpxml::time::{path_to_file_url, xml_escape};
 use nle_core::{
-    flatten_nested_and_multicam_clips, BlendMode, Clip, ClipSourceKind, ConversionMessage,
-    ConversionOptions, ConversionReport, MediaAsset, NleError, NleFormat, NleResult, Project,
-    ProjectBin, ProjectWriter, RetimeInterpolation, Sequence, SequenceKind,
+    db_to_linear, flatten_nested_and_multicam_clips, BlendMode, Clip, ClipSourceKind,
+    ConversionMessage, ConversionOptions, ConversionReport, MediaAsset, NleError, NleFormat,
+    NleResult, Project, ProjectBin, ProjectWriter, Rational, RetimeInterpolation, Sequence,
+    SequenceKind, Transition,
 };
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -422,9 +423,9 @@ fn render_sequence_xml(
             let links_xml = render_links(clip, &link_groups);
             let filters_xml = format!(
                 "{}{}{}{}",
-                render_motion_filter(clip),
-                render_crop_filter(clip),
-                render_opacity_filter(clip),
+                render_motion_filter(clip, seq.frame_rate),
+                render_crop_filter(clip, seq.frame_rate),
+                render_opacity_filter(clip, seq.frame_rate),
                 render_speed_filter(clip),
             );
             let markers_xml = if options.include_markers {
@@ -444,7 +445,7 @@ fn render_sequence_xml(
             ));
             total_v += 1;
         }
-        for tr in &track.transitions {
+        for tr in &collect_fcp7_transitions_with_fades(track, false) {
             xml.push_str(&render_transition_item(tr, tb, ntsc, false));
         }
         xml.push_str(&format!(
@@ -475,7 +476,11 @@ fn render_sequence_xml(
             );
             let enabled_str = if clip.enabled { "TRUE" } else { "FALSE" };
             let links_xml = render_links(clip, &link_groups);
-            let speed_xml = render_speed_filter(clip);
+            let speed_xml = format!(
+                "{}{}",
+                render_audio_levels_filter(clip, seq.frame_rate),
+                render_speed_filter(clip),
+            );
             let label_xml = if options.include_clip_colors {
                 clip.label_name
                     .as_deref()
@@ -503,7 +508,7 @@ fn render_sequence_xml(
             ));
             total_a += 1;
         }
-        for tr in &track.transitions {
+        for tr in &collect_fcp7_transitions_with_fades(track, true) {
             xml.push_str(&render_transition_item(tr, tb, ntsc, true));
         }
         xml.push_str(&format!(
@@ -575,41 +580,141 @@ fn marker_color_to_rgb(color: &str) -> (u8, u8, u8) {
     }
 }
 
-fn render_motion_filter(clip: &Clip) -> String {
+fn collect_fcp7_transitions_with_fades(track: &nle_core::Track, is_audio: bool) -> Vec<Transition> {
+    let mut out = track.transitions.clone();
+    for clip in &track.clips {
+        let clip_dur = clip.duration_frames();
+        if clip_dur <= 1 {
+            continue;
+        }
+        if clip.fade_in_frames > 0 {
+            let has_head = out
+                .iter()
+                .any(|t| t.start_frame <= clip.start_frame + 1 && t.end_frame > clip.start_frame);
+            if !has_head {
+                let dur = clip.fade_in_frames.min(clip_dur);
+                let (name, eff_id) = if is_audio {
+                    ("Cross Fade (+3dB)", "KGAudioTransCrossFade3dB")
+                } else {
+                    ("Cross Dissolve", "Cross Dissolve")
+                };
+                out.push(Transition {
+                    name: name.into(),
+                    effect_id: eff_id.into(),
+                    start_frame: clip.start_frame,
+                    end_frame: clip.start_frame + dur,
+                    alignment: "start".into(),
+                });
+            }
+        }
+        if clip.fade_out_frames > 0 {
+            let has_tail = out
+                .iter()
+                .any(|t| t.end_frame >= clip.end_frame - 1 && t.start_frame < clip.end_frame);
+            if !has_tail {
+                let dur = clip.fade_out_frames.min(clip_dur);
+                let (name, eff_id) = if is_audio {
+                    ("Cross Fade (+3dB)", "KGAudioTransCrossFade3dB")
+                } else {
+                    ("Cross Dissolve", "Cross Dissolve")
+                };
+                out.push(Transition {
+                    name: name.into(),
+                    effect_id: eff_id.into(),
+                    start_frame: clip.end_frame - dur,
+                    end_frame: clip.end_frame,
+                    alignment: "end".into(),
+                });
+            }
+        }
+    }
+    out
+}
+
+fn fcp7_when_frame(clip: &Clip, time_sec: f64, seq_fps: Rational) -> i64 {
+    let fps = clip.source_fps.as_f64().max(seq_fps.as_f64()).max(1.0);
+    clip.source_in_frame + (time_sec.max(0.0) * fps).round() as i64
+}
+
+fn render_motion_filter(clip: &Clip, seq_fps: Rational) -> String {
     let m = &clip.motion;
     let has_basic = (m.scale - 100.0).abs() > 1e-4
         || m.position_x.abs() > 1e-4
         || m.position_y.abs() > 1e-4
         || m.rotation.abs() > 1e-4
         || m.anchor_x.abs() > 1e-4
-        || m.anchor_y.abs() > 1e-4;
+        || m.anchor_y.abs() > 1e-4
+        || m.scale_keyframes.len() > 1
+        || m.rotation_keyframes.len() > 1
+        || m.position_keyframes.len() > 1
+        || m.anchor_keyframes.len() > 1;
     if !has_basic {
         return String::new();
     }
     let mut params = String::new();
-    if (m.scale - 100.0).abs() > 1e-4 {
+    if (m.scale - 100.0).abs() > 1e-4 || m.scale_keyframes.len() > 1 {
+        let mut kfs_xml = String::new();
+        if m.scale_keyframes.len() > 1 {
+            for kf in &m.scale_keyframes {
+                let when = fcp7_when_frame(clip, kf.time_sec, seq_fps);
+                kfs_xml.push_str(&format!(
+                    "<keyframe><when>{when}</when><value>{:.4}</value></keyframe>",
+                    kf.value
+                ));
+            }
+        }
         params.push_str(&format!(
-            "<parameter><name>Scale</name><parameterid>scale</parameterid><value>{:.4}</value></parameter>",
+            "<parameter><name>Scale</name><parameterid>scale</parameterid><value>{:.4}</value>{kfs_xml}</parameter>",
             m.scale
         ));
     }
-    if m.rotation.abs() > 1e-4 {
+    if m.rotation.abs() > 1e-4 || m.rotation_keyframes.len() > 1 {
+        let mut kfs_xml = String::new();
+        if m.rotation_keyframes.len() > 1 {
+            for kf in &m.rotation_keyframes {
+                let when = fcp7_when_frame(clip, kf.time_sec, seq_fps);
+                kfs_xml.push_str(&format!(
+                    "<keyframe><when>{when}</when><value>{:.4}</value></keyframe>",
+                    kf.value
+                ));
+            }
+        }
         params.push_str(&format!(
-            "<parameter><name>Rotation</name><parameterid>rotation</parameterid><value>{:.4}</value></parameter>",
+            "<parameter><name>Rotation</name><parameterid>rotation</parameterid><value>{:.4}</value>{kfs_xml}</parameter>",
             m.rotation
         ));
     }
-    if m.position_x.abs() > 1e-4 || m.position_y.abs() > 1e-4 {
+    if m.position_x.abs() > 1e-4 || m.position_y.abs() > 1e-4 || m.position_keyframes.len() > 1 {
         // FCP7 XML center: +horiz right, +vert down (IR position_y is +up)
+        let mut kfs_xml = String::new();
+        if m.position_keyframes.len() > 1 {
+            for kf in &m.position_keyframes {
+                let when = fcp7_when_frame(clip, kf.time_sec, seq_fps);
+                kfs_xml.push_str(&format!(
+                    "<keyframe><when>{when}</when><value><horiz>{:.6}</horiz><vert>{:.6}</vert></value></keyframe>",
+                    kf.x, -kf.y
+                ));
+            }
+        }
         params.push_str(&format!(
-            "<parameter><name>Center</name><parameterid>center</parameterid><value><horiz>{:.6}</horiz><vert>{:.6}</vert></value></parameter>",
+            "<parameter><name>Center</name><parameterid>center</parameterid><value><horiz>{:.6}</horiz><vert>{:.6}</vert></value>{kfs_xml}</parameter>",
             m.position_x,
             -m.position_y
         ));
     }
-    if m.anchor_x.abs() > 1e-4 || m.anchor_y.abs() > 1e-4 {
+    if m.anchor_x.abs() > 1e-4 || m.anchor_y.abs() > 1e-4 || m.anchor_keyframes.len() > 1 {
+        let mut kfs_xml = String::new();
+        if m.anchor_keyframes.len() > 1 {
+            for kf in &m.anchor_keyframes {
+                let when = fcp7_when_frame(clip, kf.time_sec, seq_fps);
+                kfs_xml.push_str(&format!(
+                    "<keyframe><when>{when}</when><value><horiz>{:.6}</horiz><vert>{:.6}</vert></value></keyframe>",
+                    kf.x, kf.y
+                ));
+            }
+        }
         params.push_str(&format!(
-            "<parameter><name>Anchor Point</name><parameterid>anchorpoint</parameterid><value><horiz>{:.6}</horiz><vert>{:.6}</vert></value></parameter>",
+            "<parameter><name>Anchor Point</name><parameterid>anchorpoint</parameterid><value><horiz>{:.6}</horiz><vert>{:.6}</vert></value>{kfs_xml}</parameter>",
             m.anchor_x, m.anchor_y
         ));
     }
@@ -618,28 +723,85 @@ fn render_motion_filter(clip: &Clip) -> String {
     )
 }
 
-fn render_crop_filter(clip: &Clip) -> String {
+fn render_crop_filter(clip: &Clip, seq_fps: Rational) -> String {
     let m = &clip.motion;
-    if m.crop_left.abs() < 1e-4
+    let has_kfs = m.crop_left_keyframes.len() > 1
+        || m.crop_right_keyframes.len() > 1
+        || m.crop_top_keyframes.len() > 1
+        || m.crop_bottom_keyframes.len() > 1;
+    if !has_kfs
+        && m.crop_left.abs() < 1e-4
         && m.crop_right.abs() < 1e-4
         && m.crop_top.abs() < 1e-4
         && m.crop_bottom.abs() < 1e-4
     {
         return String::new();
     }
+    let edges: [(&str, f64, &[nle_core::ScalarKeyframe]); 4] = [
+        ("left", m.crop_left, &m.crop_left_keyframes),
+        ("right", m.crop_right, &m.crop_right_keyframes),
+        ("top", m.crop_top, &m.crop_top_keyframes),
+        ("bottom", m.crop_bottom, &m.crop_bottom_keyframes),
+    ];
+    let mut params = String::new();
+    for (name, val, kfs) in edges {
+        let mut kfs_xml = String::new();
+        if kfs.len() > 1 {
+            for kf in kfs {
+                let when = fcp7_when_frame(clip, kf.time_sec, seq_fps);
+                kfs_xml.push_str(&format!(
+                    "<keyframe><when>{when}</when><value>{:.4}</value></keyframe>",
+                    kf.value.clamp(0.0, 100.0)
+                ));
+            }
+        }
+        params.push_str(&format!(
+            "<parameter><name>{name}</name><parameterid>{name}</parameterid><value>{:.4}</value>{kfs_xml}</parameter>",
+            val.clamp(0.0, 100.0)
+        ));
+    }
     format!(
-        "<filter><effect><name>Crop</name><effectid>crop</effectid><effectcategory>motion</effectcategory><effecttype>motion</effecttype><mediatype>video</mediatype><parameter><name>left</name><parameterid>left</parameterid><value>{:.4}</value></parameter><parameter><name>right</name><parameterid>right</parameterid><value>{:.4}</value></parameter><parameter><name>top</name><parameterid>top</parameterid><value>{:.4}</value></parameter><parameter><name>bottom</name><parameterid>bottom</parameterid><value>{:.4}</value></parameter></effect></filter>",
-        m.crop_left, m.crop_right, m.crop_top, m.crop_bottom
+        "<filter><effect><name>Crop</name><effectid>crop</effectid><effectcategory>motion</effectcategory><effecttype>motion</effecttype><mediatype>video</mediatype>{params}</effect></filter>"
     )
 }
 
-fn render_opacity_filter(clip: &Clip) -> String {
-    if (clip.opacity - 100.0).abs() < 1e-4 {
+fn render_opacity_filter(clip: &Clip, seq_fps: Rational) -> String {
+    if (clip.opacity - 100.0).abs() < 1e-4 && clip.opacity_keyframes.len() <= 1 {
         return String::new();
     }
+    let mut kfs_xml = String::new();
+    if clip.opacity_keyframes.len() > 1 {
+        for kf in &clip.opacity_keyframes {
+            let when = fcp7_when_frame(clip, kf.time_sec, seq_fps);
+            kfs_xml.push_str(&format!(
+                "<keyframe><when>{when}</when><value>{:.4}</value></keyframe>",
+                kf.value.clamp(0.0, 100.0)
+            ));
+        }
+    }
     format!(
-        "<filter><effect><name>Opacity</name><effectid>opacity</effectid><effectcategory>motion</effectcategory><effecttype>motion</effecttype><mediatype>video</mediatype><parameter><name>opacity</name><parameterid>opacity</parameterid><value>{:.4}</value></parameter></effect></filter>",
+        "<filter><effect><name>Opacity</name><effectid>opacity</effectid><effectcategory>motion</effectcategory><effecttype>motion</effecttype><mediatype>video</mediatype><parameter><name>opacity</name><parameterid>opacity</parameterid><value>{:.4}</value>{kfs_xml}</parameter></effect></filter>",
         clip.opacity.clamp(0.0, 100.0)
+    )
+}
+
+fn render_audio_levels_filter(clip: &Clip, seq_fps: Rational) -> String {
+    if clip.volume_db.abs() < 1e-3 && clip.volume_keyframes.len() <= 1 {
+        return String::new();
+    }
+    let mut kfs_xml = String::new();
+    if clip.volume_keyframes.len() > 1 {
+        for kf in &clip.volume_keyframes {
+            let when = fcp7_when_frame(clip, kf.time_sec, seq_fps);
+            kfs_xml.push_str(&format!(
+                "<keyframe><when>{when}</when><value>{:.6}</value></keyframe>",
+                db_to_linear(kf.value)
+            ));
+        }
+    }
+    format!(
+        "<filter><effect><name>Audio Levels</name><effectid>audiolevels</effectid><effectcategory>audiolevels</effectcategory><effecttype>audiolevels</effecttype><mediatype>audio</mediatype><parameter><name>Level</name><parameterid>level</parameterid><value>{:.6}</value>{kfs_xml}</parameter></effect></filter>",
+        db_to_linear(clip.volume_db)
     )
 }
 

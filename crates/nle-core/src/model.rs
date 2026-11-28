@@ -490,6 +490,45 @@ pub struct SpeedKeyframe {
     pub source_sec: f64,
 }
 
+/// Control point on a clip-local scalar parameter animation curve (opacity %, audio volume dB,
+/// scale %, rotation degrees). `time_sec` is 0-based seconds from the clip's timeline start.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ScalarKeyframe {
+    pub time_sec: f64,
+    pub value: f64,
+}
+
+/// Control point on a clip-local 2D point animation curve (position or anchor point).
+/// `time_sec` is 0-based seconds from the clip's timeline start.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PointKeyframe {
+    pub time_sec: f64,
+    pub x: f64,
+    pub y: f64,
+}
+
+/// Canonical silence floor in decibels used when converting between linear amplitude
+/// (Premiere Pro / FCP7 XML) and decibel gain (DaVinci Resolve / FCPXML).
+pub const AUDIO_SILENCE_DB: f64 = -96.0;
+
+/// Convert audio gain in decibels (`0.0` = unity, `<= -96.0` = silence) to linear amplitude.
+pub fn db_to_linear(db: f64) -> f64 {
+    if !db.is_finite() || db <= AUDIO_SILENCE_DB {
+        0.0
+    } else {
+        10.0_f64.powf(db.clamp(AUDIO_SILENCE_DB, 24.0) / 20.0)
+    }
+}
+
+/// Convert linear audio amplitude (`1.0` = 0 dB, `0.0` = silence) to decibels.
+pub fn linear_to_db(amp: f64) -> f64 {
+    if !amp.is_finite() || amp <= 1.585e-5 {
+        AUDIO_SILENCE_DB
+    } else {
+        (20.0 * amp.log10()).clamp(AUDIO_SILENCE_DB, 24.0)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MarkerScope {
@@ -711,11 +750,71 @@ pub struct Clip {
     pub label_preset_index: Option<u8>,
     pub motion: MotionTransform,
     pub opacity: f64,
+    /// Optional clip-local opacity animation curve (`time_sec -> 0.0..=100.0`).
+    #[serde(default)]
+    pub opacity_keyframes: Vec<ScalarKeyframe>,
     #[serde(default)]
     pub blend_mode: BlendMode,
+    /// Clip-level audio gain in decibels (`0.0` = unity 0 dB, `-96.0` = silent).
+    #[serde(default)]
+    pub volume_db: f64,
+    /// Optional clip-local audio volume animation curve (`time_sec -> dB`).
+    #[serde(default)]
+    pub volume_keyframes: Vec<ScalarKeyframe>,
+    /// Clip-level fade-in handle duration in sequence frames (audio volume fade on audio clips,
+    /// opacity fade on video clips).
+    #[serde(default)]
+    pub fade_in_frames: i64,
+    /// Clip-level fade-out handle duration in sequence frames (audio volume fade on audio clips,
+    /// opacity fade on video clips).
+    #[serde(default)]
+    pub fade_out_frames: i64,
     pub lumetri_effects: Vec<LumetriData>,
     pub effects: Vec<EffectInstance>,
     pub markers: Vec<Marker>,
+}
+
+impl Default for Clip {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            media_id: String::new(),
+            media_path: String::new(),
+            media_kind: MediaKind::Video,
+            source_kind: ClipSourceKind::Media,
+            active_angle: None,
+            start_frame: 0,
+            end_frame: 0,
+            source_in_frame: 0,
+            source_out_frame: 0,
+            source_in_ticks: None,
+            source_out_ticks: None,
+            source_fps: Rational::FPS_25,
+            source_width: 0,
+            source_height: 0,
+            speed_percent: 100.0,
+            reversed: false,
+            speed_keyframes: Vec::new(),
+            retime_interpolation: RetimeInterpolation::Default,
+            enabled: true,
+            audio_channel: 0,
+            link_group_id: None,
+            label_name: None,
+            label_preset_index: None,
+            motion: MotionTransform::default(),
+            opacity: 100.0,
+            opacity_keyframes: Vec::new(),
+            blend_mode: BlendMode::Normal,
+            volume_db: 0.0,
+            volume_keyframes: Vec::new(),
+            fade_in_frames: 0,
+            fade_out_frames: 0,
+            lumetri_effects: Vec::new(),
+            effects: Vec::new(),
+            markers: Vec::new(),
+        }
+    }
 }
 
 impl Clip {
@@ -738,6 +837,30 @@ pub struct MotionTransform {
     pub crop_top: f64,
     pub crop_bottom: f64,
     pub has_keyframes: bool,
+    /// Optional clip-local position animation curve (`x`, `y` normalized like `position_x`/`position_y`).
+    #[serde(default)]
+    pub position_keyframes: Vec<PointKeyframe>,
+    /// Optional clip-local uniform / X scale animation curve (`value` in percent, e.g. `100.0`).
+    #[serde(default)]
+    pub scale_keyframes: Vec<ScalarKeyframe>,
+    /// Optional clip-local non-uniform Y scale animation curve (`value` in percent).
+    #[serde(default)]
+    pub scale_y_keyframes: Vec<ScalarKeyframe>,
+    /// Optional clip-local rotation animation curve (`value` in degrees CW-positive).
+    #[serde(default)]
+    pub rotation_keyframes: Vec<ScalarKeyframe>,
+    /// Optional clip-local anchor point animation curve (`x`, `y` normalized like `anchor_x`/`anchor_y`).
+    #[serde(default)]
+    pub anchor_keyframes: Vec<PointKeyframe>,
+    /// Optional clip-local crop edge animation curves (`value` in percent `0..=100`).
+    #[serde(default)]
+    pub crop_left_keyframes: Vec<ScalarKeyframe>,
+    #[serde(default)]
+    pub crop_right_keyframes: Vec<ScalarKeyframe>,
+    #[serde(default)]
+    pub crop_top_keyframes: Vec<ScalarKeyframe>,
+    #[serde(default)]
+    pub crop_bottom_keyframes: Vec<ScalarKeyframe>,
 }
 
 impl Default for MotionTransform {
@@ -755,11 +878,33 @@ impl Default for MotionTransform {
             crop_top: 0.0,
             crop_bottom: 0.0,
             has_keyframes: false,
+            position_keyframes: Vec::new(),
+            scale_keyframes: Vec::new(),
+            scale_y_keyframes: Vec::new(),
+            rotation_keyframes: Vec::new(),
+            anchor_keyframes: Vec::new(),
+            crop_left_keyframes: Vec::new(),
+            crop_right_keyframes: Vec::new(),
+            crop_top_keyframes: Vec::new(),
+            crop_bottom_keyframes: Vec::new(),
         }
     }
 }
 
 impl MotionTransform {
+    pub fn has_any_keyframes(&self) -> bool {
+        self.has_keyframes
+            || self.position_keyframes.len() > 1
+            || self.scale_keyframes.len() > 1
+            || self.scale_y_keyframes.len() > 1
+            || self.rotation_keyframes.len() > 1
+            || self.anchor_keyframes.len() > 1
+            || self.crop_left_keyframes.len() > 1
+            || self.crop_right_keyframes.len() > 1
+            || self.crop_top_keyframes.len() > 1
+            || self.crop_bottom_keyframes.len() > 1
+    }
+
     pub fn is_identity(&self) -> bool {
         (self.scale - 100.0).abs() < 1e-6
             && self.scale_y.is_none()
@@ -772,7 +917,7 @@ impl MotionTransform {
             && self.crop_right.abs() < 1e-6
             && self.crop_top.abs() < 1e-6
             && self.crop_bottom.abs() < 1e-6
-            && !self.has_keyframes
+            && !self.has_any_keyframes()
     }
 }
 

@@ -47,6 +47,14 @@ enum BulkEffectMode {
     SkipAll,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EffectFilter {
+    All,
+    NeedsReview,
+    Unmapped,
+    Native,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TargetFormatItem {
     format: NleFormat,
@@ -160,9 +168,11 @@ pub struct ConverterApp {
 
     // Inputs & Selects
     target_select: Entity<SelectState<Vec<TargetFormatItem>>>,
-    relink_from: Entity<InputState>,
-    relink_to: Entity<InputState>,
+    relink_rows: Vec<(Entity<InputState>, Entity<InputState>)>,
+    relink_subscriptions: Vec<Subscription>,
     effect_selects: BTreeMap<String, Entity<SelectState<Vec<EffectActionItem>>>>,
+    effect_filter: EffectFilter,
+    show_missing_media: bool,
 
     // Subscriptions
     _base_subscriptions: Vec<Subscription>,
@@ -233,6 +243,8 @@ impl ConverterApp {
         let relink_from_obs = cx.observe(&relink_from, |_, _, cx| {
             cx.notify();
         });
+        let relink_rows = vec![(relink_from, relink_to)];
+        let relink_subscriptions = vec![relink_from_obs];
 
         let target_sub = cx.subscribe_in(
             &target_select,
@@ -302,10 +314,12 @@ impl ConverterApp {
             inject_fx_markers: initial_settings.default_inject_fx_markers,
             flatten_nested_and_multicam: initial_settings.default_flatten_nested,
             target_select,
-            relink_from,
-            relink_to,
+            relink_rows,
+            relink_subscriptions,
             effect_selects: BTreeMap::new(),
-            _base_subscriptions: vec![target_sub, relink_from_obs, settings_sub],
+            effect_filter: EffectFilter::All,
+            show_missing_media: false,
+            _base_subscriptions: vec![target_sub, settings_sub],
             effect_subscriptions: Vec::new(),
             busy: false,
             busy_label: None,
@@ -368,16 +382,97 @@ impl ConverterApp {
             });
         }
 
-        if s.auto_fill_relink {
+        if s.auto_fill_relink
+            && let Some((first_from, first_to)) = self.relink_rows.first()
+        {
             let from_val = s.default_relink_from.clone();
             let to_val = s.default_relink_to.clone();
-            self.relink_from.update(cx, |input, cx| {
+            first_from.update(cx, |input, cx| {
                 input.set_value(from_val, window, cx);
             });
-            self.relink_to.update(cx, |input, cx| {
+            first_to.update(cx, |input, cx| {
                 input.set_value(to_val, window, cx);
             });
         }
+    }
+
+    fn add_relink_row(
+        &mut self,
+        initial_from: String,
+        initial_to: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let from_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("From prefix (e.g. D:\\Media)")
+                .default_value(initial_from)
+        });
+        let to_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("To prefix (e.g. /Volumes/RAID)")
+                .default_value(initial_to)
+        });
+        let obs = cx.observe(&from_input, |_, _, cx| cx.notify());
+        self.relink_rows.push((from_input, to_input));
+        self.relink_subscriptions.push(obs);
+        cx.notify();
+    }
+
+    fn remove_relink_row(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if self.relink_rows.len() <= 1 || idx >= self.relink_rows.len() {
+            return;
+        }
+        self.relink_rows.remove(idx);
+        if idx < self.relink_subscriptions.len() {
+            let _ = self.relink_subscriptions.remove(idx);
+        }
+        cx.notify();
+    }
+
+    fn clear_relink_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.relink_rows.truncate(1);
+        self.relink_subscriptions.truncate(1);
+        if let Some((first_from, first_to)) = self.relink_rows.first() {
+            first_from.update(cx, |s, cx| s.set_value("", window, cx));
+            first_to.update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        cx.notify();
+    }
+
+    fn apply_detected_relink_prefix(
+        &mut self,
+        prefix: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((from_input, _)) = self
+            .relink_rows
+            .iter()
+            .find(|(f, _)| f.read(cx).value().trim().is_empty())
+        {
+            from_input.update(cx, |input, cx| input.set_value(prefix, window, cx));
+            cx.notify();
+        } else {
+            self.add_relink_row(prefix, String::new(), window, cx);
+        }
+    }
+
+    fn active_relink_rules(&self, cx: &App) -> Vec<PathRelinkRule> {
+        self.relink_rows
+            .iter()
+            .filter_map(|(f, t)| {
+                let from_prefix = f.read(cx).value().to_string();
+                if from_prefix.trim().is_empty() {
+                    None
+                } else {
+                    Some(PathRelinkRule {
+                        from_prefix,
+                        to_prefix: t.read(cx).value().to_string(),
+                    })
+                }
+            })
+            .collect()
     }
 
     pub fn toggle_settings(&mut self, cx: &mut Context<Self>) {
@@ -520,6 +615,8 @@ impl ConverterApp {
         self.target_format = target_fmt;
         self.selected_seq_ids = seq_set;
         self.decisions = default_actions;
+        self.effect_filter = EffectFilter::All;
+        self.show_missing_media = false;
         self.report = None;
         self.error_msg = None;
         self.status_toast = None;
@@ -527,15 +624,14 @@ impl ConverterApp {
         self.loaded = Some(payload);
 
         if settings.auto_fill_relink
-            && self.relink_from.read(cx).value().trim().is_empty()
+            && let Some((first_from, first_to)) = self.relink_rows.first()
+            && first_from.read(cx).value().trim().is_empty()
             && !settings.default_relink_from.trim().is_empty()
         {
             let rf = settings.default_relink_from.clone();
             let rt = settings.default_relink_to.clone();
-            self.relink_from
-                .update(cx, |input, cx| input.set_value(rf, window, cx));
-            self.relink_to
-                .update(cx, |input, cx| input.set_value(rt, window, cx));
+            first_from.update(cx, |input, cx| input.set_value(rf, window, cx));
+            first_to.update(cx, |input, cx| input.set_value(rt, window, cx));
         }
 
         self.settings_view
@@ -851,15 +947,7 @@ impl ConverterApp {
         let default_name = format!("{}.{}", loaded.inspection.name, ext);
         let filter_name = target_format.display_name();
 
-        let mut relink_rules = Vec::new();
-        let rf = self.relink_from.read(cx).value().to_string();
-        let rt = self.relink_to.read(cx).value().to_string();
-        if !rf.trim().is_empty() {
-            relink_rules.push(PathRelinkRule {
-                from_prefix: rf,
-                to_prefix: rt,
-            });
-        }
+        let relink_rules = self.active_relink_rules(cx);
 
         let options = ConversionOptions {
             target_format,
@@ -1749,15 +1837,75 @@ impl ConverterApp {
                     .child(self.stat_box(insp.media_count.to_string(), "Media", &mono)),
             )
             .when(insp.missing_media_count > 0, |panel| {
-                panel.child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(theme::AMBER_TEXT))
-                        .child(format!(
-                            "{} media files not found at original paths — use Path Relinker below if drives moved (offline conversion still works).",
-                            insp.missing_media_count
-                        )),
-                )
+                let missing_items: Vec<_> = insp
+                    .media_preview
+                    .iter()
+                    .filter(|m| !m.exists_on_disk)
+                    .collect();
+                let show_list = self.show_missing_media;
+                panel
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_start()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(rgb(theme::AMBER_TEXT))
+                                    .child(format!(
+                                        "{} media file(s) not found at original paths — use Path Relinker below if drives moved (offline conversion still works).",
+                                        insp.missing_media_count
+                                    )),
+                            )
+                            .child(
+                                Button::new("toggle-missing-media")
+                                    .small()
+                                    .label(if show_list { "Hide Paths" } else { "Show Paths" })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_missing_media = !this.show_missing_media;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .when(show_list, |panel| {
+                        let rows = missing_items.iter().enumerate().map(|(i, m)| {
+                            div()
+                                .id(("missing-media-row", i))
+                                .py(px(3.))
+                                .border_b_1()
+                                .border_color(theme::color_alpha(0xffffff, 0.04))
+                                .font_family(mono.clone())
+                                .text_xs()
+                                .text_color(rgb(theme::MUTED))
+                                .child(if m.path.is_empty() {
+                                    format!("{} (no path)", m.name)
+                                } else {
+                                    m.path.clone()
+                                })
+                        });
+                        panel.child(
+                            div()
+                                .w_full()
+                                .max_h(px(130.))
+                                .bg(rgb(theme::BG))
+                                .border_1()
+                                .border_color(rgb(theme::BORDER))
+                                .rounded(px(8.))
+                                .px(px(10.))
+                                .py(px(8.))
+                                .child(
+                                    v_flex()
+                                        .id("missing-media-scroll")
+                                        .max_h(px(112.))
+                                        .overflow_y_scrollbar()
+                                        .children(rows),
+                                ),
+                        )
+                    })
             })
             .child(
                 h_flex()
@@ -1885,10 +2033,33 @@ impl ConverterApp {
                     })),
             );
 
-        let relink_from_val = self.relink_from.read(cx).value().to_string();
-        let relink_has_input = !relink_from_val.trim().is_empty();
+        let active_rules = self.active_relink_rules(cx);
+        let relink_has_input = !active_rules.is_empty() || self.relink_rows.len() > 1;
         let (relink_matched, relink_total) =
-            backend::count_matching_relink_paths(&loaded.project, &relink_from_val);
+            backend::count_matching_relink_rules(&loaded.project, &active_rules);
+        let detected_prefix = backend::detect_common_media_prefix(&loaded.project);
+        let show_remove = self.relink_rows.len() > 1;
+
+        let relink_input_rows = self.relink_rows.iter().enumerate().map(|(idx, (rf, rt))| {
+            h_flex()
+                .id(("relink-row", idx))
+                .w_full()
+                .items_center()
+                .gap(px(6.))
+                .child(div().flex_1().min_w_0().child(Input::new(rf)))
+                .child(div().flex_1().min_w_0().child(Input::new(rt)))
+                .when(show_remove, |row| {
+                    row.child(
+                        Button::new(("relink-remove", idx))
+                            .small()
+                            .label("×")
+                            .tooltip("Remove relink rule")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.remove_relink_row(idx, cx);
+                            })),
+                    )
+                })
+        });
 
         let relink_panel = v_flex()
             .w_full()
@@ -1903,6 +2074,7 @@ impl ConverterApp {
                 h_flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(8.))
                     .child(
                         div()
                             .text_sm()
@@ -1910,42 +2082,95 @@ impl ConverterApp {
                             .text_color(rgb(theme::TEXT))
                             .child("Media Path Relinker (Optional)"),
                     )
-                    .when(relink_has_input, |hdr| {
-                        hdr.child(
-                            Button::new("relink-clear")
-                                .small()
-                                .label("Clear")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.relink_from.update(cx, |s, cx| s.set_value("", window, cx));
-                                    this.relink_to.update(cx, |s, cx| s.set_value("", window, cx));
-                                    cx.notify();
-                                })),
-                        )
-                    }),
+                    .child(
+                        h_flex()
+                            .gap(px(6.))
+                            .child(
+                                Button::new("relink-add")
+                                    .small()
+                                    .label("+ Rule")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.add_relink_row(
+                                            String::new(),
+                                            String::new(),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .when(relink_has_input, |row| {
+                                row.child(
+                                    Button::new("relink-clear")
+                                        .small()
+                                        .label("Clear")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.clear_relink_rows(window, cx);
+                                        })),
+                                )
+                            }),
+                    ),
             )
             .child(
                 div()
                     .text_xs()
                     .text_color(rgb(theme::MUTED))
-                    .child("Rewrite drive/folder prefixes when migrating across workstations (e.g. D:\\Media → /Volumes/RAID/Media)."),
+                    .child("Rewrite one or more drive/folder prefixes across workstations (e.g. D:\\Media → /Volumes/RAID/Media)."),
             )
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap(px(8.))
-                    .child(div().flex_1().child(Input::new(&self.relink_from)))
-                    .child(div().flex_1().child(Input::new(&self.relink_to))),
-            )
-            .when(relink_has_input, |panel| {
+            .when_some(detected_prefix, |panel, prefix| {
+                let prefix_click = prefix.clone();
+                panel.child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .px(px(10.))
+                        .py(px(6.))
+                        .rounded(px(8.))
+                        .bg(rgb(theme::SURFACE_2))
+                        .border_1()
+                        .border_color(rgb(theme::BORDER))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .font_family(mono.clone())
+                                .text_xs()
+                                .text_color(rgb(theme::MUTED))
+                                .child(format!("Detected: {prefix}")),
+                        )
+                        .child(
+                            Button::new("relink-use-detected")
+                                .small()
+                                .label("Use Prefix")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.apply_detected_relink_prefix(
+                                        prefix_click.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        ),
+                )
+            })
+            .child(v_flex().w_full().gap(px(8.)).children(relink_input_rows))
+            .when(!active_rules.is_empty(), |panel| {
+                let rule_suffix = if active_rules.len() > 1 {
+                    format!(" across {} rules", active_rules.len())
+                } else {
+                    String::new()
+                };
                 let (color, label) = if relink_matched > 0 {
                     (
                         rgb(theme::GREEN_TEXT),
-                        format!("{relink_matched} of {relink_total} media paths match this prefix"),
+                        format!(
+                            "{relink_matched} of {relink_total} media paths match{rule_suffix}"
+                        ),
                     )
                 } else {
                     (
                         rgb(theme::AMBER_TEXT),
-                        format!("0 of {relink_total} media paths match this prefix"),
+                        format!("0 of {relink_total} media paths match{rule_suffix}"),
                     )
                 };
                 panel.child(div().text_xs().text_color(color).child(label))
@@ -1960,6 +2185,18 @@ impl ConverterApp {
             .child(relink_panel);
 
         // RIGHT COLUMN: Interactive Effect Mapping Review
+        let active_filter = self.effect_filter;
+        let filtered_effects: Vec<_> = plan
+            .effects
+            .iter()
+            .filter(|fx| match active_filter {
+                EffectFilter::All => true,
+                EffectFilter::NeedsReview => fx.fidelity == MappingFidelity::AskUserSuggested,
+                EffectFilter::Unmapped => fx.fidelity == MappingFidelity::Unmapped,
+                EffectFilter::Native => fx.fidelity == MappingFidelity::NativeAutomatic,
+            })
+            .collect();
+
         let fx_body: AnyElement = if plan.effects.is_empty() {
             div()
                 .w_full()
@@ -1971,8 +2208,19 @@ impl ConverterApp {
                 .text_color(rgb(theme::MUTED))
                 .child("No non-default or app-exclusive effects detected in the selected sequences.")
                 .into_any_element()
+        } else if filtered_effects.is_empty() {
+            div()
+                .w_full()
+                .p(px(24.))
+                .rounded(px(10.))
+                .bg(rgb(theme::SURFACE_2))
+                .text_center()
+                .text_sm()
+                .text_color(rgb(theme::MUTED))
+                .child("No effects match the selected filter — click \"All\" above to show every detected effect.")
+                .into_any_element()
         } else {
-            let cards = plan.effects.iter().enumerate().map(|(idx, fx)| {
+            let cards = filtered_effects.iter().enumerate().map(|(idx, fx)| {
                 let (accent_border, badge_tone, badge_txt) = match fx.fidelity {
                     MappingFidelity::AskUserSuggested => (
                         rgb(theme::AMBER),
@@ -2189,19 +2437,105 @@ impl ConverterApp {
                     .child(
                         h_flex()
                             .flex_wrap()
-                            .gap(px(8.))
-                            .child(theme::pill(
-                                format!("{} Ask User / Suggested", plan.needs_user_review_count),
-                                PillTone::Amber,
-                            ))
-                            .child(theme::pill(
-                                format!("{} Unmapped / 3rd Party", plan.unmapped_count),
-                                PillTone::Red,
-                            ))
-                            .child(theme::pill(
-                                format!("{} Native Auto-Convert", plan.native_auto_count),
-                                PillTone::Green,
-                            )),
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .id("fx-filter-all")
+                                    .cursor_pointer()
+                                    .rounded(px(999.))
+                                    .border_1()
+                                    .border_color(if active_filter == EffectFilter::All {
+                                        theme::color_alpha(theme::ACCENT, 1.0)
+                                    } else {
+                                        theme::color_alpha(0xffffff, 0.0)
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.effect_filter = EffectFilter::All;
+                                        cx.notify();
+                                    }))
+                                    .child(theme::pill(
+                                        format!("All ({})", plan.effects.len()),
+                                        PillTone::Neutral,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("fx-filter-review")
+                                    .cursor_pointer()
+                                    .rounded(px(999.))
+                                    .border_1()
+                                    .border_color(if active_filter == EffectFilter::NeedsReview {
+                                        theme::color_alpha(theme::AMBER, 1.0)
+                                    } else {
+                                        theme::color_alpha(0xffffff, 0.0)
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.effect_filter =
+                                            if this.effect_filter == EffectFilter::NeedsReview {
+                                                EffectFilter::All
+                                            } else {
+                                                EffectFilter::NeedsReview
+                                            };
+                                        cx.notify();
+                                    }))
+                                    .child(theme::pill(
+                                        format!(
+                                            "{} Ask User / Suggested",
+                                            plan.needs_user_review_count
+                                        ),
+                                        PillTone::Amber,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("fx-filter-unmapped")
+                                    .cursor_pointer()
+                                    .rounded(px(999.))
+                                    .border_1()
+                                    .border_color(if active_filter == EffectFilter::Unmapped {
+                                        theme::color_alpha(theme::RED, 1.0)
+                                    } else {
+                                        theme::color_alpha(0xffffff, 0.0)
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.effect_filter =
+                                            if this.effect_filter == EffectFilter::Unmapped {
+                                                EffectFilter::All
+                                            } else {
+                                                EffectFilter::Unmapped
+                                            };
+                                        cx.notify();
+                                    }))
+                                    .child(theme::pill(
+                                        format!("{} Unmapped / 3rd Party", plan.unmapped_count),
+                                        PillTone::Red,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("fx-filter-native")
+                                    .cursor_pointer()
+                                    .rounded(px(999.))
+                                    .border_1()
+                                    .border_color(if active_filter == EffectFilter::Native {
+                                        theme::color_alpha(theme::GREEN, 1.0)
+                                    } else {
+                                        theme::color_alpha(0xffffff, 0.0)
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.effect_filter =
+                                            if this.effect_filter == EffectFilter::Native {
+                                                EffectFilter::All
+                                            } else {
+                                                EffectFilter::Native
+                                            };
+                                        cx.notify();
+                                    }))
+                                    .child(theme::pill(
+                                        format!("{} Native Auto-Convert", plan.native_auto_count),
+                                        PillTone::Green,
+                                    )),
+                            ),
                     )
                     .when(!plan.effects.is_empty(), |row| {
                         row.child(

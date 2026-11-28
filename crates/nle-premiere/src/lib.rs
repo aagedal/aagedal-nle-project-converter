@@ -858,4 +858,171 @@ mod tests {
 
         let _ = std::fs::remove_file(&out_path);
     }
+
+    #[test]
+    fn roundtrips_non_uniform_scale_and_parses_time_remapping_speed_ramp() {
+        use nle_core::*;
+        use std::collections::BTreeMap;
+
+        // 1. Non-uniform scale roundtrip (Scale Width = 80, Scale Height = 135)
+        let project = Project {
+            name: "NonUniformScale".into(),
+            source_format: NleFormat::DaVinciResolve,
+            media_assets: vec![MediaAsset {
+                id: "m1".into(),
+                name: "Shot.mov".into(),
+                path: "/Media/Shot.mov".into(),
+                media_kind: MediaKind::Video,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 200,
+                source_tc_frame: 0,
+                source_tc_string: "00:00:00:00".into(),
+                audio_channels: 2,
+                audio_sample_rate: 48_000,
+                color_space: None,
+                video_codec: None,
+                audio_codec: None,
+                alpha_mode: AlphaMode::Default,
+                data_levels: DataLevels::Auto,
+                pixel_aspect_ratio: None,
+                metadata: BTreeMap::new(),
+                custom_metadata: BTreeMap::new(),
+            }],
+            sequences: vec![Sequence {
+                id: "seq-1".into(),
+                name: "ScaleTest".into(),
+                kind: SequenceKind::Timeline,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 100,
+                start_tc_frame: 0,
+                mark_in: None,
+                mark_out: None,
+                video_tracks: vec![Track {
+                    index: 1,
+                    kind: TrackKind::Video,
+                    name: "V1".into(),
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 0,
+                    output_bus_id: None,
+                    clips: vec![Clip {
+                        id: "c1".into(),
+                        name: "Shot.mov".into(),
+                        media_id: "m1".into(),
+                        media_path: "/Media/Shot.mov".into(),
+                        media_kind: MediaKind::Video,
+                        source_kind: ClipSourceKind::Media,
+                        active_angle: None,
+                        start_frame: 0,
+                        end_frame: 100,
+                        source_in_frame: 0,
+                        source_out_frame: 100,
+                        source_in_ticks: None,
+                        source_out_ticks: None,
+                        source_fps: Rational::FPS_25,
+                        source_width: 1920,
+                        source_height: 1080,
+                        speed_percent: 100.0,
+                        reversed: false,
+                        speed_keyframes: vec![],
+                        retime_interpolation: RetimeInterpolation::Default,
+                        enabled: true,
+                        audio_channel: 0,
+                        link_group_id: None,
+                        label_name: None,
+                        label_preset_index: None,
+                        motion: MotionTransform {
+                            scale: 80.0,
+                            scale_y: Some(135.0),
+                            ..Default::default()
+                        },
+                        opacity: 100.0,
+                        blend_mode: BlendMode::Normal,
+                        lumetri_effects: vec![],
+                        effects: vec![],
+                        markers: vec![],
+                    }],
+                    transitions: vec![],
+                    markers: vec![],
+                }],
+                audio_tracks: vec![],
+                audio_buses: vec![],
+                markers: vec![],
+                metadata: BTreeMap::new(),
+            }],
+            ..Default::default()
+        };
+
+        let (xml, _rep) = build_prproj_xml(
+            &project,
+            &ConversionOptions {
+                target_format: NleFormat::PremierePro,
+                ..Default::default()
+            },
+        )
+        .expect("build prproj");
+        let reread = parse_prproj_xml(&xml, "NonUniformScale").expect("reread prproj");
+        let clip = &reread.sequences[0].video_tracks[0].clips[0];
+        assert!((clip.motion.scale - 80.0).abs() < 1e-4, "expected width scale 80, got {}", clip.motion.scale);
+        assert_eq!(clip.motion.scale_y.map(|v| (v - 135.0).abs() < 1e-4), Some(true));
+
+        // 2. Parse Premiere AE.ADBE Time Remapping variable speed ramp keyframes
+        // 4s clip at 25fps: 0s=50%, 2s=50% (1s source), 4s=250% (+3s source => 4s total source => 100% avg)
+        let tr_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<PremiereData Version="3">
+  <Sequence ObjectID="1" ObjectUID="seq-tr-1">
+    <Name>SpeedRampSeq</Name>
+    <TrackGroups><TrackGroup><Second ObjectRef="2"/></TrackGroup></TrackGroups>
+  </Sequence>
+  <VideoTrackGroup ObjectID="2">
+    <FrameRect>0,0,1920,1080</FrameRect>
+    <TrackGroup><FrameRate>10160640000</FrameRate><Tracks><Track ObjectRef="3"/></Tracks></TrackGroup>
+  </VideoTrackGroup>
+  <VideoClipTrack ObjectID="3">
+    <ClipTrack><ClipItems><TrackItems><TrackItem ObjectRef="4"/></TrackItems></ClipItems></ClipTrack>
+  </VideoClipTrack>
+  <VideoClipTrackItem ObjectID="4">
+    <ClipTrackItem>
+      <ComponentOwner><Components ObjectRef="10"/></ComponentOwner>
+      <TrackItem><Start>0</Start><End>1016064000000</End></TrackItem>
+      <SubClip ObjectRef="5"/>
+    </ClipTrackItem>
+  </VideoClipTrackItem>
+  <SubClip ObjectID="5"><Name>RampClip.mov</Name><Clip ObjectRef="6"/></SubClip>
+  <VideoClip ObjectID="6"><Clip><Source ObjectRef="7"/><InPoint>0</InPoint><OutPoint>1016064000000</OutPoint></Clip></VideoClip>
+  <VideoMediaSource ObjectID="7"><MediaSource><Media ObjectURef="m-tr-1"/></MediaSource></VideoMediaSource>
+  <Media ObjectUID="m-tr-1"><FilePath>/Media/RampClip.mov</FilePath></Media>
+  <VideoComponentChain ObjectID="10">
+    <ComponentChain><Components><Component ObjectRef="11"/></Components></ComponentChain>
+  </VideoComponentChain>
+  <VideoFilterComponent ObjectID="11">
+    <Component><DisplayName>Time Remapping</DisplayName><Params><Param ObjectRef="12"/></Params></Component>
+    <MatchName>AE.ADBE Time Remapping</MatchName>
+  </VideoFilterComponent>
+  <VideoComponentParam ObjectID="12">
+    <Name>Speed</Name>
+    <ParameterID>1</ParameterID>
+    <UnitsString>%</UnitsString>
+    <IsTimeVarying>true</IsTimeVarying>
+    <Keyframes>0,50.0,0,0,0,0,0,0;508032000000,50.0,0,0,0,0,0,0;1016064000000,250.0,0,0,0,0,0,0;</Keyframes>
+  </VideoComponentParam>
+</PremiereData>"#;
+
+        let parsed = parse_prproj_xml(tr_xml, "SpeedRampTest").expect("parse time remapping");
+        let rclip = &parsed.sequences[0].video_tracks[0].clips[0];
+        assert!(rclip.effects.is_empty(), "Time Remapping should not leak into unmapped effects");
+        assert_eq!(rclip.speed_keyframes.len(), 3);
+        assert!((rclip.speed_keyframes[0].timeline_sec - 0.0).abs() < 1e-6);
+        assert!((rclip.speed_keyframes[1].timeline_sec - 2.0).abs() < 1e-6);
+        assert!((rclip.speed_keyframes[1].source_sec - 1.0).abs() < 1e-6);
+        assert!((rclip.speed_keyframes[2].timeline_sec - 4.0).abs() < 1e-6);
+        assert!((rclip.speed_keyframes[2].source_sec - 4.0).abs() < 1e-6);
+        assert!((rclip.speed_percent - 100.0).abs() < 1e-3);
+    }
 }

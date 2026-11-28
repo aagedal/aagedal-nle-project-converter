@@ -48,6 +48,8 @@ pub fn read_fcpbundle_file(path: &Path) -> NleResult<Project> {
 
     let mut assets_by_id: HashMap<String, BundleAsset> = HashMap::new();
     let mut asset_order: Vec<String> = Vec::new();
+    let mut containers_by_id: HashMap<String, BundleContainerDef> = HashMap::new();
+    let mut container_seq_order: Vec<String> = Vec::new();
     let mut bins: Vec<ProjectBin> = Vec::new();
     let mut sequences: Vec<Sequence> = Vec::new();
     let mut primary_color_space: Option<String> = None;
@@ -83,7 +85,7 @@ pub fn read_fcpbundle_file(path: &Path) -> NleResult<Project> {
             .to_string();
 
         let event_db_path = event_dir.join("CurrentVersion.fcpevent");
-        let event_assets = read_event_assets(&event_db_path, event_dir)?;
+        let (event_assets, event_containers) = read_event_assets_and_containers(&event_db_path, event_dir)?;
         let mut bin_media_paths = Vec::new();
         for a in event_assets {
             if !a.path.is_empty() && !bin_media_paths.contains(&a.path) {
@@ -94,8 +96,24 @@ pub fn read_fcpbundle_file(path: &Path) -> NleResult<Project> {
             }
             assets_by_id.insert(a.id.clone(), a);
         }
+        let mut bin_seq_ids = Vec::new();
+        for (keys, def) in event_containers {
+            let sid = def.sequence().id.clone();
+            if !bin_seq_ids.contains(&sid) {
+                bin_seq_ids.push(sid.clone());
+            }
+            if !container_seq_order.contains(&sid) {
+                container_seq_order.push(sid.clone());
+            }
+            for k in keys {
+                if !k.is_empty() {
+                    containers_by_id.insert(k, def.clone());
+                }
+            }
+            containers_by_id.insert(sid, def);
+        }
 
-        // Discover Project subdirectories inside this Event
+        // Discover Project / Compound / Multicam subdirectories inside this Event
         let mut project_dirs: Vec<PathBuf> = fs::read_dir(event_dir)?
             .filter_map(|e| e.ok().map(|de| de.path()))
             .filter(|p| {
@@ -121,21 +139,60 @@ pub fn read_fcpbundle_file(path: &Path) -> NleResult<Project> {
             .collect();
         project_dirs.sort();
 
-        let mut bin_seq_ids = Vec::new();
+        // Pass 1: register any standalone compound/multicam subdirectories before parsing project timelines.
+        for proj_dir in &project_dirs {
+            let fallback_name = proj_dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Untitled");
+            let proj_db_path = proj_dir.join("CurrentVersion.fcpevent");
+            if let Ok(extra_defs) =
+                read_standalone_subdir_containers(&proj_db_path, fallback_name, &assets_by_id)
+            {
+                for (keys, def) in extra_defs {
+                    let sid = def.sequence().id.clone();
+                    if !bin_seq_ids.contains(&sid) {
+                        bin_seq_ids.push(sid.clone());
+                    }
+                    if !container_seq_order.contains(&sid) {
+                        container_seq_order.push(sid.clone());
+                    }
+                    for k in keys {
+                        if !k.is_empty() {
+                            containers_by_id.insert(k, def.clone());
+                        }
+                    }
+                    containers_by_id.insert(sid, def);
+                }
+            }
+        }
+
+        // Pass 2: read project timelines (resolving compound & multicam references).
         for proj_dir in &project_dirs {
             let proj_fallback_name = proj_dir
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("Untitled Project");
             let proj_db_path = proj_dir.join("CurrentVersion.fcpevent");
-            if let Ok(Some((seq, color_space))) =
-                read_project_sequence(&proj_db_path, proj_fallback_name, &assets_by_id)
-            {
+            let mut inline_compounds = Vec::new();
+            if let Ok(Some((seq, color_space))) = read_project_sequence(
+                &proj_db_path,
+                proj_fallback_name,
+                &assets_by_id,
+                &containers_by_id,
+                &mut inline_compounds,
+            ) {
                 if primary_color_space.is_none() {
                     primary_color_space = color_space;
                 }
                 bin_seq_ids.push(seq.id.clone());
                 sequences.push(seq);
+                for comp in inline_compounds {
+                    if !bin_seq_ids.contains(&comp.id) {
+                        bin_seq_ids.push(comp.id.clone());
+                    }
+                    sequences.push(comp);
+                }
             }
         }
 
@@ -147,6 +204,17 @@ pub fn read_fcpbundle_file(path: &Path) -> NleResult<Project> {
             sequence_ids: bin_seq_ids,
             custom_metadata: BTreeMap::new(),
         });
+    }
+
+    // Append Event-level Compound & Multicam sequences so Resolve/Premiere/FCPXML writers
+    // can resolve every CompoundClip / MulticamClip reference.
+    let mut existing_seq_ids: HashSet<String> = sequences.iter().map(|s| s.id.clone()).collect();
+    for sid in &container_seq_order {
+        if let Some(def) = containers_by_id.get(sid)
+            && existing_seq_ids.insert(def.sequence().id.clone())
+        {
+            sequences.push(def.sequence().clone());
+        }
     }
 
     let media_assets: Vec<MediaAsset> = asset_order
@@ -195,6 +263,51 @@ struct BundleAsset {
     audio_channels: u32,
     audio_sample_rate: u32,
     color_space: Option<String>,
+    metadata: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone)]
+enum BundleContainerDef {
+    Compound(Sequence),
+    Multicam {
+        seq: Sequence,
+        /// `angle_id -> angle display name`
+        angle_names: HashMap<String, String>,
+    },
+}
+
+impl BundleContainerDef {
+    fn sequence(&self) -> &Sequence {
+        match self {
+            BundleContainerDef::Compound(seq) => seq,
+            BundleContainerDef::Multicam { seq, .. } => seq,
+        }
+    }
+
+    fn resolve_angle_name(&self, raw_angle: Option<&str>) -> Option<String> {
+        let BundleContainerDef::Multicam { seq, angle_names } = self else {
+            return None;
+        };
+        if let Some(raw) = raw_angle.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(name) = angle_names.get(raw) {
+                return Some(name.clone());
+            }
+            if let Some(t) = seq
+                .video_tracks
+                .iter()
+                .find(|t| t.name.eq_ignore_ascii_case(raw))
+            {
+                return Some(t.name.clone());
+            }
+            if let Ok(idx) = raw.parse::<usize>()
+                && let Some(t) = seq.video_tracks.get(idx)
+            {
+                return Some(t.name.clone());
+            }
+            return Some(raw.to_string());
+        }
+        seq.video_tracks.first().map(|t| t.name.clone())
+    }
 }
 
 impl BundleAsset {
@@ -224,7 +337,7 @@ impl BundleAsset {
             alpha_mode: AlphaMode::Default,
             data_levels: DataLevels::Auto,
             pixel_aspect_ratio: None,
-            metadata: BTreeMap::new(),
+            metadata: self.metadata.clone(),
             custom_metadata: BTreeMap::new(),
         }
     }
@@ -351,7 +464,12 @@ impl EventGraph {
     }
 }
 
-fn read_event_assets(event_db_path: &Path, event_dir: &Path) -> NleResult<Vec<BundleAsset>> {
+type EventAssetsAndContainers = (Vec<BundleAsset>, Vec<(Vec<String>, BundleContainerDef)>);
+
+fn read_event_assets_and_containers(
+    event_db_path: &Path,
+    event_dir: &Path,
+) -> NleResult<EventAssetsAndContainers> {
     let graph = EventGraph::load(event_db_path)?;
 
     // Map md5Seed -> resolved path from FFMediaRep (prefer originalMediaRep)
@@ -520,6 +638,26 @@ fn read_event_assets(event_db_path: &Path, event_dir: &Path) -> NleResult<Vec<Bu
             MediaKind::Unknown
         };
 
+        let mut asset_meta = BTreeMap::new();
+        for (plist_key, canon) in [
+            ("reel", "Tape Name"),
+            ("scene", "Scene"),
+            ("shot", "Shot"),
+            ("take", "Take"),
+            ("cameraName", "Camera #"),
+            ("cameraAngle", "Angle"),
+            ("notes", "Comments"),
+        ] {
+            if let Some(v) = pl
+                .get(plist_key)
+                .and_then(PlistValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                asset_meta.insert(canon.to_string(), v.to_string());
+            }
+        }
+
         out.push(BundleAsset {
             id,
             name,
@@ -535,10 +673,442 @@ fn read_event_assets(event_db_path: &Path, event_dir: &Path) -> NleResult<Vec<Bu
             audio_channels,
             audio_sample_rate,
             color_space,
+            metadata: asset_meta,
         });
     }
 
-    Ok(out)
+    let local_assets: HashMap<String, BundleAsset> =
+        out.iter().map(|a| (a.id.clone(), a.clone())).collect();
+    let containers = extract_graph_container_defs(&graph, None, &local_assets);
+
+    Ok((out, containers))
+}
+
+fn read_standalone_subdir_containers(
+    db_path: &Path,
+    fallback_name: &str,
+    assets_by_id: &HashMap<String, BundleAsset>,
+) -> NleResult<Vec<(Vec<String>, BundleContainerDef)>> {
+    let graph = EventGraph::load(db_path)?;
+    // Skip regular project timelines (`isProject == true`) here; those are read in pass 2.
+    let has_project_root = graph.nodes.values().any(|n| {
+        n.ztype == "FFAnchoredCollection"
+            && n.plist
+                .as_ref()
+                .and_then(|p| p.get("isProject"))
+                .and_then(PlistValue::as_bool)
+                .unwrap_or(false)
+    });
+    if has_project_root {
+        return Ok(Vec::new());
+    }
+    Ok(extract_graph_container_defs(
+        &graph,
+        Some(fallback_name),
+        assets_by_id,
+    ))
+}
+
+/// Discover compound clip (`SequenceKind::CompoundClip`) and multicam clip
+/// (`SequenceKind::MulticamClip`) definitions inside a CoreData `EventGraph`.
+fn extract_graph_container_defs(
+    graph: &EventGraph,
+    fallback_name: Option<&str>,
+    assets_by_id: &HashMap<String, BundleAsset>,
+) -> Vec<(Vec<String>, BundleContainerDef)> {
+    let mut defs: Vec<(Vec<String>, BundleContainerDef)> = Vec::new();
+    let mut consumed_pks: HashSet<i64> = HashSet::new();
+
+    // Map any FFAnchoredCollection PK -> parent FFAnchoredSequence identifiers (if wrapped)
+    let mut parent_seq_keys: HashMap<i64, Vec<String>> = HashMap::new();
+    let mut parent_seq_names: HashMap<i64, String> = HashMap::new();
+    for node in graph.nodes.values() {
+        if matches!(
+            node.ztype.as_str(),
+            "FFAnchoredSequence" | "FFCompoundClip" | "FFMulticamMedia" | "FFMediaEventProject"
+        ) {
+            let mut keys = Vec::new();
+            if !node.zident.is_empty() {
+                keys.push(node.zident.clone());
+            }
+            if let Some(mid) = node
+                .plist
+                .as_ref()
+                .and_then(|p| p.get("mediaIdentifier").or_else(|| p.get("uid")))
+                .and_then(PlistValue::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                keys.push(mid.to_string());
+            }
+            let pname = node
+                .plist
+                .as_ref()
+                .and_then(|p| p.get("displayName"))
+                .and_then(PlistValue::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+
+            for rel in ["anchoredCollection", "rootCollection", "sequence", "containedItems"] {
+                for cpk in graph.named_child_items(node.pk, rel) {
+                    parent_seq_keys.entry(cpk).or_default().extend(keys.clone());
+                    if let Some(ref pn) = pname {
+                        parent_seq_names.entry(cpk).or_insert_with(|| pn.clone());
+                    }
+                }
+            }
+            if let Some(direct) = graph.children.get(&node.pk) {
+                for &cpk in direct {
+                    if graph
+                        .nodes
+                        .get(&cpk)
+                        .is_some_and(|n| n.ztype == "FFAnchoredCollection")
+                    {
+                        parent_seq_keys.entry(cpk).or_default().extend(keys.clone());
+                        if let Some(ref pn) = pname {
+                            parent_seq_names.entry(cpk).or_insert_with(|| pn.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut all_pks: Vec<i64> = graph.nodes.keys().copied().collect();
+    all_pks.sort();
+
+    // Pass 1: Multicam definitions (FFMulticamMedia / FFAnchoredMulticam / FFAnchoredCollection with FFAnchoredAngle children)
+    for &pk in &all_pks {
+        let Some(node) = graph.nodes.get(&pk) else {
+            continue;
+        };
+        let is_project = node
+            .plist
+            .as_ref()
+            .and_then(|p| p.get("isProject"))
+            .and_then(PlistValue::as_bool)
+            .unwrap_or(false);
+        if is_project {
+            continue;
+        }
+        let mut angle_pks = graph.named_child_items(pk, "angles");
+        for cpk in graph.named_child_items(pk, "containedItems") {
+            if graph
+                .nodes
+                .get(&cpk)
+                .is_some_and(|n| n.ztype == "FFAnchoredAngle")
+                && !angle_pks.contains(&cpk)
+            {
+                angle_pks.push(cpk);
+            }
+        }
+        let is_mc_node = matches!(node.ztype.as_str(), "FFMulticamMedia" | "FFAnchoredMulticam")
+            || !angle_pks.is_empty()
+            || node
+                .plist
+                .as_ref()
+                .and_then(|p| p.get("isMulticam"))
+                .and_then(PlistValue::as_bool)
+                .unwrap_or(false);
+        if !is_mc_node || angle_pks.is_empty() {
+            continue;
+        }
+
+        consumed_pks.insert(pk);
+        for &apk in &angle_pks {
+            consumed_pks.insert(apk);
+        }
+
+        let pl = node.plist.as_ref();
+        let name = pl
+            .and_then(|p| p.get("displayName"))
+            .and_then(PlistValue::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| parent_seq_names.get(&pk).map(String::as_str))
+            .or(fallback_name)
+            .unwrap_or("Multicam Clip")
+            .to_string();
+
+        let mut keys = parent_seq_keys.get(&pk).cloned().unwrap_or_default();
+        if !node.zident.is_empty() && !keys.contains(&node.zident) {
+            keys.push(node.zident.clone());
+        }
+        if let Some(mid) = pl
+            .and_then(|p| p.get("mediaIdentifier").or_else(|| p.get("uid")))
+            .and_then(PlistValue::as_str)
+            .filter(|s| !s.is_empty())
+            && !keys.contains(&mid.to_string())
+        {
+            keys.push(mid.to_string());
+        }
+        let seq_id = keys
+            .first()
+            .cloned()
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+        let (width, height, fps, _) = pl
+            .and_then(|p| p.get("videoProps"))
+            .and_then(parse_video_props)
+            .unwrap_or((1920, 1080, Rational::FPS_25, None));
+        let tc_start = pl
+            .and_then(|p| p.get("unclippedStart"))
+            .and_then(PlistValue::as_str)
+            .and_then(FcpTime::parse)
+            .or_else(|| {
+                pl.and_then(|p| p.get("mediaRange"))
+                    .and_then(PlistValue::as_str)
+                    .and_then(parse_fcp_range)
+                    .map(|(s, _)| s)
+            })
+            .unwrap_or(FcpTime::ZERO);
+
+        let mut video_tracks = Vec::new();
+        let mut audio_tracks = Vec::new();
+        let mut angle_names = HashMap::new();
+        let mut markers = Vec::new();
+        let mut next_id = 1usize;
+        let empty_containers = HashMap::new();
+        let mut extra_seqs = Vec::new();
+
+        for (idx, &apk) in angle_pks.iter().enumerate() {
+            let Some(anode) = graph.nodes.get(&apk) else {
+                continue;
+            };
+            let apl = anode.plist.as_ref();
+            let angle_name = apl
+                .and_then(|p| p.get("displayName").or_else(|| p.get("angleName")))
+                .and_then(PlistValue::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| (!anode.zname.is_empty()).then_some(anode.zname.as_str()))
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("Camera {}", idx + 1));
+
+            for aid_opt in [
+                apl.and_then(|p| p.get("angleID")).and_then(PlistValue::as_str),
+                apl.and_then(|p| p.get("mediaIdentifier")).and_then(PlistValue::as_str),
+                (!anode.zident.is_empty()).then_some(anode.zident.as_str()),
+            ] {
+                if let Some(aid) = aid_opt.filter(|s| !s.is_empty()) {
+                    angle_names.insert(aid.to_string(), angle_name.clone());
+                }
+            }
+
+            let mut tb = BundleTrackBuilder::new(width, height, fps, tc_start);
+            walk_bundle_spine_items(
+                graph,
+                apk,
+                tc_start,
+                0,
+                assets_by_id,
+                &empty_containers,
+                &mut tb,
+                &mut markers,
+                &mut extra_seqs,
+                &mut next_id,
+            );
+            let (mut vt, mut at) = tb.finish();
+            let v_clips = if !vt.is_empty() {
+                vt.remove(0).clips
+            } else {
+                Vec::new()
+            };
+            video_tracks.push(Track {
+                index: idx + 1,
+                kind: TrackKind::Video,
+                name: angle_name,
+                enabled: true,
+                locked: false,
+                muted: false,
+                solo: false,
+                audio_channels: 0,
+                output_bus_id: None,
+                clips: v_clips,
+                transitions: Vec::new(),
+                markers: Vec::new(),
+            });
+            if !at.is_empty() {
+                let mut a0 = at.remove(0);
+                a0.index = audio_tracks.len() + 1;
+                a0.name = format!("A{}", a0.index);
+                audio_tracks.push(a0);
+            }
+        }
+
+        let mut seq = Sequence {
+            id: seq_id,
+            name,
+            kind: SequenceKind::MulticamClip,
+            width,
+            height,
+            frame_rate: fps,
+            duration_frames: 0,
+            start_tc_frame: tc_start.to_frames(fps).max(0),
+            mark_in: None,
+            mark_out: None,
+            video_tracks,
+            audio_tracks,
+            audio_buses: Vec::new(),
+            markers,
+            metadata: BTreeMap::new(),
+        };
+        seq.duration_frames = seq.computed_duration_frames();
+        defs.push((keys, BundleContainerDef::Multicam { seq, angle_names }));
+    }
+
+    // Pass 2: Compound clip definitions (FFAnchoredCollection with isCompoundClip==true or nested timeline items)
+    let mut existing_containers: HashMap<String, BundleContainerDef> = HashMap::new();
+    for (keys, def) in &defs {
+        for k in keys {
+            existing_containers.insert(k.clone(), def.clone());
+        }
+        existing_containers.insert(def.sequence().id.clone(), def.clone());
+    }
+
+    // Determine which FFAnchoredCollection nodes are children of another FFAnchoredCollection's containedItems
+    let mut nested_collection_pks: HashSet<i64> = HashSet::new();
+    for node in graph.nodes.values() {
+        if node.ztype == "FFAnchoredCollection" || node.ztype == "FFAnchoredAngle" {
+            for cpk in graph.named_child_items(node.pk, "containedItems") {
+                nested_collection_pks.insert(cpk);
+            }
+            for cpk in graph.named_child_items(node.pk, "anchoredItems") {
+                nested_collection_pks.insert(cpk);
+            }
+        }
+    }
+
+    for &pk in &all_pks {
+        if consumed_pks.contains(&pk) || nested_collection_pks.contains(&pk) {
+            continue;
+        }
+        let Some(node) = graph.nodes.get(&pk) else {
+            continue;
+        };
+        if node.ztype != "FFAnchoredCollection" {
+            continue;
+        }
+        let pl = node.plist.as_ref();
+        if pl
+            .and_then(|p| p.get("isProject"))
+            .and_then(PlistValue::as_bool)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let contained = graph.named_child_items(pk, "containedItems");
+        let has_timeline_children = contained.iter().any(|cpk| {
+            graph.nodes.get(cpk).is_some_and(|n| {
+                matches!(
+                    n.ztype.as_str(),
+                    "FFAnchoredCollection"
+                        | "FFAnchoredGapGeneratorComponent"
+                        | "FFAnchoredTransition"
+                        | "FFAnchoredMulticamComponent"
+                )
+            })
+        });
+        let explicit_compound = pl
+            .and_then(|p| p.get("isCompoundClip"))
+            .and_then(PlistValue::as_bool)
+            .unwrap_or(false);
+        if !explicit_compound && !has_timeline_children {
+            continue;
+        }
+
+        let name = pl
+            .and_then(|p| p.get("displayName"))
+            .and_then(PlistValue::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| parent_seq_names.get(&pk).map(String::as_str))
+            .or(fallback_name)
+            .unwrap_or("Compound Clip")
+            .to_string();
+
+        let mut keys = parent_seq_keys.get(&pk).cloned().unwrap_or_default();
+        if !node.zident.is_empty() && !keys.contains(&node.zident) {
+            keys.push(node.zident.clone());
+        }
+        if let Some(mid) = pl
+            .and_then(|p| p.get("mediaIdentifier").or_else(|| p.get("uid")))
+            .and_then(PlistValue::as_str)
+            .filter(|s| !s.is_empty())
+            && !keys.contains(&mid.to_string())
+        {
+            keys.push(mid.to_string());
+        }
+        let seq_id = keys
+            .first()
+            .cloned()
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+        let (width, height, fps, _) = pl
+            .and_then(|p| p.get("videoProps"))
+            .and_then(parse_video_props)
+            .unwrap_or((1920, 1080, Rational::FPS_25, None));
+        let tc_start = pl
+            .and_then(|p| p.get("unclippedStart"))
+            .and_then(PlistValue::as_str)
+            .and_then(FcpTime::parse)
+            .or_else(|| {
+                pl.and_then(|p| p.get("mediaRange"))
+                    .and_then(PlistValue::as_str)
+                    .and_then(parse_fcp_range)
+                    .map(|(s, _)| s)
+            })
+            .unwrap_or(FcpTime::ZERO);
+
+        let mut tb = BundleTrackBuilder::new(width, height, fps, tc_start);
+        let mut markers = Vec::new();
+        let mut extra_seqs = Vec::new();
+        let mut next_id = 1usize;
+        extract_bundle_markers(
+            graph,
+            pk,
+            tc_start,
+            tc_start,
+            fps,
+            MarkerScope::Sequence,
+            &mut markers,
+        );
+        walk_bundle_spine_items(
+            graph,
+            pk,
+            tc_start,
+            0,
+            assets_by_id,
+            &existing_containers,
+            &mut tb,
+            &mut markers,
+            &mut extra_seqs,
+            &mut next_id,
+        );
+        let (video_tracks, audio_tracks) = tb.finish();
+        let mut seq = Sequence {
+            id: seq_id,
+            name,
+            kind: SequenceKind::CompoundClip,
+            width,
+            height,
+            frame_rate: fps,
+            duration_frames: 0,
+            start_tc_frame: tc_start.to_frames(fps).max(0),
+            mark_in: None,
+            mark_out: None,
+            video_tracks,
+            audio_tracks,
+            audio_buses: Vec::new(),
+            markers,
+            metadata: BTreeMap::new(),
+        };
+        seq.duration_frames = seq.computed_duration_frames();
+        let def = BundleContainerDef::Compound(seq);
+        for k in &keys {
+            existing_containers.insert(k.clone(), def.clone());
+        }
+        existing_containers.insert(def.sequence().id.clone(), def.clone());
+        defs.push((keys, def));
+    }
+
+    defs
 }
 
 fn find_original_media_by_stem(event_dir: &Path, stem: &str) -> Option<String> {
@@ -559,6 +1129,8 @@ fn read_project_sequence(
     proj_db_path: &Path,
     fallback_name: &str,
     assets_by_id: &HashMap<String, BundleAsset>,
+    containers_by_id: &HashMap<String, BundleContainerDef>,
+    inline_compounds: &mut Vec<Sequence>,
 ) -> NleResult<Option<(Sequence, Option<String>)>> {
     let graph = EventGraph::load(proj_db_path)?;
 
@@ -642,62 +1214,18 @@ fn read_project_sequence(
     );
 
     // Walk primary spine `containedItems` in `$order`
-    let spine_items = graph.named_child_items(root_col.pk, "containedItems");
-    let mut cursor = tc_start;
-    for item_pk in spine_items {
-        let Some(item) = graph.nodes.get(&item_pk) else {
-            continue;
-        };
-        let item_dur = item
-            .plist
-            .as_ref()
-            .and_then(|p| p.get("clippedRange"))
-            .and_then(PlistValue::as_str)
-            .and_then(parse_fcp_range)
-            .map(|(_, d)| d)
-            .unwrap_or(FcpTime::ZERO);
-
-        if item.ztype == "FFAnchoredTransition" {
-            // Transitions overlap the edit point at `cursor`; do not advance the spine cursor.
-            if item_dur.num > 0 {
-                let dur_frames = item_dur.to_frames(seq_fps).max(1);
-                let cut_frame = (cursor - tc_start).to_frames(seq_fps).max(0);
-                let half = dur_frames / 2;
-                let tr_start = (cut_frame - half).max(0);
-                let tr_name = item
-                    .plist
-                    .as_ref()
-                    .and_then(|p| p.get("displayName"))
-                    .and_then(PlistValue::as_str)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("Cross Dissolve")
-                    .to_string();
-                let tr = Transition {
-                    name: tr_name.clone(),
-                    effect_id: tr_name,
-                    start_frame: tr_start,
-                    end_frame: tr_start + dur_frames,
-                    alignment: "center".to_string(),
-                };
-                builder.add_video_transition(0, tr);
-            }
-            continue;
-        }
-
-        parse_bundle_item(
-            &graph,
-            item_pk,
-            cursor,
-            0,
-            assets_by_id,
-            &mut builder,
-            &mut markers,
-            &mut next_id,
-        );
-        if item_dur.num > 0 {
-            cursor = cursor + item_dur;
-        }
-    }
+    walk_bundle_spine_items(
+        &graph,
+        root_col.pk,
+        tc_start,
+        0,
+        assets_by_id,
+        containers_by_id,
+        &mut builder,
+        &mut markers,
+        inline_compounds,
+        &mut next_id,
+    );
 
     let (video_tracks, audio_tracks) = builder.finish();
     let mut seq = Sequence {
@@ -722,14 +1250,89 @@ fn read_project_sequence(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn walk_bundle_spine_items(
+    graph: &EventGraph,
+    parent_pk: i64,
+    start_offset: FcpTime,
+    lane: i32,
+    assets_by_id: &HashMap<String, BundleAsset>,
+    containers_by_id: &HashMap<String, BundleContainerDef>,
+    builder: &mut BundleTrackBuilder,
+    markers: &mut Vec<Marker>,
+    inline_compounds: &mut Vec<Sequence>,
+    next_id: &mut usize,
+) {
+    let spine_items = graph.named_child_items(parent_pk, "containedItems");
+    let mut cursor = start_offset;
+    for item_pk in spine_items {
+        let Some(item) = graph.nodes.get(&item_pk) else {
+            continue;
+        };
+        let item_dur = item
+            .plist
+            .as_ref()
+            .and_then(|p| p.get("clippedRange"))
+            .and_then(PlistValue::as_str)
+            .and_then(parse_fcp_range)
+            .map(|(_, d)| d)
+            .unwrap_or(FcpTime::ZERO);
+
+        if item.ztype == "FFAnchoredTransition" {
+            // Transitions overlap the edit point at `cursor`; do not advance the spine cursor.
+            if item_dur.num > 0 {
+                let dur_frames = item_dur.to_frames(builder.seq_fps).max(1);
+                let cut_frame = (cursor - builder.tc_start).to_frames(builder.seq_fps).max(0);
+                let half = dur_frames / 2;
+                let tr_start = (cut_frame - half).max(0);
+                let tr_name = item
+                    .plist
+                    .as_ref()
+                    .and_then(|p| p.get("displayName"))
+                    .and_then(PlistValue::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Cross Dissolve")
+                    .to_string();
+                let tr = Transition {
+                    name: tr_name.clone(),
+                    effect_id: tr_name,
+                    start_frame: tr_start,
+                    end_frame: tr_start + dur_frames,
+                    alignment: "center".to_string(),
+                };
+                builder.add_video_transition(lane.max(0) as usize, tr);
+            }
+            continue;
+        }
+
+        parse_bundle_item(
+            graph,
+            item_pk,
+            cursor,
+            lane,
+            assets_by_id,
+            containers_by_id,
+            builder,
+            markers,
+            inline_compounds,
+            next_id,
+        );
+        if item_dur.num > 0 {
+            cursor = cursor + item_dur;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn parse_bundle_item(
     graph: &EventGraph,
     pk: i64,
     timeline_offset: FcpTime,
     lane: i32,
     assets_by_id: &HashMap<String, BundleAsset>,
+    containers_by_id: &HashMap<String, BundleContainerDef>,
     tb: &mut BundleTrackBuilder,
     markers: &mut Vec<Marker>,
+    inline_compounds: &mut Vec<Sequence>,
     next_id: &mut usize,
 ) {
     let Some(node) = graph.nodes.get(&pk) else {
@@ -753,8 +1356,10 @@ fn parse_bundle_item(
                 timeline_offset,
                 clipped_start,
                 assets_by_id,
+                containers_by_id,
                 tb,
                 markers,
+                inline_compounds,
                 next_id,
             );
         }
@@ -780,8 +1385,28 @@ fn parse_bundle_item(
                 timeline_offset,
                 clipped_start,
                 assets_by_id,
+                containers_by_id,
                 tb,
                 markers,
+                inline_compounds,
+                next_id,
+            );
+        }
+        "FFAnchoredMulticamComponent" => {
+            emit_bundle_multicam_clip(
+                graph,
+                pk,
+                pk,
+                pl,
+                timeline_offset,
+                clipped_start,
+                clipped_dur,
+                lane,
+                assets_by_id,
+                containers_by_id,
+                tb,
+                markers,
+                inline_compounds,
                 next_id,
             );
         }
@@ -804,17 +1429,55 @@ fn parse_bundle_item(
                 .map(|(w, h, f, _)| (w, h, f))
                 .unwrap_or((tb.seq_width, tb.seq_height, tb.seq_fps));
 
-            // Find contained FFAnchoredMediaComponent(s) and their FFAssetRef(s)
             let contained = graph.named_child_items(pk, "containedItems");
+
+            // Case A: Collection wrapping an FFAnchoredMulticamComponent
+            if let Some(&mc_pk) = contained.iter().find(|&&cpk| {
+                graph
+                    .nodes
+                    .get(&cpk)
+                    .is_some_and(|n| n.ztype == "FFAnchoredMulticamComponent")
+            }) {
+                emit_bundle_multicam_clip(
+                    graph,
+                    pk,
+                    mc_pk,
+                    pl,
+                    timeline_offset,
+                    clipped_start,
+                    clipped_dur,
+                    lane,
+                    assets_by_id,
+                    containers_by_id,
+                    tb,
+                    markers,
+                    inline_compounds,
+                    next_id,
+                );
+                return;
+            }
+
+            // Find contained FFAnchoredMediaComponent(s) and their FFAssetRef(s)
             let mut primary_asset_id: Option<String> = None;
             let mut has_video_comp = false;
             let mut has_audio_comp = false;
             let mut extra_effect_stacks: Vec<i64> = Vec::new();
+            let mut has_nested_timeline_items = false;
 
             for &comp_pk in &contained {
                 let Some(comp) = graph.nodes.get(&comp_pk) else {
                     continue;
                 };
+                if matches!(
+                    comp.ztype.as_str(),
+                    "FFAnchoredCollection"
+                        | "FFAnchoredGapGeneratorComponent"
+                        | "FFAnchoredTransition"
+                        | "FFAnchoredGeneratorComponent"
+                ) {
+                    has_nested_timeline_items = true;
+                    continue;
+                }
                 if comp.ztype != "FFAnchoredMediaComponent" {
                     continue;
                 }
@@ -834,11 +1497,21 @@ fn parse_bundle_item(
                         && let Some(mid) = ref_node
                             .plist
                             .as_ref()
-                            .and_then(|p| p.get("mediaIdentifier"))
+                            .and_then(|p| p.get("mediaIdentifier").or_else(|| p.get("uid")))
                             .and_then(PlistValue::as_str)
-                            && primary_asset_id.is_none() {
-                                primary_asset_id = Some(mid.to_string());
-                            }
+                            && primary_asset_id.is_none()
+                    {
+                        primary_asset_id = Some(mid.to_string());
+                    }
+                }
+                if primary_asset_id.is_none()
+                    && let Some(mid) = comp
+                        .plist
+                        .as_ref()
+                        .and_then(|p| p.get("mediaIdentifier"))
+                        .and_then(PlistValue::as_str)
+                {
+                    primary_asset_id = Some(mid.to_string());
                 }
                 // Component-level effectStack (e.g., FFStabilizationEffect lives on v1 component!)
                 extra_effect_stacks.extend(graph.named_child_items(comp_pk, "effectStack"));
@@ -846,18 +1519,209 @@ fn parse_bundle_item(
                 // Embedded audio components anchored inside v1
                 for &anc_pk in &graph.named_child_items(comp_pk, "anchoredItems") {
                     if let Some(anc) = graph.nodes.get(&anc_pk)
-                        && anc.ztype == "FFAnchoredMediaComponent" {
-                            let ak = anc
-                                .plist
-                                .as_ref()
-                                .and_then(|p| p.get("providerSourceKey"))
-                                .and_then(PlistValue::as_str)
-                                .unwrap_or("");
-                            if ak.starts_with('a') {
-                                has_audio_comp = true;
-                            }
+                        && anc.ztype == "FFAnchoredMediaComponent"
+                    {
+                        let ak = anc
+                            .plist
+                            .as_ref()
+                            .and_then(|p| p.get("providerSourceKey"))
+                            .and_then(PlistValue::as_str)
+                            .unwrap_or("");
+                        if ak.starts_with('a') {
+                            has_audio_comp = true;
                         }
+                    }
                 }
+            }
+
+            if primary_asset_id.is_none()
+                && let Some(mid) = pl
+                    .get("mediaIdentifier")
+                    .or_else(|| pl.get("sequenceIdentifier"))
+                    .and_then(PlistValue::as_str)
+            {
+                primary_asset_id = Some(mid.to_string());
+            }
+
+            // Case B: Inline Compound Clip or Connected Secondary Storyline
+            // (FFAnchoredCollection containing child clips/gaps/transitions directly without an FFAnchoredMediaComponent)
+            if !has_video_comp && !has_audio_comp && has_nested_timeline_items {
+                let is_inline_compound = pl
+                    .get("isCompoundClip")
+                    .and_then(PlistValue::as_bool)
+                    .unwrap_or(false);
+                if is_inline_compound {
+                    let comp_seq_id = if !node.zident.is_empty() {
+                        node.zident.clone()
+                    } else {
+                        Uuid::new_v4().to_string()
+                    };
+                    let mut inner_tb = BundleTrackBuilder::new(vp_w, vp_h, vp_fps, FcpTime::ZERO);
+                    let mut inner_markers = Vec::new();
+                    walk_bundle_spine_items(
+                        graph,
+                        pk,
+                        FcpTime::ZERO,
+                        0,
+                        assets_by_id,
+                        containers_by_id,
+                        &mut inner_tb,
+                        &mut inner_markers,
+                        inline_compounds,
+                        next_id,
+                    );
+                    let (v_tracks, a_tracks) = inner_tb.finish();
+                    let has_inner_audio = a_tracks.iter().any(|t| !t.clips.is_empty());
+                    let mut comp_seq = Sequence {
+                        id: comp_seq_id.clone(),
+                        name: clip_name.clone(),
+                        kind: SequenceKind::CompoundClip,
+                        width: vp_w,
+                        height: vp_h,
+                        frame_rate: vp_fps,
+                        duration_frames: 0,
+                        start_tc_frame: 0,
+                        mark_in: None,
+                        mark_out: None,
+                        video_tracks: v_tracks,
+                        audio_tracks: a_tracks,
+                        audio_buses: Vec::new(),
+                        markers: inner_markers,
+                        metadata: BTreeMap::new(),
+                    };
+                    comp_seq.duration_frames = comp_seq.computed_duration_frames();
+                    inline_compounds.push(comp_seq);
+
+                    let mut stacks = graph.named_child_items(pk, "videoEffects");
+                    stacks.extend(graph.named_child_items(pk, "audioEffects"));
+                    let (motion, opacity, blend_mode, effects) =
+                        extract_bundle_effects(graph, &stacks, tb.seq_width, tb.seq_height, next_id);
+                    let clip_enabled = !pl
+                        .get("disabled")
+                        .and_then(PlistValue::as_bool)
+                        .unwrap_or(false);
+                    let (speed_percent, reversed, speed_keyframes) =
+                        extract_bundle_retiming(graph, pk, pl, clipped_dur);
+                    let src_in_frame = clipped_start.to_frames(vp_fps).max(0);
+                    let src_out_frame = (clipped_start + clipped_dur)
+                        .to_frames(vp_fps)
+                        .max(src_in_frame + 1);
+                    let link_group_id = if has_inner_audio {
+                        let lg = format!("fcpb-link-{}", *next_id);
+                        *next_id += 1;
+                        Some(lg)
+                    } else {
+                        None
+                    };
+                    let cid = format!("fcpb-clip-{}", *next_id);
+                    *next_id += 1;
+                    tb.place_video_clip(
+                        lane.max(0) as usize,
+                        Clip {
+                            id: cid,
+                            name: clip_name.clone(),
+                            media_id: comp_seq_id.clone(),
+                            media_path: String::new(),
+                            media_kind: MediaKind::Video,
+                            source_kind: ClipSourceKind::CompoundClip,
+                            active_angle: None,
+                            start_frame,
+                            end_frame,
+                            source_in_frame: src_in_frame,
+                            source_out_frame: src_out_frame,
+                            source_in_ticks: None,
+                            source_out_ticks: None,
+                            source_fps: vp_fps,
+                            source_width: vp_w,
+                            source_height: vp_h,
+                            speed_percent,
+                            reversed,
+                            speed_keyframes: speed_keyframes.clone(),
+                            retime_interpolation: RetimeInterpolation::Default,
+                            enabled: clip_enabled,
+                            audio_channel: 0,
+                            link_group_id: link_group_id.clone(),
+                            label_name: None,
+                            label_preset_index: None,
+                            motion,
+                            opacity,
+                            blend_mode,
+                            lumetri_effects: Vec::new(),
+                            effects,
+                            markers: Vec::new(),
+                        },
+                    );
+                    if has_inner_audio {
+                        let acid = format!("fcpb-clip-{}", *next_id);
+                        *next_id += 1;
+                        let pref_a = if lane < 0 { ((-lane) - 1) as usize } else { 0 };
+                        tb.place_audio_clip(
+                            pref_a,
+                            Clip {
+                                id: acid,
+                                name: clip_name,
+                                media_id: comp_seq_id,
+                                media_path: String::new(),
+                                media_kind: MediaKind::Audio,
+                                source_kind: ClipSourceKind::CompoundClip,
+                                active_angle: None,
+                                start_frame,
+                                end_frame,
+                                source_in_frame: src_in_frame,
+                                source_out_frame: src_out_frame,
+                                source_in_ticks: None,
+                                source_out_ticks: None,
+                                source_fps: vp_fps,
+                                source_width: vp_w,
+                                source_height: vp_h,
+                                speed_percent,
+                                reversed,
+                                speed_keyframes,
+                                retime_interpolation: RetimeInterpolation::Default,
+                                enabled: clip_enabled,
+                                audio_channel: 1,
+                                link_group_id,
+                                label_name: None,
+                                label_preset_index: None,
+                                motion: MotionTransform::default(),
+                                opacity: 100.0,
+                                blend_mode: BlendMode::Normal,
+                                lumetri_effects: Vec::new(),
+                                effects: Vec::new(),
+                                markers: Vec::new(),
+                            },
+                            2,
+                        );
+                    }
+                    walk_bundle_anchored_items(
+                        graph,
+                        pk,
+                        timeline_offset,
+                        clipped_start,
+                        assets_by_id,
+                        containers_by_id,
+                        tb,
+                        markers,
+                        inline_compounds,
+                        next_id,
+                    );
+                    return;
+                }
+
+                // Secondary storyline: walk child spine items directly onto this lane!
+                walk_bundle_spine_items(
+                    graph,
+                    pk,
+                    timeline_offset,
+                    lane,
+                    assets_by_id,
+                    containers_by_id,
+                    tb,
+                    markers,
+                    inline_compounds,
+                    next_id,
+                );
+                return;
             }
 
             // Collect clip-level videoEffects & audioEffects + component effectStacks
@@ -867,6 +1731,157 @@ fn parse_bundle_item(
 
             let (motion, opacity, blend_mode, effects) =
                 extract_bundle_effects(graph, &stacks, tb.seq_width, tb.seq_height, next_id);
+
+            let clip_enabled = !pl
+                .get("disabled")
+                .and_then(PlistValue::as_bool)
+                .unwrap_or(false);
+
+            let (speed_percent, reversed, speed_keyframes) =
+                extract_bundle_retiming(graph, pk, pl, clipped_dur);
+
+            let mut clip_markers = Vec::new();
+            extract_bundle_markers(
+                graph,
+                pk,
+                clipped_start,
+                FcpTime::ZERO,
+                vp_fps,
+                MarkerScope::Clip,
+                &mut clip_markers,
+            );
+
+            // Case C: Reference to a registered Event-level CompoundClip or MulticamClip
+            if let Some(container_def) = primary_asset_id
+                .as_deref()
+                .and_then(|id| containers_by_id.get(id))
+            {
+                let target_seq = container_def.sequence();
+                let (source_kind, active_angle) = match container_def {
+                    BundleContainerDef::Compound(_) => (ClipSourceKind::CompoundClip, None),
+                    BundleContainerDef::Multicam { .. } => {
+                        let raw_angle = extract_active_angle_hint(graph, pk, pl);
+                        (
+                            ClipSourceKind::MulticamClip,
+                            container_def.resolve_angle_name(raw_angle.as_deref()),
+                        )
+                    }
+                };
+                let container_fps = target_seq.frame_rate;
+                let tc_base = FcpTime::from_frames(target_seq.start_tc_frame, container_fps);
+                let src_in_frame = (clipped_start - tc_base).to_frames(container_fps).max(0);
+                let src_out_frame = ((clipped_start + clipped_dur) - tc_base)
+                    .to_frames(container_fps)
+                    .max(src_in_frame + 1);
+                let emit_video = has_video_comp || !target_seq.video_tracks.is_empty();
+                let emit_audio = has_audio_comp
+                    || target_seq
+                        .audio_tracks
+                        .iter()
+                        .any(|t| !t.clips.is_empty());
+                let link_group_id = if emit_video && emit_audio {
+                    let lg = format!("fcpb-link-{}", *next_id);
+                    *next_id += 1;
+                    Some(lg)
+                } else {
+                    None
+                };
+                if emit_video {
+                    let cid = format!("fcpb-clip-{}", *next_id);
+                    *next_id += 1;
+                    tb.place_video_clip(
+                        lane.max(0) as usize,
+                        Clip {
+                            id: cid,
+                            name: clip_name.clone(),
+                            media_id: target_seq.id.clone(),
+                            media_path: String::new(),
+                            media_kind: MediaKind::Video,
+                            source_kind,
+                            active_angle: active_angle.clone(),
+                            start_frame,
+                            end_frame,
+                            source_in_frame: src_in_frame,
+                            source_out_frame: src_out_frame,
+                            source_in_ticks: None,
+                            source_out_ticks: None,
+                            source_fps: container_fps,
+                            source_width: target_seq.width,
+                            source_height: target_seq.height,
+                            speed_percent,
+                            reversed,
+                            speed_keyframes: speed_keyframes.clone(),
+                            retime_interpolation: RetimeInterpolation::Default,
+                            enabled: clip_enabled,
+                            audio_channel: 0,
+                            link_group_id: link_group_id.clone(),
+                            label_name: None,
+                            label_preset_index: None,
+                            motion,
+                            opacity,
+                            blend_mode,
+                            lumetri_effects: Vec::new(),
+                            effects: effects.clone(),
+                            markers: clip_markers.clone(),
+                        },
+                    );
+                }
+                if emit_audio {
+                    let cid = format!("fcpb-clip-{}", *next_id);
+                    *next_id += 1;
+                    let pref_a = if lane < 0 { ((-lane) - 1) as usize } else { 0 };
+                    tb.place_audio_clip(
+                        pref_a,
+                        Clip {
+                            id: cid,
+                            name: clip_name,
+                            media_id: target_seq.id.clone(),
+                            media_path: String::new(),
+                            media_kind: MediaKind::Audio,
+                            source_kind,
+                            active_angle,
+                            start_frame,
+                            end_frame,
+                            source_in_frame: src_in_frame,
+                            source_out_frame: src_out_frame,
+                            source_in_ticks: None,
+                            source_out_ticks: None,
+                            source_fps: container_fps,
+                            source_width: target_seq.width,
+                            source_height: target_seq.height,
+                            speed_percent,
+                            reversed,
+                            speed_keyframes,
+                            retime_interpolation: RetimeInterpolation::Default,
+                            enabled: clip_enabled,
+                            audio_channel: 1,
+                            link_group_id,
+                            label_name: None,
+                            label_preset_index: None,
+                            motion: MotionTransform::default(),
+                            opacity: 100.0,
+                            blend_mode: BlendMode::Normal,
+                            lumetri_effects: Vec::new(),
+                            effects: if emit_video { Vec::new() } else { effects },
+                            markers: if emit_video { Vec::new() } else { clip_markers },
+                        },
+                        2,
+                    );
+                }
+                walk_bundle_anchored_items(
+                    graph,
+                    pk,
+                    timeline_offset,
+                    clipped_start,
+                    assets_by_id,
+                    containers_by_id,
+                    tb,
+                    markers,
+                    inline_compounds,
+                    next_id,
+                );
+                return;
+            }
 
             let asset = primary_asset_id
                 .as_deref()
@@ -898,25 +1913,6 @@ fn parse_bundle_item(
                     2,
                 )
             };
-
-            let clip_enabled = !pl
-                .get("disabled")
-                .and_then(PlistValue::as_bool)
-                .unwrap_or(false);
-
-            let (speed_percent, reversed, speed_keyframes) =
-                extract_bundle_retiming(graph, pk, pl, clipped_dur);
-
-            let mut clip_markers = Vec::new();
-            extract_bundle_markers(
-                graph,
-                pk,
-                clipped_start,
-                FcpTime::ZERO,
-                vp_fps,
-                MarkerScope::Clip,
-                &mut clip_markers,
-            );
 
             let src_in_frame = (clipped_start - asset_start).to_frames(vp_fps).max(0);
             let src_out_frame = ((clipped_start + clipped_dur) - asset_start)
@@ -1042,13 +2038,282 @@ fn parse_bundle_item(
                 timeline_offset,
                 clipped_start,
                 assets_by_id,
+                containers_by_id,
                 tb,
                 markers,
+                inline_compounds,
                 next_id,
             );
         }
         _ => {}
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_bundle_multicam_clip(
+    graph: &EventGraph,
+    owner_pk: i64,
+    mc_comp_pk: i64,
+    owner_pl: &PlistValue,
+    timeline_offset: FcpTime,
+    clipped_start: FcpTime,
+    clipped_dur: FcpTime,
+    lane: i32,
+    assets_by_id: &HashMap<String, BundleAsset>,
+    containers_by_id: &HashMap<String, BundleContainerDef>,
+    tb: &mut BundleTrackBuilder,
+    markers: &mut Vec<Marker>,
+    inline_compounds: &mut Vec<Sequence>,
+    next_id: &mut usize,
+) {
+    let mc_pl = graph
+        .nodes
+        .get(&mc_comp_pk)
+        .and_then(|n| n.plist.as_ref())
+        .unwrap_or(owner_pl);
+
+    let clip_name = owner_pl
+        .get("displayName")
+        .or_else(|| mc_pl.get("displayName"))
+        .and_then(PlistValue::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Multicam Clip")
+        .to_string();
+
+    let mut mc_ref_id: Option<String> = None;
+    for &ref_pk in &graph.named_child_items(mc_comp_pk, "media") {
+        if let Some(ref_node) = graph.nodes.get(&ref_pk)
+            && let Some(mid) = ref_node
+                .plist
+                .as_ref()
+                .and_then(|p| p.get("mediaIdentifier").or_else(|| p.get("uid")))
+                .and_then(PlistValue::as_str)
+        {
+            mc_ref_id = Some(mid.to_string());
+            break;
+        }
+    }
+    if mc_ref_id.is_none() {
+        mc_ref_id = mc_pl
+            .get("multicamMediaID")
+            .or_else(|| mc_pl.get("mediaIdentifier"))
+            .or_else(|| owner_pl.get("multicamMediaID"))
+            .or_else(|| owner_pl.get("mediaIdentifier"))
+            .and_then(PlistValue::as_str)
+            .map(|s| s.to_string());
+    }
+
+    let raw_angle = extract_active_angle_hint(graph, mc_comp_pk, mc_pl)
+        .or_else(|| extract_active_angle_hint(graph, owner_pk, owner_pl));
+    let def = mc_ref_id.as_deref().and_then(|id| containers_by_id.get(id));
+    let (target_seq_id, active_angle, mc_w, mc_h, mc_fps, mc_tc_base, has_audio) =
+        if let Some(d) = def {
+            let seq = d.sequence();
+            (
+                seq.id.clone(),
+                d.resolve_angle_name(raw_angle.as_deref()),
+                seq.width,
+                seq.height,
+                seq.frame_rate,
+                FcpTime::from_frames(seq.start_tc_frame, seq.frame_rate),
+                seq.audio_tracks.iter().any(|t| !t.clips.is_empty()),
+            )
+        } else {
+            (
+                mc_ref_id.unwrap_or_default(),
+                raw_angle.or_else(|| Some("Camera 1".to_string())),
+                tb.seq_width,
+                tb.seq_height,
+                tb.seq_fps,
+                FcpTime::ZERO,
+                true,
+            )
+        };
+
+    let start_frame = (timeline_offset - tb.tc_start).to_frames(tb.seq_fps).max(0);
+    let end_frame = (timeline_offset + clipped_dur - tb.tc_start)
+        .to_frames(tb.seq_fps)
+        .max(start_frame + 1);
+    let src_in_frame = (clipped_start - mc_tc_base).to_frames(mc_fps).max(0);
+    let src_out_frame = ((clipped_start + clipped_dur) - mc_tc_base)
+        .to_frames(mc_fps)
+        .max(src_in_frame + 1);
+
+    let mut stacks = graph.named_child_items(owner_pk, "videoEffects");
+    stacks.extend(graph.named_child_items(owner_pk, "audioEffects"));
+    stacks.extend(graph.named_child_items(mc_comp_pk, "effectStack"));
+    let (motion, opacity, blend_mode, effects) =
+        extract_bundle_effects(graph, &stacks, tb.seq_width, tb.seq_height, next_id);
+
+    let clip_enabled = !owner_pl
+        .get("disabled")
+        .and_then(PlistValue::as_bool)
+        .unwrap_or(false);
+    let (speed_percent, reversed, speed_keyframes) =
+        extract_bundle_retiming(graph, owner_pk, owner_pl, clipped_dur);
+    let mut clip_markers = Vec::new();
+    extract_bundle_markers(
+        graph,
+        owner_pk,
+        clipped_start,
+        FcpTime::ZERO,
+        mc_fps,
+        MarkerScope::Clip,
+        &mut clip_markers,
+    );
+
+    let src_enable = mc_pl
+        .get("srcEnable")
+        .or_else(|| owner_pl.get("srcEnable"))
+        .and_then(PlistValue::as_str)
+        .unwrap_or("all");
+    let emit_video = src_enable != "audio";
+    let emit_audio = src_enable != "video" && has_audio;
+
+    let link_group_id = if emit_video && emit_audio {
+        let lg = format!("fcpb-link-{}", *next_id);
+        *next_id += 1;
+        Some(lg)
+    } else {
+        None
+    };
+
+    if emit_video {
+        let cid = format!("fcpb-clip-{}", *next_id);
+        *next_id += 1;
+        tb.place_video_clip(
+            lane.max(0) as usize,
+            Clip {
+                id: cid,
+                name: clip_name.clone(),
+                media_id: target_seq_id.clone(),
+                media_path: String::new(),
+                media_kind: MediaKind::Video,
+                source_kind: ClipSourceKind::MulticamClip,
+                active_angle: active_angle.clone(),
+                start_frame,
+                end_frame,
+                source_in_frame: src_in_frame,
+                source_out_frame: src_out_frame,
+                source_in_ticks: None,
+                source_out_ticks: None,
+                source_fps: mc_fps,
+                source_width: mc_w,
+                source_height: mc_h,
+                speed_percent,
+                reversed,
+                speed_keyframes: speed_keyframes.clone(),
+                retime_interpolation: RetimeInterpolation::Default,
+                enabled: clip_enabled,
+                audio_channel: 0,
+                link_group_id: link_group_id.clone(),
+                label_name: None,
+                label_preset_index: None,
+                motion,
+                opacity,
+                blend_mode,
+                lumetri_effects: Vec::new(),
+                effects: effects.clone(),
+                markers: clip_markers.clone(),
+            },
+        );
+    }
+
+    if emit_audio {
+        let cid = format!("fcpb-clip-{}", *next_id);
+        *next_id += 1;
+        let pref_a = if lane < 0 { ((-lane) - 1) as usize } else { 0 };
+        tb.place_audio_clip(
+            pref_a,
+            Clip {
+                id: cid,
+                name: clip_name,
+                media_id: target_seq_id,
+                media_path: String::new(),
+                media_kind: MediaKind::Audio,
+                source_kind: ClipSourceKind::MulticamClip,
+                active_angle,
+                start_frame,
+                end_frame,
+                source_in_frame: src_in_frame,
+                source_out_frame: src_out_frame,
+                source_in_ticks: None,
+                source_out_ticks: None,
+                source_fps: mc_fps,
+                source_width: mc_w,
+                source_height: mc_h,
+                speed_percent,
+                reversed,
+                speed_keyframes,
+                retime_interpolation: RetimeInterpolation::Default,
+                enabled: clip_enabled,
+                audio_channel: 1,
+                link_group_id,
+                label_name: None,
+                label_preset_index: None,
+                motion: MotionTransform::default(),
+                opacity: 100.0,
+                blend_mode: BlendMode::Normal,
+                lumetri_effects: Vec::new(),
+                effects: if emit_video { Vec::new() } else { effects },
+                markers: if emit_video { Vec::new() } else { clip_markers },
+            },
+            2,
+        );
+    }
+
+    walk_bundle_anchored_items(
+        graph,
+        owner_pk,
+        timeline_offset,
+        clipped_start,
+        assets_by_id,
+        containers_by_id,
+        tb,
+        markers,
+        inline_compounds,
+        next_id,
+    );
+}
+
+fn extract_active_angle_hint(graph: &EventGraph, pk: i64, pl: &PlistValue) -> Option<String> {
+    for key in [
+        "activeVideoAngle",
+        "videoAngleID",
+        "activeAngleID",
+        "angleID",
+        "activeAngleName",
+        "activeAudioAngle",
+    ] {
+        if let Some(s) = pl
+            .get(key)
+            .and_then(PlistValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_string());
+        }
+        if let Some(i) = pl.get(key).and_then(PlistValue::as_i64) {
+            return Some(i.to_string());
+        }
+    }
+    for rel in ["angleSwitches", "activeVideoAngle", "mcSources"] {
+        for cpk in graph.named_child_items(pk, rel) {
+            if let Some(cpl) = graph.nodes.get(&cpk).and_then(|n| n.plist.as_ref()) {
+                for key in ["angleID", "videoAngleID", "activeAngleID", "angleName"] {
+                    if let Some(s) = cpl
+                        .get(key)
+                        .and_then(PlistValue::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        return Some(s.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1058,8 +2323,10 @@ fn walk_bundle_anchored_items(
     parent_timeline_offset: FcpTime,
     parent_clipped_start: FcpTime,
     assets_by_id: &HashMap<String, BundleAsset>,
+    containers_by_id: &HashMap<String, BundleContainerDef>,
     tb: &mut BundleTrackBuilder,
     markers: &mut Vec<Marker>,
+    inline_compounds: &mut Vec<Sequence>,
     next_id: &mut usize,
 ) {
     let anchored = graph.named_child_items(parent_pk, "anchoredItems");
@@ -1102,8 +2369,10 @@ fn walk_bundle_anchored_items(
             child_tl_offset,
             lane,
             assets_by_id,
+            containers_by_id,
             tb,
             markers,
+            inline_compounds,
             next_id,
         );
     }
@@ -1348,6 +2617,11 @@ fn process_bundle_effect_node(
                 parse_ozml_transform(xml_bytes, seq_width, seq_height, motion);
             }
         }
+        "FFHeCropEffect" | "FFCropEffect" => {
+            if let Some(xml_bytes) = pl.get("channelData").and_then(PlistValue::as_bytes) {
+                parse_ozml_crop(xml_bytes, seq_width, seq_height, motion);
+            }
+        }
         "FFHeBlendEffect" => {
             if let Some(xml_bytes) = pl.get("channelData").and_then(PlistValue::as_bytes) {
                 parse_ozml_blend(xml_bytes, opacity, blend_mode, effects, next_id);
@@ -1500,6 +2774,53 @@ fn parse_ozml_transform(
             && (sx - sy).abs() > 1e-4 {
                 motion.scale_y = Some(sy * 100.0);
             }
+    }
+}
+
+fn parse_ozml_crop(
+    xml_bytes: &[u8],
+    seq_width: u32,
+    seq_height: u32,
+    motion: &mut MotionTransform,
+) {
+    let xml = String::from_utf8_lossy(xml_bytes);
+    let opts = ParsingOptions {
+        allow_dtd: true,
+        ..Default::default()
+    };
+    let Ok(doc) = Document::parse_with_options(&xml, opts) else {
+        return;
+    };
+    let aspect = if seq_height > 0 {
+        seq_width as f64 / seq_height as f64
+    } else {
+        16.0 / 9.0
+    };
+
+    for param in doc
+        .descendants()
+        .filter(|n| n.is_element() && n.has_tag_name("parameter"))
+    {
+        let pname = param.attribute("name").unwrap_or("");
+        let curve = param
+            .children()
+            .find(|n| n.is_element() && n.has_tag_name("curve"));
+        let Some(val) = curve
+            .and_then(|c| c.attribute("value"))
+            .and_then(|s| s.parse::<f64>().ok())
+        else {
+            continue;
+        };
+        if !val.is_finite() || val.abs() < 1e-6 {
+            continue;
+        }
+        match pname {
+            "Left" => motion.crop_left = (val / aspect).clamp(0.0, 100.0),
+            "Right" => motion.crop_right = (val / aspect).clamp(0.0, 100.0),
+            "Top" => motion.crop_top = val.clamp(0.0, 100.0),
+            "Bottom" => motion.crop_bottom = val.clamp(0.0, 100.0),
+            _ => {}
+        }
     }
 }
 
@@ -1825,5 +3146,777 @@ impl BundleTrackBuilder {
             t.clips.sort_by_key(|c| c.start_frame);
         }
         (self.video_tracks, self.audio_tracks)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nle_core::ConversionOptions;
+
+    // ── Minimal Pure-Rust bplist00 & SQLite 3 Test Fixture Builder ────────
+
+    fn encode_bplist(root: &PlistValue) -> Vec<u8> {
+        let mut objs: Vec<Vec<u8>> = Vec::new();
+        fn emit(val: &PlistValue, objs: &mut Vec<Vec<u8>>) -> u16 {
+            let idx = objs.len() as u16;
+            objs.push(Vec::new());
+            let mut buf = Vec::new();
+            match val {
+                PlistValue::Null => buf.push(0x00),
+                PlistValue::Bool(false) => buf.push(0x08),
+                PlistValue::Bool(true) => buf.push(0x09),
+                PlistValue::Int(v) => {
+                    buf.push(0x13); // 8-byte big-endian signed int
+                    buf.extend_from_slice(&v.to_be_bytes());
+                }
+                PlistValue::Float(f) => {
+                    buf.push(0x23); // 8-byte IEEE f64
+                    buf.extend_from_slice(&f.to_be_bytes());
+                }
+                PlistValue::Data(bytes) => {
+                    push_len_marker(&mut buf, 0x40, bytes.len());
+                    buf.extend_from_slice(bytes);
+                }
+                PlistValue::String(s) => {
+                    let b = s.as_bytes();
+                    push_len_marker(&mut buf, 0x50, b.len());
+                    buf.extend_from_slice(b);
+                }
+                PlistValue::Array(items) => {
+                    let refs: Vec<u16> = items.iter().map(|it| emit(it, objs)).collect();
+                    push_len_marker(&mut buf, 0xA0, refs.len());
+                    for r in refs {
+                        buf.extend_from_slice(&r.to_be_bytes());
+                    }
+                }
+                PlistValue::Dict(map) => {
+                    let mut k_refs = Vec::with_capacity(map.len());
+                    let mut v_refs = Vec::with_capacity(map.len());
+                    for (k, v) in map {
+                        k_refs.push(emit(&PlistValue::String(k.clone()), objs));
+                        v_refs.push(emit(v, objs));
+                    }
+                    push_len_marker(&mut buf, 0xD0, map.len());
+                    for r in k_refs {
+                        buf.extend_from_slice(&r.to_be_bytes());
+                    }
+                    for r in v_refs {
+                        buf.extend_from_slice(&r.to_be_bytes());
+                    }
+                }
+                PlistValue::Uid(u) => {
+                    buf.push(0x81);
+                    buf.extend_from_slice(&(*u as u16).to_be_bytes());
+                }
+            }
+            objs[idx as usize] = buf;
+            idx
+        }
+        fn push_len_marker(buf: &mut Vec<u8>, kind: u8, len: usize) {
+            if len < 15 {
+                buf.push(kind | (len as u8));
+            } else {
+                buf.push(kind | 0x0f);
+                buf.push(0x12); // 4-byte uint length
+                buf.extend_from_slice(&(len as u32).to_be_bytes());
+            }
+        }
+
+        let top = emit(root, &mut objs) as u64;
+        let mut out = b"bplist00".to_vec();
+        let mut offsets: Vec<u32> = Vec::with_capacity(objs.len());
+        for obj in &objs {
+            offsets.push(out.len() as u32);
+            out.extend_from_slice(obj);
+        }
+        let offset_table_offset = out.len() as u64;
+        for off in &offsets {
+            out.extend_from_slice(&off.to_be_bytes());
+        }
+        // 32-byte trailer: 6 unused, offset_int_size=4, object_ref_size=2, num_objects, top, table_off
+        out.extend_from_slice(&[0u8; 6]);
+        out.push(4);
+        out.push(2);
+        out.extend_from_slice(&(objs.len() as u64).to_be_bytes());
+        out.extend_from_slice(&top.to_be_bytes());
+        out.extend_from_slice(&offset_table_offset.to_be_bytes());
+        out
+    }
+
+    fn write_varint(v: u64, out: &mut Vec<u8>) {
+        let mut tmp = [0u8; 9];
+        let mut val = v;
+        let mut len = 0usize;
+        tmp[0] = (val & 0x7f) as u8;
+        val >>= 7;
+        len += 1;
+        while val > 0 && len < 9 {
+            tmp[len] = ((val & 0x7f) as u8) | 0x80;
+            val >>= 7;
+            len += 1;
+        }
+        for i in (0..len).rev() {
+            out.push(tmp[i]);
+        }
+    }
+
+    fn encode_sql_record(cols: &[SqlValue]) -> Vec<u8> {
+        let mut st_buf = Vec::new();
+        let mut data_buf = Vec::new();
+        for c in cols {
+            match c {
+                SqlValue::Null => write_varint(0, &mut st_buf),
+                SqlValue::Int(v) => {
+                    write_varint(6, &mut st_buf);
+                    data_buf.extend_from_slice(&v.to_be_bytes());
+                }
+                SqlValue::Float(f) => {
+                    write_varint(7, &mut st_buf);
+                    data_buf.extend_from_slice(&f.to_be_bytes());
+                }
+                SqlValue::Text(s) => {
+                    let b = s.as_bytes();
+                    write_varint((b.len() as u64) * 2 + 13, &mut st_buf);
+                    data_buf.extend_from_slice(b);
+                }
+                SqlValue::Blob(b) => {
+                    write_varint((b.len() as u64) * 2 + 12, &mut st_buf);
+                    data_buf.extend_from_slice(b);
+                }
+            }
+        }
+        // header length includes its own varint size
+        let mut hdr_len = st_buf.len() + 1;
+        let mut hl_buf = Vec::new();
+        write_varint(hdr_len as u64, &mut hl_buf);
+        if hl_buf.len() != 1 {
+            hdr_len = st_buf.len() + hl_buf.len();
+            hl_buf.clear();
+            write_varint(hdr_len as u64, &mut hl_buf);
+        }
+        let mut rec = hl_buf;
+        rec.extend_from_slice(&st_buf);
+        rec.extend_from_slice(&data_buf);
+        rec
+    }
+
+    fn build_leaf_page(page_no: u32, rows: &[(i64, Vec<SqlValue>)]) -> Vec<u8> {
+        const PAGE_SIZE: usize = 65536;
+        let mut page = vec![0u8; PAGE_SIZE];
+        let hdr_off = if page_no == 1 {
+            page[0..16].copy_from_slice(b"SQLite format 3\0");
+            page[16..18].copy_from_slice(&1u16.to_be_bytes()); // 1 => 65536 bytes
+            page[18] = 1;
+            page[19] = 1;
+            page[21] = 64;
+            page[22] = 32;
+            page[23] = 32;
+            100
+        } else {
+            0
+        };
+        page[hdr_off] = 0x0d; // leaf table B-tree
+        page[hdr_off + 3..hdr_off + 5].copy_from_slice(&(rows.len() as u16).to_be_bytes());
+
+        let mut write_pos = PAGE_SIZE;
+        let mut ptrs = Vec::with_capacity(rows.len());
+        for (rowid, cols) in rows {
+            let payload = encode_sql_record(cols);
+            let mut cell = Vec::new();
+            write_varint(payload.len() as u64, &mut cell);
+            write_varint(*rowid as u64, &mut cell);
+            cell.extend_from_slice(&payload);
+            write_pos -= cell.len();
+            page[write_pos..write_pos + cell.len()].copy_from_slice(&cell);
+            ptrs.push(write_pos as u16);
+        }
+        for (i, ptr) in ptrs.iter().enumerate() {
+            let off = hdr_off + 8 + i * 2;
+            page[off..off + 2].copy_from_slice(&ptr.to_be_bytes());
+        }
+        page
+    }
+
+    struct MockFcpEventDb {
+        next_pk: i64,
+        collections: Vec<(i64, Vec<SqlValue>)>,
+        metadata: Vec<(i64, Vec<SqlValue>)>,
+        edges: Vec<(i64, Vec<SqlValue>)>,
+    }
+
+    impl MockFcpEventDb {
+        fn new() -> Self {
+            Self {
+                next_pk: 1,
+                collections: Vec::new(),
+                metadata: Vec::new(),
+                edges: Vec::new(),
+            }
+        }
+
+        fn add_node(&mut self, ztype: &str, zname: &str, zident: &str, plist: Option<PlistValue>) -> i64 {
+            let pk = self.next_pk;
+            self.next_pk += 1;
+            let md_pk = if let Some(pl) = plist {
+                let mpk = self.next_pk;
+                self.next_pk += 1;
+                let blob = encode_bplist(&pl);
+                self.metadata.push((
+                    mpk,
+                    vec![
+                        SqlValue::Int(mpk),
+                        SqlValue::Int(1),
+                        SqlValue::Int(1),
+                        SqlValue::Int(pk),
+                        SqlValue::Text(zident.to_string()),
+                        SqlValue::Blob(blob),
+                    ],
+                ));
+                SqlValue::Int(mpk)
+            } else {
+                SqlValue::Null
+            };
+            self.collections.push((
+                pk,
+                vec![
+                    SqlValue::Int(pk),
+                    SqlValue::Int(3),
+                    SqlValue::Int(1),
+                    SqlValue::Int(0),
+                    SqlValue::Null,
+                    md_pk,
+                    SqlValue::Text(zident.to_string()),
+                    SqlValue::Text(zname.to_string()),
+                    SqlValue::Text(ztype.to_string()),
+                ],
+            ));
+            pk
+        }
+
+        fn add_relation(&mut self, parent_pk: i64, rel_name: &str, child_pks: &[i64], order_idents: Option<&[&str]>) {
+            let pl = order_idents.map(|ids| {
+                let mut m = BTreeMap::new();
+                m.insert(
+                    "$order".into(),
+                    PlistValue::Array(
+                        ids.iter()
+                            .map(|s| PlistValue::String((*s).to_string()))
+                            .collect(),
+                    ),
+                );
+                PlistValue::Dict(m)
+            });
+            let rel_pk = self.add_node("NSArray", rel_name, "", pl);
+            self.add_edge(parent_pk, rel_pk);
+            for &cpk in child_pks {
+                self.add_edge(rel_pk, cpk);
+            }
+        }
+
+        fn add_edge(&mut self, parent_pk: i64, child_pk: i64) {
+            let rowid = (self.edges.len() + 1) as i64;
+            self.edges
+                .push((rowid, vec![SqlValue::Int(parent_pk), SqlValue::Int(child_pk)]));
+        }
+
+        fn write_to(&self, path: &Path) {
+            let master_rows = vec![
+                (
+                    1,
+                    vec![
+                        SqlValue::Text("table".into()),
+                        SqlValue::Text("ZCOLLECTION".into()),
+                        SqlValue::Text("ZCOLLECTION".into()),
+                        SqlValue::Int(2),
+                        SqlValue::Text("CREATE TABLE ZCOLLECTION (Z_PK INTEGER)".into()),
+                    ],
+                ),
+                (
+                    2,
+                    vec![
+                        SqlValue::Text("table".into()),
+                        SqlValue::Text("ZCOLLECTIONMD".into()),
+                        SqlValue::Text("ZCOLLECTIONMD".into()),
+                        SqlValue::Int(3),
+                        SqlValue::Text("CREATE TABLE ZCOLLECTIONMD (Z_PK INTEGER)".into()),
+                    ],
+                ),
+                (
+                    3,
+                    vec![
+                        SqlValue::Text("table".into()),
+                        SqlValue::Text("Z_3CHILDCOLLECTIONS".into()),
+                        SqlValue::Text("Z_3CHILDCOLLECTIONS".into()),
+                        SqlValue::Int(4),
+                        SqlValue::Text("CREATE TABLE Z_3CHILDCOLLECTIONS (P INTEGER, C INTEGER)".into()),
+                    ],
+                ),
+            ];
+            let mut bytes = Vec::with_capacity(65536 * 4);
+            bytes.extend_from_slice(&build_leaf_page(1, &master_rows));
+            bytes.extend_from_slice(&build_leaf_page(2, &self.collections));
+            bytes.extend_from_slice(&build_leaf_page(3, &self.metadata));
+            bytes.extend_from_slice(&build_leaf_page(4, &self.edges));
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(path, bytes).unwrap();
+        }
+    }
+
+    fn pdict(entries: Vec<(&str, PlistValue)>) -> PlistValue {
+        let mut m = BTreeMap::new();
+        for (k, v) in entries {
+            m.insert(k.to_string(), v);
+        }
+        PlistValue::Dict(m)
+    }
+
+    fn video_props_1080p25() -> PlistValue {
+        pdict(vec![
+            ("PB", PlistValue::String("{{0, 0}, {1920, 1080}}".into())),
+            (
+                "FRD",
+                pdict(vec![
+                    ("value", PlistValue::Int(100)),
+                    ("timescale", PlistValue::Int(2500)),
+                ]),
+            ),
+            ("CSE", PlistValue::Int(0x01_01_01)),
+        ])
+    }
+
+    #[test]
+    fn reads_fcpbundle_with_compound_clips_multicam_secondary_storyline_and_ozml_fx() {
+        let dir = std::env::temp_dir().join("aagedal_nle_fcpbundle_compound_mc_test");
+        let _ = fs::remove_dir_all(&dir);
+        let bundle = dir.join("StudioEdit.fcpbundle");
+        let event_dir = bundle.join("Shoot_Day_1");
+        let proj_dir = event_dir.join("Main_Cut");
+        fs::create_dir_all(&proj_dir).unwrap();
+
+        // 1. Build Event CurrentVersion.fcpevent with 2 assets, 1 Compound Clip, and 1 2-angle Multicam Clip
+        let mut ev = MockFcpEventDb::new();
+
+        // Assets + MediaReps
+        ev.add_node(
+            "FFMediaRep",
+            "",
+            "rep-a",
+            Some(pdict(vec![
+                ("md5Seed", PlistValue::String("asset-a".into())),
+                ("repType", PlistValue::String("originalMediaRep".into())),
+                ("projectRelativePath", PlistValue::String("Original Media/CamA.mov".into())),
+            ])),
+        );
+        ev.add_node(
+            "FFMediaRep",
+            "",
+            "rep-b",
+            Some(pdict(vec![
+                ("md5Seed", PlistValue::String("asset-b".into())),
+                ("repType", PlistValue::String("originalMediaRep".into())),
+                ("projectRelativePath", PlistValue::String("Original Media/CamB.mov".into())),
+            ])),
+        );
+        ev.add_node(
+            "FFAsset",
+            "CamA.mov",
+            "asset-a",
+            Some(pdict(vec![
+                ("mediaIdentifier", PlistValue::String("asset-a".into())),
+                ("displayName", PlistValue::String("CamA.mov".into())),
+                ("mediaRange", PlistValue::String("{(0/1),(250/25)}".into())),
+                ("hasAudio", PlistValue::Bool(true)),
+                ("audioSampleRate", PlistValue::Float(48000.0)),
+                ("videoFormatName", PlistValue::String("FFVideoFormat1080p25".into())),
+                ("reel", PlistValue::String("A001".into())),
+                ("scene", PlistValue::String("12".into())),
+            ])),
+        );
+        ev.add_node(
+            "FFAsset",
+            "CamB.mov",
+            "asset-b",
+            Some(pdict(vec![
+                ("mediaIdentifier", PlistValue::String("asset-b".into())),
+                ("displayName", PlistValue::String("CamB.mov".into())),
+                ("mediaRange", PlistValue::String("{(0/1),(250/25)}".into())),
+                ("hasAudio", PlistValue::Bool(true)),
+                ("audioSampleRate", PlistValue::Float(48000.0)),
+                ("videoFormatName", PlistValue::String("FFVideoFormat1080p25".into())),
+            ])),
+        );
+
+        // Compound clip definition in Event DB
+        let cc_ref_a = ev.add_node(
+            "FFAssetRef",
+            "",
+            "cc-ref-a",
+            Some(pdict(vec![("mediaIdentifier", PlistValue::String("asset-a".into()))])),
+        );
+        let cc_comp_v = ev.add_node(
+            "FFAnchoredMediaComponent",
+            "",
+            "cc-v1",
+            Some(pdict(vec![("providerSourceKey", PlistValue::String("v1".into()))])),
+        );
+        ev.add_relation(cc_comp_v, "media", &[cc_ref_a], None);
+        let cc_inner_clip = ev.add_node(
+            "FFAnchoredCollection",
+            "CamA_Inside_CC",
+            "cc-inner-1",
+            Some(pdict(vec![
+                ("displayName", PlistValue::String("CamA_Inside_CC".into())),
+                ("clippedRange", PlistValue::String("{(0/1),(50/25)}".into())),
+            ])),
+        );
+        ev.add_relation(cc_inner_clip, "containedItems", &[cc_comp_v], None);
+        let cc_root = ev.add_node(
+            "FFAnchoredCollection",
+            "Intro_Compound",
+            "compound-uid-1",
+            Some(pdict(vec![
+                ("displayName", PlistValue::String("Intro_Compound".into())),
+                ("mediaIdentifier", PlistValue::String("compound-uid-1".into())),
+                ("isCompoundClip", PlistValue::Bool(true)),
+                ("videoProps", video_props_1080p25()),
+            ])),
+        );
+        ev.add_relation(cc_root, "containedItems", &[cc_inner_clip], None);
+
+        // Multicam clip definition (2 angles: Camera A = CamA.mov, Camera B = CamB.mov)
+        let mc_ref_a = ev.add_node(
+            "FFAssetRef",
+            "",
+            "mc-ref-a",
+            Some(pdict(vec![("mediaIdentifier", PlistValue::String("asset-a".into()))])),
+        );
+        let mc_cv_a = ev.add_node(
+            "FFAnchoredMediaComponent",
+            "",
+            "mc-va",
+            Some(pdict(vec![("providerSourceKey", PlistValue::String("v1".into()))])),
+        );
+        ev.add_relation(mc_cv_a, "media", &[mc_ref_a], None);
+        let mc_clip_a = ev.add_node(
+            "FFAnchoredCollection",
+            "CamA",
+            "mc-ca",
+            Some(pdict(vec![
+                ("displayName", PlistValue::String("CamA.mov".into())),
+                ("clippedRange", PlistValue::String("{(0/1),(200/25)}".into())),
+            ])),
+        );
+        ev.add_relation(mc_clip_a, "containedItems", &[mc_cv_a], None);
+        let angle_a = ev.add_node(
+            "FFAnchoredAngle",
+            "Camera A",
+            "ang-a",
+            Some(pdict(vec![
+                ("displayName", PlistValue::String("Camera A".into())),
+                ("angleID", PlistValue::String("ang-a".into())),
+            ])),
+        );
+        ev.add_relation(angle_a, "containedItems", &[mc_clip_a], None);
+
+        let mc_ref_b = ev.add_node(
+            "FFAssetRef",
+            "",
+            "mc-ref-b",
+            Some(pdict(vec![("mediaIdentifier", PlistValue::String("asset-b".into()))])),
+        );
+        let mc_cv_b = ev.add_node(
+            "FFAnchoredMediaComponent",
+            "",
+            "mc-vb",
+            Some(pdict(vec![("providerSourceKey", PlistValue::String("v1".into()))])),
+        );
+        ev.add_relation(mc_cv_b, "media", &[mc_ref_b], None);
+        let mc_clip_b = ev.add_node(
+            "FFAnchoredCollection",
+            "CamB",
+            "mc-cb",
+            Some(pdict(vec![
+                ("displayName", PlistValue::String("CamB.mov".into())),
+                ("clippedRange", PlistValue::String("{(0/1),(200/25)}".into())),
+            ])),
+        );
+        ev.add_relation(mc_clip_b, "containedItems", &[mc_cv_b], None);
+        let angle_b = ev.add_node(
+            "FFAnchoredAngle",
+            "Camera B",
+            "ang-b",
+            Some(pdict(vec![
+                ("displayName", PlistValue::String("Camera B".into())),
+                ("angleID", PlistValue::String("ang-b".into())),
+            ])),
+        );
+        ev.add_relation(angle_b, "containedItems", &[mc_clip_b], None);
+
+        let mc_root = ev.add_node(
+            "FFMulticamMedia",
+            "Interview_MC",
+            "mc-uid-1",
+            Some(pdict(vec![
+                ("displayName", PlistValue::String("Interview_MC".into())),
+                ("mediaIdentifier", PlistValue::String("mc-uid-1".into())),
+                ("videoProps", video_props_1080p25()),
+            ])),
+        );
+        ev.add_relation(mc_root, "angles", &[angle_a, angle_b], Some(&["ang-a", "ang-b"]));
+
+        ev.write_to(&event_dir.join("CurrentVersion.fcpevent"));
+
+        // 2. Build Project CurrentVersion.fcpevent referencing:
+        //    - Compound clip (0..50f) with OZML Crop + Transform + Blend Mode
+        //    - Transition (Cross Dissolve, 20f)
+        //    - Multicam clip cut 1 (50..100f, Camera A)
+        //    - Multicam clip cut 2 (100..150f, Camera B) with anchored Secondary Storyline on lane 1
+        let mut pr = MockFcpEventDb::new();
+
+        // Spine item 1: Reference to Event Compound Clip + OZML Crop & Transform
+        let sp1_ref = pr.add_node(
+            "FFSequenceRef",
+            "",
+            "sp1-ref",
+            Some(pdict(vec![("mediaIdentifier", PlistValue::String("compound-uid-1".into()))])),
+        );
+        let sp1_mc = pr.add_node(
+            "FFAnchoredMediaComponent",
+            "",
+            "sp1-v1",
+            Some(pdict(vec![("providerSourceKey", PlistValue::String("v1".into()))])),
+        );
+        pr.add_relation(sp1_mc, "media", &[sp1_ref], None);
+        let ozml_crop = br#"<ozml><parameter name="Left"><curve value="17.7778"/></parameter><parameter name="Top"><curve value="5.0"/></parameter></ozml>"#.to_vec();
+        let crop_fx = pr.add_node(
+            "FFHeCropEffect",
+            "",
+            "fx-crop",
+            Some(pdict(vec![("channelData", PlistValue::Data(ozml_crop))])),
+        );
+        let vfx_stack = pr.add_node("FFEffectStack", "", "fx-stack-1", None);
+        pr.add_relation(vfx_stack, "intrinsicEffects", &[crop_fx], None);
+        let sp1 = pr.add_node(
+            "FFAnchoredCollection",
+            "Intro_Compound",
+            "sp-item-1",
+            Some(pdict(vec![
+                ("displayName", PlistValue::String("Intro_Compound".into())),
+                ("clippedRange", PlistValue::String("{(0/1),(50/25)}".into())),
+            ])),
+        );
+        pr.add_relation(sp1, "containedItems", &[sp1_mc], None);
+        pr.add_relation(sp1, "videoEffects", &[vfx_stack], None);
+
+        // Transition between item 1 and item 2
+        let tr1 = pr.add_node(
+            "FFAnchoredTransition",
+            "Cross Dissolve",
+            "sp-tr-1",
+            Some(pdict(vec![
+                ("displayName", PlistValue::String("Cross Dissolve".into())),
+                ("clippedRange", PlistValue::String("{(0/1),(20/25)}".into())),
+            ])),
+        );
+
+        // Spine item 2: Multicam cut 1 (Camera A)
+        let mc1_ref = pr.add_node(
+            "FFAssetRef",
+            "",
+            "mc1-ref",
+            Some(pdict(vec![("mediaIdentifier", PlistValue::String("mc-uid-1".into()))])),
+        );
+        let mc1_comp = pr.add_node(
+            "FFAnchoredMulticamComponent",
+            "",
+            "mc1-comp",
+            Some(pdict(vec![("activeVideoAngle", PlistValue::String("ang-a".into()))])),
+        );
+        pr.add_relation(mc1_comp, "media", &[mc1_ref], None);
+        let sp2 = pr.add_node(
+            "FFAnchoredCollection",
+            "Interview_MC",
+            "sp-item-2",
+            Some(pdict(vec![
+                ("displayName", PlistValue::String("Interview_MC".into())),
+                ("clippedRange", PlistValue::String("{(0/1),(50/25)}".into())),
+            ])),
+        );
+        pr.add_relation(sp2, "containedItems", &[mc1_comp], None);
+
+        // Spine item 3: Multicam cut 2 (Camera B) + anchored Secondary Storyline on lane 1
+        let mc2_ref = pr.add_node(
+            "FFAssetRef",
+            "",
+            "mc2-ref",
+            Some(pdict(vec![("mediaIdentifier", PlistValue::String("mc-uid-1".into()))])),
+        );
+        let mc2_comp = pr.add_node(
+            "FFAnchoredMulticamComponent",
+            "",
+            "mc2-comp",
+            Some(pdict(vec![("activeVideoAngle", PlistValue::String("ang-b".into()))])),
+        );
+        pr.add_relation(mc2_comp, "media", &[mc2_ref], None);
+
+        // Connected secondary storyline (lane 1) containing B-roll clip
+        let sec_ref = pr.add_node(
+            "FFAssetRef",
+            "",
+            "sec-ref",
+            Some(pdict(vec![("mediaIdentifier", PlistValue::String("asset-b".into()))])),
+        );
+        let sec_mc = pr.add_node(
+            "FFAnchoredMediaComponent",
+            "",
+            "sec-v1",
+            Some(pdict(vec![("providerSourceKey", PlistValue::String("v1".into()))])),
+        );
+        pr.add_relation(sec_mc, "media", &[sec_ref], None);
+        let sec_clip = pr.add_node(
+            "FFAnchoredCollection",
+            "Broll_In_Storyline",
+            "sec-clip-1",
+            Some(pdict(vec![
+                ("displayName", PlistValue::String("Broll_In_Storyline".into())),
+                ("clippedRange", PlistValue::String("{(0/1),(25/25)}".into())),
+            ])),
+        );
+        pr.add_relation(sec_clip, "containedItems", &[sec_mc], None);
+        let storyline = pr.add_node(
+            "FFAnchoredCollection",
+            "Secondary_Storyline",
+            "sec-storyline",
+            Some(pdict(vec![
+                ("anchoredLane", PlistValue::Int(1)),
+                ("clippedRange", PlistValue::String("{(0/1),(25/25)}".into())),
+                ("anchorPair", PlistValue::String("{(0/1),(60/25)}".into())),
+            ])),
+        );
+        pr.add_relation(storyline, "containedItems", &[sec_clip], None);
+
+        let sp3 = pr.add_node(
+            "FFAnchoredCollection",
+            "Interview_MC",
+            "sp-item-3",
+            Some(pdict(vec![
+                ("displayName", PlistValue::String("Interview_MC".into())),
+                ("clippedRange", PlistValue::String("{(50/25),(50/25)}".into())),
+            ])),
+        );
+        pr.add_relation(sp3, "containedItems", &[mc2_comp], None);
+        pr.add_relation(sp3, "anchoredItems", &[storyline], None);
+
+        // Root project collection
+        pr.add_node(
+            "FFAnchoredSequence",
+            "Main_Cut",
+            "main-seq-uid",
+            Some(pdict(vec![("displayName", PlistValue::String("Main_Cut".into()))])),
+        );
+        let root_col = pr.add_node(
+            "FFAnchoredCollection",
+            "Main_Cut",
+            "root-col-uid",
+            Some(pdict(vec![
+                ("isProject", PlistValue::Bool(true)),
+                ("displayName", PlistValue::String("Main_Cut".into())),
+                ("videoProps", video_props_1080p25()),
+            ])),
+        );
+        pr.add_relation(
+            root_col,
+            "containedItems",
+            &[sp1, tr1, sp2, sp3],
+            Some(&["sp-item-1", "sp-tr-1", "sp-item-2", "sp-item-3"]),
+        );
+
+        pr.write_to(&proj_dir.join("CurrentVersion.fcpevent"));
+
+        // 3. Parse the .fcpbundle!
+        let project = read_fcpbundle_file(&bundle).expect("read synthetic .fcpbundle");
+        assert_eq!(project.name, "StudioEdit");
+        assert_eq!(project.media_assets.len(), 2);
+        assert_eq!(
+            project.media_assets[0].metadata.get("Tape Name").map(String::as_str),
+            Some("A001")
+        );
+        assert_eq!(
+            project.media_assets[0].metadata.get("Scene").map(String::as_str),
+            Some("12")
+        );
+
+        // Should have Main_Cut (Timeline) + Intro_Compound (CompoundClip) + Interview_MC (MulticamClip)
+        assert_eq!(project.sequences.len(), 3);
+        let main = project
+            .sequences
+            .iter()
+            .find(|s| s.kind == SequenceKind::Timeline)
+            .expect("main timeline");
+        let comp = project
+            .sequences
+            .iter()
+            .find(|s| s.kind == SequenceKind::CompoundClip)
+            .expect("compound sequence");
+        let mc = project
+            .sequences
+            .iter()
+            .find(|s| s.kind == SequenceKind::MulticamClip)
+            .expect("multicam sequence");
+
+        assert_eq!(comp.name, "Intro_Compound");
+        assert_eq!(comp.video_tracks[0].clips.len(), 1);
+        assert_eq!(mc.name, "Interview_MC");
+        assert_eq!(mc.video_tracks.len(), 2);
+        assert_eq!(mc.video_tracks[0].name, "Camera A");
+        assert_eq!(mc.video_tracks[1].name, "Camera B");
+
+        // Verify primary spine clips on Main_Cut
+        assert_eq!(main.video_tracks[0].clips.len(), 3);
+        assert_eq!(main.video_tracks[0].transitions.len(), 1);
+
+        let c0 = &main.video_tracks[0].clips[0];
+        assert_eq!(c0.source_kind, ClipSourceKind::CompoundClip);
+        assert_eq!(c0.media_id, comp.id);
+        assert!((c0.motion.crop_left - 10.0).abs() < 0.05);
+        assert!((c0.motion.crop_top - 5.0).abs() < 0.05);
+
+        let c1 = &main.video_tracks[0].clips[1];
+        assert_eq!(c1.source_kind, ClipSourceKind::MulticamClip);
+        assert_eq!(c1.media_id, mc.id);
+        assert_eq!(c1.active_angle.as_deref(), Some("Camera A"));
+
+        let c2 = &main.video_tracks[0].clips[2];
+        assert_eq!(c2.source_kind, ClipSourceKind::MulticamClip);
+        assert_eq!(c2.media_id, mc.id);
+        assert_eq!(c2.active_angle.as_deref(), Some("Camera B"));
+
+        // Verify connected Secondary Storyline clip landed on V2 at frame 110..135
+        assert_eq!(main.video_tracks.len(), 2);
+        assert_eq!(main.video_tracks[1].clips.len(), 1);
+        let broll = &main.video_tracks[1].clips[0];
+        assert_eq!(broll.name, "Broll_In_Storyline");
+        assert_eq!(broll.start_frame, 110);
+        assert_eq!(broll.end_frame, 135);
+
+        // Verify full export to FCPXML & OTIO (auto-flattening compound + multicam!)
+        let fcpxml_out = dir.join("from_bundle.fcpxml");
+        let fcp_rep = crate::fcpxml::write_fcpxml_file(&project, &fcpxml_out, &ConversionOptions::default())
+            .expect("export .fcpbundle -> .fcpxml");
+        assert_eq!(fcp_rep.sequences_converted, 1);
+        let fcp_text = fs::read_to_string(&fcpxml_out).unwrap();
+        assert!(fcp_text.contains("<ref-clip"));
+        assert!(fcp_text.contains("<mc-clip"));
+
+        let otio_out = dir.join("from_bundle.otio");
+        crate::otio::write_otio_file(&project, &otio_out, &ConversionOptions::default())
+            .expect("export .fcpbundle -> .otio");
+        let otio_text = fs::read_to_string(&otio_out).unwrap();
+        assert!(otio_text.contains("CamA.mov") && otio_text.contains("CamB.mov"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -22,15 +22,15 @@ A free, open-source (**GPL-3.0-or-later**) desktop GUI and CLI built in **100% R
 
 - **Direct Native `.prproj` ↔ `.drp` Conversion**: Reads and writes Adobe Premiere Pro's gzipped XML object graph (`.prproj`, exact `254,016,000,000` ticks/sec rational time math) and DaVinci Resolve's `.drp` project archives (`project.xml`, `MediaPool/**/MpFolder.xml`, `SeqContainer/<UUID>.xml`, Fairlight `FLStudioModelBA`, `SetupBA`, `MediaTimemapBA`, `EffectFiltersBA`, DRX primary grades).
 - **Direct Final Cut Pro Input**: Reads both `.fcpxml` / `.fcpxmld` exports and native `.fcpbundle` libraries directly in pure Rust — no Final Cut Pro installation required.
-- **High-Fidelity Timeline Preservation**: Preserves bins and unplaced media, standard & custom clip metadata (Premiere ↔ Resolve), Motion/Crop/Opacity/Blend Modes, Lumetri ↔ Resolve DRX primary color grades, video/audio transitions & fades, clip colors, sequence & clip markers, stereo/mono tracks & multi-bus audio routing, constant/reverse/freeze retiming, nested timelines, compound clips, and multicam cuts (plus optional `--flatten-nested` flattening).
+- **High-Fidelity Timeline Preservation**: Preserves bins and unplaced media, standard & custom clip metadata (Premiere ↔ Resolve), Motion/Crop/Opacity/Blend Modes (including Position, Scale, Rotation, Anchor, and Opacity keyframe curves), clip audio volume & volume keyframes, video/audio transitions & fade handles, Lumetri ↔ Resolve DRX primary color grades, clip colors, sequence & clip markers, stereo/mono tracks & multi-bus audio routing, constant/reverse/freeze retiming, nested timelines, compound clips, and multicam cuts (plus optional `--flatten-nested` flattening).
 - **Interactive Effect Mapping & Cross-NLE Plugin Detection**: Scans clips for app-exclusive effects (e.g. *Warp Stabilizer*, *Ultra Key*, *Gaussian Blur*, *DeNoise*, third-party plugins) and locally installed cross-NLE plugins (Premiere MediaCore, Resolve OFX, FCP FxPlug / Motion Templates, AU, VST3), lets you map each to native equivalents or color-coded timeline review markers with original parameters, and supports reusable JSON presets.
-- **Workstation Media Relinking**: Prefix-based media path relinking (e.g. `D:\Media` → `/Volumes/RAID/Media`) in both GUI and CLI.
+- **Workstation Media Relinking & Missing Media Inspection**: Multi-rule prefix-based media path relinking (e.g. `D:\Media` → `/Volumes/RAID/Media`) with one-click common prefix auto-detection, missing media path listing (`--missing-media` in CLI, expandable viewer in GUI), and live match counters across rules.
 - **Single-Language Native Rust Stack**: Core libraries, CLI (`nle-convert`), and GPU-accelerated desktop GUI (`aagedal-nle-converter` via `gpui-kit`) in a single Cargo workspace — zero WebView, Electron, or Node/JS runtime.
 
 ## Known Alpha Limitations
 
-- **Variable speed ramps**: Multi-point `SpeedKeyframe` curves round-trip across FCPXML, FCP7 XML, and Resolve `MediaTimemapBA`; native Premiere `TimeRemapping` keyframe curve writing is still in progress.
-- **Final Cut Pro**: `.fcpbundle` compound/multicam reading and live Final Cut Pro import verification of generated `.fcpxml` files are still in progress.
+- **Variable speed ramps**: Multi-point `SpeedKeyframe` curves read from Premiere (`Time Remapping`), Resolve (`MediaTimemapBA`), FCPXML (`<timeMap>`), and FCP7 XML (`graphdict`), and write to Resolve, FCPXML, and FCP7 XML; live-verified native Premiere `TimeRemapping` keyframe curve writing is still in progress (falls back to constant speed with a detailed warning).
+- **Final Cut Pro**: Live Final Cut Pro import verification of generated `.fcpxml` files is still in progress.
 
 See [TODO.md](TODO.md) for the full roadmap and live-NLE test matrix.
 

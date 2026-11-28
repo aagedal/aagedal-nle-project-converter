@@ -30,6 +30,9 @@ enum Commands {
         /// Emit machine-readable JSON inspection and effect plan output
         #[arg(long)]
         json: bool,
+        /// List missing media file paths and suggest a --relink prefix
+        #[arg(long)]
+        missing_media: bool,
         /// Write an editable EffectMappingPreset JSON file with the recommended defaults for this project
         #[arg(long)]
         save_preset: Option<PathBuf>,
@@ -165,6 +168,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             input,
             target,
             json,
+            missing_media,
             save_preset,
         } => {
             let project = load_project(&input)?;
@@ -201,6 +205,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if json {
                 let payload = serde_json::json!({
                     "inspection": inspection,
+                    "suggested_relink_prefix": nle_core::detect_common_media_prefix(&project),
                     "effect_plan": plan,
                 });
                 println!("{}", serde_json::to_string_pretty(&payload)?);
@@ -225,11 +230,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if seq.retimed_clip_count > 0 {
                     extras.push_str(&format!(" | {} retimed", seq.retimed_clip_count));
                 }
+                if seq.speed_ramp_clip_count > 0 {
+                    extras.push_str(&format!(" ({} speed ramps)", seq.speed_ramp_clip_count));
+                }
                 if seq.nested_clip_count > 0 {
                     extras.push_str(&format!(
                         " | {} compound/multicam/nested",
                         seq.nested_clip_count
                     ));
+                }
+                if seq.audio_bus_count > 0 {
+                    extras.push_str(&format!(" | {} audio buses", seq.audio_bus_count));
                 }
                 println!(
                     "  • {}{} — {}x{} @ {} fps | {} | V:{} ({} clips) A:{} ({} clips) | {} transitions | {} effects{}",
@@ -247,6 +258,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     seq.effect_count,
                     extras
                 );
+            }
+            if missing_media {
+                let missing: Vec<_> = inspection
+                    .media_preview
+                    .iter()
+                    .filter(|m| !m.exists_on_disk)
+                    .collect();
+                if missing.is_empty() {
+                    println!("\nAll media files exist at their recorded paths.");
+                } else {
+                    println!("\nMissing Media ({}):", missing.len());
+                    for m in &missing {
+                        println!("  • {} -> {}", m.name, m.path);
+                    }
+                    if let Some(prefix) = nle_core::detect_common_media_prefix(&project) {
+                        println!("Suggested relink prefix: --relink \"{prefix}=<NEW_PATH>\"");
+                    }
+                }
             }
             if !plan.effects.is_empty() {
                 println!("\nDetected Effects (target: {}):", target_fmt.short_name());

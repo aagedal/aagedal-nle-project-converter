@@ -150,6 +150,7 @@ mod tests {
                             lumetri_effects: vec![],
                             effects: vec![],
                             markers: vec![],
+                            ..Default::default()
                         },
                         Clip {
                             id: "v2".into(),
@@ -183,6 +184,7 @@ mod tests {
                             lumetri_effects: vec![],
                             effects: vec![],
                             markers: vec![],
+                            ..Default::default()
                         },
                     ],
                     transitions: vec![Transition {
@@ -236,6 +238,7 @@ mod tests {
                         lumetri_effects: vec![],
                         effects: vec![],
                         markers: vec![],
+                        ..Default::default()
                     }],
                     transitions: vec![],
                     markers: vec![],

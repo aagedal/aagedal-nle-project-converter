@@ -583,6 +583,7 @@ fn roundtrips_fades_transitions_opacity_and_blend_modes_across_all_three_nles() 
         lumetri_effects: vec![],
         effects: vec![],
         markers: vec![],
+        ..Default::default()
     };
 
     let project = Project {
@@ -1193,6 +1194,301 @@ fn final_cut_pro_to_and_from_edl_and_aaf_pipeline() {
         .expect("AAF -> .drp");
     let reread_drp_aaf = nle_resolve::read_drp_file(&drp_from_aaf).expect("re-read .drp");
     assert_eq!(reread_drp_aaf.sequences[0].video_tracks[0].clips.len(), 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn roundtrips_keyframes_volume_and_fade_handles_across_formats() {
+    use nle_core::*;
+    use std::collections::BTreeMap;
+
+    let dir = std::env::temp_dir().join("aagedal_nle_keyframes_vol_fades_e2e");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let project = Project {
+        name: "KeyframesPipeline".into(),
+        source_format: NleFormat::FinalCutPro,
+        media_assets: vec![MediaAsset {
+            id: "m1".into(),
+            name: "ShotA.mov".into(),
+            path: "/Media/ShotA.mov".into(),
+            media_kind: MediaKind::Video,
+            width: 1920,
+            height: 1080,
+            frame_rate: Rational::FPS_25,
+            duration_frames: 200,
+            source_tc_frame: 0,
+            source_tc_string: "00:00:00:00".into(),
+            audio_channels: 2,
+            audio_sample_rate: 48_000,
+            color_space: None,
+            video_codec: None,
+            audio_codec: None,
+            alpha_mode: AlphaMode::Default,
+            data_levels: DataLevels::Auto,
+            pixel_aspect_ratio: None,
+            metadata: BTreeMap::new(),
+            custom_metadata: BTreeMap::new(),
+        }],
+        sequences: vec![Sequence {
+            id: "seq-1".into(),
+            name: "Animated_Edit".into(),
+            kind: SequenceKind::Timeline,
+            width: 1920,
+            height: 1080,
+            frame_rate: Rational::FPS_25,
+            duration_frames: 100,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![Track {
+                index: 1,
+                kind: TrackKind::Video,
+                name: "V1".into(),
+                enabled: true,
+                locked: false,
+                muted: false,
+                solo: false,
+                audio_channels: 0,
+                output_bus_id: None,
+                clips: vec![Clip {
+                    id: "v1".into(),
+                    name: "ShotA.mov".into(),
+                    media_id: "m1".into(),
+                    media_path: "/Media/ShotA.mov".into(),
+                    media_kind: MediaKind::Video,
+                    start_frame: 0,
+                    end_frame: 100,
+                    source_in_frame: 0,
+                    source_out_frame: 100,
+                    source_fps: Rational::FPS_25,
+                    source_width: 1920,
+                    source_height: 1080,
+                    link_group_id: Some("lg-1".into()),
+                    motion: MotionTransform {
+                        position_x: -0.1,
+                        position_y: 0.05,
+                        scale: 100.0,
+                        rotation: 0.0,
+                        has_keyframes: true,
+                        position_keyframes: vec![
+                            PointKeyframe { time_sec: 0.0, x: -0.1, y: 0.05 },
+                            PointKeyframe { time_sec: 4.0, x: 0.1, y: -0.05 },
+                        ],
+                        scale_keyframes: vec![
+                            ScalarKeyframe { time_sec: 0.0, value: 100.0 },
+                            ScalarKeyframe { time_sec: 4.0, value: 120.0 },
+                        ],
+                        rotation_keyframes: vec![
+                            ScalarKeyframe { time_sec: 0.0, value: 0.0 },
+                            ScalarKeyframe { time_sec: 4.0, value: 15.0 },
+                        ],
+                        crop_left: 10.0,
+                        crop_bottom: 5.0,
+                        crop_left_keyframes: vec![
+                            ScalarKeyframe { time_sec: 0.0, value: 10.0 },
+                            ScalarKeyframe { time_sec: 4.0, value: 25.0 },
+                        ],
+                        crop_bottom_keyframes: vec![
+                            ScalarKeyframe { time_sec: 0.0, value: 5.0 },
+                            ScalarKeyframe { time_sec: 4.0, value: 18.0 },
+                        ],
+                        ..Default::default()
+                    },
+                    opacity: 20.0,
+                    opacity_keyframes: vec![
+                        ScalarKeyframe { time_sec: 0.0, value: 20.0 },
+                        ScalarKeyframe { time_sec: 2.0, value: 100.0 },
+                    ],
+                    fade_in_frames: 10,
+                    fade_out_frames: 12,
+                    ..Default::default()
+                }],
+                transitions: vec![],
+                markers: vec![],
+            }],
+            audio_tracks: vec![Track {
+                index: 1,
+                kind: TrackKind::Audio,
+                name: "A1".into(),
+                enabled: true,
+                locked: false,
+                muted: false,
+                solo: false,
+                audio_channels: 2,
+                output_bus_id: None,
+                clips: vec![Clip {
+                    id: "a1".into(),
+                    name: "ShotA.mov".into(),
+                    media_id: "m1".into(),
+                    media_path: "/Media/ShotA.mov".into(),
+                    media_kind: MediaKind::Audio,
+                    start_frame: 0,
+                    end_frame: 100,
+                    source_in_frame: 0,
+                    source_out_frame: 100,
+                    source_fps: Rational::FPS_25,
+                    audio_channel: 1,
+                    link_group_id: Some("lg-1".into()),
+                    volume_db: -6.0,
+                    volume_keyframes: vec![
+                        ScalarKeyframe { time_sec: 0.0, value: -6.0 },
+                        ScalarKeyframe { time_sec: 2.0, value: 0.0 },
+                        ScalarKeyframe { time_sec: 4.0, value: -12.0 },
+                    ],
+                    fade_in_frames: 15,
+                    fade_out_frames: 20,
+                    ..Default::default()
+                }],
+                transitions: vec![],
+                markers: vec![],
+            }],
+            audio_buses: vec![],
+            markers: vec![],
+            metadata: BTreeMap::new(),
+        }],
+        ..Default::default()
+    };
+
+    // 1. FCPXML round-trip: position, scale, rotation, opacity, volume keyframes + video/audio fade handles!
+    let fcp_path = dir.join("animated.fcpxml");
+    nle_interchange::write_fcpxml_file(
+        &project,
+        &fcp_path,
+        &ConversionOptions {
+            target_format: NleFormat::FinalCutPro,
+            ..Default::default()
+        },
+    )
+    .expect("write fcpxml");
+    let from_fcp = nle_interchange::read_fcpxml_file(&fcp_path).expect("read fcpxml");
+    let fcp_v = &from_fcp.sequences[0].video_tracks[0].clips[0];
+    let fcp_a = &from_fcp.sequences[0].audio_tracks[0].clips[0];
+    assert_eq!(fcp_v.motion.position_keyframes.len(), 2);
+    assert!((fcp_v.motion.position_keyframes[1].x - 0.1).abs() < 1e-3);
+    assert_eq!(fcp_v.motion.rotation_keyframes.len(), 2);
+    assert!((fcp_v.motion.rotation_keyframes[1].value - 15.0).abs() < 1e-2);
+    assert_eq!(fcp_v.motion.crop_left_keyframes.len(), 2);
+    assert!((fcp_v.motion.crop_left_keyframes[1].value - 25.0).abs() < 1e-2);
+    assert_eq!(fcp_v.motion.crop_bottom_keyframes.len(), 2);
+    assert!((fcp_v.motion.crop_bottom_keyframes[1].value - 18.0).abs() < 1e-2);
+    assert_eq!(fcp_v.opacity_keyframes.len(), 2);
+    assert!((fcp_v.opacity_keyframes[0].value - 20.0).abs() < 1e-1);
+    assert_eq!(fcp_v.fade_in_frames, 10);
+    assert_eq!(fcp_v.fade_out_frames, 12);
+    assert!((fcp_a.volume_db - (-6.0)).abs() < 0.05);
+    assert_eq!(fcp_a.volume_keyframes.len(), 3);
+    assert!((fcp_a.volume_keyframes[2].value - (-12.0)).abs() < 0.05);
+    assert_eq!(fcp_a.fade_in_frames, 15);
+    assert_eq!(fcp_a.fade_out_frames, 20);
+
+    // 2. FCP7 XML round-trip: position, scale, rotation, opacity, audio levels keyframes + fade transitions!
+    let fcp7_path = dir.join("animated_fcp7.xml");
+    nle_interchange::write_fcp7_xml_file(
+        &from_fcp,
+        &fcp7_path,
+        &ConversionOptions {
+            target_format: NleFormat::Fcp7Xml,
+            ..Default::default()
+        },
+    )
+    .expect("write fcp7");
+    let from_fcp7 = nle_interchange::read_fcp7_xml_file(&fcp7_path).expect("read fcp7");
+    let x_v = &from_fcp7.sequences[0].video_tracks[0].clips[0];
+    let x_a = &from_fcp7.sequences[0].audio_tracks[0].clips[0];
+    assert_eq!(x_v.motion.position_keyframes.len(), 2);
+    assert_eq!(x_v.motion.rotation_keyframes.len(), 2);
+    assert_eq!(x_v.motion.crop_left_keyframes.len(), 2);
+    assert!((x_v.motion.crop_left_keyframes[1].value - 25.0).abs() < 1e-2);
+    assert_eq!(x_v.motion.crop_bottom_keyframes.len(), 2);
+    assert!((x_v.motion.crop_bottom_keyframes[1].value - 18.0).abs() < 1e-2);
+    assert_eq!(x_v.opacity_keyframes.len(), 2);
+    assert_eq!(x_a.volume_keyframes.len(), 3);
+    assert!((x_a.volume_keyframes[2].value - (-12.0)).abs() < 0.1);
+    assert_eq!(from_fcp7.sequences[0].audio_tracks[0].transitions.len(), 2);
+
+    // 3. OTIO round-trip preserves all keyframe curves, volume, and fade handles!
+    let otio_path = dir.join("animated.otio");
+    nle_interchange::write_otio_file(
+        &from_fcp,
+        &otio_path,
+        &ConversionOptions {
+            target_format: NleFormat::OpenTimelineIo,
+            ..Default::default()
+        },
+    )
+    .expect("write otio");
+    let from_otio = nle_interchange::read_otio_file(&otio_path).expect("read otio");
+    assert_eq!(from_otio.sequences[0].video_tracks[0].clips[0].opacity_keyframes.len(), 2);
+    assert_eq!(from_otio.sequences[0].video_tracks[0].clips[0].motion.crop_left_keyframes.len(), 2);
+    assert_eq!(from_otio.sequences[0].audio_tracks[0].clips[0].volume_keyframes.len(), 3);
+    assert_eq!(from_otio.sequences[0].audio_tracks[0].clips[0].fade_in_frames, 15);
+
+    // 4. FCPXML -> Resolve .drp preserves ALL keyframe curves (Position, Scale, Rotation, Opacity, Volume)
+    //    AND native Filter 72 / Filter 124 video & audio fade handles!
+    let drp_path = dir.join("from_fcp.drp");
+    nle_resolve::write_drp_file(&from_fcp, &drp_path, &ConversionOptions::default())
+        .expect("write drp");
+    let from_drp = nle_resolve::read_drp_file(&drp_path).expect("read drp");
+    let drp_v = &from_drp.sequences[0].video_tracks[0].clips[0];
+    let drp_a = &from_drp.sequences[0].audio_tracks[0].clips[0];
+    assert_eq!(drp_v.motion.position_keyframes.len(), 2);
+    assert!((drp_v.motion.position_keyframes[1].x - 0.1).abs() < 1e-3);
+    assert_eq!(drp_v.motion.rotation_keyframes.len(), 2);
+    assert!((drp_v.motion.rotation_keyframes[1].value - 15.0).abs() < 1e-2);
+    assert_eq!(drp_v.motion.crop_left_keyframes.len(), 2);
+    assert!((drp_v.motion.crop_left_keyframes[1].value - 25.0).abs() < 1e-2);
+    assert_eq!(drp_v.motion.crop_bottom_keyframes.len(), 2);
+    assert!((drp_v.motion.crop_bottom_keyframes[1].value - 18.0).abs() < 1e-2);
+    assert_eq!(drp_v.opacity_keyframes.len(), 2);
+    assert!((drp_v.opacity_keyframes[0].value - 20.0).abs() < 1e-1);
+    assert_eq!(drp_v.fade_in_frames, 10);
+    assert_eq!(drp_v.fade_out_frames, 12);
+    assert!((drp_a.volume_db - (-6.0)).abs() < 0.05);
+    assert_eq!(drp_a.volume_keyframes.len(), 3);
+    assert!((drp_a.volume_keyframes[2].value - (-12.0)).abs() < 0.05);
+    assert_eq!(drp_a.fade_in_frames, 15);
+    assert_eq!(drp_a.fade_out_frames, 20);
+
+    // 5. Resolve .drp -> Premiere .prproj -> readback preserves ALL keyframe curves including
+    //    native Internal Volume Stereo audio keyframes AND head/tail fade transitions!
+    let pr_path = dir.join("from_drp.prproj");
+    let pr_report = nle_premiere::write_prproj_file(
+        &from_drp,
+        &pr_path,
+        &ConversionOptions {
+            target_format: NleFormat::PremierePro,
+            ..Default::default()
+        },
+    )
+    .expect("write prproj");
+    assert!(
+        !pr_report
+            .messages
+            .iter()
+            .any(|m| m.code == "CLIP_VOLUME_NOT_WRITTEN"),
+        "Premiere should write clip volume natively without warning"
+    );
+    let from_pr = nle_premiere::read_prproj_file(&pr_path).expect("read prproj");
+    let pr_v = &from_pr.sequences[0].video_tracks[0].clips[0];
+    let pr_a = &from_pr.sequences[0].audio_tracks[0].clips[0];
+    assert_eq!(pr_v.motion.position_keyframes.len(), 2);
+    assert!((pr_v.motion.position_keyframes[1].x - 0.1).abs() < 1e-3);
+    assert_eq!(pr_v.motion.rotation_keyframes.len(), 2);
+    assert!((pr_v.motion.rotation_keyframes[1].value - 15.0).abs() < 1e-2);
+    assert_eq!(pr_v.motion.crop_left_keyframes.len(), 2);
+    assert!((pr_v.motion.crop_left_keyframes[1].value - 25.0).abs() < 1e-2);
+    assert_eq!(pr_v.motion.crop_bottom_keyframes.len(), 2);
+    assert!((pr_v.motion.crop_bottom_keyframes[1].value - 18.0).abs() < 1e-2);
+    assert_eq!(pr_v.opacity_keyframes.len(), 2);
+    assert!((pr_v.opacity_keyframes[0].value - 20.0).abs() < 1e-1);
+    assert!((pr_a.volume_db - (-6.0)).abs() < 0.05);
+    assert_eq!(pr_a.volume_keyframes.len(), 3);
+    assert!((pr_a.volume_keyframes[2].value - (-12.0)).abs() < 0.05);
+    assert_eq!(from_pr.sequences[0].video_tracks[0].transitions.len(), 2);
+    assert_eq!(from_pr.sequences[0].audio_tracks[0].transitions.len(), 2);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -455,6 +455,7 @@ pub fn parse_edl_str(raw: &str, default_name: &str) -> NleResult<Project> {
                 lumetri_effects: Vec::new(),
                 effects: Vec::new(),
                 markers: Vec::new(),
+                ..Default::default()
             });
         }
 
@@ -494,6 +495,7 @@ pub fn parse_edl_str(raw: &str, default_name: &str) -> NleResult<Project> {
                 lumetri_effects: Vec::new(),
                 effects: Vec::new(),
                 markers: Vec::new(),
+                ..Default::default()
             });
         }
     }

@@ -294,13 +294,55 @@ fn serialize_clip_metadata(clip: &Clip, include_clip_colors: bool) -> Value {
         if m.crop_bottom.abs() > 1e-6 {
             motion_map.insert("crop_bottom".into(), json!(m.crop_bottom));
         }
+        if m.position_keyframes.len() > 1 {
+            motion_map.insert("position_keyframes".into(), json!(m.position_keyframes));
+        }
+        if m.scale_keyframes.len() > 1 {
+            motion_map.insert("scale_keyframes".into(), json!(m.scale_keyframes));
+        }
+        if m.scale_y_keyframes.len() > 1 {
+            motion_map.insert("scale_y_keyframes".into(), json!(m.scale_y_keyframes));
+        }
+        if m.rotation_keyframes.len() > 1 {
+            motion_map.insert("rotation_keyframes".into(), json!(m.rotation_keyframes));
+        }
+        if m.anchor_keyframes.len() > 1 {
+            motion_map.insert("anchor_keyframes".into(), json!(m.anchor_keyframes));
+        }
+        if m.crop_left_keyframes.len() > 1 {
+            motion_map.insert("crop_left_keyframes".into(), json!(m.crop_left_keyframes));
+        }
+        if m.crop_right_keyframes.len() > 1 {
+            motion_map.insert("crop_right_keyframes".into(), json!(m.crop_right_keyframes));
+        }
+        if m.crop_top_keyframes.len() > 1 {
+            motion_map.insert("crop_top_keyframes".into(), json!(m.crop_top_keyframes));
+        }
+        if m.crop_bottom_keyframes.len() > 1 {
+            motion_map.insert("crop_bottom_keyframes".into(), json!(m.crop_bottom_keyframes));
+        }
         meta.insert("motion".into(), Value::Object(motion_map));
     }
     if (clip.opacity - 100.0).abs() > 1e-4 {
         meta.insert("opacity".into(), json!(clip.opacity));
     }
+    if clip.opacity_keyframes.len() > 1 {
+        meta.insert("opacity_keyframes".into(), json!(clip.opacity_keyframes));
+    }
     if clip.blend_mode != BlendMode::Normal {
         meta.insert("blend_mode".into(), json!(clip.blend_mode.display_name()));
+    }
+    if clip.volume_db.abs() > 1e-4 {
+        meta.insert("volume_db".into(), json!(clip.volume_db));
+    }
+    if clip.volume_keyframes.len() > 1 {
+        meta.insert("volume_keyframes".into(), json!(clip.volume_keyframes));
+    }
+    if clip.fade_in_frames > 0 {
+        meta.insert("fade_in_frames".into(), json!(clip.fade_in_frames));
+    }
+    if clip.fade_out_frames > 0 {
+        meta.insert("fade_out_frames".into(), json!(clip.fade_out_frames));
     }
     if include_clip_colors
         && let Some(label) = clip.label_name.as_deref().filter(|s| !s.is_empty())

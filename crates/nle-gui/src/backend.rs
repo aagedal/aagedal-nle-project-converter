@@ -188,31 +188,17 @@ pub fn load_effect_preset(path: &Path) -> Result<EffectMappingPreset, String> {
     })
 }
 
-/// Count how many media assets in `project` have paths matching `from_prefix`
-/// (using the same separator-normalized prefix matching as `nle_core::apply_relink_rules`).
-pub fn count_matching_relink_paths(project: &Project, from_prefix: &str) -> (usize, usize) {
-    let needle = from_prefix.trim().replace('\\', "/");
-    let total = project
-        .media_assets
-        .iter()
-        .filter(|a| !a.path.is_empty())
-        .count();
-    if needle.is_empty() {
-        return (0, total);
-    }
-    let needle_lower = needle.to_ascii_lowercase();
-    let matched = project
-        .media_assets
-        .iter()
-        .filter(|a| {
-            !a.path.is_empty()
-                && a.path
-                    .replace('\\', "/")
-                    .to_ascii_lowercase()
-                    .starts_with(&needle_lower)
-        })
-        .count();
-    (matched, total)
+/// Count how many media assets in `project` match at least one active relink rule.
+pub fn count_matching_relink_rules(
+    project: &Project,
+    rules: &[nle_core::PathRelinkRule],
+) -> (usize, usize) {
+    nle_core::count_matching_relink_rules(project, rules)
+}
+
+/// Suggest the longest common media directory prefix for relinking missing paths.
+pub fn detect_common_media_prefix(project: &Project) -> Option<String> {
+    nle_core::detect_common_media_prefix(project)
 }
 
 #[cfg(test)]
@@ -310,11 +296,40 @@ mod tests {
             Some(&MappingAction::Skip)
         );
 
-        let (matched, total) = count_matching_relink_paths(&loaded.project, "/Media");
+        let (matched, total) = count_matching_relink_rules(
+            &loaded.project,
+            &[nle_core::PathRelinkRule {
+                from_prefix: "/Media".into(),
+                to_prefix: "/Volumes/RAID".into(),
+            }],
+        );
         assert!(total > 0);
         assert!(matched > 0);
-        let (zero_matched, _) = count_matching_relink_paths(&loaded.project, "/NonExistentDrive");
+        let (zero_matched, _) = count_matching_relink_rules(
+            &loaded.project,
+            &[nle_core::PathRelinkRule {
+                from_prefix: "/NonExistentDrive".into(),
+                to_prefix: "/Volumes/RAID".into(),
+            }],
+        );
         assert_eq!(zero_matched, 0);
+
+        let multi_rules = vec![
+            nle_core::PathRelinkRule {
+                from_prefix: "/NonExistentDrive".into(),
+                to_prefix: "/Volumes/A".into(),
+            },
+            nle_core::PathRelinkRule {
+                from_prefix: "/Media".into(),
+                to_prefix: "/Volumes/B".into(),
+            },
+        ];
+        let (multi_matched, multi_total) = count_matching_relink_rules(&loaded.project, &multi_rules);
+        assert_eq!(multi_total, total);
+        assert_eq!(multi_matched, matched);
+
+        let suggested_prefix = detect_common_media_prefix(&loaded.project);
+        assert_eq!(suggested_prefix.as_deref(), Some("/Media"));
 
         // Export to OTIO and FCP7 XML, then reload both through load_and_inspect_project!
         let otio_path = dir.join("gui_demo.otio");

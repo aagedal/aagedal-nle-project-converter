@@ -1,11 +1,14 @@
-use crate::lumetri::{child_text, find_descendant, nested_text, parse_keyframe_scalar, parse_lumetri_component};
+use crate::lumetri::{
+    child_text, find_descendant, nested_text, parse_keyframe_bool, parse_keyframe_scalar,
+    parse_lumetri_component,
+};
 use flate2::read::GzDecoder;
 use nle_core::{
     frames_to_timecode, AlphaMode, AudioBus, BlendMode, Clip, ClipSourceKind, ColorConfig,
     DataLevels, EffectCategory, EffectInstance, EffectParameter, LumetriData, Marker, MarkerScope,
     MediaAsset, MediaKind, MotionTransform, NleError, NleFormat, NleResult, Project, ProjectBin,
-    ProjectReader, Rational, RetimeInterpolation, Sequence, SequenceKind, Track, TrackKind,
-    Transition,
+    ProjectReader, Rational, RetimeInterpolation, Sequence, SequenceKind, SpeedKeyframe, Track,
+    TrackKind, Transition, ADOBE_TICKS_PER_SECOND,
 };
 use roxmltree::{Document, Node};
 use std::collections::{BTreeMap, HashMap};
@@ -1580,10 +1583,11 @@ fn parse_clip(
             });
     }
 
-    // Extract components (Motion, Opacity, Lumetri, and ALL other video/audio effects!)
+    // Extract components (Motion, Opacity, Lumetri, Time Remapping, and ALL other video/audio effects!)
     let mut motion = MotionTransform::default();
     let mut opacity = 100.0f64;
     let mut blend_mode = BlendMode::Normal;
+    let mut speed_keyframes: Vec<SpeedKeyframe> = Vec::new();
     let mut lumetri_effects: Vec<LumetriData> = Vec::new();
     let mut effects: Vec<EffectInstance> = Vec::new();
 
@@ -1625,6 +1629,24 @@ fn parse_clip(
 
                 if lower.contains("adbe motion") {
                     parse_motion_component(component, by_id, &mut motion);
+                    continue;
+                }
+                if lower.contains("time remapping")
+                    || lower.contains("timeremapping")
+                    || display_name.eq_ignore_ascii_case("time remapping")
+                {
+                    if let Some((ramp_speed, ramp_rev, kfs)) = parse_time_remapping_component(
+                        component,
+                        by_id,
+                        start_frame,
+                        end_frame,
+                        source_in_frame,
+                        seq_fps,
+                    ) {
+                        speed_percent = ramp_speed;
+                        reversed = ramp_rev;
+                        speed_keyframes = kfs;
+                    }
                     continue;
                 }
                 if lower.contains("lumetri") {
@@ -1780,7 +1802,7 @@ fn parse_clip(
         source_height: source_h,
         speed_percent,
         reversed,
-        speed_keyframes: Vec::new(),
+        speed_keyframes,
         retime_interpolation,
         enabled,
         audio_channel,
@@ -1804,6 +1826,10 @@ fn parse_motion_component(
     let Some(params_sec) = find_descendant(component, "Params") else {
         return;
     };
+    let mut scale_h: Option<f64> = None;
+    let mut scale_w: Option<f64> = None;
+    let mut uniform_scale: Option<bool> = None;
+
     for p_ref in params_sec.children().filter(|n| n.has_tag_name("Param")) {
         let Some(oid) = p_ref.attribute("ObjectRef") else {
             continue;
@@ -1837,7 +1863,17 @@ fn parse_motion_component(
             }
             "2" => {
                 if let Some(s) = parse_keyframe_scalar(&start_raw) {
-                    motion.scale = s;
+                    scale_h = Some(s);
+                }
+            }
+            "3" => {
+                if let Some(sw) = parse_keyframe_scalar(&start_raw) {
+                    scale_w = Some(sw);
+                }
+            }
+            "4" => {
+                if let Some(u) = parse_keyframe_bool(&start_raw) {
+                    uniform_scale = Some(u);
                 }
             }
             "5" => {
@@ -1878,6 +1914,149 @@ fn parse_motion_component(
             _ => {}
         }
     }
+
+    if uniform_scale == Some(false) {
+        let sx = scale_w.or(scale_h).unwrap_or(motion.scale);
+        let sy = scale_h.unwrap_or(sx);
+        motion.scale = sx;
+        if (sx - sy).abs() > 1e-4 {
+            motion.scale_y = Some(sy);
+        } else {
+            motion.scale_y = None;
+        }
+    } else if let Some(s) = scale_h {
+        motion.scale = s;
+        motion.scale_y = None;
+    }
+}
+
+/// Parse Premiere Pro's `Time Remapping` (`AE.ADBE Time Remapping`) `Speed` keyframe curve into
+/// canonical `(average_speed_percent, reversed, speed_keyframes)` mapping clip-local timeline seconds
+/// to source media seconds.
+fn parse_time_remapping_component(
+    component: Node<'_, '_>,
+    by_id: &HashMap<&str, Node<'_, '_>>,
+    clip_start_frame: i64,
+    clip_end_frame: i64,
+    source_in_frame: i64,
+    seq_fps: Rational,
+) -> Option<(f64, bool, Vec<SpeedKeyframe>)> {
+    let params_sec = find_descendant(component, "Params")?;
+    let fps_f = seq_fps.as_f64().max(1.0);
+    let clip_dur_sec = ((clip_end_frame - clip_start_frame).max(1) as f64) / fps_f;
+    let start_ticks = seq_fps.frames_to_adobe_ticks(clip_start_frame.max(0));
+    let end_ticks = seq_fps.frames_to_adobe_ticks(clip_end_frame.max(clip_start_frame + 1));
+
+    for p_ref in params_sec.children().filter(|n| n.has_tag_name("Param")) {
+        let Some(oid) = p_ref.attribute("ObjectRef") else {
+            continue;
+        };
+        let Some(p) = by_id.get(oid).copied() else {
+            continue;
+        };
+        let pid = child_text(p, "ParameterID").unwrap_or_default();
+        let pname = child_text(p, "Name").unwrap_or_default();
+        if pid != "1" && !pname.eq_ignore_ascii_case("speed") {
+            continue;
+        }
+
+        let raw_kfs = child_text(p, "Keyframes").unwrap_or_default();
+        let mut raw_points: Vec<(i64, f64)> = Vec::new();
+        for seg in raw_kfs.split(';') {
+            let trimmed = seg.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut parts = trimmed.split(',');
+            let Some(t_str) = parts.next() else { continue };
+            let Some(v_str) = parts.next() else { continue };
+            if let (Ok(t_ticks), Ok(val)) = (t_str.trim().parse::<i64>(), v_str.trim().parse::<f64>())
+                && val.is_finite()
+            {
+                raw_points.push((t_ticks, val));
+            }
+        }
+        if raw_points.len() < 2 {
+            continue;
+        }
+        raw_points.sort_by_key(|(t, _)| *t);
+        raw_points.dedup_by_key(|(t, _)| *t);
+        if raw_points.len() < 2 {
+            continue;
+        }
+
+        // Determine whether values are stored as percentage (100 = 1x) or speed ratio (1.0 = 1x).
+        let units = child_text(p, "UnitsString").unwrap_or_default();
+        let upper_bound = child_text(p, "UpperBound")
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let values_are_percent = units.contains('%')
+            || upper_bound >= 100.0
+            || raw_points.iter().any(|(_, v)| v.abs() > 10.0);
+
+        // Normalize timestamps to clip-local seconds.
+        let first_t = raw_points[0].0;
+        let last_t = raw_points.last().unwrap().0;
+        let shift_ticks = if start_ticks > 0
+            && first_t >= start_ticks
+            && last_t <= end_ticks + start_ticks
+        {
+            start_ticks
+        } else if (first_t as f64 / ADOBE_TICKS_PER_SECOND as f64) > clip_dur_sec * 0.99 {
+            first_t
+        } else {
+            0
+        };
+
+        let mut speed_pts: Vec<(f64, f64)> = raw_points
+            .into_iter()
+            .map(|(t, v)| {
+                let t_sec = ((t - shift_ticks) as f64 / ADOBE_TICKS_PER_SECOND as f64)
+                    .clamp(0.0, clip_dur_sec);
+                let spd_pct = if values_are_percent { v } else { v * 100.0 };
+                (t_sec, spd_pct)
+            })
+            .collect();
+
+        // Ensure endpoints cover [0.0, clip_dur_sec].
+        if speed_pts[0].0 > 1e-4 {
+            let first_spd = speed_pts[0].1;
+            speed_pts.insert(0, (0.0, first_spd));
+        }
+        if let Some(&(last_sec, last_spd)) = speed_pts.last()
+            && clip_dur_sec - last_sec > 1e-4
+        {
+            speed_pts.push((clip_dur_sec, last_spd));
+        }
+
+        // Integrate piecewise-linear speed(t) -> source_sec(t) starting at source_in_frame / fps.
+        let mut cur_src_sec = (source_in_frame.max(0) as f64) / fps_f;
+        let mut curve: Vec<SpeedKeyframe> = Vec::with_capacity(speed_pts.len());
+        curve.push(SpeedKeyframe {
+            timeline_sec: speed_pts[0].0,
+            source_sec: cur_src_sec,
+        });
+        for win in speed_pts.windows(2) {
+            let (t0, s0) = win[0];
+            let (t1, s1) = win[1];
+            let dt = (t1 - t0).max(0.0);
+            let avg_ratio = 0.5 * (s0 + s1) / 100.0;
+            cur_src_sec += dt * avg_ratio;
+            curve.push(SpeedKeyframe {
+                timeline_sec: t1,
+                source_sec: cur_src_sec,
+            });
+        }
+
+        let total_dt = (curve.last().unwrap().timeline_sec - curve[0].timeline_sec).max(1e-6);
+        let total_dv = curve.last().unwrap().source_sec - curve[0].source_sec;
+        let avg_speed = (total_dv / total_dt) * 100.0;
+        let reversed = avg_speed < 0.0;
+        let kfs = if curve.len() > 2 { curve } else { Vec::new() };
+        return Some((avg_speed, reversed, kfs));
+    }
+
+    None
 }
 
 fn extract_effect_params(

@@ -2100,13 +2100,20 @@ impl<'a> PrprojBuilder<'a> {
             RetimeInterpolation::Default => "",
         };
         if clip.speed_keyframes.len() > 2 {
+            let curve_preview: String = clip
+                .speed_keyframes
+                .iter()
+                .take(6)
+                .map(|kf| format!("{:.2}s→{:.2}s", kf.timeline_sec, kf.source_sec))
+                .collect::<Vec<_>>()
+                .join(", ");
             report.messages.push(ConversionMessage {
                 severity: Severity::Warning,
                 code: "SPEED_RAMP".into(),
-                sequence: None,
+                sequence: Some(seq.name.clone()),
                 clip: Some(clip.name.clone()),
                 message: format!(
-                    "Variable speed ramp ({} keyframes) approximated with average constant speed ({:.1}%) in Premiere Pro; review Time Remapping curve.",
+                    "Variable speed ramp ({} keyframes: {curve_preview}) approximated with average constant speed ({:.1}%) in Premiere Pro; review Time Remapping curve.",
                     clip.speed_keyframes.len(),
                     clip.speed_percent
                 ),

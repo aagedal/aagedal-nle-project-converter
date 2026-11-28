@@ -18,10 +18,9 @@ use crate::timemap::{
     STILL_SOURCE_IN,
 };
 use nle_core::{
-    flatten_nested_and_multicam_clips, AlphaMode, BlendMode, Clip, ClipSourceKind,
-    ConversionMessage, ConversionOptions, ConversionReport, DataLevels, MediaKind, MotionTransform,
-    NleError, NleFormat, NleResult, Project, ProjectWriter, RetimeInterpolation, Sequence,
-    SequenceKind, Severity,
+    flatten_nested_and_multicam_clips, AlphaMode, Clip, ClipSourceKind, ConversionMessage,
+    ConversionOptions, ConversionReport, DataLevels, MediaKind, NleError, NleFormat, NleResult,
+    Project, ProjectWriter, RetimeInterpolation, Sequence, SequenceKind, Severity,
 };
 use regex::Regex;
 use std::borrow::Cow;
@@ -443,22 +442,32 @@ pub fn write_drp_file(
                     node = set_child_text(&node, "FieldsBlob", &fb_hex);
                 }
 
-                // Motion static transform + Crop + Opacity & Blend Mode + Retime Interpolation
-                let motion_hex = build_static_video_effects_payload(
-                    &clip.motion,
-                    clip.opacity,
-                    clip.blend_mode,
-                    clip.retime_interpolation,
+                // Motion transform (static + f10 keyframes), Crop, Opacity (static + f10 keyframes),
+                // Blend Mode, native Video Fade Handles (Filter 72), & Retime Interpolation
+                let resolve_in_frame = source_in
+                    .split('|')
+                    .next()
+                    .and_then(|s| s.trim().parse::<i64>().ok())
+                    .unwrap_or(clip.source_in_frame.max(0));
+                let motion_hex = build_video_effects_payload(
+                    clip,
+                    resolve_in_frame,
+                    seq_fps,
                     (clip.source_width, clip.source_height),
                     (seq.width, seq.height),
                 );
-                if clip.motion.has_keyframes {
+                let has_explicit_motion_kfs = clip.motion.position_keyframes.len() > 1
+                    || clip.motion.scale_keyframes.len() > 1
+                    || clip.motion.scale_y_keyframes.len() > 1
+                    || clip.motion.rotation_keyframes.len() > 1
+                    || clip.motion.anchor_keyframes.len() > 1;
+                if clip.motion.has_keyframes && !has_explicit_motion_kfs {
                     messages.push(ConversionMessage {
                         severity: Severity::Warning,
                         code: "MOTION_KF".into(),
                         sequence: Some(seq.name.clone()),
                         clip: Some(clip.name.clone()),
-                        message: "Animated Motion keyframes converted using initial keyframe values; review animation curve in Resolve.".into(),
+                        message: "Animated Motion/Crop keyframes without explicit curve data converted using initial values; review animation in Resolve.".into(),
                     });
                 }
                 node = set_child_text(&node, "EffectFiltersBA", motion_hex.as_deref().unwrap_or(""));
@@ -639,7 +648,13 @@ pub fn write_drp_file(
                     build_media_timemap(asset_dur, src_fps, signed_speed, true)
                 };
                 node = set_child_text(&node, "MediaTimemapBA", &timemap);
-                node = set_child_text(&node, "EffectFiltersBA", "");
+                let resolve_in_frame = source_in
+                    .split('|')
+                    .next()
+                    .and_then(|s| s.trim().parse::<i64>().ok())
+                    .unwrap_or(clip.source_in_frame.max(0));
+                let audio_fx_hex = build_audio_effects_payload(clip, resolve_in_frame, seq_fps);
+                node = set_child_text(&node, "EffectFiltersBA", audio_fx_hex.as_deref().unwrap_or(""));
 
                 let sibling_ids: Vec<String> = clip
                     .link_group_id
@@ -1768,33 +1783,111 @@ fn build_clip_fields_blob(sibling_ids: &[String], active_angle: Option<&str>) ->
     Some(encode_wrapper_hex(&outer))
 }
 
-fn build_static_video_effects_payload(
-    motion: &MotionTransform,
-    opacity: f64,
-    blend_mode: BlendMode,
-    retime_interpolation: RetimeInterpolation,
+/// Encode a Resolve compact `param.f10` scalar keyframe array (`flags = 0x000C`, 16 bytes/entry).
+fn encode_resolve_f10_scalar(points: &[(i64, f64)]) -> Vec<u8> {
+    let body_len = points.len() * 16;
+    let mut out = Vec::with_capacity(4 + body_len);
+    out.extend_from_slice(&(body_len as u32).wrapping_neg().to_be_bytes());
+    for &(frame, val) in points {
+        out.extend_from_slice(&(frame.clamp(0, i32::MAX as i64) as i32).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0x000Cu16.to_le_bytes());
+        out.extend_from_slice(&val.to_le_bytes());
+    }
+    out
+}
+
+/// Encode a Resolve compact `param.f10` 2D point keyframe array (`flags = 0x0034`, 24 bytes/entry,
+/// used by Filter 4 Param 48 `AnchorPoint`).
+fn encode_resolve_f10_point(points: &[(i64, f64, f64)]) -> Vec<u8> {
+    let body_len = points.len() * 24;
+    let mut out = Vec::with_capacity(4 + body_len);
+    out.extend_from_slice(&(body_len as u32).wrapping_neg().to_be_bytes());
+    for &(frame, x, y) in points {
+        out.extend_from_slice(&(frame.clamp(0, i32::MAX as i64) as i32).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0x0034u16.to_le_bytes());
+        out.extend_from_slice(&x.to_le_bytes());
+        out.extend_from_slice(&y.to_le_bytes());
+    }
+    out
+}
+
+fn encode_static_f64_param(pid: u64, val: f64) -> Vec<u8> {
+    let kf = encode_protobuf(&[ProtoField::f64_le(2, val)]);
+    let curve = encode_protobuf(&[ProtoField::bytes(1, kf)]);
+    encode_protobuf(&[ProtoField::varint(1, pid), ProtoField::bytes(3, curve)])
+}
+
+fn encode_keyframed_scalar_param(pid: u64, points: &[(i64, f64)]) -> Vec<u8> {
+    encode_protobuf(&[
+        ProtoField::varint(1, pid),
+        ProtoField::bytes(10, encode_resolve_f10_scalar(points)),
+    ])
+}
+
+fn encode_keyframed_point_param(pid: u64, points: &[(i64, f64, f64)]) -> Vec<u8> {
+    encode_protobuf(&[
+        ProtoField::varint(1, pid),
+        ProtoField::bytes(10, encode_resolve_f10_point(points)),
+    ])
+}
+
+fn build_video_effects_payload(
+    clip: &Clip,
+    in_frame: i64,
+    seq_fps: f64,
     source_geom: (u32, u32),
     timeline_geom: (u32, u32),
 ) -> Option<String> {
-    let has_transform = (motion.scale - 100.0).abs() > 1e-6
+    let motion = &clip.motion;
+    let opacity = clip.opacity;
+    let blend_mode = clip.blend_mode;
+    let retime_interpolation = clip.retime_interpolation;
+    let fps = seq_fps.max(1.0);
+
+    let has_pos_kfs = motion.position_keyframes.len() > 1;
+    let has_scale_kfs = motion.scale_keyframes.len() > 1;
+    let has_scale_y_kfs = motion.scale_y_keyframes.len() > 1;
+    let has_rot_kfs = motion.rotation_keyframes.len() > 1;
+    let has_anchor_kfs = motion.anchor_keyframes.len() > 1;
+    let any_transform_kf =
+        has_pos_kfs || has_scale_kfs || has_scale_y_kfs || has_rot_kfs || has_anchor_kfs;
+
+    let has_transform = any_transform_kf
+        || (motion.scale - 100.0).abs() > 1e-6
         || motion.scale_y.is_some()
         || motion.position_x.abs() > 1e-6
         || motion.position_y.abs() > 1e-6
         || motion.rotation.abs() > 1e-6
         || motion.anchor_x.abs() > 1e-6
         || motion.anchor_y.abs() > 1e-6;
-    let has_crop = motion.crop_left.abs() > 1e-6
+    let has_crop_kfs = motion.crop_left_keyframes.len() > 1
+        || motion.crop_right_keyframes.len() > 1
+        || motion.crop_top_keyframes.len() > 1
+        || motion.crop_bottom_keyframes.len() > 1;
+    let has_crop = has_crop_kfs
+        || motion.crop_left.abs() > 1e-6
         || motion.crop_right.abs() > 1e-6
         || motion.crop_top.abs() > 1e-6
         || motion.crop_bottom.abs() > 1e-6;
-    let has_opacity = opacity.is_finite() && (opacity - 100.0).abs() > 1e-3;
+    let has_opacity_kfs = clip.opacity_keyframes.len() > 1;
+    let has_opacity = has_opacity_kfs || (opacity.is_finite() && (opacity - 100.0).abs() > 1e-3);
     let has_blend = !blend_mode.is_normal();
+    let has_video_fades = clip.fade_in_frames > 0 || clip.fade_out_frames > 0;
     let has_retime_interp = retime_interpolation != RetimeInterpolation::Default;
-    if !has_transform && !has_crop && !has_opacity && !has_blend && !has_retime_interp {
+    if !has_transform
+        && !has_crop
+        && !has_opacity
+        && !has_blend
+        && !has_video_fades
+        && !has_retime_interp
+    {
         return None;
     }
 
     let mut outer_fields: Vec<ProtoField> = Vec::new();
+    let to_frame = |time_sec: f64| -> i64 { in_frame + (time_sec.max(0.0) * fps).round() as i64 };
 
     if has_transform {
         let (sw, sh) = source_geom;
@@ -1803,51 +1896,130 @@ fn build_static_video_effects_payload(
             (tw as f64 / sw as f64).min(th as f64 / sh as f64)
         } else {
             1.0
-        };
-        let zoom = (motion.scale / 100.0) / fit.max(1e-6);
+        }
+        .max(1e-6);
+        let zoom = (motion.scale / 100.0) / fit;
         let zoom_y = motion
             .scale_y
-            .map(|sy| (sy / 100.0) / fit.max(1e-6))
+            .map(|sy| (sy / 100.0) / fit)
             .unwrap_or(zoom);
 
-        let mut params: HashMap<usize, (u64, f64)> = HashMap::new();
-        params.insert(0, (42, zoom));
-        params.insert(1, (43, zoom_y));
-        params.insert(2, (40, motion.position_x));
-        params.insert(3, (41, motion.position_y));
-        params.insert(5, (47, -motion.rotation));
+        // Verified Resolve 21.2 Filter 4 (Transform) slot layout:
+        // slot 0: param 42 (ZoomX)
+        // slot 1: param 43 (ZoomY)
+        // slot 2: empty (ZoomRetainAspect)
+        // slot 3: param 40 (Pan)
+        // slot 4: param 41 (Tilt)
+        // slot 5: param 47 (RotationAngle)
+        // slot 6: param 48 (AnchorPoint 2D)
+        let mut slots: Vec<Vec<u8>> = vec![Vec::new(); 12];
 
-        let mut fields = vec![ProtoField::varint(1, 4), ProtoField::varint(7, 20)];
-        for slot in 0..12 {
-            if let Some(&(pid, val)) = params.get(&slot) {
-                let kf = encode_protobuf(&[ProtoField::f64_le(2, val)]);
-                let curve = encode_protobuf(&[ProtoField::bytes(1, kf)]);
-                let param =
-                    encode_protobuf(&[ProtoField::varint(1, pid), ProtoField::bytes(3, curve)]);
-                fields.push(ProtoField::bytes(9, param));
-            } else {
-                fields.push(ProtoField::bytes(9, Vec::new()));
-            }
+        slots[0] = if has_scale_kfs {
+            let pts: Vec<(i64, f64)> = motion
+                .scale_keyframes
+                .iter()
+                .map(|kf| (to_frame(kf.time_sec), (kf.value / 100.0) / fit))
+                .collect();
+            encode_keyframed_scalar_param(42, &pts)
+        } else {
+            encode_static_f64_param(42, zoom)
+        };
+
+        slots[1] = if has_scale_y_kfs {
+            let pts: Vec<(i64, f64)> = motion
+                .scale_y_keyframes
+                .iter()
+                .map(|kf| (to_frame(kf.time_sec), (kf.value / 100.0) / fit))
+                .collect();
+            encode_keyframed_scalar_param(43, &pts)
+        } else if has_scale_kfs {
+            let pts: Vec<(i64, f64)> = motion
+                .scale_keyframes
+                .iter()
+                .map(|kf| (to_frame(kf.time_sec), (kf.value / 100.0) / fit))
+                .collect();
+            encode_keyframed_scalar_param(43, &pts)
+        } else {
+            encode_static_f64_param(43, zoom_y)
+        };
+
+        slots[3] = if has_pos_kfs {
+            let pts: Vec<(i64, f64)> = motion
+                .position_keyframes
+                .iter()
+                .map(|kf| (to_frame(kf.time_sec), kf.x))
+                .collect();
+            encode_keyframed_scalar_param(40, &pts)
+        } else {
+            encode_static_f64_param(40, motion.position_x)
+        };
+
+        slots[4] = if has_pos_kfs {
+            let pts: Vec<(i64, f64)> = motion
+                .position_keyframes
+                .iter()
+                .map(|kf| (to_frame(kf.time_sec), kf.y))
+                .collect();
+            encode_keyframed_scalar_param(41, &pts)
+        } else {
+            encode_static_f64_param(41, motion.position_y)
+        };
+
+        slots[5] = if has_rot_kfs {
+            let pts: Vec<(i64, f64)> = motion
+                .rotation_keyframes
+                .iter()
+                .map(|kf| (to_frame(kf.time_sec), -kf.value))
+                .collect();
+            encode_keyframed_scalar_param(47, &pts)
+        } else {
+            encode_static_f64_param(47, -motion.rotation)
+        };
+
+        if has_anchor_kfs {
+            let pts: Vec<(i64, f64, f64)> = motion
+                .anchor_keyframes
+                .iter()
+                .map(|kf| (to_frame(kf.time_sec), kf.x, -kf.y))
+                .collect();
+            slots[6] = encode_keyframed_point_param(48, &pts);
+        } else if motion.anchor_x.abs() > 1e-6 || motion.anchor_y.abs() > 1e-6 {
+            slots[6] =
+                encode_keyframed_point_param(48, &[(in_frame, motion.anchor_x, -motion.anchor_y)]);
+        }
+
+        let mut fields = vec![
+            ProtoField::varint(1, 4),
+            ProtoField::varint(7, if any_transform_kf { 0 } else { 20 }),
+        ];
+        for slot_bytes in slots {
+            fields.push(ProtoField::bytes(9, slot_bytes));
         }
         outer_fields.push(ProtoField::bytes(1, encode_protobuf(&fields)));
     }
 
     if has_crop {
-        // Resolve Filter 6 (Cropping): params 54=CropLeft, 55=CropRight, 56=CropTop, 57=CropBottom (normalized 0.0..=1.0)
-        let crop_specs: [(u64, f64); 4] = [
-            (54, (motion.crop_left / 100.0).clamp(0.0, 1.0)),
-            (55, (motion.crop_right / 100.0).clamp(0.0, 1.0)),
-            (56, (motion.crop_top / 100.0).clamp(0.0, 1.0)),
-            (57, (motion.crop_bottom / 100.0).clamp(0.0, 1.0)),
+        // Resolve Filter 6 (Cropping): params 54=CropLeft, 55=CropRight, 56=CropTop, 57=CropBottom
+        // (normalized 0.0..=1.0, static via f3 or animated via compact f10 `0x000C` array)
+        let crop_specs: [(u64, f64, &[nle_core::ScalarKeyframe]); 4] = [
+            (54, (motion.crop_left / 100.0).clamp(0.0, 1.0), &motion.crop_left_keyframes),
+            (55, (motion.crop_right / 100.0).clamp(0.0, 1.0), &motion.crop_right_keyframes),
+            (56, (motion.crop_top / 100.0).clamp(0.0, 1.0), &motion.crop_top_keyframes),
+            (57, (motion.crop_bottom / 100.0).clamp(0.0, 1.0), &motion.crop_bottom_keyframes),
         ];
         let mut crop_fields = vec![ProtoField::varint(1, 6)];
-        for (pid, val) in crop_specs {
-            if val.abs() > 1e-6 {
-                let kf = encode_protobuf(&[ProtoField::f64_le(2, val)]);
-                let curve = encode_protobuf(&[ProtoField::bytes(1, kf)]);
-                let param =
-                    encode_protobuf(&[ProtoField::varint(1, pid), ProtoField::bytes(3, curve)]);
-                crop_fields.push(ProtoField::bytes(9, param));
+        if has_crop_kfs {
+            crop_fields.push(ProtoField::varint(7, 0));
+        }
+        for (pid, val, kfs) in crop_specs {
+            if kfs.len() > 1 {
+                let pts: Vec<(i64, f64)> = kfs
+                    .iter()
+                    .map(|k| (to_frame(k.time_sec), (k.value / 100.0).clamp(0.0, 1.0)))
+                    .collect();
+                crop_fields.push(ProtoField::bytes(9, encode_keyframed_scalar_param(pid, &pts)));
+            } else if val.abs() > 1e-6 {
+                crop_fields.push(ProtoField::bytes(9, encode_static_f64_param(pid, val)));
             } else {
                 crop_fields.push(ProtoField::bytes(9, Vec::new()));
             }
@@ -1858,7 +2030,7 @@ fn build_static_video_effects_payload(
     if has_opacity || has_blend {
         // Resolve Filter 2 (Composite):
         // - slot 0: param 0 CompositeMode (varint enum, or empty for Normal)
-        // - slot 1: param 1 Opacity (f64le 0..=100, or empty for 100%)
+        // - slot 1: param 1 Opacity (f64le 0..=100 static via f3 or animated via f10)
         let slot0 = if has_blend {
             let kf = encode_protobuf(&[ProtoField::varint(4, blend_mode.to_resolve_code())]);
             let curve = encode_protobuf(&[ProtoField::bytes(1, kf)]);
@@ -1866,19 +2038,49 @@ fn build_static_video_effects_payload(
         } else {
             Vec::new()
         };
-        let slot1 = if has_opacity {
-            let kf = encode_protobuf(&[ProtoField::f64_le(2, opacity.clamp(0.0, 100.0))]);
-            let curve = encode_protobuf(&[ProtoField::bytes(1, kf)]);
-            encode_protobuf(&[ProtoField::varint(1, 1), ProtoField::bytes(3, curve)])
+        let slot1 = if has_opacity_kfs {
+            let pts: Vec<(i64, f64)> = clip
+                .opacity_keyframes
+                .iter()
+                .map(|kf| (to_frame(kf.time_sec), kf.value.clamp(0.0, 100.0)))
+                .collect();
+            encode_keyframed_scalar_param(1, &pts)
+        } else if has_opacity {
+            encode_static_f64_param(1, opacity.clamp(0.0, 100.0))
         } else {
             Vec::new()
         };
-        let comp_fields = vec![
-            ProtoField::varint(1, 2),
+        let mut comp_fields = vec![ProtoField::varint(1, 2)];
+        if has_opacity_kfs {
+            comp_fields.push(ProtoField::varint(7, 14));
+        }
+        comp_fields.push(ProtoField::bytes(9, slot0));
+        comp_fields.push(ProtoField::bytes(9, slot1));
+        outer_fields.push(ProtoField::bytes(1, encode_protobuf(&comp_fields)));
+    }
+
+    if has_video_fades {
+        // Verified Resolve 21.2 Filter 72 (Video Fade Handles):
+        // - slot 0: param 137 FadeIn (frames, f64le)
+        // - slot 1: param 138 FadeOut (frames, f64le)
+        let slot0 = if clip.fade_in_frames > 0 {
+            encode_static_f64_param(137, clip.fade_in_frames as f64)
+        } else {
+            Vec::new()
+        };
+        let slot1 = if clip.fade_out_frames > 0 {
+            encode_static_f64_param(138, clip.fade_out_frames as f64)
+        } else {
+            Vec::new()
+        };
+        let fade_fields = vec![
+            ProtoField::varint(1, 72),
+            ProtoField::varint(3, 6),
+            ProtoField::varint(7, 20),
             ProtoField::bytes(9, slot0),
             ProtoField::bytes(9, slot1),
         ];
-        outer_fields.push(ProtoField::bytes(1, encode_protobuf(&comp_fields)));
+        outer_fields.push(ProtoField::bytes(1, encode_protobuf(&fade_fields)));
     }
 
     if has_retime_interp {
@@ -1899,6 +2101,61 @@ fn build_static_video_effects_payload(
     }
 
     let outer = encode_protobuf(&outer_fields);
+    Some(encode_wrapper_hex(&outer))
+}
+
+/// Encode Resolve Filter 124 (Audio Volume param 95 static/f10 dB + Audio Fade Handles
+/// param 97 FadeIn / param 98 FadeOut frames) for `<Sm2TiAudioClip>`.
+fn build_audio_effects_payload(clip: &Clip, in_frame: i64, seq_fps: f64) -> Option<String> {
+    let has_vol_kfs = clip.volume_keyframes.len() > 1;
+    let has_vol = has_vol_kfs || (clip.volume_db.is_finite() && clip.volume_db.abs() > 1e-3);
+    let has_fade_in = clip.fade_in_frames > 0;
+    let has_fade_out = clip.fade_out_frames > 0;
+    if !has_vol && !has_fade_in && !has_fade_out {
+        return None;
+    }
+
+    let fps = seq_fps.max(1.0);
+    let to_frame = |time_sec: f64| -> i64 { in_frame + (time_sec.max(0.0) * fps).round() as i64 };
+
+    let slot0 = if has_vol_kfs {
+        let pts: Vec<(i64, f64)> = clip
+            .volume_keyframes
+            .iter()
+            .map(|kf| {
+                (
+                    to_frame(kf.time_sec),
+                    kf.value.clamp(nle_core::AUDIO_SILENCE_DB, 24.0),
+                )
+            })
+            .collect();
+        encode_keyframed_scalar_param(95, &pts)
+    } else if has_vol {
+        encode_static_f64_param(95, clip.volume_db.clamp(nle_core::AUDIO_SILENCE_DB, 24.0))
+    } else {
+        Vec::new()
+    };
+    let slot1 = if has_fade_in {
+        encode_static_f64_param(97, clip.fade_in_frames as f64)
+    } else {
+        Vec::new()
+    };
+    let slot2 = if has_fade_out {
+        encode_static_f64_param(98, clip.fade_out_frames as f64)
+    } else {
+        Vec::new()
+    };
+
+    let vol_fields = vec![
+        ProtoField::varint(1, 124),
+        ProtoField::varint(7, 0),
+        ProtoField::bytes(9, slot0),
+        ProtoField::bytes(9, slot1),
+        ProtoField::bytes(9, slot2),
+        ProtoField::bytes(9, Vec::new()),
+        ProtoField::bytes(9, Vec::new()),
+    ];
+    let outer = encode_protobuf(&[ProtoField::bytes(1, encode_protobuf(&vol_fields))]);
     Some(encode_wrapper_hex(&outer))
 }
 

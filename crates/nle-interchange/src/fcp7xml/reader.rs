@@ -1,10 +1,10 @@
 use crate::fcpxml::time::file_url_to_path;
 use nle_core::{
-    frames_to_timecode, timecode_to_frames, AlphaMode, BlendMode, Clip, ClipSourceKind,
-    ColorConfig, DataLevels, EffectCategory, EffectInstance, EffectParameter, Marker, MarkerScope,
-    MediaAsset, MediaKind, MotionTransform, NleError, NleFormat, NleResult, Project, ProjectBin,
-    ProjectReader, Rational, RetimeInterpolation, Sequence, SequenceKind, SpeedKeyframe, Track,
-    TrackKind, Transition,
+    frames_to_timecode, linear_to_db, timecode_to_frames, AlphaMode, BlendMode, Clip,
+    ClipSourceKind, ColorConfig, DataLevels, EffectCategory, EffectInstance, EffectParameter,
+    Marker, MarkerScope, MediaAsset, MediaKind, MotionTransform, NleError, NleFormat, NleResult,
+    PointKeyframe, Project, ProjectBin, ProjectReader, Rational, RetimeInterpolation,
+    ScalarKeyframe, Sequence, SequenceKind, SpeedKeyframe, Track, TrackKind, Transition,
 };
 use roxmltree::{Document, Node, ParsingOptions};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -699,14 +699,18 @@ impl Fcp7ParseCtx {
             source_in_frame + convert_frames(tl_dur, seq_fps, source_fps)
         };
 
-        // Parse <filter> children (Basic Motion, Crop, Opacity, Time Remap, and generic effects)
+        // Parse <filter> children (Basic Motion, Crop, Opacity, Audio Levels, Time Remap, and generic effects)
         let mut motion = MotionTransform::default();
         let mut opacity = 100.0;
+        let mut opacity_keyframes: Vec<ScalarKeyframe> = Vec::new();
+        let mut volume_db = 0.0;
+        let mut volume_keyframes: Vec<ScalarKeyframe> = Vec::new();
         let mut speed_percent = 100.0;
         let mut reversed = false;
         let mut speed_keyframes: Vec<SpeedKeyframe> = Vec::new();
         let mut retime_interpolation = RetimeInterpolation::Default;
         let mut effects: Vec<EffectInstance> = Vec::new();
+        let clip_dur_sec = ((end_frame - start_frame).max(1) as f64) / seq_fps.as_f64().max(1.0);
 
         for (fi, filter_node) in node
             .children()
@@ -742,18 +746,37 @@ impl Fcp7ParseCtx {
                 }
                 "basic" => {
                     if filter_enabled {
-                        parse_basic_motion_filter(eff_node, &mut motion);
+                        parse_basic_motion_filter(
+                            eff_node,
+                            source_in_frame,
+                            source_fps,
+                            clip_dur_sec,
+                            &mut motion,
+                        );
                     }
                 }
                 "crop" => {
                     if filter_enabled {
-                        parse_crop_filter(eff_node, &mut motion);
+                        parse_crop_filter(
+                            eff_node,
+                            source_in_frame,
+                            source_fps,
+                            clip_dur_sec,
+                            &mut motion,
+                        );
                     }
                 }
                 "opacity" => {
                     if filter_enabled {
-                        let animated = parse_opacity_filter(eff_node, &mut opacity);
-                        if animated {
+                        let unhandled_anim = parse_opacity_filter(
+                            eff_node,
+                            source_in_frame,
+                            source_fps,
+                            clip_dur_sec,
+                            &mut opacity,
+                            &mut opacity_keyframes,
+                        );
+                        if unhandled_anim {
                             effects.push(build_effect_instance(
                                 fi,
                                 "AE.ADBE Opacity",
@@ -767,8 +790,20 @@ impl Fcp7ParseCtx {
                         }
                     }
                 }
-                "audiolevels" | "audiopan" => {
-                    // Standard intrinsic audio level / pan filters
+                "audiolevels" => {
+                    if filter_enabled {
+                        parse_audio_levels_filter(
+                            eff_node,
+                            source_in_frame,
+                            source_fps,
+                            clip_dur_sec,
+                            &mut volume_db,
+                            &mut volume_keyframes,
+                        );
+                    }
+                }
+                "audiopan" => {
+                    // Standard intrinsic audio pan filter
                 }
                 _ => {
                     let media_kind = if eff_media.eq_ignore_ascii_case("audio")
@@ -834,7 +869,12 @@ impl Fcp7ParseCtx {
             label_preset_index: None,
             motion,
             opacity,
+            opacity_keyframes,
             blend_mode,
+            volume_db,
+            volume_keyframes,
+            fade_in_frames: 0,
+            fade_out_frames: 0,
             lumetri_effects: Vec::new(),
             effects,
             markers: clip_markers,
@@ -1256,7 +1296,92 @@ fn parse_timeremap_filter(
     }
 }
 
-fn parse_basic_motion_filter(eff_node: Node<'_, '_>, motion: &mut MotionTransform) {
+fn parse_fcp7_scalar_keyframes(
+    param: Node<'_, '_>,
+    source_in_frame: i64,
+    source_fps: Rational,
+    clip_dur_sec: f64,
+) -> Vec<ScalarKeyframe> {
+    let fps = source_fps.as_f64().max(1.0);
+    let mut raw: Vec<(f64, f64)> = Vec::new();
+    for kf in param
+        .children()
+        .filter(|n| n.is_element() && n.has_tag_name("keyframe"))
+    {
+        if let (Some(when), Some(val)) = (child_f64(kf, "when"), child_f64(kf, "value")) {
+            raw.push((when, val));
+        }
+    }
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    raw.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let first_when = raw[0].0;
+    let origin = if source_in_frame > 0 && first_when >= (source_in_frame as f64) - 1.5 {
+        source_in_frame as f64
+    } else if first_when / fps > clip_dur_sec * 1.05 {
+        first_when
+    } else {
+        0.0
+    };
+    raw.into_iter()
+        .map(|(w, v)| ScalarKeyframe {
+            time_sec: ((w - origin) / fps).clamp(0.0, clip_dur_sec),
+            value: v,
+        })
+        .collect()
+}
+
+fn parse_fcp7_point_keyframes(
+    param: Node<'_, '_>,
+    source_in_frame: i64,
+    source_fps: Rational,
+    clip_dur_sec: f64,
+) -> Vec<PointKeyframe> {
+    let fps = source_fps.as_f64().max(1.0);
+    let mut raw: Vec<(f64, f64, f64)> = Vec::new();
+    for kf in param
+        .children()
+        .filter(|n| n.is_element() && n.has_tag_name("keyframe"))
+    {
+        let Some(when) = child_f64(kf, "when") else {
+            continue;
+        };
+        let Some(val_el) = child_elem(kf, "value") else {
+            continue;
+        };
+        if let (Some(h), Some(v)) = (child_f64(val_el, "horiz"), child_f64(val_el, "vert")) {
+            raw.push((when, h, v));
+        }
+    }
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    raw.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let first_when = raw[0].0;
+    let origin = if source_in_frame > 0 && first_when >= (source_in_frame as f64) - 1.5 {
+        source_in_frame as f64
+    } else if first_when / fps > clip_dur_sec * 1.05 {
+        first_when
+    } else {
+        0.0
+    };
+    raw.into_iter()
+        .map(|(w, h, v)| PointKeyframe {
+            time_sec: ((w - origin) / fps).clamp(0.0, clip_dur_sec),
+            x: h,
+            y: v,
+        })
+        .collect()
+}
+
+fn parse_basic_motion_filter(
+    eff_node: Node<'_, '_>,
+    source_in_frame: i64,
+    source_fps: Rational,
+    clip_dur_sec: f64,
+    motion: &mut MotionTransform,
+) {
     for param in eff_node
         .children()
         .filter(|n| n.is_element() && n.has_tag_name("parameter"))
@@ -1272,25 +1397,59 @@ fn parse_basic_motion_filter(eff_node: Node<'_, '_>, motion: &mut MotionTransfor
         }
         match pid.as_str() {
             "scale" => {
-                if let Some(v) = param_scalar(param) {
+                let kfs = parse_fcp7_scalar_keyframes(param, source_in_frame, source_fps, clip_dur_sec);
+                if let Some(first) = kfs.first() {
+                    motion.scale = first.value;
+                } else if let Some(v) = param_scalar(param) {
                     motion.scale = v;
+                }
+                if kfs.len() > 1 {
+                    motion.scale_keyframes = kfs;
                 }
             }
             "rotation" => {
-                if let Some(v) = param_scalar(param) {
+                let kfs = parse_fcp7_scalar_keyframes(param, source_in_frame, source_fps, clip_dur_sec);
+                if let Some(first) = kfs.first() {
+                    motion.rotation = first.value;
+                } else if let Some(v) = param_scalar(param) {
                     motion.rotation = v;
+                }
+                if kfs.len() > 1 {
+                    motion.rotation_keyframes = kfs;
                 }
             }
             "center" => {
-                if let Some((h, v)) = param_horiz_vert(param) {
+                let kfs: Vec<PointKeyframe> =
+                    parse_fcp7_point_keyframes(param, source_in_frame, source_fps, clip_dur_sec)
+                        .into_iter()
+                        .map(|kf| PointKeyframe {
+                            time_sec: kf.time_sec,
+                            x: kf.x,
+                            y: -kf.y,
+                        })
+                        .collect();
+                if let Some(first) = kfs.first() {
+                    motion.position_x = first.x;
+                    motion.position_y = first.y;
+                } else if let Some((h, v)) = param_horiz_vert(param) {
                     motion.position_x = h;
                     motion.position_y = -v;
                 }
+                if kfs.len() > 1 {
+                    motion.position_keyframes = kfs;
+                }
             }
             "anchorpoint" => {
-                if let Some((h, v)) = param_horiz_vert(param) {
+                let kfs = parse_fcp7_point_keyframes(param, source_in_frame, source_fps, clip_dur_sec);
+                if let Some(first) = kfs.first() {
+                    motion.anchor_x = first.x;
+                    motion.anchor_y = first.y;
+                } else if let Some((h, v)) = param_horiz_vert(param) {
                     motion.anchor_x = h;
                     motion.anchor_y = v;
+                }
+                if kfs.len() > 1 {
+                    motion.anchor_keyframes = kfs;
                 }
             }
             _ => {}
@@ -1298,7 +1457,13 @@ fn parse_basic_motion_filter(eff_node: Node<'_, '_>, motion: &mut MotionTransfor
     }
 }
 
-fn parse_crop_filter(eff_node: Node<'_, '_>, motion: &mut MotionTransform) {
+fn parse_crop_filter(
+    eff_node: Node<'_, '_>,
+    source_in_frame: i64,
+    source_fps: Rational,
+    clip_dur_sec: f64,
+    motion: &mut MotionTransform,
+) {
     for param in eff_node
         .children()
         .filter(|n| n.is_element() && n.has_tag_name("parameter"))
@@ -1306,21 +1471,66 @@ fn parse_crop_filter(eff_node: Node<'_, '_>, motion: &mut MotionTransform) {
         let pid = child_text(param, "parameterid")
             .unwrap_or_default()
             .to_ascii_lowercase();
-        let Some(v) = param_scalar(param) else {
-            continue;
-        };
+        let mut kfs =
+            parse_fcp7_scalar_keyframes(param, source_in_frame, source_fps, clip_dur_sec);
+        for kf in &mut kfs {
+            kf.value = kf.value.clamp(0.0, 100.0);
+        }
+        let val = kfs
+            .first()
+            .map(|k| k.value)
+            .or_else(|| param_scalar(param).map(|v| v.clamp(0.0, 100.0)));
         match pid.as_str() {
-            "left" => motion.crop_left = v.clamp(0.0, 100.0),
-            "right" => motion.crop_right = v.clamp(0.0, 100.0),
-            "top" => motion.crop_top = v.clamp(0.0, 100.0),
-            "bottom" => motion.crop_bottom = v.clamp(0.0, 100.0),
+            "left" => {
+                if let Some(v) = val {
+                    motion.crop_left = v;
+                }
+                if kfs.len() > 1 {
+                    motion.crop_left_keyframes = kfs;
+                    motion.has_keyframes = true;
+                }
+            }
+            "right" => {
+                if let Some(v) = val {
+                    motion.crop_right = v;
+                }
+                if kfs.len() > 1 {
+                    motion.crop_right_keyframes = kfs;
+                    motion.has_keyframes = true;
+                }
+            }
+            "top" => {
+                if let Some(v) = val {
+                    motion.crop_top = v;
+                }
+                if kfs.len() > 1 {
+                    motion.crop_top_keyframes = kfs;
+                    motion.has_keyframes = true;
+                }
+            }
+            "bottom" => {
+                if let Some(v) = val {
+                    motion.crop_bottom = v;
+                }
+                if kfs.len() > 1 {
+                    motion.crop_bottom_keyframes = kfs;
+                    motion.has_keyframes = true;
+                }
+            }
             _ => {}
         }
     }
 }
 
-fn parse_opacity_filter(eff_node: Node<'_, '_>, opacity: &mut f64) -> bool {
-    let mut animated = false;
+fn parse_opacity_filter(
+    eff_node: Node<'_, '_>,
+    source_in_frame: i64,
+    source_fps: Rational,
+    clip_dur_sec: f64,
+    opacity: &mut f64,
+    opacity_keyframes: &mut Vec<ScalarKeyframe>,
+) -> bool {
+    let mut unhandled_animated = false;
     for param in eff_node
         .children()
         .filter(|n| n.is_element() && n.has_tag_name("parameter"))
@@ -1329,18 +1539,63 @@ fn parse_opacity_filter(eff_node: Node<'_, '_>, opacity: &mut f64) -> bool {
             .unwrap_or_default()
             .to_ascii_lowercase();
         if pid == "opacity" {
-            if param
+            let mut kfs =
+                parse_fcp7_scalar_keyframes(param, source_in_frame, source_fps, clip_dur_sec);
+            for kf in &mut kfs {
+                kf.value = kf.value.clamp(0.0, 100.0);
+            }
+            if let Some(first) = kfs.first() {
+                *opacity = first.value;
+            } else if let Some(v) = param_scalar(param) {
+                *opacity = v.clamp(0.0, 100.0);
+            }
+            if kfs.len() > 1 {
+                *opacity_keyframes = kfs;
+            } else if param
                 .children()
                 .any(|n| n.is_element() && n.has_tag_name("keyframe"))
             {
-                animated = true;
-            }
-            if let Some(v) = param_scalar(param) {
-                *opacity = v.clamp(0.0, 100.0);
+                unhandled_animated = true;
             }
         }
     }
-    animated
+    unhandled_animated
+}
+
+fn parse_audio_levels_filter(
+    eff_node: Node<'_, '_>,
+    source_in_frame: i64,
+    source_fps: Rational,
+    clip_dur_sec: f64,
+    volume_db: &mut f64,
+    volume_keyframes: &mut Vec<ScalarKeyframe>,
+) {
+    for param in eff_node
+        .children()
+        .filter(|n| n.is_element() && n.has_tag_name("parameter"))
+    {
+        let pid = child_text(param, "parameterid")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if pid == "level" {
+            let kfs: Vec<ScalarKeyframe> =
+                parse_fcp7_scalar_keyframes(param, source_in_frame, source_fps, clip_dur_sec)
+                    .into_iter()
+                    .map(|kf| ScalarKeyframe {
+                        time_sec: kf.time_sec,
+                        value: linear_to_db(kf.value),
+                    })
+                    .collect();
+            if let Some(first) = kfs.first() {
+                *volume_db = first.value;
+            } else if let Some(amp) = param_scalar(param) {
+                *volume_db = linear_to_db(amp);
+            }
+            if kfs.len() > 1 {
+                *volume_keyframes = kfs;
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -404,6 +404,7 @@ mod tests {
                                 lumetri_effects: vec![],
                                 effects: vec![],
                                 markers: vec![],
+                                ..Default::default()
                             }],
                             transitions: vec![],
                             markers: vec![],
@@ -482,6 +483,7 @@ mod tests {
                                 }],
                                 effects: vec![],
                                 markers: vec![],
+                                ..Default::default()
                             },
                             Clip {
                                 id: "c-mc".into(),
@@ -515,6 +517,7 @@ mod tests {
                                 lumetri_effects: vec![],
                                 effects: vec![],
                                 markers: vec![],
+                                ..Default::default()
                             },
                         ],
                         transitions: vec![Transition {
@@ -568,6 +571,7 @@ mod tests {
                             lumetri_effects: vec![],
                             effects: vec![],
                             markers: vec![],
+                            ..Default::default()
                         }],
                         transitions: vec![Transition {
                             name: "Cross Fade +3DB".into(),
@@ -818,6 +822,7 @@ mod tests {
                             color: "Red".into(),
                             scope: MarkerScope::Clip,
                         }],
+                        ..Default::default()
                     }],
                     transitions: vec![],
                     markers: vec![],
@@ -947,6 +952,7 @@ mod tests {
                         lumetri_effects: vec![],
                         effects: vec![],
                         markers: vec![],
+                        ..Default::default()
                     }],
                     transitions: vec![],
                     markers: vec![],
@@ -1024,5 +1030,271 @@ mod tests {
         assert!((rclip.speed_keyframes[2].timeline_sec - 4.0).abs() < 1e-6);
         assert!((rclip.speed_keyframes[2].source_sec - 4.0).abs() < 1e-6);
         assert!((rclip.speed_percent - 100.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn roundtrips_motion_opacity_keyframes_fade_handles_and_reads_audio_volume() {
+        use nle_core::*;
+        use std::collections::BTreeMap;
+
+        let project = Project {
+            name: "KeyframeTest".into(),
+            source_format: NleFormat::FinalCutPro,
+            media_assets: vec![MediaAsset {
+                id: "m1".into(),
+                name: "Interview.mov".into(),
+                path: "/Media/Interview.mov".into(),
+                media_kind: MediaKind::Video,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 300,
+                source_tc_frame: 0,
+                source_tc_string: "00:00:00:00".into(),
+                audio_channels: 2,
+                audio_sample_rate: 48_000,
+                color_space: None,
+                video_codec: None,
+                audio_codec: None,
+                alpha_mode: AlphaMode::Default,
+                data_levels: DataLevels::Auto,
+                pixel_aspect_ratio: None,
+                metadata: BTreeMap::new(),
+                custom_metadata: BTreeMap::new(),
+            }],
+            sequences: vec![Sequence {
+                id: "seq-kf".into(),
+                name: "KF_Seq".into(),
+                kind: SequenceKind::Timeline,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 100,
+                start_tc_frame: 0,
+                mark_in: None,
+                mark_out: None,
+                video_tracks: vec![Track {
+                    index: 1,
+                    kind: TrackKind::Video,
+                    name: "V1".into(),
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 0,
+                    output_bus_id: None,
+                    clips: vec![Clip {
+                        id: "v1".into(),
+                        name: "Interview.mov".into(),
+                        media_id: "m1".into(),
+                        media_path: "/Media/Interview.mov".into(),
+                        media_kind: MediaKind::Video,
+                        start_frame: 0,
+                        end_frame: 100,
+                        source_in_frame: 25,
+                        source_out_frame: 125,
+                        source_fps: Rational::FPS_25,
+                        source_width: 1920,
+                        source_height: 1080,
+                        motion: MotionTransform {
+                            position_x: -0.1,
+                            position_y: 0.05,
+                            scale: 100.0,
+                            rotation: 0.0,
+                            anchor_x: 0.05,
+                            anchor_y: -0.05,
+                            has_keyframes: true,
+                            position_keyframes: vec![
+                                PointKeyframe { time_sec: 0.0, x: -0.1, y: 0.05 },
+                                PointKeyframe { time_sec: 2.0, x: 0.15, y: -0.05 },
+                                PointKeyframe { time_sec: 4.0, x: 0.0, y: 0.0 },
+                            ],
+                            scale_keyframes: vec![
+                                ScalarKeyframe { time_sec: 0.0, value: 100.0 },
+                                ScalarKeyframe { time_sec: 4.0, value: 130.0 },
+                            ],
+                            rotation_keyframes: vec![
+                                ScalarKeyframe { time_sec: 0.0, value: 0.0 },
+                                ScalarKeyframe { time_sec: 4.0, value: 12.5 },
+                            ],
+                            anchor_keyframes: vec![
+                                PointKeyframe { time_sec: 0.0, x: 0.05, y: -0.05 },
+                                PointKeyframe { time_sec: 4.0, x: 0.10, y: 0.0 },
+                            ],
+                            ..Default::default()
+                        },
+                        opacity: 0.0,
+                        opacity_keyframes: vec![
+                            ScalarKeyframe { time_sec: 0.0, value: 0.0 },
+                            ScalarKeyframe { time_sec: 1.0, value: 100.0 },
+                            ScalarKeyframe { time_sec: 4.0, value: 50.0 },
+                        ],
+                        fade_in_frames: 12,
+                        fade_out_frames: 15,
+                        ..Default::default()
+                    }],
+                    transitions: vec![],
+                    markers: vec![],
+                }],
+                audio_tracks: vec![Track {
+                    index: 1,
+                    kind: TrackKind::Audio,
+                    name: "A1".into(),
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 2,
+                    output_bus_id: None,
+                    clips: vec![
+                        Clip {
+                            id: "a1".into(),
+                            name: "Interview.mov".into(),
+                            media_id: "m1".into(),
+                            media_path: "/Media/Interview.mov".into(),
+                            media_kind: MediaKind::Audio,
+                            start_frame: 0,
+                            end_frame: 100,
+                            source_in_frame: 25,
+                            source_out_frame: 125,
+                            source_fps: Rational::FPS_25,
+                            audio_channel: 1,
+                            volume_db: -12.0,
+                            volume_keyframes: vec![
+                                ScalarKeyframe { time_sec: 0.0, value: -12.0 },
+                                ScalarKeyframe { time_sec: 2.0, value: 3.5 },
+                                ScalarKeyframe { time_sec: 4.0, value: -6.0 },
+                            ],
+                            fade_in_frames: 10,
+                            fade_out_frames: 20,
+                            ..Default::default()
+                        },
+                        Clip {
+                            id: "a2".into(),
+                            name: "Interview.mov".into(),
+                            media_id: "m1".into(),
+                            media_path: "/Media/Interview.mov".into(),
+                            media_kind: MediaKind::Audio,
+                            start_frame: 100,
+                            end_frame: 150,
+                            source_in_frame: 0,
+                            source_out_frame: 50,
+                            source_fps: Rational::FPS_25,
+                            audio_channel: 1,
+                            volume_db: -4.5,
+                            ..Default::default()
+                        },
+                    ],
+                    transitions: vec![],
+                    markers: vec![],
+                }],
+                audio_buses: vec![],
+                markers: vec![],
+                metadata: BTreeMap::new(),
+            }],
+            ..Default::default()
+        };
+
+        let (xml, report) = build_prproj_xml(
+            &project,
+            &ConversionOptions {
+                target_format: NleFormat::PremierePro,
+                ..Default::default()
+            },
+        )
+        .expect("build prproj");
+        assert!(
+            !report.messages.iter().any(|m| m.code == "CLIP_VOLUME_NOT_WRITTEN"),
+            "clip audio volume should now be written natively without warning"
+        );
+
+        let reread = parse_prproj_xml(&xml, "KF_Reread").expect("reread prproj");
+        let vseq = &reread.sequences[0];
+        let vclip = &vseq.video_tracks[0].clips[0];
+        assert_eq!(vclip.motion.position_keyframes.len(), 3);
+        assert!((vclip.motion.position_keyframes[1].time_sec - 2.0).abs() < 1e-3);
+        assert!((vclip.motion.position_keyframes[1].x - 0.15).abs() < 1e-4);
+        assert!((vclip.motion.position_keyframes[1].y - (-0.05)).abs() < 1e-4);
+        assert_eq!(vclip.motion.scale_keyframes.len(), 2);
+        assert!((vclip.motion.scale_keyframes[1].value - 130.0).abs() < 1e-3);
+        assert_eq!(vclip.motion.rotation_keyframes.len(), 2);
+        assert!((vclip.motion.rotation_keyframes[1].value - 12.5).abs() < 1e-3);
+        assert_eq!(vclip.motion.anchor_keyframes.len(), 2);
+        assert!((vclip.motion.anchor_keyframes[1].x - 0.10).abs() < 1e-4);
+        assert_eq!(vclip.opacity_keyframes.len(), 3);
+        assert!((vclip.opacity_keyframes[0].value - 0.0).abs() < 1e-3);
+        assert!((vclip.opacity_keyframes[1].value - 100.0).abs() < 1e-3);
+        assert!((vclip.opacity_keyframes[2].value - 50.0).abs() < 1e-3);
+        assert!(vclip.effects.is_empty(), "standard Opacity keyframes should not be flagged as unmapped");
+
+        // Native audio clip volume (both animated and static) round-trips cleanly
+        let aclip1 = &vseq.audio_tracks[0].clips[0];
+        assert!((aclip1.volume_db - (-12.0)).abs() < 0.05);
+        assert_eq!(aclip1.volume_keyframes.len(), 3);
+        assert!((aclip1.volume_keyframes[0].time_sec - 0.0).abs() < 1e-3);
+        assert!((aclip1.volume_keyframes[0].value - (-12.0)).abs() < 0.05);
+        assert!((aclip1.volume_keyframes[1].time_sec - 2.0).abs() < 1e-3);
+        assert!((aclip1.volume_keyframes[1].value - 3.5).abs() < 0.05);
+        assert!((aclip1.volume_keyframes[2].time_sec - 4.0).abs() < 1e-3);
+        assert!((aclip1.volume_keyframes[2].value - (-6.0)).abs() < 0.05);
+
+        let aclip2 = &vseq.audio_tracks[0].clips[1];
+        assert!((aclip2.volume_db - (-4.5)).abs() < 0.05);
+        assert!(aclip2.volume_keyframes.is_empty());
+
+        // Video & audio fade handles synthesized into head/tail transitions
+        assert_eq!(vseq.video_tracks[0].transitions.len(), 2);
+        assert_eq!(vseq.video_tracks[0].transitions[0].end_frame, 12);
+        assert_eq!(vseq.video_tracks[0].transitions[1].start_frame, 85);
+        assert_eq!(vseq.audio_tracks[0].transitions.len(), 2);
+        assert_eq!(vseq.audio_tracks[0].transitions[0].end_frame, 10);
+        assert_eq!(vseq.audio_tracks[0].transitions[1].start_frame, 80);
+
+        // Also test reading Premiere 2026 Internal Volume Stereo keyframes
+        // (`0.177827941 = 0 dB`, `1.0 = +15 dB`, `0.044668359 = -12 dB`)
+        let vol_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<PremiereData Version="3">
+  <Sequence ObjectID="1" ObjectUID="seq-vol-1">
+    <Name>VolSeq</Name>
+    <TrackGroups><TrackGroup><Second ObjectRef="2"/></TrackGroup></TrackGroups>
+  </Sequence>
+  <AudioTrackGroup ObjectID="2">
+    <TrackGroup><FrameRate>10160640000</FrameRate><Tracks><Track ObjectRef="3"/></Tracks></TrackGroup>
+  </AudioTrackGroup>
+  <AudioClipTrack ObjectID="3">
+    <ClipTrack><ClipItems><TrackItems><TrackItem ObjectRef="4"/></TrackItems></ClipItems></ClipTrack>
+  </AudioClipTrack>
+  <AudioClipTrackItem ObjectID="4">
+    <ClipTrackItem>
+      <ComponentOwner><Components ObjectRef="10"/></ComponentOwner>
+      <TrackItem><Start>0</Start><End>1016064000000</End></TrackItem>
+      <SubClip ObjectRef="5"/>
+    </ClipTrackItem>
+  </AudioClipTrackItem>
+  <SubClip ObjectID="5"><Name>Voice.wav</Name><Clip ObjectRef="6"/></SubClip>
+  <AudioClip ObjectID="6"><Clip><Source ObjectRef="7"/><InPoint>0</InPoint><OutPoint>1016064000000</OutPoint></Clip></AudioClip>
+  <AudioMediaSource ObjectID="7"><MediaSource><Media ObjectURef="m-vol-1"/></MediaSource></AudioMediaSource>
+  <Media ObjectUID="m-vol-1"><FilePath>/Media/Voice.wav</FilePath></Media>
+  <AudioComponentChain ObjectID="10">
+    <ComponentChain><Components><Component ObjectRef="11"/></Components></ComponentChain>
+  </AudioComponentChain>
+  <AudioFilterComponent ObjectID="11">
+    <AudioComponent><Component><Intrinsic>true</Intrinsic><Params><Param Index="0" ObjectRef="12"/></Params></Component></AudioComponent>
+    <FilterMatchName>Internal Volume Stereo</FilterMatchName>
+  </AudioFilterComponent>
+  <AudioComponentParam ObjectID="12">
+    <Name>Level</Name>
+    <UnitsString>dB</UnitsString>
+    <CurrentValue>0.177827941004</CurrentValue>
+    <Keyframes>0,0.089125093813,0,0,0,0,0,0;508032000000,0.177827941004,0,0,0,0,0,0;1016064000000,1.0,0,0,0,0,0,0;</Keyframes>
+  </AudioComponentParam>
+</PremiereData>"#;
+        let parsed_vol = parse_prproj_xml(vol_xml, "VolTest").expect("parse volume");
+        let aclip = &parsed_vol.sequences[0].audio_tracks[0].clips[0];
+        assert!((aclip.volume_db - (-6.0)).abs() < 0.05);
+        assert_eq!(aclip.volume_keyframes.len(), 3);
+        assert!((aclip.volume_keyframes[1].time_sec - 2.0).abs() < 1e-3);
+        assert!((aclip.volume_keyframes[1].value - 0.0).abs() < 0.05);
+        assert!((aclip.volume_keyframes[2].value - 15.0).abs() < 0.05);
     }
 }

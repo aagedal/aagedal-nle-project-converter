@@ -567,7 +567,12 @@ impl<'a> OtioParseCtx<'a> {
                             label_preset_index: None,
                             motion: MotionTransform::default(),
                             opacity: 100.0,
+                            opacity_keyframes: Vec::new(),
                             blend_mode: BlendMode::Normal,
+                            volume_db: 0.0,
+                            volume_keyframes: Vec::new(),
+                            fade_in_frames: 0,
+                            fade_out_frames: 0,
                             lumetri_effects: Vec::new(),
                             effects: Vec::new(),
                             markers: Vec::new(),
@@ -765,8 +770,7 @@ impl<'a> OtioParseCtx<'a> {
             ref_info.audio_channels,
         );
 
-        let (motion, opacity, blend_mode, label_name, link_group_id) =
-            parse_clip_metadata(node);
+        let clip_meta = parse_clip_metadata(node);
 
         let mut clip_markers = Vec::new();
         if let Some(mk_arr) = node.get("markers").and_then(Value::as_array) {
@@ -805,12 +809,17 @@ impl<'a> OtioParseCtx<'a> {
             retime_interpolation: RetimeInterpolation::Default,
             enabled: node.get("enabled").and_then(Value::as_bool).unwrap_or(true),
             audio_channel: if track_kind == TrackKind::Audio { 1 } else { 0 },
-            link_group_id,
-            label_name,
+            link_group_id: clip_meta.link_group_id,
+            label_name: clip_meta.label_name,
             label_preset_index: None,
-            motion,
-            opacity,
-            blend_mode,
+            motion: clip_meta.motion,
+            opacity: clip_meta.opacity,
+            opacity_keyframes: clip_meta.opacity_keyframes,
+            blend_mode: clip_meta.blend_mode,
+            volume_db: clip_meta.volume_db,
+            volume_keyframes: clip_meta.volume_keyframes,
+            fade_in_frames: clip_meta.fade_in_frames,
+            fade_out_frames: clip_meta.fade_out_frames,
             lumetri_effects: Vec::new(),
             effects,
             markers: clip_markers,
@@ -1264,18 +1273,28 @@ fn normalize_otio_color(raw: &str) -> String {
     }
 }
 
-fn parse_clip_metadata(
-    node: &Value,
-) -> (
-    MotionTransform,
-    f64,
-    BlendMode,
-    Option<String>,
-    Option<String>,
-) {
+struct OtioClipMeta {
+    motion: MotionTransform,
+    opacity: f64,
+    opacity_keyframes: Vec<nle_core::ScalarKeyframe>,
+    blend_mode: BlendMode,
+    volume_db: f64,
+    volume_keyframes: Vec<nle_core::ScalarKeyframe>,
+    fade_in_frames: i64,
+    fade_out_frames: i64,
+    label_name: Option<String>,
+    link_group_id: Option<String>,
+}
+
+fn parse_clip_metadata(node: &Value) -> OtioClipMeta {
     let mut motion = MotionTransform::default();
     let mut opacity = 100.0;
+    let mut opacity_keyframes: Vec<nle_core::ScalarKeyframe> = Vec::new();
     let mut blend_mode = BlendMode::Normal;
+    let mut volume_db = 0.0;
+    let mut volume_keyframes: Vec<nle_core::ScalarKeyframe> = Vec::new();
+    let mut fade_in_frames = 0i64;
+    let mut fade_out_frames = 0i64;
     let mut label_name: Option<String> = None;
     let mut link_group_id: Option<String> = None;
 
@@ -1314,9 +1333,78 @@ fn parse_clip_metadata(
             if let Some(v) = m.get("crop_bottom").and_then(Value::as_f64) {
                 motion.crop_bottom = v;
             }
+            if let Some(arr) = m.get("position_keyframes")
+                && let Ok(kfs) = serde_json::from_value::<Vec<nle_core::PointKeyframe>>(arr.clone())
+                && kfs.len() > 1
+            {
+                motion.position_keyframes = kfs;
+                motion.has_keyframes = true;
+            }
+            if let Some(arr) = m.get("scale_keyframes")
+                && let Ok(kfs) = serde_json::from_value::<Vec<nle_core::ScalarKeyframe>>(arr.clone())
+                && kfs.len() > 1
+            {
+                motion.scale_keyframes = kfs;
+                motion.has_keyframes = true;
+            }
+            if let Some(arr) = m.get("scale_y_keyframes")
+                && let Ok(kfs) = serde_json::from_value::<Vec<nle_core::ScalarKeyframe>>(arr.clone())
+                && kfs.len() > 1
+            {
+                motion.scale_y_keyframes = kfs;
+                motion.has_keyframes = true;
+            }
+            if let Some(arr) = m.get("rotation_keyframes")
+                && let Ok(kfs) = serde_json::from_value::<Vec<nle_core::ScalarKeyframe>>(arr.clone())
+                && kfs.len() > 1
+            {
+                motion.rotation_keyframes = kfs;
+                motion.has_keyframes = true;
+            }
+            if let Some(arr) = m.get("anchor_keyframes")
+                && let Ok(kfs) = serde_json::from_value::<Vec<nle_core::PointKeyframe>>(arr.clone())
+                && kfs.len() > 1
+            {
+                motion.anchor_keyframes = kfs;
+                motion.has_keyframes = true;
+            }
+            if let Some(arr) = m.get("crop_left_keyframes")
+                && let Ok(kfs) = serde_json::from_value::<Vec<nle_core::ScalarKeyframe>>(arr.clone())
+                && kfs.len() > 1
+            {
+                motion.crop_left_keyframes = kfs;
+                motion.has_keyframes = true;
+            }
+            if let Some(arr) = m.get("crop_right_keyframes")
+                && let Ok(kfs) = serde_json::from_value::<Vec<nle_core::ScalarKeyframe>>(arr.clone())
+                && kfs.len() > 1
+            {
+                motion.crop_right_keyframes = kfs;
+                motion.has_keyframes = true;
+            }
+            if let Some(arr) = m.get("crop_top_keyframes")
+                && let Ok(kfs) = serde_json::from_value::<Vec<nle_core::ScalarKeyframe>>(arr.clone())
+                && kfs.len() > 1
+            {
+                motion.crop_top_keyframes = kfs;
+                motion.has_keyframes = true;
+            }
+            if let Some(arr) = m.get("crop_bottom_keyframes")
+                && let Ok(kfs) = serde_json::from_value::<Vec<nle_core::ScalarKeyframe>>(arr.clone())
+                && kfs.len() > 1
+            {
+                motion.crop_bottom_keyframes = kfs;
+                motion.has_keyframes = true;
+            }
         }
         if let Some(v) = meta.get("opacity").and_then(Value::as_f64) {
             opacity = v.clamp(0.0, 100.0);
+        }
+        if let Some(arr) = meta.get("opacity_keyframes")
+            && let Ok(kfs) = serde_json::from_value::<Vec<nle_core::ScalarKeyframe>>(arr.clone())
+            && kfs.len() > 1
+        {
+            opacity_keyframes = kfs;
         }
         if let Some(bm) = meta
             .get("blend_mode")
@@ -1324,6 +1412,21 @@ fn parse_clip_metadata(
             .and_then(BlendMode::parse_name)
         {
             blend_mode = bm;
+        }
+        if let Some(v) = meta.get("volume_db").and_then(Value::as_f64) {
+            volume_db = v.clamp(nle_core::AUDIO_SILENCE_DB, 24.0);
+        }
+        if let Some(arr) = meta.get("volume_keyframes")
+            && let Ok(kfs) = serde_json::from_value::<Vec<nle_core::ScalarKeyframe>>(arr.clone())
+            && kfs.len() > 1
+        {
+            volume_keyframes = kfs;
+        }
+        if let Some(v) = meta.get("fade_in_frames").and_then(Value::as_i64) {
+            fade_in_frames = v.max(0);
+        }
+        if let Some(v) = meta.get("fade_out_frames").and_then(Value::as_i64) {
+            fade_out_frames = v.max(0);
         }
         if let Some(lbl) = meta
             .get("label_name")
@@ -1352,7 +1455,18 @@ fn parse_clip_metadata(
         label_name = Some(col.to_string());
     }
 
-    (motion, opacity, blend_mode, label_name, link_group_id)
+    OtioClipMeta {
+        motion,
+        opacity,
+        opacity_keyframes,
+        blend_mode,
+        volume_db,
+        volume_keyframes,
+        fade_in_frames,
+        fade_out_frames,
+        label_name,
+        link_group_id,
+    }
 }
 
 fn map_otio_transition(raw_name: &str, tr_type: &str, track_kind: TrackKind) -> (String, String) {

@@ -774,6 +774,7 @@ enum SpineSlotKind<'a> {
     Clip {
         clip: &'a Clip,
         has_embedded_audio: bool,
+        embedded_audio_clip: Option<&'a Clip>,
     },
 }
 
@@ -782,6 +783,7 @@ struct ConnectedItem<'a> {
     clip: &'a Clip,
     is_audio_only: bool,
     has_embedded_audio: bool,
+    embedded_audio_clip: Option<&'a Clip>,
 }
 
 fn write_multicam_media_resource(
@@ -834,6 +836,7 @@ fn write_multicam_media_resource(
                 None,
                 false,
                 true,
+                None,
                 seq,
                 res,
                 options,
@@ -875,7 +878,7 @@ fn write_sequence_element(
 
     // Match video clips to paired audio clips so embedded audio isn't duplicated as detached lanes
     let mut embedded_audio_ids: HashSet<(usize, usize)> = HashSet::new();
-    let mut video_has_audio: HashSet<(usize, usize)> = HashSet::new();
+    let mut video_embedded_audio: HashMap<(usize, usize), &Clip> = HashMap::new();
 
     for (vt_idx, vtrack) in seq.video_tracks.iter().enumerate() {
         for (vc_idx, vclip) in vtrack.clips.iter().enumerate() {
@@ -899,7 +902,7 @@ fn write_sequence_element(
                         && vclip.reversed == aclip.reversed;
                     if same_media && same_timing && (same_link || vclip.link_group_id.is_none()) {
                         embedded_audio_ids.insert((at_idx, ac_idx));
-                        video_has_audio.insert((vt_idx, vc_idx));
+                        video_embedded_audio.insert((vt_idx, vc_idx), aclip);
                         stats.audio_clips_converted += 1;
                         break;
                     }
@@ -929,13 +932,15 @@ fn write_sequence_element(
                 });
             }
             let local_start = clip_local_start_time(clip, res);
+            let emb_audio = video_embedded_audio.get(&(0, vc_idx)).copied();
             slots.push(SpineSlot {
                 start_frame: clip_start,
                 end_frame: clip_end,
                 local_start,
                 kind: SpineSlotKind::Clip {
                     clip,
-                    has_embedded_audio: video_has_audio.contains(&(0, vc_idx)),
+                    has_embedded_audio: emb_audio.is_some(),
+                    embedded_audio_clip: emb_audio,
                 },
                 connected: Vec::new(),
                 markers: Vec::new(),
@@ -960,11 +965,13 @@ fn write_sequence_element(
         let lane = vt_idx as i32;
         for (vc_idx, clip) in vtrack.clips.iter().enumerate() {
             let slot_idx = find_anchor_slot(&slots, clip.start_frame.max(0));
+            let emb_audio = video_embedded_audio.get(&(vt_idx, vc_idx)).copied();
             slots[slot_idx].connected.push(ConnectedItem {
                 lane,
                 clip,
                 is_audio_only: false,
-                has_embedded_audio: video_has_audio.contains(&(vt_idx, vc_idx)),
+                has_embedded_audio: emb_audio.is_some(),
+                embedded_audio_clip: emb_audio,
             });
             stats.video_clips_converted += 1;
         }
@@ -983,6 +990,7 @@ fn write_sequence_element(
                 clip,
                 is_audio_only: true,
                 has_embedded_audio: true,
+                embedded_audio_clip: None,
             });
             stats.audio_clips_converted += 1;
         }
@@ -1097,6 +1105,7 @@ fn write_sequence_element(
                             Some(conn.lane),
                             conn.is_audio_only,
                             conn.has_embedded_audio,
+                            conn.embedded_audio_clip,
                             seq,
                             res,
                             options,
@@ -1119,6 +1128,7 @@ fn write_sequence_element(
             SpineSlotKind::Clip {
                 clip,
                 has_embedded_audio,
+                embedded_audio_clip,
             } => {
                 write_clip_element(
                     clip,
@@ -1126,6 +1136,7 @@ fn write_sequence_element(
                     None,
                     false,
                     *has_embedded_audio,
+                    *embedded_audio_clip,
                     seq,
                     res,
                     options,
@@ -1192,6 +1203,7 @@ fn write_clip_element(
     lane: Option<i32>,
     is_audio_only: bool,
     has_embedded_audio: bool,
+    embedded_audio_clip: Option<&Clip>,
     seq: &Sequence,
     res: &ResourceRegistry<'_>,
     options: &ConversionOptions,
@@ -1294,30 +1306,76 @@ fn write_clip_element(
         } else {
             16.0 / 9.0
         };
-        if m.crop_left.abs() > 1e-4
+        let has_crop_kfs = m.crop_left_keyframes.len() > 1
+            || m.crop_right_keyframes.len() > 1
+            || m.crop_top_keyframes.len() > 1
+            || m.crop_bottom_keyframes.len() > 1;
+        if has_crop_kfs
+            || m.crop_left.abs() > 1e-4
             || m.crop_right.abs() > 1e-4
             || m.crop_top.abs() > 1e-4
             || m.crop_bottom.abs() > 1e-4
         {
             xml.push_str(&format!("{cpad}<adjust-crop mode=\"trim\">\n"));
-            xml.push_str(&format!(
-                "{cpad}  <trim-rect left=\"{:.4}\" right=\"{:.4}\" top=\"{:.4}\" bottom=\"{:.4}\"/>\n",
-                m.crop_left * aspect,
-                m.crop_right * aspect,
-                m.crop_top,
-                m.crop_bottom
-            ));
+            if has_crop_kfs {
+                xml.push_str(&format!(
+                    "{cpad}  <trim-rect left=\"{:.4}\" right=\"{:.4}\" top=\"{:.4}\" bottom=\"{:.4}\">\n",
+                    m.crop_left * aspect,
+                    m.crop_right * aspect,
+                    m.crop_top,
+                    m.crop_bottom
+                ));
+                let crop_curves: [(&str, &[nle_core::ScalarKeyframe], f64); 4] = [
+                    ("left", &m.crop_left_keyframes, aspect),
+                    ("right", &m.crop_right_keyframes, aspect),
+                    ("top", &m.crop_top_keyframes, 1.0),
+                    ("bottom", &m.crop_bottom_keyframes, 1.0),
+                ];
+                for (name, kfs, scale) in crop_curves {
+                    if kfs.len() > 1 {
+                        xml.push_str(&format!(
+                            "{cpad}    <param name=\"{name}\">\n{cpad}      <keyframeAnimation>\n"
+                        ));
+                        for kf in kfs {
+                            let t = fcpxml_kf_time(local_start, kf.time_sec, seq.frame_rate);
+                            xml.push_str(&format!(
+                                "{cpad}        <keyframe time=\"{}\" value=\"{:.4}\"/>\n",
+                                t.to_fcpxml_string(),
+                                kf.value * scale
+                            ));
+                        }
+                        xml.push_str(&format!(
+                            "{cpad}      </keyframeAnimation>\n{cpad}    </param>\n"
+                        ));
+                    }
+                }
+                xml.push_str(&format!("{cpad}  </trim-rect>\n"));
+            } else {
+                xml.push_str(&format!(
+                    "{cpad}  <trim-rect left=\"{:.4}\" right=\"{:.4}\" top=\"{:.4}\" bottom=\"{:.4}\"/>\n",
+                    m.crop_left * aspect,
+                    m.crop_right * aspect,
+                    m.crop_top,
+                    m.crop_bottom
+                ));
+            }
             xml.push_str(&format!("{cpad}</adjust-crop>\n"));
         }
 
         // 3. Transform (<adjust-transform>)
+        let has_transform_kfs = m.position_keyframes.len() > 1
+            || m.scale_keyframes.len() > 1
+            || m.scale_y_keyframes.len() > 1
+            || m.rotation_keyframes.len() > 1
+            || m.anchor_keyframes.len() > 1;
         let has_transform = (m.scale - 100.0).abs() > 1e-4
             || m.scale_y.is_some()
             || m.position_x.abs() > 1e-4
             || m.position_y.abs() > 1e-4
             || m.rotation.abs() > 1e-4
             || m.anchor_x.abs() > 1e-4
-            || m.anchor_y.abs() > 1e-4;
+            || m.anchor_y.abs() > 1e-4
+            || has_transform_kfs;
         if has_transform {
             let sx = m.scale / 100.0;
             let sy = m.scale_y.unwrap_or(m.scale) / 100.0;
@@ -1333,22 +1391,174 @@ fn write_clip_element(
                 let ay = -m.anchor_y * 100.0;
                 attrs.push_str(&format!(" anchor=\"{ax:.4} {ay:.4}\""));
             }
-            xml.push_str(&format!("{cpad}<adjust-transform {attrs}/>\n"));
+            if !has_transform_kfs {
+                xml.push_str(&format!("{cpad}<adjust-transform {attrs}/>\n"));
+            } else {
+                xml.push_str(&format!("{cpad}<adjust-transform {attrs}>\n"));
+                if m.position_keyframes.len() > 1 {
+                    xml.push_str(&format!(
+                        "{cpad}  <param name=\"position\">\n{cpad}    <keyframeAnimation>\n"
+                    ));
+                    for kf in &m.position_keyframes {
+                        let t = fcpxml_kf_time(local_start, kf.time_sec, seq.frame_rate);
+                        let kx = kf.x * aspect * 100.0;
+                        let ky = kf.y * 100.0;
+                        xml.push_str(&format!(
+                            "{cpad}      <keyframe time=\"{}\" value=\"{kx:.4} {ky:.4}\"/>\n",
+                            t.to_fcpxml_string()
+                        ));
+                    }
+                    xml.push_str(&format!("{cpad}    </keyframeAnimation>\n{cpad}  </param>\n"));
+                }
+                if m.scale_keyframes.len() > 1 {
+                    xml.push_str(&format!(
+                        "{cpad}  <param name=\"scale\">\n{cpad}    <keyframeAnimation>\n"
+                    ));
+                    for (i, kf) in m.scale_keyframes.iter().enumerate() {
+                        let t = fcpxml_kf_time(local_start, kf.time_sec, seq.frame_rate);
+                        let ksx = kf.value / 100.0;
+                        let ksy = m
+                            .scale_y_keyframes
+                            .get(i)
+                            .map(|y| y.value / 100.0)
+                            .unwrap_or(ksx);
+                        xml.push_str(&format!(
+                            "{cpad}      <keyframe time=\"{}\" value=\"{ksx:.4} {ksy:.4}\"/>\n",
+                            t.to_fcpxml_string()
+                        ));
+                    }
+                    xml.push_str(&format!("{cpad}    </keyframeAnimation>\n{cpad}  </param>\n"));
+                }
+                if m.rotation_keyframes.len() > 1 {
+                    xml.push_str(&format!(
+                        "{cpad}  <param name=\"rotation\">\n{cpad}    <keyframeAnimation>\n"
+                    ));
+                    for kf in &m.rotation_keyframes {
+                        let t = fcpxml_kf_time(local_start, kf.time_sec, seq.frame_rate);
+                        xml.push_str(&format!(
+                            "{cpad}      <keyframe time=\"{}\" value=\"{:.3}\"/>\n",
+                            t.to_fcpxml_string(),
+                            -kf.value
+                        ));
+                    }
+                    xml.push_str(&format!("{cpad}    </keyframeAnimation>\n{cpad}  </param>\n"));
+                }
+                if m.anchor_keyframes.len() > 1 {
+                    xml.push_str(&format!(
+                        "{cpad}  <param name=\"anchor\">\n{cpad}    <keyframeAnimation>\n"
+                    ));
+                    for kf in &m.anchor_keyframes {
+                        let t = fcpxml_kf_time(local_start, kf.time_sec, seq.frame_rate);
+                        let kax = kf.x * aspect * 100.0;
+                        let kay = -kf.y * 100.0;
+                        xml.push_str(&format!(
+                            "{cpad}      <keyframe time=\"{}\" value=\"{kax:.4} {kay:.4}\"/>\n",
+                            t.to_fcpxml_string()
+                        ));
+                    }
+                    xml.push_str(&format!("{cpad}    </keyframeAnimation>\n{cpad}  </param>\n"));
+                }
+                xml.push_str(&format!("{cpad}</adjust-transform>\n"));
+            }
         }
 
         // 4. Opacity & Blend Mode (<adjust-blend>)
         let has_opacity = (clip.opacity - 100.0).abs() > 1e-3;
+        let has_opacity_kfs = clip.opacity_keyframes.len() > 1;
+        let has_video_fades = clip.fade_in_frames > 0 || clip.fade_out_frames > 0;
         let has_blend = !clip.blend_mode.is_normal();
-        if has_opacity || has_blend {
+        if has_opacity || has_opacity_kfs || has_video_fades || has_blend {
             let amt = (clip.opacity / 100.0).clamp(0.0, 1.0);
             let mut attrs = String::new();
-            if has_opacity {
+            if has_opacity || has_opacity_kfs {
                 attrs.push_str(&format!(" amount=\"{amt:.4}\""));
             }
             if has_blend {
                 attrs.push_str(&format!(" mode=\"{}\"", clip.blend_mode.to_fcpxml_mode()));
             }
-            xml.push_str(&format!("{cpad}<adjust-blend{attrs}/>\n"));
+            if !has_opacity_kfs && !has_video_fades {
+                xml.push_str(&format!("{cpad}<adjust-blend{attrs}/>\n"));
+            } else {
+                xml.push_str(&format!("{cpad}<adjust-blend{attrs}>\n"));
+                xml.push_str(&format!("{cpad}  <param name=\"amount\">\n"));
+                if clip.fade_in_frames > 0 {
+                    let fd = FcpTime::from_frames(clip.fade_in_frames, seq.frame_rate);
+                    xml.push_str(&format!(
+                        "{cpad}    <fadeIn type=\"easeIn\" duration=\"{}\"/>\n",
+                        fd.to_fcpxml_string()
+                    ));
+                }
+                if clip.fade_out_frames > 0 {
+                    let fd = FcpTime::from_frames(clip.fade_out_frames, seq.frame_rate);
+                    xml.push_str(&format!(
+                        "{cpad}    <fadeOut type=\"easeOut\" duration=\"{}\"/>\n",
+                        fd.to_fcpxml_string()
+                    ));
+                }
+                if has_opacity_kfs {
+                    xml.push_str(&format!("{cpad}    <keyframeAnimation>\n"));
+                    for kf in &clip.opacity_keyframes {
+                        let t = fcpxml_kf_time(local_start, kf.time_sec, seq.frame_rate);
+                        let val = (kf.value / 100.0).clamp(0.0, 1.0);
+                        xml.push_str(&format!(
+                            "{cpad}      <keyframe time=\"{}\" value=\"{val:.4}\"/>\n",
+                            t.to_fcpxml_string()
+                        ));
+                    }
+                    xml.push_str(&format!("{cpad}    </keyframeAnimation>\n"));
+                }
+                xml.push_str(&format!("{cpad}  </param>\n"));
+                xml.push_str(&format!("{cpad}</adjust-blend>\n"));
+            }
+        }
+    }
+
+    // 4b. Audio Volume & Fade Handles (<adjust-volume>) — follows video intrinsic params per FCPXML DTD
+    let audio_src = if is_audio_only {
+        Some(clip)
+    } else {
+        embedded_audio_clip
+    };
+    if let Some(ac) = audio_src {
+        let has_vol = ac.volume_db.abs() > 1e-3;
+        let has_vol_kfs = ac.volume_keyframes.len() > 1;
+        let has_fades = ac.fade_in_frames > 0 || ac.fade_out_frames > 0;
+        if has_vol || has_vol_kfs || has_fades {
+            let amt_str = format_fcpxml_db(ac.volume_db);
+            if !has_vol_kfs && !has_fades {
+                xml.push_str(&format!("{cpad}<adjust-volume amount=\"{amt_str}\"/>\n"));
+            } else {
+                xml.push_str(&format!("{cpad}<adjust-volume amount=\"{amt_str}\">\n"));
+                xml.push_str(&format!("{cpad}  <param name=\"amount\">\n"));
+                if ac.fade_in_frames > 0 {
+                    let fd = FcpTime::from_frames(ac.fade_in_frames, seq.frame_rate);
+                    xml.push_str(&format!(
+                        "{cpad}    <fadeIn type=\"easeIn\" duration=\"{}\"/>\n",
+                        fd.to_fcpxml_string()
+                    ));
+                }
+                if ac.fade_out_frames > 0 {
+                    let fd = FcpTime::from_frames(ac.fade_out_frames, seq.frame_rate);
+                    xml.push_str(&format!(
+                        "{cpad}    <fadeOut type=\"easeOut\" duration=\"{}\"/>\n",
+                        fd.to_fcpxml_string()
+                    ));
+                }
+                if has_vol_kfs {
+                    xml.push_str(&format!("{cpad}    <keyframeAnimation>\n"));
+                    for kf in &ac.volume_keyframes {
+                        let t = fcpxml_kf_time(local_start, kf.time_sec, seq.frame_rate);
+                        xml.push_str(&format!(
+                            "{cpad}      <keyframe time=\"{}\" value=\"{}\"/>\n",
+                            t.to_fcpxml_string(),
+                            format_fcpxml_db(kf.value)
+                        ));
+                    }
+                    xml.push_str(&format!("{cpad}    </keyframeAnimation>\n"));
+                }
+                xml.push_str(&format!("{cpad}  </param>\n"));
+                xml.push_str(&format!("{cpad}</adjust-volume>\n"));
+            }
         }
     }
 
@@ -1377,6 +1587,7 @@ fn write_clip_element(
             Some(conn.lane),
             conn.is_audio_only,
             conn.has_embedded_audio,
+            conn.embedded_audio_clip,
             seq,
             res,
             options,
@@ -1675,4 +1886,19 @@ fn topo_order_sequences<'a>(seqs: &[&'a Sequence]) -> Vec<&'a Sequence> {
         visit(seq, &by_id, &mut visited, &mut visiting, &mut ordered);
     }
     ordered
+}
+
+fn fcpxml_kf_time(local_start: FcpTime, time_sec: f64, fps: Rational) -> FcpTime {
+    let frames = (time_sec.max(0.0) * fps.as_f64().max(1.0)).round() as i64;
+    local_start + FcpTime::from_frames(frames, fps)
+}
+
+fn format_fcpxml_db(db: f64) -> String {
+    if !db.is_finite() || db <= nle_core::AUDIO_SILENCE_DB {
+        "-96dB".to_string()
+    } else if db.abs() < 1e-4 {
+        "0dB".to_string()
+    } else {
+        format!("{db:.2}dB")
+    }
 }

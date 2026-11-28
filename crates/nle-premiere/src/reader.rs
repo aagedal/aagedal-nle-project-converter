@@ -1,11 +1,15 @@
-use crate::lumetri::{child_text, find_descendant, nested_text, parse_keyframe_scalar, parse_lumetri_component};
+use crate::lumetri::{
+    child_text, find_descendant, nested_text, parse_keyframe_bool, parse_keyframe_scalar,
+    parse_lumetri_component,
+};
 use flate2::read::GzDecoder;
 use nle_core::{
-    frames_to_timecode, AlphaMode, AudioBus, BlendMode, Clip, ClipSourceKind, ColorConfig,
-    DataLevels, EffectCategory, EffectInstance, EffectParameter, LumetriData, Marker, MarkerScope,
-    MediaAsset, MediaKind, MotionTransform, NleError, NleFormat, NleResult, Project, ProjectBin,
-    ProjectReader, Rational, RetimeInterpolation, Sequence, SequenceKind, Track, TrackKind,
-    Transition,
+    frames_to_timecode, linear_to_db, AlphaMode, AudioBus, BlendMode, Clip, ClipSourceKind,
+    ColorConfig, DataLevels, EffectCategory, EffectInstance, EffectParameter, LumetriData, Marker,
+    MarkerScope, MediaAsset, MediaKind, MotionTransform, NleError, NleFormat, NleResult,
+    PointKeyframe, Project, ProjectBin, ProjectReader, Rational, RetimeInterpolation,
+    ScalarKeyframe, Sequence, SequenceKind, SpeedKeyframe, Track, TrackKind, Transition,
+    ADOBE_TICKS_PER_SECOND, AUDIO_SILENCE_DB,
 };
 use roxmltree::{Document, Node};
 use std::collections::{BTreeMap, HashMap};
@@ -1580,12 +1584,32 @@ fn parse_clip(
             });
     }
 
-    // Extract components (Motion, Opacity, Lumetri, and ALL other video/audio effects!)
+    // Extract components (Motion, Opacity, Volume, Lumetri, Time Remapping, and ALL other video/audio effects!)
     let mut motion = MotionTransform::default();
     let mut opacity = 100.0f64;
+    let mut opacity_keyframes: Vec<ScalarKeyframe> = Vec::new();
     let mut blend_mode = BlendMode::Normal;
+    let mut volume_db = 0.0f64;
+    let mut volume_keyframes: Vec<ScalarKeyframe> = Vec::new();
+    let mut speed_keyframes: Vec<SpeedKeyframe> = Vec::new();
     let mut lumetri_effects: Vec<LumetriData> = Vec::new();
     let mut effects: Vec<EffectInstance> = Vec::new();
+
+    let clip_dur_sec = ((end_frame - start_frame).max(1) as f64) / seq_fps.as_f64().max(1.0);
+    let kf_ctx = PremiereKeyframeCtx {
+        start_ticks: seq_fps.frames_to_adobe_ticks(start_frame.max(0)),
+        end_ticks: seq_fps.frames_to_adobe_ticks(end_frame.max(start_frame + 1)),
+        in_ticks: source_in_ticks
+            .unwrap_or_else(|| source_fps.frames_to_adobe_ticks(source_in_frame.max(0))),
+        out_ticks: source_out_ticks
+            .unwrap_or_else(|| source_fps.frames_to_adobe_ticks(source_out_frame.max(source_in_frame + 1))),
+        speed_factor: if speed_percent.is_finite() && speed_percent.abs() > 1e-3 {
+            speed_percent.abs() / 100.0
+        } else {
+            1.0
+        },
+        clip_dur_sec,
+    };
 
     if let Some(chain) = cti
         .children()
@@ -1624,7 +1648,25 @@ fn parse_clip(
                     .unwrap_or_else(|| match_name.clone());
 
                 if lower.contains("adbe motion") {
-                    parse_motion_component(component, by_id, &mut motion);
+                    parse_motion_component(component, by_id, &kf_ctx, &mut motion);
+                    continue;
+                }
+                if lower.contains("time remapping")
+                    || lower.contains("timeremapping")
+                    || display_name.eq_ignore_ascii_case("time remapping")
+                {
+                    if let Some((ramp_speed, ramp_rev, kfs)) = parse_time_remapping_component(
+                        component,
+                        by_id,
+                        start_frame,
+                        end_frame,
+                        source_in_frame,
+                        seq_fps,
+                    ) {
+                        speed_percent = ramp_speed;
+                        reversed = ramp_rev;
+                        speed_keyframes = kfs;
+                    }
                     continue;
                 }
                 if lower.contains("lumetri") {
@@ -1634,7 +1676,7 @@ fn parse_clip(
                 }
                 if lower.contains("adbe opacity") {
                     let params = extract_effect_params(component, by_id);
-                    let mut has_animated = false;
+                    let mut has_unhandled_animation = false;
                     let mut p2_code: Option<i64> = None;
                     let mut p3_code: Option<i64> = None;
                     for p in &params {
@@ -1646,15 +1688,32 @@ fn parse_clip(
                             }
                             "2" => {
                                 p2_code = p.value.parse::<f64>().ok().map(|v| v.round() as i64);
+                                if p.is_animated {
+                                    has_unhandled_animation = true;
+                                }
                             }
                             "3" => {
                                 p3_code = p.value.parse::<f64>().ok().map(|v| v.round() as i64);
+                                if p.is_animated {
+                                    has_unhandled_animation = true;
+                                }
                             }
-                            _ => {}
+                            _ => {
+                                if p.is_animated {
+                                    has_unhandled_animation = true;
+                                }
+                            }
                         }
-                        if p.is_animated {
-                            has_animated = true;
+                    }
+                    if let Some(op_kfs) = parse_opacity_keyframes(component, by_id, &kf_ctx) {
+                        if let Some(first) = op_kfs.first() {
+                            opacity = first.value.clamp(0.0, 100.0);
                         }
+                        if op_kfs.len() > 1 {
+                            opacity_keyframes = op_kfs;
+                        }
+                    } else if params.iter().any(|p| p.id == "1" && p.is_animated) {
+                        has_unhandled_animation = true;
                     }
                     if let Some(bm) = p3_code
                         .filter(|&c| c != 0)
@@ -1667,9 +1726,10 @@ fn parse_clip(
                     {
                         blend_mode = bm;
                     }
-                    // Only flag Opacity as a manual-review effect when animated (keyframes);
-                    // static opacity & blend mode are natively encoded across Premiere/Resolve/FCP!
-                    if has_animated {
+                    // Only flag Opacity as a manual-review effect when it has unhandled animation
+                    // (e.g. animated blend mode or unparseable mask/opacity curve); standard Opacity
+                    // keyframes and static opacity/blend modes are natively represented in IR.
+                    if has_unhandled_animation {
                         effects.push(EffectInstance {
                             id: component.attribute("ObjectID").unwrap_or("").to_string(),
                             match_name,
@@ -1684,7 +1744,23 @@ fn parse_clip(
                     }
                     continue;
                 }
-                // Skip intrinsic audio volume/panner/channel volume components
+                // Parse intrinsic audio clip volume (`AE.ADBE Volume` / `Internal Volume`)
+                if kind == TrackKind::Audio
+                    && (lower.contains("adbe volume")
+                        || lower.starts_with("internal volume")
+                        || component.tag_name().name() == "AudioFader")
+                    && !lower.contains("channel volume")
+                {
+                    parse_volume_component(
+                        component,
+                        by_id,
+                        &kf_ctx,
+                        &mut volume_db,
+                        &mut volume_keyframes,
+                    );
+                    continue;
+                }
+                // Skip remaining intrinsic audio panner/channel volume components
                 if is_intrinsic
                     || lower.contains("adbe volume")
                     || lower.contains("adbe panner")
@@ -1780,7 +1856,7 @@ fn parse_clip(
         source_height: source_h,
         speed_percent,
         reversed,
-        speed_keyframes: Vec::new(),
+        speed_keyframes,
         retime_interpolation,
         enabled,
         audio_channel,
@@ -1789,21 +1865,291 @@ fn parse_clip(
         label_preset_index,
         motion,
         opacity,
+        opacity_keyframes,
         blend_mode,
+        volume_db,
+        volume_keyframes,
+        fade_in_frames: 0,
+        fade_out_frames: 0,
         lumetri_effects,
         effects,
         markers: clip_markers,
     }
 }
 
+struct PremiereKeyframeCtx {
+    start_ticks: i64,
+    end_ticks: i64,
+    in_ticks: i64,
+    out_ticks: i64,
+    speed_factor: f64,
+    clip_dur_sec: f64,
+}
+
+impl PremiereKeyframeCtx {
+    fn normalize_ticks(&self, raw_ticks: &[i64]) -> i64 {
+        let Some(&first) = raw_ticks.first() else {
+            return 0;
+        };
+        let Some(&last) = raw_ticks.last() else {
+            return 0;
+        };
+        let tol = ADOBE_TICKS_PER_SECOND / 2;
+        if self.in_ticks > 0 && first >= self.in_ticks - tol && last <= self.out_ticks + tol {
+            self.in_ticks
+        } else if self.start_ticks > 0
+            && first >= self.start_ticks - tol
+            && last <= self.end_ticks + tol
+        {
+            self.start_ticks
+        } else if (first as f64 / ADOBE_TICKS_PER_SECOND as f64) > self.clip_dur_sec * 1.05 {
+            first
+        } else {
+            0
+        }
+    }
+
+    fn ticks_to_local_sec(&self, t: i64, origin: i64) -> f64 {
+        let dt_ticks = (t - origin) as f64;
+        let denom = (ADOBE_TICKS_PER_SECOND as f64) * self.speed_factor.max(1e-4);
+        (dt_ticks / denom).clamp(0.0, self.clip_dur_sec)
+    }
+}
+
+fn parse_premiere_scalar_keyframes(
+    raw_kf: &str,
+    ctx: &PremiereKeyframeCtx,
+) -> Vec<ScalarKeyframe> {
+    let mut raw: Vec<(i64, f64)> = Vec::new();
+    for entry in raw_kf.split(';') {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split(',');
+        let Some(t_str) = parts.next() else { continue };
+        let Some(v_str) = parts.next() else { continue };
+        let Ok(t_ticks) = t_str.trim().parse::<i64>() else {
+            continue;
+        };
+        let Ok(val) = v_str.trim().parse::<f64>() else {
+            continue;
+        };
+        if !val.is_finite() {
+            continue;
+        }
+        raw.push((t_ticks, val));
+    }
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    raw.sort_by_key(|(t, _)| *t);
+    let ticks_only: Vec<i64> = raw.iter().map(|(t, _)| *t).collect();
+    let origin = ctx.normalize_ticks(&ticks_only);
+    let mut out: Vec<ScalarKeyframe> = raw
+        .into_iter()
+        .map(|(t, v)| ScalarKeyframe {
+            time_sec: ctx.ticks_to_local_sec(t, origin),
+            value: v,
+        })
+        .collect();
+    out.dedup_by(|a, b| (a.time_sec - b.time_sec).abs() < 1e-5 && (a.value - b.value).abs() < 1e-6);
+    out
+}
+
+fn parse_premiere_point_keyframes(
+    raw_kf: &str,
+    ctx: &PremiereKeyframeCtx,
+) -> Vec<PointKeyframe> {
+    let mut raw: Vec<(i64, f64, f64)> = Vec::new();
+    for entry in raw_kf.split(';') {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split(',');
+        let Some(t_str) = parts.next() else { continue };
+        let Some(v_str) = parts.next() else { continue };
+        let Ok(t_ticks) = t_str.trim().parse::<i64>() else {
+            continue;
+        };
+        let coords: Vec<f64> = v_str
+            .trim()
+            .split(':')
+            .filter_map(|s| s.parse::<f64>().ok())
+            .collect();
+        if coords.len() < 2 || !coords[0].is_finite() || !coords[1].is_finite() {
+            continue;
+        }
+        raw.push((t_ticks, coords[0], coords[1]));
+    }
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    raw.sort_by_key(|(t, _, _)| *t);
+    let ticks_only: Vec<i64> = raw.iter().map(|(t, _, _)| *t).collect();
+    let origin = ctx.normalize_ticks(&ticks_only);
+    let mut out: Vec<PointKeyframe> = raw
+        .into_iter()
+        .map(|(t, x, y)| PointKeyframe {
+            time_sec: ctx.ticks_to_local_sec(t, origin),
+            x,
+            y,
+        })
+        .collect();
+    out.dedup_by(|a, b| {
+        (a.time_sec - b.time_sec).abs() < 1e-5
+            && (a.x - b.x).abs() < 1e-6
+            && (a.y - b.y).abs() < 1e-6
+    });
+    out
+}
+
+fn parse_opacity_keyframes(
+    component: Node<'_, '_>,
+    by_id: &HashMap<&str, Node<'_, '_>>,
+    ctx: &PremiereKeyframeCtx,
+) -> Option<Vec<ScalarKeyframe>> {
+    let params_sec = find_descendant(component, "Params")?;
+    for p_ref in params_sec.children().filter(|n| n.has_tag_name("Param")) {
+        let Some(oid) = p_ref.attribute("ObjectRef") else {
+            continue;
+        };
+        let Some(p) = by_id.get(oid).copied() else {
+            continue;
+        };
+        let pid = child_text(p, "ParameterID").unwrap_or_default();
+        let pname = child_text(p, "Name").unwrap_or_default();
+        if pid != "1" && !pname.eq_ignore_ascii_case("opacity") {
+            continue;
+        }
+        let raw_kf = child_text(p, "Keyframes").unwrap_or_default();
+        if raw_kf.trim().is_empty() {
+            return None;
+        }
+        let mut kfs = parse_premiere_scalar_keyframes(&raw_kf, ctx);
+        for kf in &mut kfs {
+            kf.value = kf.value.clamp(0.0, 100.0);
+        }
+        if !kfs.is_empty() {
+            return Some(kfs);
+        }
+    }
+    None
+}
+
+/// Convert Premiere Pro clip `AudioComponentParam` (`Internal Volume Stereo` / `Mono` `Level`)
+/// normalized amplitude into canonical dB.
+///
+/// Verified against live Premiere Pro 2026 (`Keyframe_Test.prproj`) and Adobe ExtendScript:
+/// Premiere's clip `Level` maps `0.0 dB` to `10^(-15/20) ≈ 0.177827941` and `+15.0 dB` to `1.0`.
+fn premiere_clip_level_to_db(amp: f64) -> f64 {
+    if !amp.is_finite() || amp <= 1e-6 {
+        AUDIO_SILENCE_DB
+    } else {
+        (20.0 * amp.log10() + 15.0).max(AUDIO_SILENCE_DB)
+    }
+}
+
+fn parse_volume_component(
+    component: Node<'_, '_>,
+    by_id: &HashMap<&str, Node<'_, '_>>,
+    ctx: &PremiereKeyframeCtx,
+    volume_db: &mut f64,
+    volume_keyframes: &mut Vec<ScalarKeyframe>,
+) {
+    let Some(params_sec) = find_descendant(component, "Params") else {
+        return;
+    };
+    let is_track_fader = component.tag_name().name() == "AudioFader";
+    let mut muted = false;
+    for p_ref in params_sec.children().filter(|n| n.has_tag_name("Param")) {
+        let Some(oid) = p_ref.attribute("ObjectRef") else {
+            continue;
+        };
+        let Some(p) = by_id.get(oid).copied() else {
+            continue;
+        };
+        let pid = child_text(p, "ParameterID").unwrap_or_default();
+        let pname = child_text(p, "Name").unwrap_or_default().to_ascii_lowercase();
+        if pname == "mute" {
+            let is_muted = child_text(p, "StartKeyframe")
+                .and_then(|s| parse_keyframe_bool(&s))
+                .or_else(|| {
+                    child_text(p, "CurrentValue").map(|s| s.trim().eq_ignore_ascii_case("true"))
+                })
+                .unwrap_or(false);
+            if is_muted {
+                muted = true;
+            }
+            continue;
+        }
+        let is_level = pid == "1" || pname == "level" || pname == "volume";
+        if !is_level {
+            continue;
+        }
+        // Track `AudioFader` sets `<UpperBound>5.623413</UpperBound>` (`1.0 = 0 dB`).
+        // Clip `Internal Volume Stereo/Mono` omits `UpperBound` (`1.0 = +15 dB`, `0.177828 = 0 dB`).
+        let uses_unity_one = is_track_fader
+            || child_text(p, "UpperBound")
+                .and_then(|s| s.trim().parse::<f64>().ok())
+                .is_some_and(|ub| ub > 2.0);
+        let to_db = |amp: f64| -> f64 {
+            if uses_unity_one {
+                linear_to_db(amp)
+            } else {
+                premiere_clip_level_to_db(amp)
+            }
+        };
+
+        let raw_kf = child_text(p, "Keyframes").unwrap_or_default();
+        if !raw_kf.trim().is_empty() {
+            let kfs: Vec<ScalarKeyframe> = parse_premiere_scalar_keyframes(&raw_kf, ctx)
+                .into_iter()
+                .map(|kf| ScalarKeyframe {
+                    time_sec: kf.time_sec,
+                    value: to_db(kf.value),
+                })
+                .collect();
+            if let Some(first) = kfs.first() {
+                *volume_db = first.value;
+            }
+            if kfs.len() > 1 {
+                *volume_keyframes = kfs;
+                continue;
+            }
+        }
+        if let Some(start_raw) = child_text(p, "StartKeyframe")
+            && let Some(amp) = parse_keyframe_scalar(&start_raw)
+        {
+            *volume_db = to_db(amp);
+        } else if let Some(cur_raw) = child_text(p, "CurrentValue")
+            && let Ok(amp) = cur_raw.trim().parse::<f64>()
+        {
+            *volume_db = to_db(amp);
+        }
+    }
+    if muted {
+        *volume_db = AUDIO_SILENCE_DB;
+        volume_keyframes.clear();
+    }
+}
+
 fn parse_motion_component(
     component: Node<'_, '_>,
     by_id: &HashMap<&str, Node<'_, '_>>,
+    ctx: &PremiereKeyframeCtx,
     motion: &mut MotionTransform,
 ) {
     let Some(params_sec) = find_descendant(component, "Params") else {
         return;
     };
+    let mut scale_h: Option<f64> = None;
+    let mut scale_w: Option<f64> = None;
+    let mut uniform_scale: Option<bool> = None;
+    let mut scale_h_kfs: Vec<ScalarKeyframe> = Vec::new();
+    let mut scale_w_kfs: Vec<ScalarKeyframe> = Vec::new();
+
     for p_ref in params_sec.children().filter(|n| n.has_tag_name("Param")) {
         let Some(oid) = p_ref.attribute("ObjectRef") else {
             continue;
@@ -1819,65 +2165,351 @@ fn parse_motion_component(
         if is_tv || !raw_kf.trim().is_empty() {
             motion.has_keyframes = true;
         }
+
+        // Parse animated keyframes for Position, Scale, Scale Width, Rotation, Anchor Point
+        if !raw_kf.trim().is_empty() {
+            match pid.as_str() {
+                "1" => {
+                    let kfs: Vec<PointKeyframe> = parse_premiere_point_keyframes(&raw_kf, ctx)
+                        .into_iter()
+                        .map(|kf| PointKeyframe {
+                            time_sec: kf.time_sec,
+                            x: kf.x - 0.5,
+                            y: -(kf.y - 0.5),
+                        })
+                        .collect();
+                    if let Some(first) = kfs.first() {
+                        motion.position_x = first.x;
+                        motion.position_y = first.y;
+                    }
+                    if kfs.len() > 1 {
+                        motion.position_keyframes = kfs;
+                    }
+                }
+                "2" => {
+                    let kfs = parse_premiere_scalar_keyframes(&raw_kf, ctx);
+                    if let Some(first) = kfs.first() {
+                        scale_h = Some(first.value);
+                    }
+                    if kfs.len() > 1 {
+                        scale_h_kfs = kfs;
+                    }
+                }
+                "3" => {
+                    let kfs = parse_premiere_scalar_keyframes(&raw_kf, ctx);
+                    if let Some(first) = kfs.first() {
+                        scale_w = Some(first.value);
+                    }
+                    if kfs.len() > 1 {
+                        scale_w_kfs = kfs;
+                    }
+                }
+                "5" => {
+                    let kfs = parse_premiere_scalar_keyframes(&raw_kf, ctx);
+                    if let Some(first) = kfs.first() {
+                        motion.rotation = first.value;
+                    }
+                    if kfs.len() > 1 {
+                        motion.rotation_keyframes = kfs;
+                    }
+                }
+                "6" => {
+                    let kfs: Vec<PointKeyframe> = parse_premiere_point_keyframes(&raw_kf, ctx)
+                        .into_iter()
+                        .map(|kf| PointKeyframe {
+                            time_sec: kf.time_sec,
+                            x: kf.x - 0.5,
+                            y: kf.y - 0.5,
+                        })
+                        .collect();
+                    if let Some(first) = kfs.first() {
+                        motion.anchor_x = first.x;
+                        motion.anchor_y = first.y;
+                    }
+                    if kfs.len() > 1 {
+                        motion.anchor_keyframes = kfs;
+                    }
+                }
+                "8" => {
+                    let kfs = parse_premiere_scalar_keyframes(&raw_kf, ctx);
+                    if let Some(first) = kfs.first() {
+                        motion.crop_left = first.value.clamp(0.0, 100.0);
+                    }
+                    if kfs.len() > 1 {
+                        motion.crop_left_keyframes = kfs;
+                    }
+                }
+                "9" => {
+                    let kfs = parse_premiere_scalar_keyframes(&raw_kf, ctx);
+                    if let Some(first) = kfs.first() {
+                        motion.crop_top = first.value.clamp(0.0, 100.0);
+                    }
+                    if kfs.len() > 1 {
+                        motion.crop_top_keyframes = kfs;
+                    }
+                }
+                "10" => {
+                    let kfs = parse_premiere_scalar_keyframes(&raw_kf, ctx);
+                    if let Some(first) = kfs.first() {
+                        motion.crop_right = first.value.clamp(0.0, 100.0);
+                    }
+                    if kfs.len() > 1 {
+                        motion.crop_right_keyframes = kfs;
+                    }
+                }
+                "11" => {
+                    let kfs = parse_premiere_scalar_keyframes(&raw_kf, ctx);
+                    if let Some(first) = kfs.first() {
+                        motion.crop_bottom = first.value.clamp(0.0, 100.0);
+                    }
+                    if kfs.len() > 1 {
+                        motion.crop_bottom_keyframes = kfs;
+                    }
+                }
+                _ => {}
+            }
+        }
+
         let Some(start_raw) = child_text(p, "StartKeyframe") else {
             continue;
         };
         let val_part = start_raw.split(',').nth(1).unwrap_or("").trim();
         match pid.as_str() {
             "1" => {
-                // Position: "0.5:0.5" normalized center
-                let coords: Vec<f64> = val_part
-                    .split(':')
-                    .filter_map(|s| s.parse::<f64>().ok())
-                    .collect();
-                if coords.len() >= 2 {
-                    motion.position_x = coords[0] - 0.5;
-                    motion.position_y = -(coords[1] - 0.5);
+                if motion.position_keyframes.is_empty() {
+                    let coords: Vec<f64> = val_part
+                        .split(':')
+                        .filter_map(|s| s.parse::<f64>().ok())
+                        .collect();
+                    if coords.len() >= 2 {
+                        motion.position_x = coords[0] - 0.5;
+                        motion.position_y = -(coords[1] - 0.5);
+                    }
                 }
             }
             "2" => {
-                if let Some(s) = parse_keyframe_scalar(&start_raw) {
-                    motion.scale = s;
+                if scale_h.is_none()
+                    && let Some(s) = parse_keyframe_scalar(&start_raw)
+                {
+                    scale_h = Some(s);
+                }
+            }
+            "3" => {
+                if scale_w.is_none()
+                    && let Some(sw) = parse_keyframe_scalar(&start_raw)
+                {
+                    scale_w = Some(sw);
+                }
+            }
+            "4" => {
+                if let Some(u) = parse_keyframe_bool(&start_raw) {
+                    uniform_scale = Some(u);
                 }
             }
             "5" => {
-                if let Some(r) = parse_keyframe_scalar(&start_raw) {
+                if motion.rotation_keyframes.is_empty()
+                    && let Some(r) = parse_keyframe_scalar(&start_raw)
+                {
                     motion.rotation = r;
                 }
             }
             "6" => {
-                let coords: Vec<f64> = val_part
-                    .split(':')
-                    .filter_map(|s| s.parse::<f64>().ok())
-                    .collect();
-                if coords.len() >= 2 {
-                    motion.anchor_x = coords[0] - 0.5;
-                    motion.anchor_y = coords[1] - 0.5;
+                if motion.anchor_keyframes.is_empty() {
+                    let coords: Vec<f64> = val_part
+                        .split(':')
+                        .filter_map(|s| s.parse::<f64>().ok())
+                        .collect();
+                    if coords.len() >= 2 {
+                        motion.anchor_x = coords[0] - 0.5;
+                        motion.anchor_y = coords[1] - 0.5;
+                    }
                 }
             }
             "8" => {
-                if let Some(v) = parse_keyframe_scalar(&start_raw) {
+                if motion.crop_left_keyframes.is_empty()
+                    && let Some(v) = parse_keyframe_scalar(&start_raw)
+                {
                     motion.crop_left = v;
                 }
             }
             "9" => {
-                if let Some(v) = parse_keyframe_scalar(&start_raw) {
+                if motion.crop_top_keyframes.is_empty()
+                    && let Some(v) = parse_keyframe_scalar(&start_raw)
+                {
                     motion.crop_top = v;
                 }
             }
             "10" => {
-                if let Some(v) = parse_keyframe_scalar(&start_raw) {
+                if motion.crop_right_keyframes.is_empty()
+                    && let Some(v) = parse_keyframe_scalar(&start_raw)
+                {
                     motion.crop_right = v;
                 }
             }
             "11" => {
-                if let Some(v) = parse_keyframe_scalar(&start_raw) {
+                if motion.crop_bottom_keyframes.is_empty()
+                    && let Some(v) = parse_keyframe_scalar(&start_raw)
+                {
                     motion.crop_bottom = v;
                 }
             }
             _ => {}
         }
     }
+
+    if uniform_scale == Some(false) {
+        let sx = scale_w.or(scale_h).unwrap_or(motion.scale);
+        let sy = scale_h.unwrap_or(sx);
+        motion.scale = sx;
+        if (sx - sy).abs() > 1e-4 {
+            motion.scale_y = Some(sy);
+        } else {
+            motion.scale_y = None;
+        }
+        if !scale_w_kfs.is_empty() {
+            motion.scale_keyframes = scale_w_kfs;
+        }
+        if !scale_h_kfs.is_empty() {
+            motion.scale_y_keyframes = scale_h_kfs;
+        }
+    } else {
+        if let Some(s) = scale_h {
+            motion.scale = s;
+            motion.scale_y = None;
+        }
+        if !scale_h_kfs.is_empty() {
+            motion.scale_keyframes = scale_h_kfs;
+        }
+    }
+}
+
+/// Parse Premiere Pro's `Time Remapping` (`AE.ADBE Time Remapping`) `Speed` keyframe curve into
+/// canonical `(average_speed_percent, reversed, speed_keyframes)` mapping clip-local timeline seconds
+/// to source media seconds.
+fn parse_time_remapping_component(
+    component: Node<'_, '_>,
+    by_id: &HashMap<&str, Node<'_, '_>>,
+    clip_start_frame: i64,
+    clip_end_frame: i64,
+    source_in_frame: i64,
+    seq_fps: Rational,
+) -> Option<(f64, bool, Vec<SpeedKeyframe>)> {
+    let params_sec = find_descendant(component, "Params")?;
+    let fps_f = seq_fps.as_f64().max(1.0);
+    let clip_dur_sec = ((clip_end_frame - clip_start_frame).max(1) as f64) / fps_f;
+    let start_ticks = seq_fps.frames_to_adobe_ticks(clip_start_frame.max(0));
+    let end_ticks = seq_fps.frames_to_adobe_ticks(clip_end_frame.max(clip_start_frame + 1));
+
+    for p_ref in params_sec.children().filter(|n| n.has_tag_name("Param")) {
+        let Some(oid) = p_ref.attribute("ObjectRef") else {
+            continue;
+        };
+        let Some(p) = by_id.get(oid).copied() else {
+            continue;
+        };
+        let pid = child_text(p, "ParameterID").unwrap_or_default();
+        let pname = child_text(p, "Name").unwrap_or_default();
+        if pid != "1" && !pname.eq_ignore_ascii_case("speed") {
+            continue;
+        }
+
+        let raw_kfs = child_text(p, "Keyframes").unwrap_or_default();
+        let mut raw_points: Vec<(i64, f64)> = Vec::new();
+        for seg in raw_kfs.split(';') {
+            let trimmed = seg.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut parts = trimmed.split(',');
+            let Some(t_str) = parts.next() else { continue };
+            let Some(v_str) = parts.next() else { continue };
+            if let (Ok(t_ticks), Ok(val)) = (t_str.trim().parse::<i64>(), v_str.trim().parse::<f64>())
+                && val.is_finite()
+            {
+                raw_points.push((t_ticks, val));
+            }
+        }
+        if raw_points.len() < 2 {
+            continue;
+        }
+        raw_points.sort_by_key(|(t, _)| *t);
+        raw_points.dedup_by_key(|(t, _)| *t);
+        if raw_points.len() < 2 {
+            continue;
+        }
+
+        // Determine whether values are stored as percentage (100 = 1x) or speed ratio (1.0 = 1x).
+        let units = child_text(p, "UnitsString").unwrap_or_default();
+        let upper_bound = child_text(p, "UpperBound")
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let values_are_percent = units.contains('%')
+            || upper_bound >= 100.0
+            || raw_points.iter().any(|(_, v)| v.abs() > 10.0);
+
+        // Normalize timestamps to clip-local seconds.
+        let first_t = raw_points[0].0;
+        let last_t = raw_points.last().unwrap().0;
+        let shift_ticks = if start_ticks > 0
+            && first_t >= start_ticks
+            && last_t <= end_ticks + start_ticks
+        {
+            start_ticks
+        } else if (first_t as f64 / ADOBE_TICKS_PER_SECOND as f64) > clip_dur_sec * 0.99 {
+            first_t
+        } else {
+            0
+        };
+
+        let mut speed_pts: Vec<(f64, f64)> = raw_points
+            .into_iter()
+            .map(|(t, v)| {
+                let t_sec = ((t - shift_ticks) as f64 / ADOBE_TICKS_PER_SECOND as f64)
+                    .clamp(0.0, clip_dur_sec);
+                let spd_pct = if values_are_percent { v } else { v * 100.0 };
+                (t_sec, spd_pct)
+            })
+            .collect();
+
+        // Ensure endpoints cover [0.0, clip_dur_sec].
+        if speed_pts[0].0 > 1e-4 {
+            let first_spd = speed_pts[0].1;
+            speed_pts.insert(0, (0.0, first_spd));
+        }
+        if let Some(&(last_sec, last_spd)) = speed_pts.last()
+            && clip_dur_sec - last_sec > 1e-4
+        {
+            speed_pts.push((clip_dur_sec, last_spd));
+        }
+
+        // Integrate piecewise-linear speed(t) -> source_sec(t) starting at source_in_frame / fps.
+        let mut cur_src_sec = (source_in_frame.max(0) as f64) / fps_f;
+        let mut curve: Vec<SpeedKeyframe> = Vec::with_capacity(speed_pts.len());
+        curve.push(SpeedKeyframe {
+            timeline_sec: speed_pts[0].0,
+            source_sec: cur_src_sec,
+        });
+        for win in speed_pts.windows(2) {
+            let (t0, s0) = win[0];
+            let (t1, s1) = win[1];
+            let dt = (t1 - t0).max(0.0);
+            let avg_ratio = 0.5 * (s0 + s1) / 100.0;
+            cur_src_sec += dt * avg_ratio;
+            curve.push(SpeedKeyframe {
+                timeline_sec: t1,
+                source_sec: cur_src_sec,
+            });
+        }
+
+        let total_dt = (curve.last().unwrap().timeline_sec - curve[0].timeline_sec).max(1e-6);
+        let total_dv = curve.last().unwrap().source_sec - curve[0].source_sec;
+        let avg_speed = (total_dv / total_dt) * 100.0;
+        let reversed = avg_speed < 0.0;
+        let kfs = if curve.len() > 2 { curve } else { Vec::new() };
+        return Some((avg_speed, reversed, kfs));
+    }
+
+    None
 }
 
 fn extract_effect_params(

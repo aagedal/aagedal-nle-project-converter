@@ -2,8 +2,9 @@ use super::time::{file_url_to_path, parse_frame_duration_to_fps, FcpTime};
 use nle_core::{
     frames_to_timecode, AlphaMode, BlendMode, Clip, ClipSourceKind, ColorConfig, DataLevels,
     EffectCategory, EffectInstance, EffectParameter, Marker, MarkerScope, MediaAsset, MediaKind,
-    MotionTransform, NleError, NleFormat, NleResult, Project, ProjectBin, ProjectReader, Rational,
-    RetimeInterpolation, Sequence, SequenceKind, SpeedKeyframe, Track, TrackKind, Transition,
+    MotionTransform, NleError, NleFormat, NleResult, PointKeyframe, Project, ProjectBin,
+    ProjectReader, Rational, RetimeInterpolation, ScalarKeyframe, Sequence, SequenceKind,
+    SpeedKeyframe, Track, TrackKind, Transition,
 };
 use roxmltree::{Document, Node, ParsingOptions};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -960,8 +961,11 @@ impl ParseContext {
         let (speed_percent, reversed, src_in_frame, src_out_frame, speed_keyframes) =
             parse_retiming_and_source_range(node, local_start, dur_time, asset.start, asset_fmt.fps);
 
-        let (motion, opacity, blend_mode, effects) = self.parse_clip_adjustments_and_effects(
+        let adj = self.parse_clip_adjustments_and_effects(
             node,
+            local_start,
+            dur_time,
+            tb.seq_fps,
             tb.seq_width,
             tb.seq_height,
             TrackKind::Video,
@@ -991,7 +995,7 @@ impl ParseContext {
         let (video_effects, audio_effects) = if emit_video && emit_audio {
             let mut v_fx = Vec::new();
             let mut a_fx = Vec::new();
-            for fx in effects {
+            for fx in adj.effects {
                 if fx.media_kind == TrackKind::Audio {
                     a_fx.push(fx);
                 } else {
@@ -1000,9 +1004,9 @@ impl ParseContext {
             }
             (v_fx, a_fx)
         } else if emit_video {
-            (effects, Vec::new())
+            (adj.effects, Vec::new())
         } else {
-            (Vec::new(), effects)
+            (Vec::new(), adj.effects)
         };
 
         if emit_video {
@@ -1032,9 +1036,14 @@ impl ParseContext {
                 link_group_id: link_group_id.clone(),
                 label_name: None,
                 label_preset_index: None,
-                motion,
-                opacity,
-                blend_mode,
+                motion: adj.motion,
+                opacity: adj.opacity,
+                opacity_keyframes: adj.opacity_keyframes,
+                blend_mode: adj.blend_mode,
+                volume_db: 0.0,
+                volume_keyframes: Vec::new(),
+                fade_in_frames: adj.video_fade_in_frames,
+                fade_out_frames: adj.video_fade_out_frames,
                 lumetri_effects: Vec::new(),
                 effects: video_effects,
                 markers: Vec::new(),
@@ -1076,7 +1085,12 @@ impl ParseContext {
                 label_preset_index: None,
                 motion: MotionTransform::default(),
                 opacity: 100.0,
+                opacity_keyframes: Vec::new(),
                 blend_mode: BlendMode::Normal,
+                volume_db: adj.volume_db,
+                volume_keyframes: adj.volume_keyframes,
+                fade_in_frames: adj.audio_fade_in_frames,
+                fade_out_frames: adj.audio_fade_out_frames,
                 lumetri_effects: Vec::new(),
                 effects: audio_effects,
                 markers: Vec::new(),
@@ -1117,8 +1131,15 @@ impl ParseContext {
         let wrapper_name = node.attribute("name").map(|s| s.to_string());
         let wrapper_enabled = node.attribute("enabled").map(|s| s != "0").unwrap_or(true);
 
-        let (wrapper_motion, wrapper_opacity, wrapper_blend, wrapper_effects) = self
-            .parse_clip_adjustments_and_effects(node, tb.seq_width, tb.seq_height, TrackKind::Video);
+        let wrapper_adj = self.parse_clip_adjustments_and_effects(
+            node,
+            local_start,
+            wrapper_dur,
+            tb.seq_fps,
+            tb.seq_width,
+            tb.seq_height,
+            TrackKind::Video,
+        );
 
         let link_group_id = self.alloc_id("fcp-link");
 
@@ -1145,10 +1166,7 @@ impl ParseContext {
                         wrapper_name.as_deref(),
                         wrapper_window,
                         wrapper_enabled,
-                        Some(&wrapper_motion),
-                        Some(wrapper_opacity),
-                        Some(wrapper_blend),
-                        &wrapper_effects,
+                        Some(&wrapper_adj),
                         tb,
                         markers,
                     );
@@ -1169,10 +1187,7 @@ impl ParseContext {
                         wrapper_name.as_deref(),
                         wrapper_window,
                         wrapper_enabled,
-                        None,
-                        None,
-                        None,
-                        &[],
+                        Some(&wrapper_adj),
                         tb,
                         markers,
                     );
@@ -1209,9 +1224,6 @@ impl ParseContext {
             None,
             true,
             None,
-            None,
-            None,
-            &[],
             tb,
             markers,
         );
@@ -1228,10 +1240,7 @@ impl ParseContext {
         fallback_name: Option<&str>,
         clamp_window: Option<(FcpTime, FcpTime)>,
         parent_enabled: bool,
-        parent_motion: Option<&MotionTransform>,
-        parent_opacity: Option<f64>,
-        parent_blend: Option<BlendMode>,
-        parent_effects: &[EffectInstance],
+        parent_adj: Option<&ClipAdjustments>,
         tb: &mut TrackBuilder,
         markers: &mut Vec<Marker>,
     ) {
@@ -1291,28 +1300,93 @@ impl ParseContext {
         let (speed_percent, reversed, src_in_frame, src_out_frame, speed_keyframes) =
             parse_retiming_and_source_range(node, eff_local_start, eff_dur, asset.start, asset_fmt.fps);
 
-        let (own_motion, own_opacity, own_blend, mut effects) = self.parse_clip_adjustments_and_effects(
+        let mut own = self.parse_clip_adjustments_and_effects(
             node,
+            eff_local_start,
+            eff_dur,
+            tb.seq_fps,
             tb.seq_width,
             tb.seq_height,
             if is_video { TrackKind::Video } else { TrackKind::Audio },
         );
-        let motion = if !own_motion.is_identity() {
-            own_motion
+        let motion = if !is_video {
+            MotionTransform::default()
+        } else if !own.motion.is_identity() {
+            own.motion
         } else {
-            parent_motion.cloned().unwrap_or_default()
+            parent_adj.map(|p| p.motion.clone()).unwrap_or_default()
         };
-        let opacity = if (own_opacity - 100.0).abs() > 1e-3 {
-            own_opacity
+        let opacity = if !is_video {
+            100.0
+        } else if (own.opacity - 100.0).abs() > 1e-3 || own.opacity_keyframes.len() > 1 {
+            own.opacity
         } else {
-            parent_opacity.unwrap_or(100.0)
+            parent_adj.map(|p| p.opacity).unwrap_or(100.0)
         };
-        let blend_mode = if !own_blend.is_normal() {
-            own_blend
+        let opacity_keyframes = if !is_video {
+            Vec::new()
+        } else if own.opacity_keyframes.len() > 1 {
+            own.opacity_keyframes
         } else {
-            parent_blend.unwrap_or(BlendMode::Normal)
+            parent_adj.map(|p| p.opacity_keyframes.clone()).unwrap_or_default()
         };
-        effects.extend(parent_effects.iter().cloned());
+        let blend_mode = if !is_video {
+            BlendMode::Normal
+        } else if !own.blend_mode.is_normal() {
+            own.blend_mode
+        } else {
+            parent_adj.map(|p| p.blend_mode).unwrap_or(BlendMode::Normal)
+        };
+        let volume_db = if is_video {
+            0.0
+        } else if own.volume_db.abs() > 1e-3 || own.volume_keyframes.len() > 1 {
+            own.volume_db
+        } else {
+            parent_adj.map(|p| p.volume_db).unwrap_or(0.0)
+        };
+        let volume_keyframes = if is_video {
+            Vec::new()
+        } else if own.volume_keyframes.len() > 1 {
+            own.volume_keyframes
+        } else {
+            parent_adj.map(|p| p.volume_keyframes.clone()).unwrap_or_default()
+        };
+        let (fade_in_frames, fade_out_frames) = if is_video {
+            (
+                if own.video_fade_in_frames > 0 {
+                    own.video_fade_in_frames
+                } else {
+                    parent_adj.map(|p| p.video_fade_in_frames).unwrap_or(0)
+                },
+                if own.video_fade_out_frames > 0 {
+                    own.video_fade_out_frames
+                } else {
+                    parent_adj.map(|p| p.video_fade_out_frames).unwrap_or(0)
+                },
+            )
+        } else {
+            (
+                if own.audio_fade_in_frames > 0 {
+                    own.audio_fade_in_frames
+                } else {
+                    parent_adj.map(|p| p.audio_fade_in_frames).unwrap_or(0)
+                },
+                if own.audio_fade_out_frames > 0 {
+                    own.audio_fade_out_frames
+                } else {
+                    parent_adj.map(|p| p.audio_fade_out_frames).unwrap_or(0)
+                },
+            )
+        };
+        if let Some(p) = parent_adj {
+            for fx in &p.effects {
+                if (is_video && fx.media_kind == TrackKind::Video)
+                    || (!is_video && fx.media_kind == TrackKind::Audio)
+                {
+                    own.effects.push(fx.clone());
+                }
+            }
+        }
 
         let clip = Clip {
             id: self.alloc_id("clip"),
@@ -1346,9 +1420,14 @@ impl ParseContext {
             label_preset_index: None,
             motion,
             opacity,
+            opacity_keyframes,
             blend_mode,
+            volume_db,
+            volume_keyframes,
+            fade_in_frames,
+            fade_out_frames,
             lumetri_effects: Vec::new(),
-            effects,
+            effects: own.effects,
             markers: Vec::new(),
         };
 
@@ -1379,10 +1458,7 @@ impl ParseContext {
                 fallback_name,
                 clamp_window,
                 parent_enabled,
-                None,
-                None,
-                None,
-                &[],
+                parent_adj,
                 tb,
                 markers,
             );
@@ -1446,8 +1522,11 @@ impl ParseContext {
 
         let (speed_percent, reversed, src_in_frame, src_out_frame, speed_keyframes) =
             parse_retiming_and_source_range(node, local_start, dur_time, comp_start, comp_seq.frame_rate);
-        let (motion, opacity, blend_mode, effects) = self.parse_clip_adjustments_and_effects(
+        let adj = self.parse_clip_adjustments_and_effects(
             node,
+            local_start,
+            dur_time,
+            tb.seq_fps,
             tb.seq_width,
             tb.seq_height,
             TrackKind::Video,
@@ -1486,11 +1565,16 @@ impl ParseContext {
             link_group_id: link_group_id.clone(),
             label_name: None,
             label_preset_index: None,
-            motion,
-            opacity,
-            blend_mode,
+            motion: adj.motion,
+            opacity: adj.opacity,
+            opacity_keyframes: adj.opacity_keyframes,
+            blend_mode: adj.blend_mode,
+            volume_db: 0.0,
+            volume_keyframes: Vec::new(),
+            fade_in_frames: adj.video_fade_in_frames,
+            fade_out_frames: adj.video_fade_out_frames,
             lumetri_effects: Vec::new(),
-            effects,
+            effects: adj.effects,
             markers: Vec::new(),
         };
         tb.place_video_clip(lane.max(0) as usize, v_clip);
@@ -1524,7 +1608,12 @@ impl ParseContext {
                 label_preset_index: None,
                 motion: MotionTransform::default(),
                 opacity: 100.0,
+                opacity_keyframes: Vec::new(),
                 blend_mode: BlendMode::Normal,
+                volume_db: adj.volume_db,
+                volume_keyframes: adj.volume_keyframes,
+                fade_in_frames: adj.audio_fade_in_frames,
+                fade_out_frames: adj.audio_fade_out_frames,
                 lumetri_effects: Vec::new(),
                 effects: Vec::new(),
                 markers: Vec::new(),
@@ -1603,8 +1692,11 @@ impl ParseContext {
 
         let (speed_percent, reversed, src_in_frame, src_out_frame, speed_keyframes) =
             parse_retiming_and_source_range(node, local_start, dur_time, mc_start, mc_seq.frame_rate);
-        let (motion, opacity, blend_mode, effects) = self.parse_clip_adjustments_and_effects(
+        let adj = self.parse_clip_adjustments_and_effects(
             node,
+            local_start,
+            dur_time,
+            tb.seq_fps,
             tb.seq_width,
             tb.seq_height,
             TrackKind::Video,
@@ -1643,11 +1735,16 @@ impl ParseContext {
             link_group_id: link_group_id.clone(),
             label_name: None,
             label_preset_index: None,
-            motion,
-            opacity,
-            blend_mode,
+            motion: adj.motion,
+            opacity: adj.opacity,
+            opacity_keyframes: adj.opacity_keyframes,
+            blend_mode: adj.blend_mode,
+            volume_db: 0.0,
+            volume_keyframes: Vec::new(),
+            fade_in_frames: adj.video_fade_in_frames,
+            fade_out_frames: adj.video_fade_out_frames,
             lumetri_effects: Vec::new(),
-            effects,
+            effects: adj.effects,
             markers: Vec::new(),
         };
         tb.place_video_clip(lane.max(0) as usize, v_clip);
@@ -1681,7 +1778,12 @@ impl ParseContext {
                 label_preset_index: None,
                 motion: MotionTransform::default(),
                 opacity: 100.0,
+                opacity_keyframes: Vec::new(),
                 blend_mode: BlendMode::Normal,
+                volume_db: adj.volume_db,
+                volume_keyframes: adj.volume_keyframes,
+                fade_in_frames: adj.audio_fade_in_frames,
+                fade_out_frames: adj.audio_fade_out_frames,
                 lumetri_effects: Vec::new(),
                 effects: Vec::new(),
                 markers: Vec::new(),
@@ -1854,22 +1956,34 @@ impl ParseContext {
         (name, effect_id)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn parse_clip_adjustments_and_effects(
         &mut self,
         node: Node<'_, '_>,
+        clip_local_start: FcpTime,
+        clip_dur: FcpTime,
+        seq_fps: Rational,
         seq_width: u32,
         seq_height: u32,
         default_kind: TrackKind,
-    ) -> (MotionTransform, f64, BlendMode, Vec<EffectInstance>) {
+    ) -> ClipAdjustments {
         let mut motion = MotionTransform::default();
         let mut opacity = 100.0_f64;
+        let mut opacity_keyframes: Vec<ScalarKeyframe> = Vec::new();
         let mut blend_mode = BlendMode::Normal;
+        let mut volume_db = 0.0_f64;
+        let mut volume_keyframes: Vec<ScalarKeyframe> = Vec::new();
+        let mut video_fade_in_frames = 0i64;
+        let mut video_fade_out_frames = 0i64;
+        let mut audio_fade_in_frames = 0i64;
+        let mut audio_fade_out_frames = 0i64;
         let mut effects = Vec::new();
         let aspect = if seq_height > 0 {
             seq_width as f64 / seq_height as f64
         } else {
             16.0 / 9.0
         };
+        let clip_dur_sec = clip_dur.as_seconds().max(1e-3);
 
         for child in node.children().filter(|n| n.is_element()) {
             match child.tag_name().name() {
@@ -1898,6 +2012,96 @@ impl ParseContext {
                             motion.anchor_x = (ax / 100.0) / aspect;
                             motion.anchor_y = -(ay / 100.0);
                         }
+                    for param in child
+                        .children()
+                        .filter(|n| n.is_element() && n.has_tag_name("param"))
+                    {
+                        let pname = param.attribute("name").unwrap_or("").to_ascii_lowercase();
+                        match pname.as_str() {
+                            "position" => {
+                                let kfs = parse_fcpxml_point_keyframes(
+                                    param,
+                                    clip_local_start,
+                                    clip_dur_sec,
+                                    |fx, fy| ((fx / 100.0) / aspect, fy / 100.0),
+                                );
+                                if let Some(first) = kfs.first() {
+                                    motion.position_x = first.x;
+                                    motion.position_y = first.y;
+                                }
+                                if kfs.len() > 1 {
+                                    motion.position_keyframes = kfs;
+                                    motion.has_keyframes = true;
+                                }
+                            }
+                            "scale" => {
+                                let kfs = parse_fcpxml_point_keyframes(
+                                    param,
+                                    clip_local_start,
+                                    clip_dur_sec,
+                                    |sx, sy| (sx * 100.0, sy * 100.0),
+                                );
+                                if let Some(first) = kfs.first() {
+                                    motion.scale = first.x;
+                                    if (first.x - first.y).abs() > 1e-2 {
+                                        motion.scale_y = Some(first.y);
+                                    }
+                                }
+                                if kfs.len() > 1 {
+                                    let non_uniform = kfs.iter().any(|k| (k.x - k.y).abs() > 1e-2);
+                                    motion.scale_keyframes = kfs
+                                        .iter()
+                                        .map(|k| ScalarKeyframe {
+                                            time_sec: k.time_sec,
+                                            value: k.x,
+                                        })
+                                        .collect();
+                                    if non_uniform {
+                                        motion.scale_y_keyframes = kfs
+                                            .iter()
+                                            .map(|k| ScalarKeyframe {
+                                                time_sec: k.time_sec,
+                                                value: k.y,
+                                            })
+                                            .collect();
+                                    }
+                                    motion.has_keyframes = true;
+                                }
+                            }
+                            "rotation" => {
+                                let kfs = parse_fcpxml_scalar_keyframes(
+                                    param,
+                                    clip_local_start,
+                                    clip_dur_sec,
+                                    |s| s.trim().parse::<f64>().ok().map(|r| -r),
+                                );
+                                if let Some(first) = kfs.first() {
+                                    motion.rotation = first.value;
+                                }
+                                if kfs.len() > 1 {
+                                    motion.rotation_keyframes = kfs;
+                                    motion.has_keyframes = true;
+                                }
+                            }
+                            "anchor" => {
+                                let kfs = parse_fcpxml_point_keyframes(
+                                    param,
+                                    clip_local_start,
+                                    clip_dur_sec,
+                                    |ax, ay| ((ax / 100.0) / aspect, -(ay / 100.0)),
+                                );
+                                if let Some(first) = kfs.first() {
+                                    motion.anchor_x = first.x;
+                                    motion.anchor_y = first.y;
+                                }
+                                if kfs.len() > 1 {
+                                    motion.anchor_keyframes = kfs;
+                                    motion.has_keyframes = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                     if has_keyframe_animation(child) {
                         motion.has_keyframes = true;
                     }
@@ -1920,6 +2124,95 @@ impl ParseContext {
                         {
                             motion.crop_bottom = v.clamp(0.0, 100.0);
                         }
+                        for param in trim
+                            .children()
+                            .filter(|n| n.is_element() && n.has_tag_name("param"))
+                        {
+                            let pname = param.attribute("name").unwrap_or("").to_ascii_lowercase();
+                            match pname.as_str() {
+                                "left" => {
+                                    let kfs = parse_fcpxml_scalar_keyframes(
+                                        param,
+                                        clip_local_start,
+                                        clip_dur_sec,
+                                        |s| {
+                                            s.trim()
+                                                .parse::<f64>()
+                                                .ok()
+                                                .map(|v| (v / aspect).clamp(0.0, 100.0))
+                                        },
+                                    );
+                                    if let Some(first) = kfs.first() {
+                                        motion.crop_left = first.value;
+                                    }
+                                    if kfs.len() > 1 {
+                                        motion.crop_left_keyframes = kfs;
+                                        motion.has_keyframes = true;
+                                    }
+                                }
+                                "right" => {
+                                    let kfs = parse_fcpxml_scalar_keyframes(
+                                        param,
+                                        clip_local_start,
+                                        clip_dur_sec,
+                                        |s| {
+                                            s.trim()
+                                                .parse::<f64>()
+                                                .ok()
+                                                .map(|v| (v / aspect).clamp(0.0, 100.0))
+                                        },
+                                    );
+                                    if let Some(first) = kfs.first() {
+                                        motion.crop_right = first.value;
+                                    }
+                                    if kfs.len() > 1 {
+                                        motion.crop_right_keyframes = kfs;
+                                        motion.has_keyframes = true;
+                                    }
+                                }
+                                "top" => {
+                                    let kfs = parse_fcpxml_scalar_keyframes(
+                                        param,
+                                        clip_local_start,
+                                        clip_dur_sec,
+                                        |s| {
+                                            s.trim()
+                                                .parse::<f64>()
+                                                .ok()
+                                                .map(|v| v.clamp(0.0, 100.0))
+                                        },
+                                    );
+                                    if let Some(first) = kfs.first() {
+                                        motion.crop_top = first.value;
+                                    }
+                                    if kfs.len() > 1 {
+                                        motion.crop_top_keyframes = kfs;
+                                        motion.has_keyframes = true;
+                                    }
+                                }
+                                "bottom" => {
+                                    let kfs = parse_fcpxml_scalar_keyframes(
+                                        param,
+                                        clip_local_start,
+                                        clip_dur_sec,
+                                        |s| {
+                                            s.trim()
+                                                .parse::<f64>()
+                                                .ok()
+                                                .map(|v| v.clamp(0.0, 100.0))
+                                        },
+                                    );
+                                    if let Some(first) = kfs.first() {
+                                        motion.crop_bottom = first.value;
+                                    }
+                                    if kfs.len() > 1 {
+                                        motion.crop_bottom_keyframes = kfs;
+                                        motion.has_keyframes = true;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                     if has_keyframe_animation(child) {
                         motion.has_keyframes = true;
@@ -1931,6 +2224,40 @@ impl ParseContext {
                         .and_then(|s| s.parse::<f64>().ok())
                     {
                         opacity = (amt * 100.0).clamp(0.0, 100.0);
+                    }
+                    let (fi, fo) = parse_fcpxml_fades(child, seq_fps);
+                    if fi > 0 {
+                        video_fade_in_frames = fi;
+                    }
+                    if fo > 0 {
+                        video_fade_out_frames = fo;
+                    }
+                    for param in child
+                        .children()
+                        .filter(|n| n.is_element() && n.has_tag_name("param"))
+                    {
+                        let pname = param.attribute("name").unwrap_or("").to_ascii_lowercase();
+                        if pname == "amount" || pname == "opacity" {
+                            let (pfi, pfo) = parse_fcpxml_fades(param, seq_fps);
+                            if pfi > 0 {
+                                video_fade_in_frames = pfi;
+                            }
+                            if pfo > 0 {
+                                video_fade_out_frames = pfo;
+                            }
+                            let kfs = parse_fcpxml_scalar_keyframes(
+                                param,
+                                clip_local_start,
+                                clip_dur_sec,
+                                |s| s.trim().parse::<f64>().ok().map(|v| (v * 100.0).clamp(0.0, 100.0)),
+                            );
+                            if let Some(first) = kfs.first() {
+                                opacity = first.value;
+                            }
+                            if kfs.len() > 1 {
+                                opacity_keyframes = kfs;
+                            }
+                        }
                     }
                     if let Some(mode) = child.attribute("mode").filter(|m| {
                         let low = m.trim().to_ascii_lowercase();
@@ -1955,6 +2282,45 @@ impl ParseContext {
                                     is_animated: false,
                                 }],
                             });
+                        }
+                    }
+                }
+                "adjust-volume" => {
+                    if let Some(amt) = child.attribute("amount").and_then(parse_fcpxml_db) {
+                        volume_db = amt;
+                    }
+                    let (fi, fo) = parse_fcpxml_fades(child, seq_fps);
+                    if fi > 0 {
+                        audio_fade_in_frames = fi;
+                    }
+                    if fo > 0 {
+                        audio_fade_out_frames = fo;
+                    }
+                    for param in child
+                        .children()
+                        .filter(|n| n.is_element() && n.has_tag_name("param"))
+                    {
+                        let pname = param.attribute("name").unwrap_or("").to_ascii_lowercase();
+                        if pname == "amount" || pname == "volume" || pname.is_empty() {
+                            let (pfi, pfo) = parse_fcpxml_fades(param, seq_fps);
+                            if pfi > 0 {
+                                audio_fade_in_frames = pfi;
+                            }
+                            if pfo > 0 {
+                                audio_fade_out_frames = pfo;
+                            }
+                            let kfs = parse_fcpxml_scalar_keyframes(
+                                param,
+                                clip_local_start,
+                                clip_dur_sec,
+                                parse_fcpxml_db,
+                            );
+                            if let Some(first) = kfs.first() {
+                                volume_db = first.value;
+                            }
+                            if kfs.len() > 1 {
+                                volume_keyframes = kfs;
+                            }
                         }
                     }
                 }
@@ -2045,7 +2411,19 @@ impl ParseContext {
             }
         }
 
-        (motion, opacity, blend_mode, effects)
+        ClipAdjustments {
+            motion,
+            opacity,
+            opacity_keyframes,
+            blend_mode,
+            volume_db,
+            volume_keyframes,
+            video_fade_in_frames,
+            video_fade_out_frames,
+            audio_fade_in_frames,
+            audio_fade_out_frames,
+            effects,
+        }
     }
 
     fn parse_filter_node(&mut self, child: Node<'_, '_>, kind: TrackKind) -> EffectInstance {
@@ -2368,6 +2746,145 @@ fn parse_f64_pair(raw: &str) -> Option<(f64, f64)> {
     let a = parts.next()?.parse::<f64>().ok()?;
     let b = parts.next()?.parse::<f64>().ok()?;
     Some((a, b))
+}
+
+struct ClipAdjustments {
+    motion: MotionTransform,
+    opacity: f64,
+    opacity_keyframes: Vec<ScalarKeyframe>,
+    blend_mode: BlendMode,
+    volume_db: f64,
+    volume_keyframes: Vec<ScalarKeyframe>,
+    video_fade_in_frames: i64,
+    video_fade_out_frames: i64,
+    audio_fade_in_frames: i64,
+    audio_fade_out_frames: i64,
+    effects: Vec<EffectInstance>,
+}
+
+fn parse_fcpxml_db(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("-inf") || lower == "-∞db" || lower == "-∞" {
+        return Some(nle_core::AUDIO_SILENCE_DB);
+    }
+    let num_str = trimmed
+        .trim_end_matches(|c: char| c.is_ascii_alphabetic() || c.is_whitespace())
+        .trim();
+    num_str
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(nle_core::AUDIO_SILENCE_DB, 24.0))
+}
+
+fn parse_fcpxml_fades(node: Node<'_, '_>, seq_fps: Rational) -> (i64, i64) {
+    let mut fade_in = node
+        .attribute("fadeInOffset")
+        .and_then(FcpTime::parse)
+        .map(|t| t.to_frames(seq_fps).max(0))
+        .unwrap_or(0);
+    let mut fade_out = node
+        .attribute("fadeOutOffset")
+        .and_then(FcpTime::parse)
+        .map(|t| t.to_frames(seq_fps).max(0))
+        .unwrap_or(0);
+    for child in node.children().filter(|n| n.is_element()) {
+        match child.tag_name().name() {
+            "fadeIn" => {
+                if let Some(d) = child.attribute("duration").and_then(FcpTime::parse) {
+                    fade_in = d.to_frames(seq_fps).max(0);
+                }
+            }
+            "fadeOut" => {
+                if let Some(d) = child.attribute("duration").and_then(FcpTime::parse) {
+                    fade_out = d.to_frames(seq_fps).max(0);
+                }
+            }
+            _ => {}
+        }
+    }
+    (fade_in, fade_out)
+}
+
+fn parse_fcpxml_scalar_keyframes<F>(
+    param: Node<'_, '_>,
+    clip_local_start: FcpTime,
+    clip_dur_sec: f64,
+    parse_val: F,
+) -> Vec<ScalarKeyframe>
+where
+    F: Fn(&str) -> Option<f64>,
+{
+    let Some(kfa) = param
+        .children()
+        .find(|n| n.is_element() && n.has_tag_name("keyframeAnimation"))
+    else {
+        return Vec::new();
+    };
+    let mut out: Vec<ScalarKeyframe> = Vec::new();
+    for kf in kfa
+        .children()
+        .filter(|n| n.is_element() && n.has_tag_name("keyframe"))
+    {
+        let Some(t) = kf.attribute("time").and_then(FcpTime::parse) else {
+            continue;
+        };
+        let Some(v) = kf.attribute("value").and_then(&parse_val) else {
+            continue;
+        };
+        if !v.is_finite() {
+            continue;
+        }
+        let rel_sec = (t - clip_local_start).as_seconds().clamp(0.0, clip_dur_sec);
+        out.push(ScalarKeyframe {
+            time_sec: rel_sec,
+            value: v,
+        });
+    }
+    out.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+    out
+}
+
+fn parse_fcpxml_point_keyframes<F>(
+    param: Node<'_, '_>,
+    clip_local_start: FcpTime,
+    clip_dur_sec: f64,
+    map_xy: F,
+) -> Vec<PointKeyframe>
+where
+    F: Fn(f64, f64) -> (f64, f64),
+{
+    let Some(kfa) = param
+        .children()
+        .find(|n| n.is_element() && n.has_tag_name("keyframeAnimation"))
+    else {
+        return Vec::new();
+    };
+    let mut out: Vec<PointKeyframe> = Vec::new();
+    for kf in kfa
+        .children()
+        .filter(|n| n.is_element() && n.has_tag_name("keyframe"))
+    {
+        let Some(t) = kf.attribute("time").and_then(FcpTime::parse) else {
+            continue;
+        };
+        let Some((rx, ry)) = kf.attribute("value").and_then(parse_f64_pair) else {
+            continue;
+        };
+        let (x, y) = map_xy(rx, ry);
+        if !x.is_finite() || !y.is_finite() {
+            continue;
+        }
+        let rel_sec = (t - clip_local_start).as_seconds().clamp(0.0, clip_dur_sec);
+        out.push(PointKeyframe {
+            time_sec: rel_sec,
+            x,
+            y,
+        });
+    }
+    out.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+    out
 }
 
 fn has_keyframe_animation(node: Node<'_, '_>) -> bool {

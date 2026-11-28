@@ -127,6 +127,7 @@ mod tests {
                         }],
                         effects: vec![],
                         markers: vec![],
+                        ..Default::default()
                     }],
                     transitions: vec![],
                     markers: vec![],
@@ -173,6 +174,7 @@ mod tests {
                         lumetri_effects: vec![],
                         effects: vec![],
                         markers: vec![],
+                        ..Default::default()
                     }],
                     transitions: vec![],
                     markers: vec![],
@@ -341,6 +343,7 @@ mod tests {
                         lumetri_effects: vec![],
                         effects: vec![],
                         markers: vec![],
+                        ..Default::default()
                     }],
                     transitions: vec![Transition {
                         name: "Cross Dissolve".into(),
@@ -554,6 +557,7 @@ mod tests {
                             lumetri_effects: vec![],
                             effects: vec![],
                             markers: vec![],
+                            ..Default::default()
                         }],
                         transitions: vec![],
                         markers: vec![],
@@ -617,6 +621,7 @@ mod tests {
                                 lumetri_effects: vec![],
                                 effects: vec![],
                                 markers: vec![],
+                                ..Default::default()
                             },
                             Clip {
                                 id: "v-rev".into(),
@@ -650,6 +655,7 @@ mod tests {
                                 lumetri_effects: vec![],
                                 effects: vec![],
                                 markers: vec![],
+                                ..Default::default()
                             },
                         ],
                         transitions: vec![],
@@ -697,6 +703,7 @@ mod tests {
                             lumetri_effects: vec![],
                             effects: vec![],
                             markers: vec![],
+                            ..Default::default()
                         }],
                         transitions: vec![],
                         markers: vec![],
@@ -898,6 +905,7 @@ mod tests {
                         lumetri_effects: vec![],
                         effects: vec![],
                         markers: vec![],
+                        ..Default::default()
                     }],
                     transitions: vec![],
                     markers: vec![],
@@ -944,6 +952,7 @@ mod tests {
                         lumetri_effects: vec![],
                         effects: vec![],
                         markers: vec![],
+                        ..Default::default()
                     }],
                     transitions: vec![],
                     markers: vec![],
@@ -1083,6 +1092,7 @@ mod tests {
                                 color: "Green".into(),
                                 scope: MarkerScope::Clip,
                             }],
+                            ..Default::default()
                         },
                         Clip {
                             id: "c2".into(),
@@ -1116,6 +1126,7 @@ mod tests {
                             lumetri_effects: vec![],
                             effects: vec![],
                             markers: vec![],
+                            ..Default::default()
                         },
                     ],
                     transitions: vec![],
@@ -1245,6 +1256,7 @@ mod tests {
                         lumetri_effects: vec![],
                         effects: vec![],
                         markers: vec![],
+                        ..Default::default()
                     }],
                     transitions: vec![],
                     markers: vec![],
@@ -1272,6 +1284,211 @@ mod tests {
         let a3 = reread.media_assets.iter().find(|a| a.name == "AutoNone.mov").expect("m3");
         assert_eq!(a3.alpha_mode, AlphaMode::Default);
         assert_eq!(a3.data_levels, DataLevels::Auto);
+
+        let _ = std::fs::remove_file(&out_path);
+    }
+
+    #[test]
+    fn roundtrips_audio_volume_keyframes_motion_opacity_anchor_and_native_fade_handles() {
+        use nle_core::{PointKeyframe, ScalarKeyframe};
+
+        let project = Project {
+            name: "AudioVolumeFades".into(),
+            source_format: NleFormat::FinalCutPro,
+            media_assets: vec![
+                MediaAsset {
+                    id: "m0".into(),
+                    name: "Shot.mov".into(),
+                    path: "/Media/Shot.mov".into(),
+                    media_kind: MediaKind::Video,
+                    width: 1920,
+                    height: 1080,
+                    frame_rate: Rational::FPS_25,
+                    duration_frames: 300,
+                    source_tc_frame: 0,
+                    source_tc_string: "00:00:00:00".into(),
+                    audio_channels: 2,
+                    audio_sample_rate: 48_000,
+                    color_space: None,
+                    video_codec: Some("apcn".into()),
+                    audio_codec: Some("Linear PCM".into()),
+                    alpha_mode: AlphaMode::Default,
+                    data_levels: DataLevels::Auto,
+                    pixel_aspect_ratio: None,
+                    metadata: BTreeMap::new(),
+                    custom_metadata: BTreeMap::new(),
+                },
+                MediaAsset {
+                    id: "m1".into(),
+                    name: "Voice.wav".into(),
+                    path: "/Media/Voice.wav".into(),
+                    media_kind: MediaKind::Audio,
+                    width: 0,
+                    height: 0,
+                    frame_rate: Rational::FPS_25,
+                    duration_frames: 300,
+                    source_tc_frame: 0,
+                    source_tc_string: "00:00:00:00".into(),
+                    audio_channels: 2,
+                    audio_sample_rate: 48_000,
+                    color_space: None,
+                    video_codec: None,
+                    audio_codec: Some("Linear PCM".into()),
+                    alpha_mode: AlphaMode::Default,
+                    data_levels: DataLevels::Auto,
+                    pixel_aspect_ratio: None,
+                    metadata: BTreeMap::new(),
+                    custom_metadata: BTreeMap::new(),
+                },
+            ],
+            sequences: vec![Sequence {
+                id: "seq-av".into(),
+                name: "AudioVolSeq".into(),
+                kind: SequenceKind::Timeline,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 150,
+                start_tc_frame: 0,
+                mark_in: None,
+                mark_out: None,
+                video_tracks: vec![Track {
+                    index: 1,
+                    kind: TrackKind::Video,
+                    name: "V1".into(),
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 0,
+                    output_bus_id: None,
+                    clips: vec![Clip {
+                        id: "v1".into(),
+                        name: "Shot.mov".into(),
+                        media_id: "m0".into(),
+                        media_path: "/Media/Shot.mov".into(),
+                        media_kind: MediaKind::Video,
+                        start_frame: 0,
+                        end_frame: 150,
+                        source_in_frame: 25,
+                        source_out_frame: 175,
+                        source_fps: Rational::FPS_25,
+                        source_width: 1920,
+                        source_height: 1080,
+                        motion: MotionTransform {
+                            position_x: -0.1,
+                            position_y: 0.05,
+                            scale: 100.0,
+                            rotation: 0.0,
+                            anchor_x: 0.05,
+                            anchor_y: -0.04,
+                            has_keyframes: true,
+                            position_keyframes: vec![
+                                PointKeyframe { time_sec: 0.0, x: -0.1, y: 0.05 },
+                                PointKeyframe { time_sec: 3.0, x: 0.15, y: -0.05 },
+                                PointKeyframe { time_sec: 6.0, x: 0.0, y: 0.0 },
+                            ],
+                            scale_keyframes: vec![
+                                ScalarKeyframe { time_sec: 0.0, value: 100.0 },
+                                ScalarKeyframe { time_sec: 6.0, value: 145.0 },
+                            ],
+                            rotation_keyframes: vec![
+                                ScalarKeyframe { time_sec: 0.0, value: 0.0 },
+                                ScalarKeyframe { time_sec: 3.0, value: -8.5 },
+                                ScalarKeyframe { time_sec: 6.0, value: 12.0 },
+                            ],
+                            anchor_keyframes: vec![
+                                PointKeyframe { time_sec: 0.0, x: 0.05, y: -0.04 },
+                                PointKeyframe { time_sec: 6.0, x: -0.02, y: 0.08 },
+                            ],
+                            ..Default::default()
+                        },
+                        opacity: 100.0,
+                        opacity_keyframes: vec![
+                            ScalarKeyframe { time_sec: 0.0, value: 100.0 },
+                            ScalarKeyframe { time_sec: 2.0, value: 35.0 },
+                            ScalarKeyframe { time_sec: 6.0, value: 85.0 },
+                        ],
+                        fade_in_frames: 25,
+                        fade_out_frames: 30,
+                        ..Default::default()
+                    }],
+                    transitions: vec![],
+                    markers: vec![],
+                }],
+                audio_tracks: vec![Track {
+                    index: 1,
+                    kind: TrackKind::Audio,
+                    name: "Dialogue".into(),
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 2,
+                    output_bus_id: None,
+                    clips: vec![Clip {
+                        id: "a1".into(),
+                        name: "Voice.wav".into(),
+                        media_id: "m1".into(),
+                        media_path: "/Media/Voice.wav".into(),
+                        media_kind: MediaKind::Audio,
+                        start_frame: 0,
+                        end_frame: 150,
+                        source_in_frame: 10,
+                        source_out_frame: 160,
+                        source_fps: Rational::FPS_25,
+                        audio_channel: 1,
+                        volume_db: -6.5,
+                        volume_keyframes: vec![
+                            ScalarKeyframe { time_sec: 0.0, value: -6.5 },
+                            ScalarKeyframe { time_sec: 2.0, value: 1.5 },
+                            ScalarKeyframe { time_sec: 6.0, value: -18.0 },
+                        ],
+                        fade_in_frames: 15,
+                        fade_out_frames: 25,
+                        ..Default::default()
+                    }],
+                    transitions: vec![],
+                    markers: vec![],
+                }],
+                audio_buses: vec![],
+                markers: vec![],
+                metadata: BTreeMap::new(),
+            }],
+            ..Default::default()
+        };
+
+        let out_path = std::env::temp_dir().join("aagedal_nle_audio_vol_fades.drp");
+        write_drp_file(&project, &out_path, &ConversionOptions::default()).expect("write .drp");
+
+        let reread = read_drp_file(&out_path).expect("re-read .drp");
+        let vclip = &reread.sequences[0].video_tracks[0].clips[0];
+        assert_eq!(vclip.motion.position_keyframes.len(), 3);
+        assert!((vclip.motion.position_keyframes[1].time_sec - 3.0).abs() < 1e-3);
+        assert!((vclip.motion.position_keyframes[1].x - 0.15).abs() < 1e-4);
+        assert!((vclip.motion.position_keyframes[1].y - (-0.05)).abs() < 1e-4);
+        assert_eq!(vclip.motion.scale_keyframes.len(), 2);
+        assert!((vclip.motion.scale_keyframes[1].value - 145.0).abs() < 1e-3);
+        assert_eq!(vclip.motion.rotation_keyframes.len(), 3);
+        assert!((vclip.motion.rotation_keyframes[1].value - (-8.5)).abs() < 1e-3);
+        assert!((vclip.motion.rotation_keyframes[2].value - 12.0).abs() < 1e-3);
+        assert_eq!(vclip.motion.anchor_keyframes.len(), 2);
+        assert!((vclip.motion.anchor_keyframes[0].x - 0.05).abs() < 1e-4);
+        assert!((vclip.motion.anchor_keyframes[0].y - (-0.04)).abs() < 1e-4);
+        assert!((vclip.motion.anchor_keyframes[1].y - 0.08).abs() < 1e-4);
+        assert_eq!(vclip.opacity_keyframes.len(), 3);
+        assert!((vclip.opacity_keyframes[1].value - 35.0).abs() < 1e-3);
+        assert_eq!(vclip.fade_in_frames, 25);
+        assert_eq!(vclip.fade_out_frames, 30);
+
+        let aclip = &reread.sequences[0].audio_tracks[0].clips[0];
+        assert!((aclip.volume_db - (-6.5)).abs() < 1e-4);
+        assert_eq!(aclip.volume_keyframes.len(), 3);
+        assert!((aclip.volume_keyframes[1].time_sec - 2.0).abs() < 1e-3);
+        assert!((aclip.volume_keyframes[1].value - 1.5).abs() < 1e-4);
+        assert!((aclip.volume_keyframes[2].value - (-18.0)).abs() < 1e-4);
+        assert_eq!(aclip.fade_in_frames, 15);
+        assert_eq!(aclip.fade_out_frames, 25);
 
         let _ = std::fs::remove_file(&out_path);
     }

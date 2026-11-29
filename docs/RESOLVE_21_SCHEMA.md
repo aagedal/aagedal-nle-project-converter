@@ -175,6 +175,54 @@ Stored under top-level node **`f3`** (`f8 = 84`, corrector `f9.f1.f1 = 10`):
 
 ---
 
+## 8. Color Page Power Windows, Tracking, Magic Mask & OpenFX Nodes (`f1.f7`)
+
+Verified against live **DaVinci Resolve Studio 21.2** exports (`MaskAndTrack_Sample_v1..v4.drp`):
+
+### Coordinate Space
+All Power Window positions (`Pan`, `Tilt`), Linear quad corner offsets (`0x0870_0014`), Circle radii (`0x8850_000d`), and Cloud Tracker 3×3 homographies (`0x8600_004f`) operate in **timeline pixels centered at `(0, 0)` with `+X` right and `+Y` up** (e.g. `X ∈ [-960, +960]`, `Y ∈ [-540, +540]` on `1920×1080`). Resolve's UI displays `Pan/Tilt = 50 + px / 81.92`.
+
+### Linear Power Window (`Corrector 3`, `0x0870_xxxx` / `0x8870_xxxx`)
+- `0x0870_0009..000C`: `Soft 1..4` (`wire = ui * 16.0`)
+- `0x0870_0014`: 4 quad vertices (`f9` repeated `{ f1: f32 x, f2: f32 y }`) relative to `(Pan, Tilt)`
+- `0x0870_0015` / `0x0870_0016`: `Pan` / `Tilt` center in timeline pixels
+- `0x0870_0017` / `0x0870_0018`: `Size` / `Aspect` multipliers (`1.0` = UI `50.00`)
+- `0x0870_001C` / `0x0870_001D`: centroid `(cx, cy)` of the 4 quad vertices
+- `0x8870_000F`: **Enabled** (`2` = ON, `0` = OFF)
+- `0x8870_0010`: **Invert** (`2` = ON, `0` = OFF)
+- `0x8870_0012`: `Rotate` (`-deg / 180.0`)
+- `0x8870_0013`: **Mask / Subtract** (`2` = ON, `0` = OFF) — punches this window out of other windows on the same node
+- `0x8870_001E`: 3×3 perspective/tracker homography matrix (`f10`)
+
+### Circle Power Window (`Corrector 4`, `0x0850_xxxx` / `0x8850_xxxx`)
+- `0x0850_0001`: `Rotate` (`-deg / 180.0`)
+- `0x0850_0004` / `0x0850_0006`: `1.0 - Aspect` and `Aspect` (`Aspect = rx / ry = ui / 50.0`, `1.0` for a circle)
+- `0x0850_0005`: `Soft 1` (`wire = ui * 16.0`)
+- `0x0850_000B` / `0x0850_000C`: `Pan` / `Tilt` center in timeline pixels
+- `0x8850_0008`: **Enabled** (`2` = ON, `0` = OFF)
+- `0x8850_0009`: **Invert** (`2` = ON, `0` = OFF)
+- `0x8850_000A`: **Mask / Subtract** (`2` = ON, `0` = OFF)
+- `0x8850_000D`: vertical radius `ry` in timeline pixels (`rx = ry * Aspect`)
+- `0x8850_0010`: 3×3 perspective/tracker homography matrix (`f10`)
+
+### Tracking Storage (Manual Keyframes vs. Auto Cloud Tracker)
+- **Manual keyframes**: Repeated `f6` messages inside `Corrector 3` / `Corrector 4` where `f6.f1 = source_frame * 2` and `f6.f2` (`f1 = 2, f2 = 1`) carries updated `f3` parameter snapshots.
+- **Auto Cloud Tracker**: Static base geometry at the reference frame in `f6[0]`, plus per-frame `f6[0].f2.f4` entries (`f1 = source_frame * 2`) storing parameter **`0x8600_004F`** (`f2.f10`) = **row-major 3×3 projective homography** $H$ mapping reference-frame centered pixel coordinates $(x, y, 1)^T \to (x'/w', y'/w')$.
+- **Boolean combination rule**: All enabled non-Mask windows (`Mask = 0`) union together; all enabled Mask windows (`Mask = 2`) subtract from that union (each individually inverted first if `Invert = 2`).
+
+### Magic Mask (`Corrector 2`, `0x8830_xxxx`)
+- Stores user sample prompt coordinates `(x, y)` in `0x8830_0036` (`f4` keyed at `source_frame * 2`, `f23.f1.f2[].f3.{f1, f2}` normalized centered coords) and stroke metadata in `f10` (`0xC000_00B3`). Cached neural matte frames are not stored in the `.drp`.
+
+### OpenFX Node Plugins (`f1.f7.f10`)
+Color-node OpenFX plugins (built-in Resolve FX and third-party OFX) attach under `f1.f7.f10`:
+- `0xC000_0001`: `f2 = 2` (enabled)
+- `0xC000_0049`: `f5 = "<plugin_id>"` (e.g. `com.blackmagicdesign.resolvefx.gaussianblur`, `com.blackmagicdesign.resolvefx.mosaicblur`, `me.aagedal.ofx.multilayeranonymizer`)
+- `0xC000_005E`: `f5 = "<context>_<uuid>_<node_id>"` (`OfxImageEffectContextFilter` for built-in Resolve FX, `OfxImageEffectContextGeneral` for third-party OFX)
+- `0xC000_0063` / `0xC000_00D2`: `f4 = 1`
+- `0xC000_0087`: `f21` parameter table `{ f1: 0x4F4659 ("OFY"), f2: plugin_id, f3: context, f4: 1, f5: repeated { f1: param_name, f2: { f1: int | f2: f64le | f3: bool | f5: str } } }` (e.g. `HStrength` for Gaussian Blur, `blurRadius`/`distortAmount`/`frostedGlass` for Redact Anonymizer).
+
+---
+
 ## 6. Regenerating the Reference Corpus
 
 With DaVinci Resolve Studio running (or installed at `/Applications/DaVinci Resolve`):

@@ -1,10 +1,11 @@
 use super::time::{file_url_to_path, parse_frame_duration_to_fps, FcpTime};
 use nle_core::{
     frames_to_timecode, AlphaMode, BlendMode, Clip, ClipSourceKind, ColorConfig, DataLevels,
-    EffectCategory, EffectInstance, EffectParameter, Marker, MarkerScope, MediaAsset, MediaKind,
-    MotionTransform, NleError, NleFormat, NleResult, PointKeyframe, Project, ProjectBin,
-    ProjectReader, Rational, RetimeInterpolation, ScalarKeyframe, Sequence, SequenceKind,
-    SpeedKeyframe, Track, TrackKind, Transition,
+    EffectCategory, EffectInstance, EffectParameter, Marker, MarkerScope, MaskBlendMode,
+    MaskGeometry, MaskKeyframe, MaskLayer, MediaAsset, MediaKind, MotionTransform, NleError,
+    NleFormat, NleResult, PointKeyframe, Project, ProjectBin, ProjectReader, Rational,
+    RetimeInterpolation, ScalarKeyframe, Sequence, SequenceKind, SpeedKeyframe, Track, TrackKind,
+    Transition,
 };
 use roxmltree::{Document, Node, ParsingOptions};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -2380,6 +2381,7 @@ impl ParseContext {
                                     value: mode.to_string(),
                                     is_animated: false,
                                 }],
+                                masks: Vec::new(),
                             });
                         }
                     }
@@ -2486,6 +2488,7 @@ impl ParseContext {
                         is_intrinsic: false,
                         is_animated: false,
                         parameters: params,
+                        masks: Vec::new(),
                     });
                 }
                 "adjust-voiceIsolation" => {
@@ -2505,18 +2508,43 @@ impl ParseContext {
                             value: amt.to_string(),
                             is_animated: false,
                         }],
+                        masks: Vec::new(),
                     });
                 }
                 "filter-video-mask" => {
-                    let mask_names: Vec<String> = child
+                    let mut mask_names = Vec::new();
+                    let mut parsed_masks = Vec::new();
+                    let w = seq_width.max(1) as f64;
+                    let h = seq_height.max(1) as f64;
+                    for mnode in child
                         .children()
                         .filter(|n| n.is_element() && n.tag_name().name().starts_with("mask-"))
-                        .map(|n| {
-                            n.attribute("name")
-                                .unwrap_or(n.tag_name().name())
-                                .to_string()
-                        })
-                        .collect();
+                    {
+                        let mname = mnode
+                            .attribute("name")
+                            .unwrap_or(mnode.tag_name().name())
+                            .to_string();
+                        mask_names.push(mname.clone());
+                        if mnode.has_tag_name("mask-shape")
+                            && let Some(layer) = parse_fcpxml_mask_shape(
+                                mnode,
+                                &mname,
+                                w,
+                                h,
+                                clip_local_start,
+                                clip_dur_sec,
+                            )
+                        {
+                            parsed_masks.push(layer);
+                        }
+                    }
+                    let is_inverted = child
+                        .attribute("inverted")
+                        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                        .unwrap_or(false);
+                    if is_inverted && parsed_masks.len() == 1 {
+                        parsed_masks[0].inverted = !parsed_masks[0].inverted;
+                    }
                     for inner in child
                         .children()
                         .filter(|n| n.is_element() && n.has_tag_name("filter-video"))
@@ -2529,6 +2557,12 @@ impl ParseContext {
                                 value: mask_names.join(", "),
                                 is_animated: false,
                             });
+                        }
+                        if !parsed_masks.is_empty() {
+                            if parsed_masks.iter().any(|m| m.is_tracked()) {
+                                fx.is_animated = true;
+                            }
+                            fx.masks = parsed_masks.clone();
                         }
                         effects.push(fx);
                     }
@@ -2605,6 +2639,7 @@ impl ParseContext {
             is_intrinsic: false,
             is_animated,
             parameters,
+            masks: Vec::new(),
         }
     }
 
@@ -3081,7 +3116,12 @@ fn infer_fcp_effect_category(name: &str, match_name: &str, kind: TrackKind) -> E
         EffectCategory::Keying
     } else if lower.contains("stabiliz") {
         EffectCategory::Stabilization
-    } else if lower.contains("sharpen") || lower.contains("vignette") || lower.contains("glow") {
+    } else if lower.contains("sharpen")
+        || lower.contains("vignette")
+        || lower.contains("glow")
+        || lower.contains("pixellate")
+        || lower.contains("mosaic")
+    {
         EffectCategory::Stylize
     } else if lower.contains("distort") || lower.contains("corner") || lower.contains("fisheye") {
         EffectCategory::Distort
@@ -3090,4 +3130,236 @@ fn infer_fcp_effect_category(name: &str, match_name: &str, kind: TrackKind) -> E
     } else {
         EffectCategory::Plugin
     }
+}
+
+fn parse_fcpxml_mask_shape(
+    mnode: Node<'_, '_>,
+    name: &str,
+    frame_w: f64,
+    frame_h: f64,
+    clip_local_start: FcpTime,
+    clip_dur_sec: f64,
+) -> Option<MaskLayer> {
+    let enabled = mnode.attribute("enabled").map(|v| v != "0").unwrap_or(true);
+    let blend_mode = match mnode
+        .attribute("blendMode")
+        .unwrap_or("add")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "subtract" => MaskBlendMode::Subtract,
+        "intersect" => MaskBlendMode::Intersect,
+        _ => MaskBlendMode::Add,
+    };
+
+    let mut rad_x = frame_h * 0.25;
+    let mut rad_y = frame_h * 0.25;
+    let mut curvature = 1.0_f64;
+    let mut feather_px = 0.0_f64;
+    let mut invert = false;
+    let mut pos_x = 0.0_f64;
+    let mut pos_y = 0.0_f64;
+    let mut scale_x = 1.0_f64;
+    let mut scale_y = 1.0_f64;
+    let mut rot_deg = 0.0_f64;
+
+    let mut pos_kfs: Vec<PointKeyframe> = Vec::new();
+    let mut scale_kfs: Vec<PointKeyframe> = Vec::new();
+    let mut rot_kfs: Vec<ScalarKeyframe> = Vec::new();
+
+    for p in mnode
+        .descendants()
+        .filter(|n| n.is_element() && n.has_tag_name("param"))
+    {
+        let pname = p.attribute("name").unwrap_or("").to_ascii_lowercase();
+        let val = p.attribute("value").unwrap_or("").trim();
+        match pname.as_str() {
+            "radius" => {
+                if let Some((rx, ry)) = parse_f64_pair(val) {
+                    rad_x = rx.abs().max(1.0);
+                    rad_y = ry.abs().max(1.0);
+                }
+            }
+            "curvature" => {
+                if let Ok(c) = val.trim_end_matches('%').parse::<f64>() {
+                    curvature = if val.ends_with('%') || c > 1.0 {
+                        (c / 100.0).clamp(0.0, 1.0)
+                    } else {
+                        c.clamp(0.0, 1.0)
+                    };
+                }
+            }
+            "feather" => {
+                if let Ok(f) = val.parse::<f64>() {
+                    feather_px = f.max(0.0);
+                }
+            }
+            "invert mask" | "invert" => {
+                invert = val == "1" || val.eq_ignore_ascii_case("true");
+            }
+            "position" => {
+                if let Some((x, y)) = parse_f64_pair(val) {
+                    pos_x = x;
+                    pos_y = y;
+                }
+                let kfs = parse_fcpxml_point_keyframes(
+                    p,
+                    clip_local_start,
+                    clip_dur_sec,
+                    |x, y| (x, y),
+                );
+                if kfs.len() > 1 {
+                    pos_kfs = kfs;
+                }
+            }
+            "scale" => {
+                if let Some((sx, sy)) = parse_f64_pair(val) {
+                    scale_x = sx.abs().max(1e-4);
+                    scale_y = sy.abs().max(1e-4);
+                }
+                let kfs = parse_fcpxml_point_keyframes(
+                    p,
+                    clip_local_start,
+                    clip_dur_sec,
+                    |x, y| (x, y),
+                );
+                if kfs.len() > 1 {
+                    scale_kfs = kfs;
+                }
+            }
+            "rotation" => {
+                if let Ok(r) = val.parse::<f64>() {
+                    rot_deg = -r;
+                }
+                let kfs = parse_fcpxml_scalar_keyframes(p, clip_local_start, clip_dur_sec, |s| {
+                    s.parse::<f64>().ok().map(|r| -r)
+                });
+                if kfs.len() > 1 {
+                    rot_kfs = kfs;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let feather = (feather_px / frame_w.max(1.0)).clamp(0.0, 0.5);
+    let cx = 0.5 + pos_x / frame_w;
+    let cy = 0.5 - pos_y / frame_h;
+    let rx = ((rad_x * scale_x) / frame_w).max(1e-4);
+    let ry = ((rad_y * scale_y) / frame_h).max(1e-4);
+
+    let geometry = if curvature >= 0.5 {
+        MaskGeometry::Ellipse {
+            center_x: cx,
+            center_y: cy,
+            radius_x: rx,
+            radius_y: ry,
+            rotation_deg: rot_deg,
+        }
+    } else {
+        let rad = rot_deg.to_radians();
+        let (sin_r, cos_r) = rad.sin_cos();
+        let rot_corner = |dx_n: f64, dy_n: f64| -> (f64, f64) {
+            let px = dx_n * frame_w;
+            let py = dy_n * frame_h;
+            let rpx = px * cos_r - py * sin_r;
+            let rpy = px * sin_r + py * cos_r;
+            (cx + rpx / frame_w, cy + rpy / frame_h)
+        };
+        MaskGeometry::Quad {
+            corners: [
+                rot_corner(-rx, -ry),
+                rot_corner(rx, -ry),
+                rot_corner(rx, ry),
+                rot_corner(-rx, ry),
+            ],
+        }
+    };
+
+    let mut times: Vec<f64> = Vec::new();
+    for k in &pos_kfs {
+        times.push(k.time_sec);
+    }
+    for k in &scale_kfs {
+        times.push(k.time_sec);
+    }
+    for k in &rot_kfs {
+        times.push(k.time_sec);
+    }
+    times.sort_by(|a, b| a.total_cmp(b));
+    times.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
+
+    let sample_pt = |kfs: &[PointKeyframe], t: f64, def: (f64, f64)| -> (f64, f64) {
+        if kfs.is_empty() {
+            return def;
+        }
+        if t <= kfs[0].time_sec {
+            return (kfs[0].x, kfs[0].y);
+        }
+        if t >= kfs[kfs.len() - 1].time_sec {
+            let l = kfs.last().unwrap();
+            return (l.x, l.y);
+        }
+        for w in kfs.windows(2) {
+            if t >= w[0].time_sec && t <= w[1].time_sec {
+                let dt = w[1].time_sec - w[0].time_sec;
+                let a = if dt > 1e-9 { (t - w[0].time_sec) / dt } else { 0.0 };
+                return (
+                    w[0].x + (w[1].x - w[0].x) * a,
+                    w[0].y + (w[1].y - w[0].y) * a,
+                );
+            }
+        }
+        def
+    };
+    let sample_sc = |kfs: &[ScalarKeyframe], t: f64, def: f64| -> f64 {
+        if kfs.is_empty() {
+            return def;
+        }
+        if t <= kfs[0].time_sec {
+            return kfs[0].value;
+        }
+        if t >= kfs[kfs.len() - 1].time_sec {
+            return kfs.last().unwrap().value;
+        }
+        for w in kfs.windows(2) {
+            if t >= w[0].time_sec && t <= w[1].time_sec {
+                let dt = w[1].time_sec - w[0].time_sec;
+                let a = if dt > 1e-9 { (t - w[0].time_sec) / dt } else { 0.0 };
+                return w[0].value + (w[1].value - w[0].value) * a;
+            }
+        }
+        def
+    };
+
+    let mut keyframes = Vec::new();
+    if times.len() > 1 {
+        for t in times {
+            let (px, py) = sample_pt(&pos_kfs, t, (pos_x, pos_y));
+            let (sx, sy) = sample_pt(&scale_kfs, t, (scale_x, scale_y));
+            let rr = sample_sc(&rot_kfs, t, rot_deg);
+            keyframes.push(MaskKeyframe {
+                time_sec: t,
+                center_x: 0.5 + px / frame_w,
+                center_y: 0.5 - py / frame_h,
+                radius_x: ((rad_x * sx.abs()) / frame_w).max(1e-4),
+                radius_y: ((rad_y * sy.abs()) / frame_h).max(1e-4),
+                rotation_deg: rr,
+                feather: Some(feather),
+                homography: None,
+            });
+        }
+    }
+
+    Some(MaskLayer {
+        name: name.to_string(),
+        blend_mode,
+        inverted: invert,
+        enabled,
+        opacity: 100.0,
+        feather,
+        expansion: 0.0,
+        geometry,
+        keyframes,
+    })
 }

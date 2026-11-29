@@ -1039,6 +1039,10 @@ pub struct EffectInstance {
     pub is_intrinsic: bool,
     pub is_animated: bool,
     pub parameters: Vec<EffectParameter>,
+    /// Optional masks (positive shapes, negative/occlusion subtraction masks, tracked paths,
+    /// or AI masks) restricting where this effect applies on the clip.
+    #[serde(default)]
+    pub masks: Vec<crate::mask::MaskLayer>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

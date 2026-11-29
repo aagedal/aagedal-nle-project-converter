@@ -484,10 +484,278 @@ pub enum RetimeInterpolation {
 
 /// Control point on a clip's variable speed ramp curve mapping clip-local timeline seconds
 /// to source media seconds (0-based from media start).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+///
+/// Smooth speed-ramp ease transitions around an interior knot `P = (timeline_sec, source_sec)`
+/// are represented by `ease_in_sec` (duration along the incoming segment before `P`) and
+/// `ease_out_sec` (duration along the outgoing segment after `P`), matching DaVinci Resolve's
+/// `MediaTimemapBA` corner-rounding handles, Premiere Pro's `type=7/8` split speed-ramp keyframes,
+/// and Final Cut Pro's OZML `Time Map` segment-transition tangents.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct SpeedKeyframe {
     pub timeline_sec: f64,
     pub source_sec: f64,
+    /// Smooth speed-ramp ease-in duration (seconds >= 0) before this knot along the incoming segment.
+    #[serde(default)]
+    pub ease_in_sec: f64,
+    /// Smooth speed-ramp ease-out duration (seconds >= 0) after this knot along the outgoing segment.
+    #[serde(default)]
+    pub ease_out_sec: f64,
+}
+
+impl SpeedKeyframe {
+    /// Sharp (linear corner) speed keyframe with zero easing.
+    pub fn linear(timeline_sec: f64, source_sec: f64) -> Self {
+        Self {
+            timeline_sec,
+            source_sec,
+            ease_in_sec: 0.0,
+            ease_out_sec: 0.0,
+        }
+    }
+
+    /// Eased speed keyframe with explicit incoming and outgoing transition durations in seconds.
+    pub fn eased(
+        timeline_sec: f64,
+        source_sec: f64,
+        ease_in_sec: f64,
+        ease_out_sec: f64,
+    ) -> Self {
+        Self {
+            timeline_sec,
+            source_sec,
+            ease_in_sec: if ease_in_sec.is_finite() {
+                ease_in_sec.max(0.0)
+            } else {
+                0.0
+            },
+            ease_out_sec: if ease_out_sec.is_finite() {
+                ease_out_sec.max(0.0)
+            } else {
+                0.0
+            },
+        }
+    }
+}
+
+/// Compute non-overlapping `(ease_in_sec, ease_out_sec)` durations for each knot in `pts`.
+pub fn clamped_speed_ease_handles(pts: &[SpeedKeyframe]) -> Vec<(f64, f64)> {
+    let n = pts.len();
+    let mut out = vec![(0.0_f64, 0.0_f64); n];
+    if n < 3 {
+        return out;
+    }
+    for i in 1..(n - 1) {
+        let dt_prev = (pts[i].timeline_sec - pts[i - 1].timeline_sec).max(0.0);
+        let dt_next = (pts[i + 1].timeline_sec - pts[i].timeline_sec).max(0.0);
+        let ein = if pts[i].ease_in_sec.is_finite() {
+            pts[i].ease_in_sec.clamp(0.0, dt_prev)
+        } else {
+            0.0
+        };
+        let eout = if pts[i].ease_out_sec.is_finite() {
+            pts[i].ease_out_sec.clamp(0.0, dt_next)
+        } else {
+            0.0
+        };
+        out[i] = (ein, eout);
+    }
+    for i in 0..(n - 1) {
+        let dt = (pts[i + 1].timeline_sec - pts[i].timeline_sec).max(0.0);
+        let sum = out[i].1 + out[i + 1].0;
+        if sum > dt && sum > 1e-9 {
+            let scale = dt / sum;
+            out[i].1 *= scale;
+            out[i + 1].0 *= scale;
+        }
+    }
+    out
+}
+
+/// Evaluate a canonical `SpeedKeyframe` curve (`timeline_sec -> source_sec`) at `t`,
+/// honoring G1 quadratic-Bezier ease transitions at smoothed interior knots.
+pub fn eval_speed_curve(pts: &[SpeedKeyframe], t: f64) -> f64 {
+    if pts.is_empty() {
+        return 0.0;
+    }
+    if pts.len() == 1 || t <= pts[0].timeline_sec {
+        return pts[0].source_sec;
+    }
+    let last = pts[pts.len() - 1];
+    if t >= last.timeline_sec {
+        return last.source_sec;
+    }
+
+    let eases = clamped_speed_ease_handles(pts);
+    for i in 1..(pts.len() - 1) {
+        let (ein, eout) = eases[i];
+        if ein <= 1e-6 && eout <= 1e-6 {
+            continue;
+        }
+        let xi = pts[i].timeline_sec;
+        let yi = pts[i].source_sec;
+        let xa = xi - ein;
+        let xb = xi + eout;
+        if t >= xa && t <= xb {
+            let dt_prev = xi - pts[i - 1].timeline_sec;
+            let dt_next = pts[i + 1].timeline_sec - xi;
+            let s_in = if dt_prev.abs() > 1e-9 {
+                (yi - pts[i - 1].source_sec) / dt_prev
+            } else {
+                0.0
+            };
+            let s_out = if dt_next.abs() > 1e-9 {
+                (pts[i + 1].source_sec - yi) / dt_next
+            } else {
+                0.0
+            };
+            let ya = yi - s_in * ein;
+            let yb = yi + s_out * eout;
+            let a = eout - ein;
+            let u = if a.abs() < 1e-9 {
+                ((t - xa) / (ein + eout).max(1e-9)).clamp(0.0, 1.0)
+            } else {
+                let disc = (ein * ein + a * (t - xa)).max(0.0);
+                ((-ein + disc.sqrt()) / a).clamp(0.0, 1.0)
+            };
+            let om = 1.0 - u;
+            return om * om * ya + 2.0 * u * om * yi + u * u * yb;
+        }
+    }
+
+    for w in pts.windows(2) {
+        let (t0, y0) = (w[0].timeline_sec, w[0].source_sec);
+        let (t1, y1) = (w[1].timeline_sec, w[1].source_sec);
+        if t >= t0 && t <= t1 {
+            if (t1 - t0).abs() < 1e-9 {
+                return y1;
+            }
+            let alpha = (t - t0) / (t1 - t0);
+            return y0 + (y1 - y0) * alpha;
+        }
+    }
+    last.source_sec
+}
+
+/// Result of slicing a full-media speed-ramp curve to a clip's visible timeline window.
+#[derive(Debug, Clone)]
+pub struct SlicedSpeedCurve {
+    pub speed_percent: f64,
+    pub reversed: bool,
+    pub freeze_hold_sec: Option<f64>,
+    pub speed_keyframes: Vec<SpeedKeyframe>,
+    pub source_start_sec: f64,
+    pub source_end_sec: f64,
+    pub source_min_sec: f64,
+    pub source_max_sec: f64,
+}
+
+/// Slice a speed-ramp curve `pts` (in curve-domain seconds) to the visible clip window
+/// `[t_start, t_start + clip_dur_sec]`, shifting `timeline_sec` to 0-based clip-local seconds.
+///
+/// Simplifies collinear linear interior knots and collapses single-segment slices to constant
+/// speed or freeze-frame (`speed_keyframes` empty).
+pub fn slice_speed_curve(
+    pts: &[SpeedKeyframe],
+    t_start: f64,
+    clip_dur_sec: f64,
+) -> Option<SlicedSpeedCurve> {
+    if pts.len() < 2 || !clip_dur_sec.is_finite() || clip_dur_sec <= 1e-6 {
+        return None;
+    }
+    let t0 = t_start.max(0.0);
+    let t1 = t0 + clip_dur_sec;
+    let eases = clamped_speed_ease_handles(pts);
+
+    let y_start = eval_speed_curve(pts, t0);
+    let y_end = eval_speed_curve(pts, t1);
+
+    let mut raw: Vec<SpeedKeyframe> = Vec::with_capacity(pts.len());
+    raw.push(SpeedKeyframe::linear(0.0, y_start));
+    for (idx, pt) in pts.iter().enumerate() {
+        if pt.timeline_sec > t0 + 1e-4 && pt.timeline_sec < t1 - 1e-4 {
+            let local_t = pt.timeline_sec - t0;
+            let (ein, eout) = eases[idx];
+            raw.push(SpeedKeyframe::eased(
+                local_t,
+                pt.source_sec,
+                ein.min(local_t),
+                eout.min(clip_dur_sec - local_t),
+            ));
+        }
+    }
+    raw.push(SpeedKeyframe::linear(clip_dur_sec, y_end));
+
+    // Remove redundant strictly-collinear linear interior knots.
+    let mut out: Vec<SpeedKeyframe> = Vec::with_capacity(raw.len());
+    for i in 0..raw.len() {
+        if i > 0 && i + 1 < raw.len() {
+            let p = raw[i];
+            if p.ease_in_sec <= 1e-5 && p.ease_out_sec <= 1e-5 {
+                let prev = *out.last().unwrap();
+                let next = raw[i + 1];
+                let dt1 = p.timeline_sec - prev.timeline_sec;
+                let dt2 = next.timeline_sec - p.timeline_sec;
+                if dt1 > 1e-6 && dt2 > 1e-6 {
+                    let s1 = (p.source_sec - prev.source_sec) / dt1;
+                    let s2 = (next.source_sec - p.source_sec) / dt2;
+                    if (s1 - s2).abs() < 5e-4 {
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(raw[i]);
+    }
+
+    let source_min_sec = out
+        .iter()
+        .map(|k| k.source_sec)
+        .fold(f64::INFINITY, f64::min)
+        .max(0.0);
+    let source_max_sec = out
+        .iter()
+        .map(|k| k.source_sec)
+        .fold(0.0_f64, f64::max)
+        .max(source_min_sec);
+
+    if out.len() <= 2 {
+        let dy = y_end - y_start;
+        if dy.abs() < 1e-5 {
+            return Some(SlicedSpeedCurve {
+                speed_percent: 0.0,
+                reversed: false,
+                freeze_hold_sec: Some(y_start.max(0.0)),
+                speed_keyframes: Vec::new(),
+                source_start_sec: y_start.max(0.0),
+                source_end_sec: y_start.max(0.0),
+                source_min_sec,
+                source_max_sec,
+            });
+        }
+        let spd = (dy / clip_dur_sec) * 100.0;
+        return Some(SlicedSpeedCurve {
+            speed_percent: spd,
+            reversed: spd < 0.0,
+            freeze_hold_sec: None,
+            speed_keyframes: Vec::new(),
+            source_start_sec: y_start.max(0.0),
+            source_end_sec: y_end.max(0.0),
+            source_min_sec,
+            source_max_sec,
+        });
+    }
+
+    let avg_speed = ((y_end - y_start) / clip_dur_sec) * 100.0;
+    Some(SlicedSpeedCurve {
+        speed_percent: avg_speed,
+        reversed: avg_speed < 0.0,
+        freeze_hold_sec: None,
+        speed_keyframes: out,
+        source_start_sec: y_start.max(0.0),
+        source_end_sec: y_end.max(0.0),
+        source_min_sec,
+        source_max_sec,
+    })
 }
 
 /// Control point on a clip-local scalar parameter animation curve (opacity %, audio volume dB,
@@ -743,6 +1011,10 @@ pub struct Clip {
     /// Retime frame interpolation mode (`FrameSampling` / `FrameBlending` / `OpticalFlow`).
     #[serde(default)]
     pub retime_interpolation: RetimeInterpolation,
+    /// Whether audio pitch preservation is explicitly enabled/disabled for retimed audio clips
+    /// (Premiere `MaintainAudioPitch` / `AudioTimeScalerSettings.mp`, FCP `Preserve Pitch`).
+    #[serde(default)]
+    pub maintain_audio_pitch: Option<bool>,
     pub enabled: bool,
     pub audio_channel: u32,
     pub link_group_id: Option<String>,
@@ -806,6 +1078,7 @@ impl Default for Clip {
             reversed: false,
             speed_keyframes: Vec::new(),
             retime_interpolation: RetimeInterpolation::Default,
+            maintain_audio_pitch: None,
             enabled: true,
             audio_channel: 0,
             link_group_id: None,

@@ -4,11 +4,12 @@ pub mod sqlite;
 use crate::fcpxml::time::FcpTime;
 use bplist::{parse_bplist_nskeyed, PlistValue};
 use nle_core::{
-    frames_to_timecode, AiMaskKind, AlphaMode, BlendMode, Clip, ClipSourceKind, ColorConfig,
-    DataLevels, EffectCategory, EffectInstance, EffectParameter, Marker, MarkerScope,
-    MaskBlendMode, MaskGeometry, MaskKeyframe, MaskLayer, MediaAsset, MediaKind, MotionTransform,
-    NleError, NleFormat, NleResult, Project, ProjectBin, ProjectReader, Rational,
-    RetimeInterpolation, Sequence, SequenceKind, SpeedKeyframe, Track, TrackKind, Transition,
+    eval_speed_curve, frames_to_timecode, slice_speed_curve, AiMaskKind, AlphaMode, BlendMode,
+    Clip, ClipSourceKind, ColorConfig, DataLevels, EffectCategory, EffectInstance, EffectParameter,
+    Marker, MarkerScope, MaskBlendMode, MaskGeometry, MaskKeyframe, MaskLayer, MediaAsset,
+    MediaKind, MotionTransform, NleError, NleFormat, NleResult, Project, ProjectBin, ProjectReader,
+    Rational, RetimeInterpolation, Sequence, SequenceKind, SpeedKeyframe, Track, TrackKind,
+    Transition,
 };
 use roxmltree::{Document, ParsingOptions};
 use sqlite::{SqlValue, SqliteDb};
@@ -1577,6 +1578,117 @@ fn parse_bundle_item(
                     );
                     let (v_tracks, a_tracks) = inner_tb.finish();
                     let has_inner_audio = a_tracks.iter().any(|t| !t.clips.is_empty());
+
+                    let mut stacks = graph.named_child_items(pk, "videoEffects");
+                    stacks.extend(graph.named_child_items(pk, "audioEffects"));
+                    let (motion, opacity, blend_mode, volume_db, effects) = extract_bundle_effects(
+                        graph,
+                        &stacks,
+                        tb.seq_width,
+                        tb.seq_height,
+                        clipped_start.as_seconds(),
+                        next_id,
+                    );
+                    let (fade_in_frames, fade_out_frames) = extract_bundle_fades(pl, tb.seq_fps);
+                    let clip_enabled = !pl
+                        .get("disabled")
+                        .and_then(PlistValue::as_bool)
+                        .unwrap_or(false);
+                    let retiming = extract_bundle_retiming(graph, pk, pl, clipped_start, clipped_dur);
+
+                    // FCP's "Add Freeze Frame" wraps a single media clip in an inline compound clip
+                    // with `isFreezeFrame = true` and a 0%-speed FFRetimingVideoEffect holding at
+                    // `freeze_hold_sec` into the inner clip. Unwrap single-clip freeze frames directly
+                    // into a clean 0%-speed Media clip at the exact composed source frame.
+                    let is_freeze_wrapper = pl
+                        .get("isFreezeFrame")
+                        .and_then(PlistValue::as_bool)
+                        .unwrap_or(false);
+                    let single_inner_video = if is_freeze_wrapper
+                        && v_tracks.len() == 1
+                        && v_tracks[0].clips.len() == 1
+                        && v_tracks[0].clips[0].source_kind == ClipSourceKind::Media
+                    {
+                        Some(&v_tracks[0].clips[0])
+                    } else {
+                        None
+                    };
+                    if let (Some(inner_clip), Some(hold_in_inner_sec)) =
+                        (single_inner_video, retiming.freeze_hold_sec)
+                    {
+                        let inner_src_fps = inner_clip.source_fps;
+                        let inner_fps_f = inner_src_fps.as_f64().max(1.0);
+                        let frozen_src_sec = if !inner_clip.speed_keyframes.is_empty() {
+                            eval_speed_curve(&inner_clip.speed_keyframes, hold_in_inner_sec)
+                        } else {
+                            let inner_start_sec = (inner_clip.source_in_frame.max(0) as f64) / inner_fps_f;
+                            let spd = if inner_clip.speed_percent.is_finite() {
+                                inner_clip.speed_percent / 100.0
+                            } else {
+                                1.0
+                            };
+                            (inner_start_sec + hold_in_inner_sec * spd).max(0.0)
+                        };
+                        let hold_frame = (frozen_src_sec * inner_fps_f).round().max(0.0) as i64;
+                        let cid = format!("fcpb-clip-{}", *next_id);
+                        *next_id += 1;
+                        let mut merged_effects = inner_clip.effects.clone();
+                        merged_effects.extend(effects);
+                        tb.place_video_clip(
+                            lane.max(0) as usize,
+                            Clip {
+                                id: cid,
+                                name: clip_name,
+                                media_id: inner_clip.media_id.clone(),
+                                media_path: inner_clip.media_path.clone(),
+                                media_kind: inner_clip.media_kind,
+                                source_kind: ClipSourceKind::Media,
+                                active_angle: None,
+                                start_frame,
+                                end_frame,
+                                source_in_frame: hold_frame,
+                                source_out_frame: hold_frame + 1,
+                                source_in_ticks: None,
+                                source_out_ticks: None,
+                                source_fps: inner_src_fps,
+                                source_width: inner_clip.source_width,
+                                source_height: inner_clip.source_height,
+                                speed_percent: 0.0,
+                                reversed: false,
+                                speed_keyframes: Vec::new(),
+                                retime_interpolation: retiming.retime_interpolation,
+                                maintain_audio_pitch: None,
+                                enabled: clip_enabled,
+                                audio_channel: 0,
+                                link_group_id: None,
+                                label_name: None,
+                                label_preset_index: None,
+                                motion,
+                                opacity,
+                                blend_mode,
+                                fade_in_frames,
+                                fade_out_frames,
+                                lumetri_effects: Vec::new(),
+                                effects: merged_effects,
+                                markers: Vec::new(),
+                                ..Default::default()
+                            },
+                        );
+                        walk_bundle_anchored_items(
+                            graph,
+                            pk,
+                            timeline_offset,
+                            clipped_start,
+                            assets_by_id,
+                            containers_by_id,
+                            tb,
+                            markers,
+                            inline_compounds,
+                            next_id,
+                        );
+                        return;
+                    }
+
                     let mut comp_seq = Sequence {
                         id: comp_seq_id.clone(),
                         name: clip_name.clone(),
@@ -1597,27 +1709,8 @@ fn parse_bundle_item(
                     comp_seq.duration_frames = comp_seq.computed_duration_frames();
                     inline_compounds.push(comp_seq);
 
-                    let mut stacks = graph.named_child_items(pk, "videoEffects");
-                    stacks.extend(graph.named_child_items(pk, "audioEffects"));
-                    let (motion, opacity, blend_mode, volume_db, effects) = extract_bundle_effects(
-                        graph,
-                        &stacks,
-                        tb.seq_width,
-                        tb.seq_height,
-                        clipped_start.as_seconds(),
-                        next_id,
-                    );
-                    let (fade_in_frames, fade_out_frames) = extract_bundle_fades(pl, tb.seq_fps);
-                    let clip_enabled = !pl
-                        .get("disabled")
-                        .and_then(PlistValue::as_bool)
-                        .unwrap_or(false);
-                    let (speed_percent, reversed, speed_keyframes) =
-                        extract_bundle_retiming(graph, pk, pl, clipped_dur);
-                    let src_in_frame = clipped_start.to_frames(vp_fps).max(0);
-                    let src_out_frame = (clipped_start + clipped_dur)
-                        .to_frames(vp_fps)
-                        .max(src_in_frame + 1);
+                    let (src_in_frame, src_out_frame) =
+                        resolve_bundle_source_frames(clipped_start, clipped_dur, FcpTime::ZERO, vp_fps, &retiming);
                     let link_group_id = if has_inner_audio {
                         let lg = format!("fcpb-link-{}", *next_id);
                         *next_id += 1;
@@ -1646,10 +1739,11 @@ fn parse_bundle_item(
                             source_fps: vp_fps,
                             source_width: vp_w,
                             source_height: vp_h,
-                            speed_percent,
-                            reversed,
-                            speed_keyframes: speed_keyframes.clone(),
-                            retime_interpolation: RetimeInterpolation::Default,
+                            speed_percent: retiming.speed_percent,
+                            reversed: retiming.reversed,
+                            speed_keyframes: retiming.speed_keyframes.clone(),
+                            retime_interpolation: retiming.retime_interpolation,
+                            maintain_audio_pitch: retiming.maintain_audio_pitch,
                             enabled: clip_enabled,
                             audio_channel: 0,
                             link_group_id: link_group_id.clone(),
@@ -1689,10 +1783,11 @@ fn parse_bundle_item(
                                 source_fps: vp_fps,
                                 source_width: vp_w,
                                 source_height: vp_h,
-                                speed_percent,
-                                reversed,
-                                speed_keyframes,
-                                retime_interpolation: RetimeInterpolation::Default,
+                                speed_percent: retiming.speed_percent,
+                                reversed: retiming.reversed,
+                                speed_keyframes: retiming.speed_keyframes,
+                                retime_interpolation: retiming.retime_interpolation,
+                                maintain_audio_pitch: retiming.maintain_audio_pitch,
                                 enabled: clip_enabled,
                                 audio_channel: 1,
                                 link_group_id,
@@ -1763,8 +1858,7 @@ fn parse_bundle_item(
                 .and_then(PlistValue::as_bool)
                 .unwrap_or(false);
 
-            let (speed_percent, reversed, speed_keyframes) =
-                extract_bundle_retiming(graph, pk, pl, clipped_dur);
+            let retiming = extract_bundle_retiming(graph, pk, pl, clipped_start, clipped_dur);
 
             let mut clip_markers = Vec::new();
             extract_bundle_markers(
@@ -1795,10 +1889,13 @@ fn parse_bundle_item(
                 };
                 let container_fps = target_seq.frame_rate;
                 let tc_base = FcpTime::from_frames(target_seq.start_tc_frame, container_fps);
-                let src_in_frame = (clipped_start - tc_base).to_frames(container_fps).max(0);
-                let src_out_frame = ((clipped_start + clipped_dur) - tc_base)
-                    .to_frames(container_fps)
-                    .max(src_in_frame + 1);
+                let (src_in_frame, src_out_frame) = resolve_bundle_source_frames(
+                    clipped_start,
+                    clipped_dur,
+                    tc_base,
+                    container_fps,
+                    &retiming,
+                );
                 let emit_video = has_video_comp || !target_seq.video_tracks.is_empty();
                 let emit_audio = has_audio_comp
                     || target_seq
@@ -1834,10 +1931,11 @@ fn parse_bundle_item(
                             source_fps: container_fps,
                             source_width: target_seq.width,
                             source_height: target_seq.height,
-                            speed_percent,
-                            reversed,
-                            speed_keyframes: speed_keyframes.clone(),
-                            retime_interpolation: RetimeInterpolation::Default,
+                            speed_percent: retiming.speed_percent,
+                            reversed: retiming.reversed,
+                            speed_keyframes: retiming.speed_keyframes.clone(),
+                            retime_interpolation: retiming.retime_interpolation,
+                            maintain_audio_pitch: retiming.maintain_audio_pitch,
                             enabled: clip_enabled,
                             audio_channel: 0,
                             link_group_id: link_group_id.clone(),
@@ -1878,10 +1976,11 @@ fn parse_bundle_item(
                             source_fps: container_fps,
                             source_width: target_seq.width,
                             source_height: target_seq.height,
-                            speed_percent,
-                            reversed,
-                            speed_keyframes,
-                            retime_interpolation: RetimeInterpolation::Default,
+                            speed_percent: retiming.speed_percent,
+                            reversed: retiming.reversed,
+                            speed_keyframes: retiming.speed_keyframes,
+                            retime_interpolation: retiming.retime_interpolation,
+                            maintain_audio_pitch: retiming.maintain_audio_pitch,
                             enabled: clip_enabled,
                             audio_channel: 1,
                             link_group_id,
@@ -1947,10 +2046,13 @@ fn parse_bundle_item(
                 )
             };
 
-            let src_in_frame = (clipped_start - asset_start).to_frames(vp_fps).max(0);
-            let src_out_frame = ((clipped_start + clipped_dur) - asset_start)
-                .to_frames(vp_fps)
-                .max(src_in_frame + 1);
+            let (src_in_frame, src_out_frame) = resolve_bundle_source_frames(
+                clipped_start,
+                clipped_dur,
+                asset_start,
+                vp_fps,
+                &retiming,
+            );
 
             let emit_video = has_video_comp || (!has_audio_comp && media_kind != MediaKind::Audio);
             let emit_audio = has_audio_comp || asset.map(|a| a.has_audio).unwrap_or(false);
@@ -2002,10 +2104,11 @@ fn parse_bundle_item(
                         source_fps: vp_fps,
                         source_width: vp_w,
                         source_height: vp_h,
-                        speed_percent,
-                        reversed,
-                        speed_keyframes: speed_keyframes.clone(),
-                        retime_interpolation: RetimeInterpolation::Default,
+                        speed_percent: retiming.speed_percent,
+                        reversed: retiming.reversed,
+                        speed_keyframes: retiming.speed_keyframes.clone(),
+                        retime_interpolation: retiming.retime_interpolation,
+                        maintain_audio_pitch: retiming.maintain_audio_pitch,
                         enabled: clip_enabled,
                         audio_channel: 0,
                         link_group_id: link_group_id.clone(),
@@ -2047,10 +2150,11 @@ fn parse_bundle_item(
                         source_fps: vp_fps,
                         source_width: vp_w,
                         source_height: vp_h,
-                        speed_percent,
-                        reversed,
-                        speed_keyframes,
-                        retime_interpolation: RetimeInterpolation::Default,
+                        speed_percent: retiming.speed_percent,
+                        reversed: retiming.reversed,
+                        speed_keyframes: retiming.speed_keyframes,
+                        retime_interpolation: retiming.retime_interpolation,
+                        maintain_audio_pitch: retiming.maintain_audio_pitch,
                         enabled: clip_enabled,
                         audio_channel: 1,
                         link_group_id,
@@ -2174,10 +2278,6 @@ fn emit_bundle_multicam_clip(
     let end_frame = (timeline_offset + clipped_dur - tb.tc_start)
         .to_frames(tb.seq_fps)
         .max(start_frame + 1);
-    let src_in_frame = (clipped_start - mc_tc_base).to_frames(mc_fps).max(0);
-    let src_out_frame = ((clipped_start + clipped_dur) - mc_tc_base)
-        .to_frames(mc_fps)
-        .max(src_in_frame + 1);
 
     let mut stacks = graph.named_child_items(owner_pk, "videoEffects");
     stacks.extend(graph.named_child_items(owner_pk, "audioEffects"));
@@ -2196,8 +2296,10 @@ fn emit_bundle_multicam_clip(
         .get("disabled")
         .and_then(PlistValue::as_bool)
         .unwrap_or(false);
-    let (speed_percent, reversed, speed_keyframes) =
-        extract_bundle_retiming(graph, owner_pk, owner_pl, clipped_dur);
+    let retiming =
+        extract_bundle_retiming(graph, owner_pk, owner_pl, clipped_start, clipped_dur);
+    let (src_in_frame, src_out_frame) =
+        resolve_bundle_source_frames(clipped_start, clipped_dur, mc_tc_base, mc_fps, &retiming);
     let mut clip_markers = Vec::new();
     extract_bundle_markers(
         graph,
@@ -2247,10 +2349,11 @@ fn emit_bundle_multicam_clip(
                 source_fps: mc_fps,
                 source_width: mc_w,
                 source_height: mc_h,
-                speed_percent,
-                reversed,
-                speed_keyframes: speed_keyframes.clone(),
-                retime_interpolation: RetimeInterpolation::Default,
+                speed_percent: retiming.speed_percent,
+                reversed: retiming.reversed,
+                speed_keyframes: retiming.speed_keyframes.clone(),
+                retime_interpolation: retiming.retime_interpolation,
+                maintain_audio_pitch: retiming.maintain_audio_pitch,
                 enabled: clip_enabled,
                 audio_channel: 0,
                 link_group_id: link_group_id.clone(),
@@ -2292,10 +2395,11 @@ fn emit_bundle_multicam_clip(
                 source_fps: mc_fps,
                 source_width: mc_w,
                 source_height: mc_h,
-                speed_percent,
-                reversed,
-                speed_keyframes,
-                retime_interpolation: RetimeInterpolation::Default,
+                speed_percent: retiming.speed_percent,
+                reversed: retiming.reversed,
+                speed_keyframes: retiming.speed_keyframes,
+                retime_interpolation: retiming.retime_interpolation,
+                maintain_audio_pitch: retiming.maintain_audio_pitch,
                 enabled: clip_enabled,
                 audio_channel: 1,
                 link_group_id,
@@ -2526,23 +2630,257 @@ fn extract_bundle_markers(
     }
 }
 
+struct BundleRetiming {
+    speed_percent: f64,
+    reversed: bool,
+    speed_keyframes: Vec<SpeedKeyframe>,
+    retime_interpolation: RetimeInterpolation,
+    maintain_audio_pitch: Option<bool>,
+    source_range_sec: Option<(f64, f64)>,
+    freeze_hold_sec: Option<f64>,
+}
+
+impl Default for BundleRetiming {
+    fn default() -> Self {
+        Self {
+            speed_percent: 100.0,
+            reversed: false,
+            speed_keyframes: Vec::new(),
+            retime_interpolation: RetimeInterpolation::Default,
+            maintain_audio_pitch: None,
+            source_range_sec: None,
+            freeze_hold_sec: None,
+        }
+    }
+}
+
+fn resolve_bundle_source_frames(
+    clipped_start: FcpTime,
+    clipped_dur: FcpTime,
+    asset_start: FcpTime,
+    fps: Rational,
+    retiming: &BundleRetiming,
+) -> (i64, i64) {
+    let fps_f = fps.as_f64().max(1.0);
+    let asset_start_sec = asset_start.as_seconds();
+    if let Some(hold_sec) = retiming.freeze_hold_sec {
+        let h = ((hold_sec - asset_start_sec).max(0.0) * fps_f).round() as i64;
+        return (h, h + 1);
+    }
+    if let Some((s_min, s_max)) = retiming.source_range_sec {
+        let s_in = ((s_min - asset_start_sec).max(0.0) * fps_f).round() as i64;
+        let s_out = (((s_max - asset_start_sec).max(0.0) * fps_f).round() as i64).max(s_in + 1);
+        return (s_in, s_out);
+    }
+    let src_in = (clipped_start - asset_start).to_frames(fps).max(0);
+    let src_out = ((clipped_start + clipped_dur) - asset_start)
+        .to_frames(fps)
+        .max(src_in + 1);
+    (src_in, src_out)
+}
+
+/// Parse Final Cut Pro OZML `FFRetimingVideoEffect` (`FFRetime`) / `FFRetimingAudioEffect`
+/// (`FFRetimeAudio`) `channelData` XML.
+fn parse_ozml_retiming(
+    xml_bytes: &[u8],
+) -> Option<(Vec<SpeedKeyframe>, RetimeInterpolation, Option<bool>)> {
+    let text = std::str::from_utf8(xml_bytes).ok()?;
+    let doc = Document::parse_with_options(
+        text,
+        ParsingOptions {
+            allow_dtd: true,
+            ..Default::default()
+        },
+    )
+    .ok()?;
+
+    let mut raw_pts: Vec<(f64, f64, Option<f64>, Option<f64>)> = Vec::new();
+    let mut interp = RetimeInterpolation::Default;
+    let mut preserve_pitch: Option<bool> = None;
+
+    for param in doc.descendants().filter(|n| n.has_tag_name("parameter")) {
+        let name = param.attribute("name").unwrap_or("");
+        let pid = param.attribute("id").unwrap_or("");
+        if name == "Time Map" || pid == "1002" {
+            if let Some(curve) = param.children().find(|n| n.has_tag_name("curve")) {
+                for kp in curve.children().filter(|n| n.has_tag_name("keypoint")) {
+                    let t = kp
+                        .children()
+                        .find(|n| n.has_tag_name("time"))
+                        .and_then(|n| n.text())
+                        .and_then(parse_ozml_rational_time_sec);
+                    let v = kp
+                        .children()
+                        .find(|n| n.has_tag_name("value"))
+                        .and_then(|n| n.text())
+                        .and_then(|s| s.trim().parse::<f64>().ok());
+                    let in_tan = kp
+                        .children()
+                        .find(|n| n.has_tag_name("inputTangentValue"))
+                        .and_then(|n| n.text())
+                        .and_then(|s| s.trim().parse::<f64>().ok())
+                        .filter(|x| x.is_finite() && *x > 1e-6);
+                    let out_tan = kp
+                        .children()
+                        .find(|n| n.has_tag_name("outputTangentValue"))
+                        .and_then(|n| n.text())
+                        .and_then(|s| s.trim().parse::<f64>().ok())
+                        .filter(|x| x.is_finite() && *x > 1e-6);
+                    if let (Some(t_sec), Some(src_sec)) = (t, v)
+                        && t_sec.is_finite()
+                        && src_sec.is_finite()
+                    {
+                        raw_pts.push((t_sec, src_sec, in_tan, out_tan));
+                    }
+                }
+            }
+        } else if name == "Frame Sampling" || pid == "1003" {
+            if let Some(val) = param
+                .children()
+                .find(|n| n.has_tag_name("curve"))
+                .and_then(|c| c.attribute("value"))
+                .and_then(|s| s.trim().parse::<u32>().ok())
+            {
+                interp = match val {
+                    0 => RetimeInterpolation::Default,
+                    1 => RetimeInterpolation::FrameSampling,
+                    2 => RetimeInterpolation::FrameBlending,
+                    3..=6 => RetimeInterpolation::OpticalFlow,
+                    _ => RetimeInterpolation::Default,
+                };
+            }
+        } else if name == "Preserve Pitch" || pid == "1016" {
+            if let Some(val) = param
+                .children()
+                .find(|n| n.has_tag_name("curve"))
+                .and_then(|c| c.attribute("value"))
+                .and_then(|s| s.trim().parse::<i32>().ok())
+            {
+                preserve_pitch = Some(val != 0);
+            }
+        }
+    }
+
+    if raw_pts.len() < 2 {
+        return None;
+    }
+    raw_pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    // Convert FCP OZML tangent fractions (`inputTangentValue` / `outputTangentValue` > 0)
+    // into ease-in / ease-out durations in seconds along incoming / outgoing segments.
+    let n = raw_pts.len();
+    let mut knots = Vec::with_capacity(n);
+    for i in 0..n {
+        let (t, v, in_frac, out_frac) = raw_pts[i];
+        let ease_in = if i > 0 {
+            in_frac
+                .map(|f| f * (t - raw_pts[i - 1].0).max(0.0))
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let ease_out = if i + 1 < n {
+            out_frac
+                .map(|f| f * (raw_pts[i + 1].0 - t).max(0.0))
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        knots.push(SpeedKeyframe::eased(t, v, ease_in, ease_out));
+    }
+
+    Some((knots, interp, preserve_pitch))
+}
+
 fn extract_bundle_retiming(
     graph: &EventGraph,
     clip_pk: i64,
     clip_pl: &PlistValue,
+    clipped_start: FcpTime,
     clipped_dur: FcpTime,
-) -> (f64, bool, Vec<SpeedKeyframe>) {
-    // 1. Direct speed / reverse properties on the collection plist (if present)
+) -> BundleRetiming {
+    // 1. Primary: Inspect FCP 11 FFRetimingVideoEffect / FFRetimingAudioEffect inside the
+    //    clip's own videoEffects / audioEffects stacks (ignoring child FFAnchoredMediaComponent
+    //    stacks, which always hold an identity 100% FFRetimingVideoEffect).
+    let mut clip_stacks = graph.named_child_items(clip_pk, "videoEffects");
+    clip_stacks.extend(graph.named_child_items(clip_pk, "audioEffects"));
+
+    let mut video_knots: Option<Vec<SpeedKeyframe>> = None;
+    let mut audio_knots: Option<Vec<SpeedKeyframe>> = None;
+    let mut retime_interp = RetimeInterpolation::Default;
+    let mut maintain_audio_pitch: Option<bool> = None;
+
+    for spk in clip_stacks {
+        let mut fx_pks = graph.named_child_items(spk, "intrinsicEffects");
+        fx_pks.extend(graph.named_child_items(spk, "effects"));
+        for fx_pk in fx_pks {
+            let Some(fx_node) = graph.nodes.get(&fx_pk) else {
+                continue;
+            };
+            let is_v_retime = fx_node.ztype == "FFRetimingVideoEffect";
+            let is_a_retime = fx_node.ztype == "FFRetimingAudioEffect";
+            if !is_v_retime && !is_a_retime {
+                continue;
+            }
+            let Some(fx_pl) = &fx_node.plist else {
+                continue;
+            };
+            let Some(xml_bytes) = fx_pl.get("channelData").and_then(PlistValue::as_bytes) else {
+                continue;
+            };
+            if let Some((knots, interp, pitch)) = parse_ozml_retiming(xml_bytes) {
+                if is_v_retime {
+                    video_knots = Some(knots);
+                    if interp != RetimeInterpolation::Default {
+                        retime_interp = interp;
+                    }
+                } else {
+                    audio_knots = Some(knots);
+                    if pitch.is_some() {
+                        maintain_audio_pitch = pitch;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(knots) = video_knots.or(audio_knots) {
+        let t_start = clipped_start.as_seconds();
+        let dur_sec = clipped_dur.as_seconds();
+        if let Some(sliced) = slice_speed_curve(&knots, t_start, dur_sec) {
+            let is_identity = sliced.speed_keyframes.is_empty()
+                && sliced.freeze_hold_sec.is_none()
+                && !sliced.reversed
+                && (sliced.speed_percent - 100.0).abs() < 0.05;
+            return BundleRetiming {
+                speed_percent: if is_identity { 100.0 } else { sliced.speed_percent },
+                reversed: if is_identity { false } else { sliced.reversed },
+                speed_keyframes: sliced.speed_keyframes,
+                retime_interpolation: retime_interp,
+                maintain_audio_pitch,
+                source_range_sec: Some((sliced.source_min_sec, sliced.source_max_sec)),
+                freeze_hold_sec: sliced.freeze_hold_sec,
+            };
+        }
+    }
+
+    // 2. Fallback: direct speed / reverse properties on the collection plist (legacy/synthetic)
     if let Some(rate) = clip_pl
         .get("rate")
         .or_else(|| clip_pl.get("speed"))
         .and_then(PlistValue::as_f64)
-        && rate.is_finite() && (rate - 1.0).abs() > 1e-4 {
-            let pct = if rate.abs() <= 20.0 { rate * 100.0 } else { rate };
-            return (pct.abs(), pct < 0.0, Vec::new());
-        }
+        && rate.is_finite()
+        && (rate - 1.0).abs() > 1e-4
+    {
+        let pct = if rate.abs() <= 20.0 { rate * 100.0 } else { rate };
+        return BundleRetiming {
+            speed_percent: pct.abs(),
+            reversed: pct < 0.0,
+            ..Default::default()
+        };
+    }
 
-    // 2. Inspect child timeMap / FFTimeMap nodes (if present)
+    // 3. Fallback: child timeMap / FFTimeMap nodes (legacy/synthetic)
     let mut tm_pks = graph.named_child_items(clip_pk, "timeMap");
     tm_pks.extend(graph.named_child_items(clip_pk, "timeRemap"));
     for comp_pk in graph.named_child_items(clip_pk, "containedItems") {
@@ -2576,12 +2914,11 @@ fn extract_bundle_retiming(
                     .map(|ft| ft.num as f64 / ft.den.max(1) as f64)
                     .or_else(|| pt.get("value").and_then(PlistValue::as_f64));
                 if let (Some(timeline_sec), Some(source_sec)) = (t, v)
-                    && timeline_sec.is_finite() && source_sec.is_finite() {
-                        pts.push(SpeedKeyframe {
-                            timeline_sec,
-                            source_sec,
-                        });
-                    }
+                    && timeline_sec.is_finite()
+                    && source_sec.is_finite()
+                {
+                    pts.push(SpeedKeyframe::linear(timeline_sec, source_sec));
+                }
             }
             if pts.len() >= 2 {
                 let dt = pts.last().unwrap().timeline_sec - pts[0].timeline_sec;
@@ -2589,19 +2926,29 @@ fn extract_bundle_retiming(
                 if dt.abs() > 1e-6 {
                     let speed = (dv / dt) * 100.0;
                     let kfs = if pts.len() > 2 { pts } else { Vec::new() };
-                    return (speed.abs(), speed < 0.0, kfs);
+                    return BundleRetiming {
+                        speed_percent: speed.abs(),
+                        reversed: speed < 0.0,
+                        speed_keyframes: kfs,
+                        ..Default::default()
+                    };
                 }
             }
         }
         if let Some(rate) = tpl.get("rate").and_then(PlistValue::as_f64)
-            && rate.is_finite() && (rate - 1.0).abs() > 1e-4 {
-                let pct = if rate.abs() <= 20.0 { rate * 100.0 } else { rate };
-                return (pct.abs(), pct < 0.0, Vec::new());
-            }
+            && rate.is_finite()
+            && (rate - 1.0).abs() > 1e-4
+        {
+            let pct = if rate.abs() <= 20.0 { rate * 100.0 } else { rate };
+            return BundleRetiming {
+                speed_percent: pct.abs(),
+                reversed: pct < 0.0,
+                ..Default::default()
+            };
+        }
     }
 
-    let _ = clipped_dur;
-    (100.0, false, Vec::new())
+    BundleRetiming::default()
 }
 
 // ── Effect & OZML Decoding ──────────────────────────────────────────────
@@ -4625,5 +4972,88 @@ mod tests {
         assert!(otio_text.contains("CamA.mov") && otio_text.contains("CamB.mov"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_ozml_ffretiming_speed_ramp_tangents_interpolation_and_preserve_pitch() {
+        let ozml_video = br#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE ozxmlscene>
+<ozml version="5.15">
+<parameter name="Retiming" id="1">
+  <parameter name="Time Map" id="1002">
+    <curve type="1" default="0" value="0">
+      <numberOfKeypoints>4</numberOfKeypoints>
+      <keypoint interpolation="18" flags="128">
+        <time>0 600 1 0</time>
+        <value>0</value>
+        <inputTangentTime>0</inputTangentTime><inputTangentValue>-1</inputTangentValue>
+        <outputTangentTime>0</outputTangentTime><outputTangentValue>-1</outputTangentValue>
+      </keypoint>
+      <keypoint interpolation="18" flags="128">
+        <time>6000 600 1 0</time>
+        <value>10</value>
+        <inputTangentTime>0</inputTangentTime><inputTangentValue>0.1</inputTangentValue>
+        <outputTangentTime>0</outputTangentTime><outputTangentValue>0.2</outputTangentValue>
+      </keypoint>
+      <keypoint interpolation="18" flags="128">
+        <time>9000 600 1 0</time>
+        <value>11.5</value>
+        <inputTangentTime>0</inputTangentTime><inputTangentValue>0.2</inputTangentValue>
+        <outputTangentTime>0</outputTangentTime><outputTangentValue>-1</outputTangentValue>
+      </keypoint>
+      <keypoint interpolation="18" flags="128">
+        <time>12000 600 1 0</time>
+        <value>11.5</value>
+        <inputTangentTime>0</inputTangentTime><inputTangentValue>-1</inputTangentValue>
+        <outputTangentTime>0</outputTangentTime><outputTangentValue>-1</outputTangentValue>
+      </keypoint>
+    </curve>
+  </parameter>
+  <parameter name="Advanced" id="1009">
+    <parameter name="Frame Sampling" id="1003">
+      <curve type="0" default="0" value="6"/>
+    </parameter>
+  </parameter>
+</parameter>
+</ozml>"#;
+
+        let (knots, interp, pitch) =
+            parse_ozml_retiming(ozml_video).expect("parse FFRetimingVideoEffect OZML");
+        assert_eq!(interp, RetimeInterpolation::OpticalFlow);
+        assert_eq!(pitch, None);
+        assert_eq!(knots.len(), 4);
+        // kp[1]: t=10s, dt_in=10s * 0.1 = 1.0s ease_in; dt_out=5s * 0.2 = 1.0s ease_out
+        assert!((knots[1].timeline_sec - 10.0).abs() < 1e-6);
+        assert!((knots[1].ease_in_sec - 1.0).abs() < 1e-6);
+        assert!((knots[1].ease_out_sec - 1.0).abs() < 1e-6);
+        // kp[2]: t=15s, dt_in=5s * 0.2 = 1.0s ease_in; out=-1 -> 0.0s sharp into 0% hold
+        assert!((knots[2].ease_in_sec - 1.0).abs() < 1e-6);
+        assert!(knots[2].ease_out_sec.abs() < 1e-6);
+
+        // Slice to [5s, 20s] (15s clip spanning 100% -> 50% -> 0% hold)
+        let sliced = slice_speed_curve(&knots, 5.0, 15.0).expect("slice");
+        assert_eq!(sliced.speed_keyframes.len(), 4);
+        assert!((sliced.speed_keyframes[0].source_sec - 5.0).abs() < 1e-6);
+        assert!((sliced.speed_keyframes[1].timeline_sec - 5.0).abs() < 1e-6);
+        assert!((sliced.speed_keyframes[2].timeline_sec - 10.0).abs() < 1e-6);
+        assert!((sliced.speed_keyframes[3].source_sec - 11.5).abs() < 1e-6);
+
+        let ozml_audio = br#"<?xml version="1.0" encoding="UTF-8"?>
+<ozml version="5.15">
+<parameter name="Retiming" id="1">
+  <parameter name="Time Map" id="1002">
+    <curve type="1" default="0" value="0">
+      <keypoint><time>0 600 1 0</time><value>0</value></keypoint>
+      <keypoint><time>12000 600 1 0</time><value>10</value></keypoint>
+    </curve>
+  </parameter>
+  <parameter name="Preserve Pitch" id="1016">
+    <curve type="0" default="1" value="1"/>
+  </parameter>
+</parameter>
+</ozml>"#;
+        let (_, _, audio_pitch) =
+            parse_ozml_retiming(ozml_audio).expect("parse FFRetimingAudioEffect OZML");
+        assert_eq!(audio_pitch, Some(true));
     }
 }

@@ -2749,15 +2749,14 @@ fn parse_ozml_retiming(
                     _ => RetimeInterpolation::Default,
                 };
             }
-        } else if name == "Preserve Pitch" || pid == "1016" {
-            if let Some(val) = param
+        } else if (name == "Preserve Pitch" || pid == "1016")
+            && let Some(val) = param
                 .children()
                 .find(|n| n.has_tag_name("curve"))
                 .and_then(|c| c.attribute("value"))
                 .and_then(|s| s.trim().parse::<i32>().ok())
-            {
-                preserve_pitch = Some(val != 0);
-            }
+        {
+            preserve_pitch = Some(val != 0);
         }
     }
 

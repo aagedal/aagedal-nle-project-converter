@@ -227,7 +227,7 @@ Color-node OpenFX plugins (built-in Resolve FX and third-party OFX) attach under
 
 ---
 
-## 6. Regenerating the Reference Corpus
+## 9. Regenerating the Reference Corpus
 
 With DaVinci Resolve Studio running (or installed at `/Applications/DaVinci Resolve`):
 

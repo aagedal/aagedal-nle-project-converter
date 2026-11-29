@@ -3,8 +3,8 @@ pub mod codec;
 pub mod reader;
 pub mod writer;
 
-pub use reader::{parse_aaf_bytes, read_aaf_file, AafReader};
-pub use writer::{write_aaf_file, AafWriter};
+pub use reader::{AafReader, parse_aaf_bytes, read_aaf_file};
+pub use writer::{AafWriter, write_aaf_file};
 
 #[cfg(test)]
 mod tests {
@@ -15,7 +15,7 @@ mod tests {
 
     #[test]
     fn cfb_v3_roundtrips_mini_and_regular_streams() {
-        use cfb::{write_cfb_v3, CfbFile, CfbStorageNode};
+        use cfb::{CfbFile, CfbStorageNode, write_cfb_v3};
 
         let mut root = CfbStorageNode::new("Root Entry", codec::CLSID_ROOT);
         root.add_stream("small", b"hello-mini".to_vec());
@@ -257,8 +257,8 @@ mod tests {
             ..Default::default()
         };
 
-        let rep = write_aaf_file(&proj, &aaf_path, &ConversionOptions::default())
-            .expect("write .aaf");
+        let rep =
+            write_aaf_file(&proj, &aaf_path, &ConversionOptions::default()).expect("write .aaf");
         assert_eq!(rep.sequences_converted, 1);
         assert_eq!(rep.video_clips_converted, 2);
         assert_eq!(rep.audio_clips_converted, 1);

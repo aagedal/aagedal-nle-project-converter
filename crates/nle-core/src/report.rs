@@ -149,7 +149,10 @@ impl ProjectInspection {
                     .iter()
                     .chain(seq.audio_tracks.iter())
                     .flat_map(|t| t.clips.iter())
-                    .map(|c| c.effects.iter().filter(|e| !e.is_intrinsic).count() + c.lumetri_effects.len())
+                    .map(|c| {
+                        c.effects.iter().filter(|e| !e.is_intrinsic).count()
+                            + c.lumetri_effects.len()
+                    })
                     .sum();
                 let transition_count: usize = seq
                     .video_tracks
@@ -320,7 +323,11 @@ pub fn apply_relink_rules(project: &mut Project, rules: &[PathRelinkRule]) {
         }
     }
     for seq in &mut project.sequences {
-        for track in seq.video_tracks.iter_mut().chain(seq.audio_tracks.iter_mut()) {
+        for track in seq
+            .video_tracks
+            .iter_mut()
+            .chain(seq.audio_tracks.iter_mut())
+        {
             for clip in &mut track.clips {
                 rewrite(&mut clip.media_path);
             }
@@ -380,7 +387,11 @@ pub fn detect_common_media_prefix(project: &Project) -> Option<String> {
         .copied()
         .filter(|p| !Path::new(p).exists())
         .collect();
-    let candidates = if missing.is_empty() { &non_empty } else { &missing };
+    let candidates = if missing.is_empty() {
+        &non_empty
+    } else {
+        &missing
+    };
 
     let dir_of = |raw: &str| -> (bool, bool, Vec<String>) {
         let uses_bs = raw.contains('\\') && !raw.contains('/');
@@ -435,9 +446,7 @@ pub fn detect_common_media_prefix(project: &Project) -> Option<String> {
                 .map(|s| s.to_ascii_lowercase())
                 .collect::<Vec<_>>()
                 .join("/");
-            let entry = counts
-                .entry(key)
-                .or_insert_with(|| (0, slice, *bs, *abs));
+            let entry = counts.entry(key).or_insert_with(|| (0, slice, *bs, *abs));
             entry.0 += 1;
         }
         let best = counts.into_values().max_by_key(|(c, _, _, _)| *c)?;
@@ -504,7 +513,10 @@ mod tests {
                 to_prefix: "/Volumes/RAID/Media".into(),
             }],
         );
-        assert_eq!(project.media_assets[0].path, "/Volumes/RAID/Media/Shoot/Clip.mov");
+        assert_eq!(
+            project.media_assets[0].path,
+            "/Volumes/RAID/Media/Shoot/Clip.mov"
+        );
 
         apply_relink_rules(
             &mut project,
@@ -513,7 +525,10 @@ mod tests {
                 to_prefix: r"E:\Edit\Media".into(),
             }],
         );
-        assert_eq!(project.media_assets[0].path, r"E:\Edit\Media\Shoot\Clip.mov");
+        assert_eq!(
+            project.media_assets[0].path,
+            r"E:\Edit\Media\Shoot\Clip.mov"
+        );
 
         // Must NOT partially match sibling directories sharing a string prefix
         let mut sibling = Project {
@@ -529,7 +544,10 @@ mod tests {
         }];
         assert_eq!(count_matching_relink_rules(&sibling, &rules), (0, 1));
         apply_relink_rules(&mut sibling, &rules);
-        assert_eq!(sibling.media_assets[0].path, "/Volumes/MediaBackup/Clip.mov");
+        assert_eq!(
+            sibling.media_assets[0].path,
+            "/Volumes/MediaBackup/Clip.mov"
+        );
 
         // Mismatched trailing slashes should join cleanly with a single separator
         sibling.media_assets[0].path = "/Volumes/Media/Clip.mov".into();

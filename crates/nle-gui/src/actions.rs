@@ -1,7 +1,7 @@
-use gpui_kit::component::input;
-use gpui_kit::{App, KeyBinding, Menu, MenuItem, OsAction};
 #[cfg(target_os = "macos")]
 use gpui_kit::SystemMenuType;
+use gpui_kit::component::input;
+use gpui_kit::{App, KeyBinding, Menu, MenuItem, OsAction};
 
 gpui_kit::actions!(
     nle_gui,
@@ -277,10 +277,7 @@ pub fn build_app_menus() -> Vec<Menu> {
                 MenuItem::action("Select All Sequences", SelectAllSequences),
                 MenuItem::action("Deselect All Sequences", DeselectAllSequences),
                 MenuItem::separator(),
-                MenuItem::action(
-                    "Apply Recommended Effect Mappings",
-                    ApplyRecommendedEffects,
-                ),
+                MenuItem::action("Apply Recommended Effect Mappings", ApplyRecommendedEffects),
             ],
             disabled: false,
         },

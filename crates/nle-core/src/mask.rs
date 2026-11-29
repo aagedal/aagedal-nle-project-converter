@@ -204,9 +204,15 @@ impl MaskGeometry {
                     (cx, cy, w * 0.5, h * 0.5, rot)
                 } else {
                     let min_x = corners.iter().map(|c| c.0).fold(f64::INFINITY, f64::min);
-                    let max_x = corners.iter().map(|c| c.0).fold(f64::NEG_INFINITY, f64::max);
+                    let max_x = corners
+                        .iter()
+                        .map(|c| c.0)
+                        .fold(f64::NEG_INFINITY, f64::max);
                     let min_y = corners.iter().map(|c| c.1).fold(f64::INFINITY, f64::min);
-                    let max_y = corners.iter().map(|c| c.1).fold(f64::NEG_INFINITY, f64::max);
+                    let max_y = corners
+                        .iter()
+                        .map(|c| c.1)
+                        .fold(f64::NEG_INFINITY, f64::max);
                     (cx, cy, (max_x - min_x) * 0.5, (max_y - min_y) * 0.5, 0.0)
                 }
             }
@@ -310,8 +316,7 @@ pub fn mat3_mul(a: &[f64; 9], b: &[f64; 9]) -> [f64; 9] {
     let mut out = [0.0; 9];
     for r in 0..3 {
         for c in 0..3 {
-            out[r * 3 + c] =
-                a[r * 3] * b[c] + a[r * 3 + 1] * b[3 + c] + a[r * 3 + 2] * b[6 + c];
+            out[r * 3 + c] = a[r * 3] * b[c] + a[r * 3 + 1] * b[3 + c] + a[r * 3 + 2] * b[6 + c];
         }
     }
     out

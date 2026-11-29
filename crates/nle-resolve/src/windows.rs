@@ -1,8 +1,8 @@
-use crate::binary::{decode_protobuf, encode_protobuf, ProtoField, ProtoValue};
+use crate::binary::{ProtoField, ProtoValue, decode_protobuf, encode_protobuf};
 use nle_core::{
-    decompose_homography_for_ellipse, homography_norm_to_resolve_px, homography_resolve_px_to_norm,
     AiMaskKind, AiMaskPrompt, EffectCategory, EffectInstance, EffectParameter, MaskBlendMode,
-    MaskGeometry, MaskKeyframe, MaskLayer, TrackKind,
+    MaskGeometry, MaskKeyframe, MaskLayer, TrackKind, decompose_homography_for_ellipse,
+    homography_norm_to_resolve_px, homography_resolve_px_to_norm,
 };
 use std::collections::BTreeMap;
 use uuid::Uuid;
@@ -580,8 +580,9 @@ fn parse_node_windows(
                 cloud_homographies.sort_by_key(|(fr, _)| *fr);
                 for (fr, h_px) in &cloud_homographies {
                     let h_norm = homography_resolve_px_to_norm(h_px, frame_w, frame_h);
-                    let (cx, cy, rx, ry, rot_deg) =
-                        decompose_homography_for_ellipse(&h_norm, cx0, cy0, rx0, ry0, frame_w, frame_h);
+                    let (cx, cy, rx, ry, rot_deg) = decompose_homography_for_ellipse(
+                        &h_norm, cx0, cy0, rx0, ry0, frame_w, frame_h,
+                    );
                     keyframes.push(MaskKeyframe {
                         time_sec: ((*fr - clip_in_frame) as f64 / clip_fps.max(1.0)).max(0.0),
                         center_x: cx,
@@ -665,7 +666,8 @@ fn parse_node_windows(
                 let tilt = s.floats.get(&LIN_TILT).copied().unwrap_or(0.0);
                 let size = s.floats.get(&LIN_SIZE).copied().unwrap_or(1.0);
                 let aspect = s.floats.get(&LIN_ASPECT).copied().unwrap_or(1.0);
-                let rot_rad = (-s.floats.get(&LIN_ROTATE).copied().unwrap_or(0.0) * 180.0).to_radians();
+                let rot_rad =
+                    (-s.floats.get(&LIN_ROTATE).copied().unwrap_or(0.0) * 180.0).to_radians();
                 let (sin_r, cos_r) = rot_rad.sin_cos();
 
                 let raw_pts = s.points.clone().unwrap_or_else(|| {
@@ -704,8 +706,9 @@ fn parse_node_windows(
                 cloud_homographies.sort_by_key(|(fr, _)| *fr);
                 for (fr, h_px) in &cloud_homographies {
                     let h_norm = homography_resolve_px_to_norm(h_px, frame_w, frame_h);
-                    let (cx, cy, rx, ry, rot_deg) =
-                        decompose_homography_for_ellipse(&h_norm, cx0, cy0, rx0, ry0, frame_w, frame_h);
+                    let (cx, cy, rx, ry, rot_deg) = decompose_homography_for_ellipse(
+                        &h_norm, cx0, cy0, rx0, ry0, frame_w, frame_h,
+                    );
                     keyframes.push(MaskKeyframe {
                         time_sec: ((*fr - clip_in_frame) as f64 / clip_fps.max(1.0)).max(0.0),
                         center_x: cx,
@@ -763,10 +766,7 @@ fn parse_node_windows(
     // (!A) \ (!B) == B \ A, so swap them to clean Add(B) + Subtract(A) with inverted=false!
     let has_normal = raw_windows.iter().any(|w| !w.is_mask_flag);
     let has_mask = raw_windows.iter().any(|w| w.is_mask_flag);
-    if has_normal
-        && has_mask
-        && raw_windows.iter().all(|w| w.is_invert_flag)
-    {
+    if has_normal && has_mask && raw_windows.iter().all(|w| w.is_invert_flag) {
         for w in &mut raw_windows {
             w.layer.inverted = false;
             w.layer.blend_mode = if w.is_mask_flag {
@@ -852,38 +852,42 @@ fn parse_node_ofx(f10_bytes: &[u8]) -> Option<(String, Vec<EffectParameter>)> {
                         }
                         (5, ProtoValue::Bytes(pb)) => {
                             if let Ok(pentry) = decode_protobuf(&pb) {
-                                let pname = pentry.iter().find_map(|x| match (&x.number, &x.value) {
-                                    (1, ProtoValue::Bytes(b)) => String::from_utf8(b.clone()).ok(),
-                                    _ => None,
-                                });
-                                let val_str = pentry.iter().find_map(|x| match (&x.number, &x.value) {
-                                    (2, ProtoValue::Bytes(vb)) => {
-                                        let vfs = decode_protobuf(vb).ok()?;
-                                        for vf in vfs {
-                                            match (vf.number, vf.value) {
-                                                (1, ProtoValue::Varint(i)) => {
-                                                    return Some(i.to_string())
-                                                }
-                                                (2, ProtoValue::Fixed64(bits)) => {
-                                                    let d = f64::from_le_bytes(bits);
-                                                    return Some(format!("{d:.6}"));
-                                                }
-                                                (3, ProtoValue::Varint(b)) => {
-                                                    return Some(
-                                                        if b != 0 { "true" } else { "false" }
-                                                            .to_string(),
-                                                    );
-                                                }
-                                                (5, ProtoValue::Bytes(sb)) => {
-                                                    return String::from_utf8(sb).ok();
-                                                }
-                                                _ => {}
-                                            }
+                                let pname =
+                                    pentry.iter().find_map(|x| match (&x.number, &x.value) {
+                                        (1, ProtoValue::Bytes(b)) => {
+                                            String::from_utf8(b.clone()).ok()
                                         }
-                                        None
-                                    }
-                                    _ => None,
-                                });
+                                        _ => None,
+                                    });
+                                let val_str =
+                                    pentry.iter().find_map(|x| match (&x.number, &x.value) {
+                                        (2, ProtoValue::Bytes(vb)) => {
+                                            let vfs = decode_protobuf(vb).ok()?;
+                                            for vf in vfs {
+                                                match (vf.number, vf.value) {
+                                                    (1, ProtoValue::Varint(i)) => {
+                                                        return Some(i.to_string());
+                                                    }
+                                                    (2, ProtoValue::Fixed64(bits)) => {
+                                                        let d = f64::from_le_bytes(bits);
+                                                        return Some(format!("{d:.6}"));
+                                                    }
+                                                    (3, ProtoValue::Varint(b)) => {
+                                                        return Some(
+                                                            if b != 0 { "true" } else { "false" }
+                                                                .to_string(),
+                                                        );
+                                                    }
+                                                    (5, ProtoValue::Bytes(sb)) => {
+                                                        return String::from_utf8(sb).ok();
+                                                    }
+                                                    _ => {}
+                                                }
+                                            }
+                                            None
+                                        }
+                                        _ => None,
+                                    });
                                 if let (Some(name), Some(value)) = (pname, val_str)
                                     && !matches!(
                                         name.as_str(),
@@ -921,12 +925,20 @@ fn friendly_ofx_display_and_category(plugin_id: &str) -> (String, EffectCategory
         ("Redact Anonymizer".to_string(), EffectCategory::Plugin)
     } else if lower.contains("blur") {
         (
-            plugin_id.rsplit('.').next().unwrap_or(plugin_id).to_string(),
+            plugin_id
+                .rsplit('.')
+                .next()
+                .unwrap_or(plugin_id)
+                .to_string(),
             EffectCategory::Blur,
         )
     } else {
         (
-            plugin_id.rsplit('.').next().unwrap_or(plugin_id).to_string(),
+            plugin_id
+                .rsplit('.')
+                .next()
+                .unwrap_or(plugin_id)
+                .to_string(),
             EffectCategory::Plugin,
         )
     }
@@ -1215,7 +1227,10 @@ fn encode_linear_snapshot(
         .map(|&(x, y)| {
             ProtoField::bytes(
                 1,
-                encode_protobuf(&[ProtoField::f32_le(1, x as f32), ProtoField::f32_le(2, y as f32)]),
+                encode_protobuf(&[
+                    ProtoField::f32_le(1, x as f32),
+                    ProtoField::f32_le(2, y as f32),
+                ]),
             )
         })
         .collect();
@@ -1393,10 +1408,8 @@ fn encode_windows_f9(
                         let sy = if ry0 > 1e-6 { kf.radius_y / ry0 } else { 1.0 };
                         let mut k_corners = [(0.5, 0.5); 4];
                         for (i, &(x, y)) in corners.iter().enumerate() {
-                            k_corners[i] = (
-                                kf.center_x + (x - cx0) * sx,
-                                kf.center_y + (y - cy0) * sy,
-                            );
+                            k_corners[i] =
+                                (kf.center_x + (x - cx0) * sx, kf.center_y + (y - cy0) * sy);
                         }
                         let f2_kf = encode_linear_snapshot(
                             &k_corners,
@@ -1495,7 +1508,11 @@ fn translate_param_to_ofx(plugin_id: &str, p: &EffectParameter) -> Option<(Strin
         if plower == "amount" || plower == "blurriness" {
             let v: f64 = vtrim.parse().ok()?;
             // FCP Amount is 0..1, Premiere Amount/Blurriness is 0..100+
-            let strength = if v <= 1.0 { v } else { (v / 60.0).clamp(0.05, 1.0) };
+            let strength = if v <= 1.0 {
+                v
+            } else {
+                (v / 60.0).clamp(0.05, 1.0)
+            };
             return Some(("HStrength".to_string(), OfxParamVal::F64(strength)));
         }
         return None;
@@ -1611,7 +1628,9 @@ fn encode_ofx_f10(
         let v_bytes = match val {
             OfxParamVal::Int(i) => encode_protobuf(&[ProtoField::varint(1, i)]),
             OfxParamVal::F64(d) => encode_protobuf(&[ProtoField::f64_le(2, d)]),
-            OfxParamVal::Bool(b) => encode_protobuf(&[ProtoField::varint(3, if b { 1 } else { 0 })]),
+            OfxParamVal::Bool(b) => {
+                encode_protobuf(&[ProtoField::varint(3, if b { 1 } else { 0 })])
+            }
             OfxParamVal::Str(s) => encode_protobuf(&[ProtoField::bytes(5, s.into_bytes())]),
         };
         ofx_param_fields.push(ProtoField::bytes(

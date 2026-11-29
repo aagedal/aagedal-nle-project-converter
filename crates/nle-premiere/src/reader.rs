@@ -4,12 +4,12 @@ use crate::lumetri::{
 };
 use flate2::read::GzDecoder;
 use nle_core::{
-    frames_to_timecode, linear_to_db, slice_speed_curve, AlphaMode, AudioBus, BlendMode, Clip,
-    ClipSourceKind, ColorConfig, DataLevels, EffectCategory, EffectInstance, EffectParameter,
-    LumetriData, Marker, MarkerScope, MediaAsset, MediaKind, MotionTransform, NleError, NleFormat,
-    NleResult, PointKeyframe, Project, ProjectBin, ProjectReader, Rational, RetimeInterpolation,
+    ADOBE_TICKS_PER_SECOND, AUDIO_SILENCE_DB, AlphaMode, AudioBus, BlendMode, Clip, ClipSourceKind,
+    ColorConfig, DataLevels, EffectCategory, EffectInstance, EffectParameter, LumetriData, Marker,
+    MarkerScope, MediaAsset, MediaKind, MotionTransform, NleError, NleFormat, NleResult,
+    PointKeyframe, Project, ProjectBin, ProjectReader, Rational, RetimeInterpolation,
     ScalarKeyframe, Sequence, SequenceKind, SpeedKeyframe, Track, TrackKind, Transition,
-    ADOBE_TICKS_PER_SECOND, AUDIO_SILENCE_DB,
+    frames_to_timecode, linear_to_db, slice_speed_curve,
 };
 use roxmltree::{Document, Node};
 use std::collections::{BTreeMap, HashMap};
@@ -138,7 +138,11 @@ pub fn parse_prproj_xml(xml_text: &str, project_name: &str) -> NleResult<Project
             if multicam_seq_ids.contains(&seq.id) {
                 seq.kind = SequenceKind::MulticamClip;
             }
-            for track in seq.video_tracks.iter_mut().chain(seq.audio_tracks.iter_mut()) {
+            for track in seq
+                .video_tracks
+                .iter_mut()
+                .chain(seq.audio_tracks.iter_mut())
+            {
                 for clip in &mut track.clips {
                     if clip.source_kind == ClipSourceKind::NestedSequence
                         && multicam_seq_ids.contains(&clip.media_id)
@@ -151,8 +155,13 @@ pub fn parse_prproj_xml(xml_text: &str, project_name: &str) -> NleResult<Project
     }
 
     // Collect metadata & unplaced bin assets from all ClipProjectItems (project bin clips)
-    let (meta_by_id, meta_by_path) =
-        extract_clip_project_item_metadata(root, &by_id, &by_uid, &custom_metadata_schema, &mut media_map);
+    let (meta_by_id, meta_by_path) = extract_clip_project_item_metadata(
+        root,
+        &by_id,
+        &by_uid,
+        &custom_metadata_schema,
+        &mut media_map,
+    );
 
     // Also collect any remaining project-level Media elements not yet referenced (skip proxies & secondary streams)
     let mut known_paths: std::collections::HashSet<String> = media_map
@@ -175,10 +184,12 @@ pub fn parse_prproj_xml(xml_text: &str, project_name: &str) -> NleResult<Project
             continue;
         }
         if let Some((asset, _)) = extract_media_asset(media_node, &by_id)
-            && !media_map.contains_key(&asset.id) && !known_paths.contains(&asset.path) {
-                known_paths.insert(asset.path.clone());
-                media_map.insert(asset.id.clone(), asset);
-            }
+            && !media_map.contains_key(&asset.id)
+            && !known_paths.contains(&asset.path)
+        {
+            known_paths.insert(asset.path.clone());
+            media_map.insert(asset.id.clone(), asset);
+        }
     }
 
     // Merge ClipProjectItem standard + custom metadata onto every matching MediaAsset
@@ -195,17 +206,18 @@ pub fn parse_prproj_xml(xml_text: &str, project_name: &str) -> NleResult<Project
             }
         }
         if !asset.path.is_empty()
-            && let Some((sm, cm)) = meta_by_path.get(&asset.path) {
-                for (k, v) in sm {
-                    asset.metadata.entry(k.clone()).or_insert_with(|| v.clone());
-                }
-                for (k, v) in cm {
-                    asset
-                        .custom_metadata
-                        .entry(k.clone())
-                        .or_insert_with(|| v.clone());
-                }
+            && let Some((sm, cm)) = meta_by_path.get(&asset.path)
+        {
+            for (k, v) in sm {
+                asset.metadata.entry(k.clone()).or_insert_with(|| v.clone());
             }
+            for (k, v) in cm {
+                asset
+                    .custom_metadata
+                    .entry(k.clone())
+                    .or_insert_with(|| v.clone());
+            }
+        }
     }
 
     Ok(Project {
@@ -230,16 +242,19 @@ fn extract_color_config(root: Node<'_, '_>) -> ColorConfig {
         let tag = node.tag_name().name();
         if tag == "WorkingColorSpace" || tag == "WorkingColorSpaceConfiguration" {
             if working.is_none()
-                && let Some(text) = node.text().filter(|t| !t.trim().is_empty()) {
-                    working = Some(decode_color_profile_name(
-                        text,
-                        tag == "WorkingColorSpaceConfiguration",
-                    ));
-                }
-        } else if tag == "OutputColorSpace" && output.is_none()
-            && let Some(text) = node.text().filter(|t| !t.trim().is_empty()) {
-                output = Some(decode_color_profile_name(text, false));
+                && let Some(text) = node.text().filter(|t| !t.trim().is_empty())
+            {
+                working = Some(decode_color_profile_name(
+                    text,
+                    tag == "WorkingColorSpaceConfiguration",
+                ));
             }
+        } else if tag == "OutputColorSpace"
+            && output.is_none()
+            && let Some(text) = node.text().filter(|t| !t.trim().is_empty())
+        {
+            output = Some(decode_color_profile_name(text, false));
+        }
     }
 
     ColorConfig {
@@ -250,10 +265,9 @@ fn extract_color_config(root: Node<'_, '_>) -> ColorConfig {
 
 fn decode_color_profile_name(raw: &str, is_config: bool) -> String {
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
-        if is_config
-            && let Some(s) = val.get("workingSpaceID").and_then(|v| v.as_str()) {
-                return s.to_string();
-            }
+        if is_config && let Some(s) = val.get("workingSpaceID").and_then(|v| v.as_str()) {
+            return s.to_string();
+        }
         if let Some(s) = val
             .get("baseColorProfile")
             .and_then(|b| b.get("colorProfileName"))
@@ -271,13 +285,15 @@ fn resolve_node<'a, 'input>(
     by_uid: &HashMap<&str, Node<'a, 'input>>,
 ) -> Option<Node<'a, 'input>> {
     if let Some(uref) = ref_el.attribute("ObjectURef")
-        && let Some(n) = by_uid.get(uref) {
-            return Some(*n);
-        }
+        && let Some(n) = by_uid.get(uref)
+    {
+        return Some(*n);
+    }
     if let Some(oref) = ref_el.attribute("ObjectRef")
-        && let Some(n) = by_id.get(oref) {
-            return Some(*n);
-        }
+        && let Some(n) = by_id.get(oref)
+    {
+        return Some(*n);
+    }
     None
 }
 
@@ -386,7 +402,10 @@ fn extract_clip_project_item_metadata(
     let mut by_media_path: HashMap<String, (BTreeMap<String, String>, BTreeMap<String, String>)> =
         HashMap::new();
 
-    for cpi in root.children().filter(|n| n.has_tag_name("ClipProjectItem")) {
+    for cpi in root
+        .children()
+        .filter(|n| n.has_tag_name("ClipProjectItem"))
+    {
         let (mut std_meta, custom_meta) = cpi
             .children()
             .find(|n| n.has_tag_name("ProjectItem"))
@@ -443,9 +462,10 @@ fn extract_clip_project_item_metadata(
                 log_tc_frame = Some(fps_for_log.adobe_ticks_to_frames(mip_t));
             }
             if let (Some(mip_t), Some(mop_t)) = (mip, mop)
-                && mop_t > mip_t {
-                    log_dur_frames = Some(fps_for_log.adobe_ticks_to_frames(mop_t - mip_t));
-                }
+                && mop_t > mip_t
+            {
+                log_dur_frames = Some(fps_for_log.adobe_ticks_to_frames(mop_t - mip_t));
+            }
         }
 
         // Resolve the primary Media node referenced by this MasterClip (prefer VideoClip over AudioClip)
@@ -533,9 +553,10 @@ fn extract_bins(
             for item in items.children().filter(|n| n.has_tag_name("Item")) {
                 if let Some(child) = resolve_node(item, by_id, by_uid)
                     && child.has_tag_name("BinProjectItem")
-                        && let Some(cuid) = child.attribute("ObjectUID") {
-                            parent_by_uid.insert(cuid.to_string(), puid.to_string());
-                        }
+                    && let Some(cuid) = child.attribute("ObjectUID")
+                {
+                    parent_by_uid.insert(cuid.to_string(), puid.to_string());
+                }
             }
         }
     }
@@ -580,9 +601,11 @@ fn extract_bins(
                             sequence_ids.push(seq_uid);
                         }
                     } else if let Some((path, _, _)) = find_media_for_clip(clip_el, by_id, by_uid)
-                        && !path.is_empty() && !media_paths.contains(&path) {
-                            media_paths.push(path);
-                        }
+                        && !path.is_empty()
+                        && !media_paths.contains(&path)
+                    {
+                        media_paths.push(path);
+                    }
                 }
             }
         }
@@ -615,7 +638,9 @@ fn find_sequence_uid_for_clip(
     let inner = clip_el.children().find(|n| n.has_tag_name("Clip"))?;
     let src_ref = inner.children().find(|n| n.has_tag_name("Source"))?;
     let source = resolve_node(src_ref, by_id, by_uid)?;
-    let seq_src = source.children().find(|n| n.has_tag_name("SequenceSource"))?;
+    let seq_src = source
+        .children()
+        .find(|n| n.has_tag_name("SequenceSource"))?;
     let seq_ref = seq_src.children().find(|n| n.has_tag_name("Sequence"))?;
     let seq = resolve_node(seq_ref, by_id, by_uid)?;
     seq.attribute("ObjectUID").map(|s| s.to_string())
@@ -652,14 +677,19 @@ fn extract_link_groups(
     by_id: &HashMap<&str, Node<'_, '_>>,
 ) -> HashMap<String, String> {
     let mut track_item_to_group = HashMap::new();
-    for (idx, link_el) in root.children().filter(|n| n.has_tag_name("Link")).enumerate() {
+    for (idx, link_el) in root
+        .children()
+        .filter(|n| n.has_tag_name("Link"))
+        .enumerate()
+    {
         let group_id = format!("link-{idx}");
         if let Some(items) = find_descendant(link_el, "TrackItems") {
             for ti in items.children().filter(|n| n.has_tag_name("TrackItem")) {
                 if let Some(oref) = ti.attribute("ObjectRef")
-                    && by_id.contains_key(oref) {
-                        track_item_to_group.insert(oref.to_string(), group_id.clone());
-                    }
+                    && by_id.contains_key(oref)
+                {
+                    track_item_to_group.insert(oref.to_string(), group_id.clone());
+                }
             }
         }
     }
@@ -714,7 +744,10 @@ fn extract_media_asset(
         .to_ascii_lowercase();
 
     let has_video = media.children().any(|n| n.has_tag_name("VideoStream"));
-    let media_kind = if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "tif" | "tiff" | "psd") {
+    let media_kind = if matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "tif" | "tiff" | "psd"
+    ) {
         MediaKind::Image
     } else if has_video || width > 0 {
         MediaKind::Video
@@ -816,11 +849,7 @@ fn parse_frame_rect(rect: Option<&str>) -> Option<(u32, u32)> {
     }
     let w = parts[2].trim().parse::<u32>().ok()?;
     let h = parts[3].trim().parse::<u32>().ok()?;
-    if w > 0 && h > 0 {
-        Some((w, h))
-    } else {
-        None
-    }
+    if w > 0 && h > 0 { Some((w, h)) } else { None }
 }
 
 fn parse_sequence(
@@ -843,13 +872,21 @@ fn parse_sequence(
         for p in props.children().filter(|n| n.is_element()) {
             let tag = p.tag_name().name();
             if tag.contains("PreviewFrameSizeWidth") {
-                if let Some(w) = p.text().and_then(|t| t.trim().parse::<u32>().ok()).filter(|&v| v > 0) {
+                if let Some(w) = p
+                    .text()
+                    .and_then(|t| t.trim().parse::<u32>().ok())
+                    .filter(|&v| v > 0)
+                {
                     width = w;
                 }
             } else if tag.contains("PreviewFrameSizeHeight")
-                && let Some(h) = p.text().and_then(|t| t.trim().parse::<u32>().ok()).filter(|&v| v > 0) {
-                    height = h;
-                }
+                && let Some(h) = p
+                    .text()
+                    .and_then(|t| t.trim().parse::<u32>().ok())
+                    .filter(|&v| v > 0)
+            {
+                height = h;
+            }
         }
     }
 
@@ -904,34 +941,35 @@ fn parse_sequence(
     let mut max_end = 0i64;
 
     if let Some(vtg) = video_tg
-        && let Some(tracks_el) = find_descendant(vtg, "Tracks") {
-            for (idx, track_ref) in tracks_el
-                .children()
-                .filter(|n| n.has_tag_name("Track"))
-                .enumerate()
-            {
-                let Some(track_el) = resolve_node(track_ref, by_id, by_uid) else {
-                    continue;
-                };
-                let track = parse_track(
-                    track_el,
-                    idx + 1,
-                    TrackKind::Video,
-                    width,
-                    height,
-                    frame_rate,
-                    by_id,
-                    by_uid,
-                    link_map,
-                    arb_hash_index,
-                    media_map,
-                );
-                for c in &track.clips {
-                    max_end = max_end.max(c.end_frame);
-                }
-                video_tracks.push(track);
+        && let Some(tracks_el) = find_descendant(vtg, "Tracks")
+    {
+        for (idx, track_ref) in tracks_el
+            .children()
+            .filter(|n| n.has_tag_name("Track"))
+            .enumerate()
+        {
+            let Some(track_el) = resolve_node(track_ref, by_id, by_uid) else {
+                continue;
+            };
+            let track = parse_track(
+                track_el,
+                idx + 1,
+                TrackKind::Video,
+                width,
+                height,
+                frame_rate,
+                by_id,
+                by_uid,
+                link_map,
+                arb_hash_index,
+                media_map,
+            );
+            for c in &track.clips {
+                max_end = max_end.max(c.end_frame);
             }
+            video_tracks.push(track);
         }
+    }
 
     let mut audio_buses = Vec::new();
     let mut track_uid_to_bus_id: HashMap<String, String> = HashMap::new();
@@ -988,22 +1026,22 @@ fn parse_sequence(
                 .children()
                 .find(|n| n.has_tag_name("Inlet"))
                 .and_then(|r| resolve_node(r, by_id, by_uid))
-                && let Some(sources) = inlet.children().find(|n| n.has_tag_name("Sources")) {
-                    for src in sources.children().filter(|n| n.has_tag_name("Source")) {
-                        if let Some(uref) = src.attribute("ObjectURef") {
-                            track_uid_to_bus_id.insert(uref.to_string(), target_bus_id.clone());
-                        }
-                        if let Some(oref) = src.attribute("ObjectRef") {
-                            if let Some(child_bus_id) = mix_obj_to_bus_id.get(oref) {
-                                submix_parent_from_inlet
-                                    .insert(child_bus_id.clone(), target_bus_id.clone());
-                            } else {
-                                track_uid_to_bus_id
-                                    .insert(oref.to_string(), target_bus_id.clone());
-                            }
+                && let Some(sources) = inlet.children().find(|n| n.has_tag_name("Sources"))
+            {
+                for src in sources.children().filter(|n| n.has_tag_name("Source")) {
+                    if let Some(uref) = src.attribute("ObjectURef") {
+                        track_uid_to_bus_id.insert(uref.to_string(), target_bus_id.clone());
+                    }
+                    if let Some(oref) = src.attribute("ObjectRef") {
+                        if let Some(child_bus_id) = mix_obj_to_bus_id.get(oref) {
+                            submix_parent_from_inlet
+                                .insert(child_bus_id.clone(), target_bus_id.clone());
+                        } else {
+                            track_uid_to_bus_id.insert(oref.to_string(), target_bus_id.clone());
                         }
                     }
                 }
+            }
         }
 
         // Build AudioBus list (only emit when there are submixes or a named main bus)
@@ -1203,7 +1241,10 @@ fn parse_track(
                 let Some(ti_el) = resolve_node(ti_ref, by_id, by_uid) else {
                     continue;
                 };
-                if let Some(tti) = ti_el.children().find(|n| n.has_tag_name("TransitionTrackItem")) {
+                if let Some(tti) = ti_el
+                    .children()
+                    .find(|n| n.has_tag_name("TransitionTrackItem"))
+                {
                     if let Some(tr) = parse_transition(tti, seq_fps) {
                         transitions.push(tr);
                     }
@@ -1382,28 +1423,29 @@ fn parse_clip(
                 .children()
                 .find(|n| n.has_tag_name("LoggingInfo"))
                 .and_then(|r| resolve_node(r, by_id, by_uid))
+        {
+            if let Some(mfr_ticks) = child_text(cli, "MediaFrameRate")
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .filter(|&v| v > 0 && v < 9_000_000_000_000_000_000)
             {
-                if let Some(mfr_ticks) = child_text(cli, "MediaFrameRate")
-                    .and_then(|s| s.trim().parse::<i64>().ok())
-                    .filter(|&v| v > 0 && v < 9_000_000_000_000_000_000)
-                {
-                    let rate = Rational::from_adobe_frame_ticks(mfr_ticks);
-                    if rate.as_f64() > 1000.0 {
-                        sample_rate = rate.as_f64().round() as u32;
-                    } else {
-                        source_fps = rate;
-                    }
+                let rate = Rational::from_adobe_frame_ticks(mfr_ticks);
+                if rate.as_f64() > 1000.0 {
+                    sample_rate = rate.as_f64().round() as u32;
+                } else {
+                    source_fps = rate;
                 }
-                let mip = child_text(cli, "MediaInPoint").and_then(|s| s.trim().parse::<i64>().ok());
-                let mop = child_text(cli, "MediaOutPoint").and_then(|s| s.trim().parse::<i64>().ok());
-                if let Some(mip_ticks) = mip.filter(|&v| v >= 0) {
-                    source_tc_frame = source_fps.adobe_ticks_to_frames(mip_ticks);
-                }
-                if let (Some(mip_t), Some(mop_t)) = (mip, mop)
-                    && mop_t > mip_t {
-                        source_full_duration = source_fps.adobe_ticks_to_frames(mop_t - mip_t);
-                    }
             }
+            let mip = child_text(cli, "MediaInPoint").and_then(|s| s.trim().parse::<i64>().ok());
+            let mop = child_text(cli, "MediaOutPoint").and_then(|s| s.trim().parse::<i64>().ok());
+            if let Some(mip_ticks) = mip.filter(|&v| v >= 0) {
+                source_tc_frame = source_fps.adobe_ticks_to_frames(mip_ticks);
+            }
+            if let (Some(mip_t), Some(mop_t)) = (mip, mop)
+                && mop_t > mip_t
+            {
+                source_full_duration = source_fps.adobe_ticks_to_frames(mop_t - mip_t);
+            }
+        }
 
         // SubClip -> Clip
         if let Some(clip_el) = sc_el
@@ -1438,7 +1480,9 @@ fn parse_clip(
                 } else {
                     source_kind = ClipSourceKind::NestedSequence;
                 }
-            } else if let Some((path, mid, media_node)) = find_media_for_clip(clip_el, by_id, by_uid) {
+            } else if let Some((path, mid, media_node)) =
+                find_media_for_clip(clip_el, by_id, by_uid)
+            {
                 media_path = path;
                 media_id = mid;
                 let ext = Path::new(&media_path.replace('\\', "/"))
@@ -1447,7 +1491,10 @@ fn parse_clip(
                     .unwrap_or("")
                     .to_ascii_lowercase();
                 let has_vs = media_node.children().any(|n| n.has_tag_name("VideoStream"));
-                if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "tif" | "tiff" | "psd") {
+                if matches!(
+                    ext.as_str(),
+                    "png" | "jpg" | "jpeg" | "tif" | "tiff" | "psd"
+                ) {
                     media_kind = MediaKind::Image;
                 } else if has_vs {
                     media_kind = MediaKind::Video;
@@ -1461,7 +1508,8 @@ fn parse_clip(
                     .find(|n| n.has_tag_name("VideoStream"))
                     .and_then(|r| resolve_node(r, by_id, by_uid))
                 {
-                    if let Some((rw, rh)) = parse_frame_rect(child_text(vs, "FrameRect").as_deref()) {
+                    if let Some((rw, rh)) = parse_frame_rect(child_text(vs, "FrameRect").as_deref())
+                    {
                         source_w = rw;
                         source_h = rh;
                     }
@@ -1495,12 +1543,16 @@ fn parse_clip(
                     seq_fps,
                     MarkerScope::Clip,
                 );
-                if let Some(ip) = child_text(inner, "InPoint").and_then(|s| s.trim().parse::<i64>().ok()) {
+                if let Some(ip) =
+                    child_text(inner, "InPoint").and_then(|s| s.trim().parse::<i64>().ok())
+                {
                     source_in_ticks = Some(ip);
                     raw_clip_in_ticks = Some(ip);
                     source_in_frame = source_fps.adobe_ticks_to_frames(ip);
                 }
-                if let Some(op) = child_text(inner, "OutPoint").and_then(|s| s.trim().parse::<i64>().ok()) {
+                if let Some(op) =
+                    child_text(inner, "OutPoint").and_then(|s| s.trim().parse::<i64>().ok())
+                {
                     source_out_ticks = Some(op);
                     raw_clip_out_ticks = Some(op);
                     source_out_frame = source_fps.adobe_ticks_to_frames(op);
@@ -1569,17 +1621,20 @@ fn parse_clip(
                         speed_percent = composed.speed_percent;
                         reversed = composed.reversed;
                         speed_keyframes = composed.speed_keyframes;
-                        let s_in_ticks =
-                            (composed.source_min_sec * ADOBE_TICKS_PER_SECOND as f64).round() as i64;
-                        let s_out_ticks =
-                            (composed.source_max_sec * ADOBE_TICKS_PER_SECOND as f64).round() as i64;
+                        let s_in_ticks = (composed.source_min_sec * ADOBE_TICKS_PER_SECOND as f64)
+                            .round() as i64;
+                        let s_out_ticks = (composed.source_max_sec * ADOBE_TICKS_PER_SECOND as f64)
+                            .round() as i64;
                         source_in_ticks = Some(s_in_ticks.max(0));
                         source_out_ticks = Some(s_out_ticks.max(s_in_ticks.max(0) + 1));
-                        source_in_frame = (composed.source_min_sec * source_fps.as_f64()).round() as i64;
-                        source_out_frame = ((composed.source_max_sec * source_fps.as_f64()).round() as i64)
+                        source_in_frame =
+                            (composed.source_min_sec * source_fps.as_f64()).round() as i64;
+                        source_out_frame = ((composed.source_max_sec * source_fps.as_f64()).round()
+                            as i64)
                             .max(source_in_frame + 1);
                         if composed.media_dur_sec > 0.0 {
-                            let ub_frames = (composed.media_dur_sec * source_fps.as_f64()).round() as i64;
+                            let ub_frames =
+                                (composed.media_dur_sec * source_fps.as_f64()).round() as i64;
                             if source_full_duration < ub_frames {
                                 source_full_duration = ub_frames;
                             }
@@ -1590,16 +1645,18 @@ fn parse_clip(
 
             // Extract 1-based source audio channel from SecondaryContents/SecondaryContentItem -> ChannelIndex
             if kind == TrackKind::Audio
-                && let Some(sec_contents) = clip_el.children().find(|n| n.has_tag_name("SecondaryContents"))
-                    && let Some(first_item) = sec_contents
-                        .children()
-                        .find(|n| n.has_tag_name("SecondaryContentItem"))
-                        && let Some(sec_node) = resolve_node(first_item, by_id, by_uid)
-                            && let Some(ch_idx) = child_text(sec_node, "ChannelIndex")
-                                .and_then(|s| s.trim().parse::<u32>().ok())
-                            {
-                                audio_channel = ch_idx + 1;
-                            }
+                && let Some(sec_contents) = clip_el
+                    .children()
+                    .find(|n| n.has_tag_name("SecondaryContents"))
+                && let Some(first_item) = sec_contents
+                    .children()
+                    .find(|n| n.has_tag_name("SecondaryContentItem"))
+                && let Some(sec_node) = resolve_node(first_item, by_id, by_uid)
+                && let Some(ch_idx) =
+                    child_text(sec_node, "ChannelIndex").and_then(|s| s.trim().parse::<u32>().ok())
+            {
+                audio_channel = ch_idx + 1;
+            }
         }
     }
 
@@ -1635,7 +1692,8 @@ fn parse_clip(
                 if existing.color_space.is_none() && media_color_space.is_some() {
                     existing.color_space = media_color_space.clone();
                 }
-                if existing.alpha_mode == AlphaMode::Default && media_alpha_mode != AlphaMode::Default
+                if existing.alpha_mode == AlphaMode::Default
+                    && media_alpha_mode != AlphaMode::Default
                 {
                     existing.alpha_mode = media_alpha_mode;
                 }
@@ -1652,8 +1710,16 @@ fn parse_clip(
                     .unwrap_or_else(|| name.clone()),
                 path: media_path.clone(),
                 media_kind,
-                width: if kind == TrackKind::Video { source_w } else { 0 },
-                height: if kind == TrackKind::Video { source_h } else { 0 },
+                width: if kind == TrackKind::Video {
+                    source_w
+                } else {
+                    0
+                },
+                height: if kind == TrackKind::Video {
+                    source_h
+                } else {
+                    0
+                },
                 frame_rate: source_fps,
                 duration_frames: dur_est,
                 source_tc_frame,
@@ -1691,9 +1757,9 @@ fn parse_clip(
         in_ticks: raw_clip_in_ticks
             .or(source_in_ticks)
             .unwrap_or_else(|| source_fps.frames_to_adobe_ticks(source_in_frame.max(0))),
-        out_ticks: raw_clip_out_ticks
-            .or(source_out_ticks)
-            .unwrap_or_else(|| source_fps.frames_to_adobe_ticks(source_out_frame.max(source_in_frame + 1))),
+        out_ticks: raw_clip_out_ticks.or(source_out_ticks).unwrap_or_else(|| {
+            source_fps.frames_to_adobe_ticks(source_out_frame.max(source_in_frame + 1))
+        }),
         speed_factor: if speed_percent.is_finite() && speed_percent.abs() > 1e-3 {
             speed_percent.abs() / 100.0
         } else {
@@ -1742,7 +1808,11 @@ fn parse_clip(
                     .unwrap_or(false);
                 let display_name = child_text(component, "InstanceName")
                     .or_else(|| nested_text(component, &["Component", "DisplayName"]))
-                    .or_else(|| find_descendant(component, "DisplayName").and_then(|n| n.text()).map(|s| s.to_string()))
+                    .or_else(|| {
+                        find_descendant(component, "DisplayName")
+                            .and_then(|n| n.text())
+                            .map(|s| s.to_string())
+                    })
                     .or_else(|| child_text(component, "Name"))
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| match_name.clone());
@@ -1989,45 +2059,47 @@ fn parse_clip(
     // Detect Adobe Essential Sound panel processing stored in TrackItem Properties (ESP.*)
     if kind == TrackKind::Audio
         && let Some(props) = ti_inner.and_then(|n| find_descendant(n, "Properties"))
-            && let Some(mode) = child_text(props, "ESP.AdjustmentsModeID").filter(|s| !s.is_empty()) {
-                let mut esp_params = Vec::new();
-                for p in props.children().filter(|n| n.is_element()) {
-                    let tag = p.tag_name().name();
-                    if (tag.starts_with("ESP.RestorationSection.")
-                        || tag.starts_with("ESP.ClaritySection.")
-                        || tag.starts_with("ESP.Loudness")
-                        || tag.starts_with("ESP.CreativeSection."))
-                        && let Some(val) = p.text().map(str::trim).filter(|v| !v.is_empty()) {
-                            esp_params.push(EffectParameter {
-                                id: tag.to_string(),
-                                name: tag.trim_start_matches("ESP.").to_string(),
-                                value: val.to_string(),
-                                is_animated: false,
-                            });
-                        }
-                }
-                if !esp_params.is_empty() {
-                    let mode_label = match mode.as_str() {
-                        "dialog" => "Dialogue",
-                        "music" => "Music",
-                        "sfx" => "SFX",
-                        "ambience" => "Ambience",
-                        other => other,
-                    };
-                    effects.push(EffectInstance {
-                        id: format!("esp-{ti_obj_id}"),
-                        match_name: format!("Premiere.EssentialSound.{mode}"),
-                        display_name: format!("Essential Sound ({mode_label})"),
-                        category: EffectCategory::Audio,
-                        media_kind: TrackKind::Audio,
-                        enabled: true,
-                        is_intrinsic: false,
-                        is_animated: false,
-                        parameters: esp_params,
-                        masks: Vec::new(),
-                    });
-                }
+        && let Some(mode) = child_text(props, "ESP.AdjustmentsModeID").filter(|s| !s.is_empty())
+    {
+        let mut esp_params = Vec::new();
+        for p in props.children().filter(|n| n.is_element()) {
+            let tag = p.tag_name().name();
+            if (tag.starts_with("ESP.RestorationSection.")
+                || tag.starts_with("ESP.ClaritySection.")
+                || tag.starts_with("ESP.Loudness")
+                || tag.starts_with("ESP.CreativeSection."))
+                && let Some(val) = p.text().map(str::trim).filter(|v| !v.is_empty())
+            {
+                esp_params.push(EffectParameter {
+                    id: tag.to_string(),
+                    name: tag.trim_start_matches("ESP.").to_string(),
+                    value: val.to_string(),
+                    is_animated: false,
+                });
             }
+        }
+        if !esp_params.is_empty() {
+            let mode_label = match mode.as_str() {
+                "dialog" => "Dialogue",
+                "music" => "Music",
+                "sfx" => "SFX",
+                "ambience" => "Ambience",
+                other => other,
+            };
+            effects.push(EffectInstance {
+                id: format!("esp-{ti_obj_id}"),
+                match_name: format!("Premiere.EssentialSound.{mode}"),
+                display_name: format!("Essential Sound ({mode_label})"),
+                category: EffectCategory::Audio,
+                media_kind: TrackKind::Audio,
+                enabled: true,
+                is_intrinsic: false,
+                is_animated: false,
+                parameters: esp_params,
+                masks: Vec::new(),
+            });
+        }
+    }
 
     Clip {
         id: if ti_obj_id.is_empty() {
@@ -2121,10 +2193,7 @@ impl PremiereKeyframeCtx {
     }
 }
 
-fn parse_premiere_scalar_keyframes(
-    raw_kf: &str,
-    ctx: &PremiereKeyframeCtx,
-) -> Vec<ScalarKeyframe> {
+fn parse_premiere_scalar_keyframes(raw_kf: &str, ctx: &PremiereKeyframeCtx) -> Vec<ScalarKeyframe> {
     let mut raw: Vec<(i64, f64)> = Vec::new();
     for entry in raw_kf.split(';') {
         let trimmed = entry.trim();
@@ -2162,10 +2231,7 @@ fn parse_premiere_scalar_keyframes(
     out
 }
 
-fn parse_premiere_point_keyframes(
-    raw_kf: &str,
-    ctx: &PremiereKeyframeCtx,
-) -> Vec<PointKeyframe> {
+fn parse_premiere_point_keyframes(raw_kf: &str, ctx: &PremiereKeyframeCtx) -> Vec<PointKeyframe> {
     let mut raw: Vec<(i64, f64, f64)> = Vec::new();
     for entry in raw_kf.split(';') {
         let trimmed = entry.trim();
@@ -2276,7 +2342,9 @@ fn parse_volume_component(
             continue;
         };
         let pid = child_text(p, "ParameterID").unwrap_or_default();
-        let pname = child_text(p, "Name").unwrap_or_default().to_ascii_lowercase();
+        let pname = child_text(p, "Name")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
         if pname == "mute" {
             let is_muted = child_text(p, "StartKeyframe")
                 .and_then(|s| parse_keyframe_bool(&s))
@@ -2359,7 +2427,9 @@ fn parse_panner_component(
             continue;
         };
         let pid = child_text(p, "ParameterID").unwrap_or_default();
-        let pname = child_text(p, "Name").unwrap_or_default().to_ascii_lowercase();
+        let pname = child_text(p, "Name")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
         let is_pan_param = pid == "1"
             || pname == "balance"
             || pname == "pan"
@@ -2452,7 +2522,9 @@ fn parse_pitch_shifter_component(
             continue;
         };
         let pid = child_text(p, "ParameterID").unwrap_or_default();
-        let pname = child_text(p, "Name").unwrap_or_default().to_ascii_lowercase();
+        let pname = child_text(p, "Name")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
         let val = child_text(p, "StartKeyframe")
             .and_then(|s| parse_keyframe_scalar(&s))
             .or_else(|| {
@@ -2814,7 +2886,8 @@ fn parse_native_clip_time_remapping(
             .next()
             .and_then(|s| s.trim().parse::<i32>().ok())
             .unwrap_or(6);
-        if let (Ok(u_ticks), Ok(src_sec)) = (t_str.trim().parse::<i64>(), v_str.trim().parse::<f64>())
+        if let (Ok(u_ticks), Ok(src_sec)) =
+            (t_str.trim().parse::<i64>(), v_str.trim().parse::<f64>())
             && src_sec.is_finite()
         {
             let u_sec = (u_ticks as f64) / (ADOBE_TICKS_PER_SECOND as f64);
@@ -2949,8 +3022,8 @@ fn parse_time_remapping_component(
     let start_ticks = seq_fps.frames_to_adobe_ticks(clip_start_frame.max(0));
     let end_ticks = seq_fps.frames_to_adobe_ticks(clip_end_frame.max(clip_start_frame + 1));
     let dur_ticks = (end_ticks - start_ticks).max(1);
-    let in_ticks = source_in_ticks
-        .unwrap_or_else(|| source_fps.frames_to_adobe_ticks(source_in_frame.max(0)));
+    let in_ticks =
+        source_in_ticks.unwrap_or_else(|| source_fps.frames_to_adobe_ticks(source_in_frame.max(0)));
 
     for p_ref in params_sec.children().filter(|n| n.has_tag_name("Param")) {
         let Some(oid) = p_ref.attribute("ObjectRef") else {
@@ -2975,7 +3048,8 @@ fn parse_time_remapping_component(
             let mut parts = trimmed.split(',');
             let Some(t_str) = parts.next() else { continue };
             let Some(v_str) = parts.next() else { continue };
-            if let (Ok(t_ticks), Ok(val)) = (t_str.trim().parse::<i64>(), v_str.trim().parse::<f64>())
+            if let (Ok(t_ticks), Ok(val)) =
+                (t_str.trim().parse::<i64>(), v_str.trim().parse::<f64>())
                 && val.is_finite()
             {
                 raw_points.push((t_ticks, val));
@@ -3008,7 +3082,8 @@ fn parse_time_remapping_component(
             0
         } else if start_ticks > 0 && first_t >= start_ticks - tol && last_t <= end_ticks + tol {
             start_ticks
-        } else if in_ticks > 0 && first_t >= in_ticks - tol && last_t <= in_ticks + dur_ticks + tol {
+        } else if in_ticks > 0 && first_t >= in_ticks - tol && last_t <= in_ticks + dur_ticks + tol
+        {
             in_ticks
         } else if (first_t as f64 / ADOBE_TICKS_PER_SECOND as f64) > clip_dur_sec * 0.99 {
             first_t
@@ -3132,15 +3207,30 @@ fn classify_effect_category(lower_match: &str, kind: TrackKind) -> EffectCategor
         EffectCategory::Stabilization
     } else if lower_match.contains("key") {
         EffectCategory::Keying
-    } else if lower_match.contains("crop") || lower_match.contains("transform") || lower_match.contains("flip") {
+    } else if lower_match.contains("crop")
+        || lower_match.contains("transform")
+        || lower_match.contains("flip")
+    {
         EffectCategory::Transform
-    } else if lower_match.contains("color") || lower_match.contains("tint") || lower_match.contains("lumetri") {
+    } else if lower_match.contains("color")
+        || lower_match.contains("tint")
+        || lower_match.contains("lumetri")
+    {
         EffectCategory::Color
-    } else if lower_match.contains("sharpen") || lower_match.contains("noise") || lower_match.contains("grain") {
+    } else if lower_match.contains("sharpen")
+        || lower_match.contains("noise")
+        || lower_match.contains("grain")
+    {
         EffectCategory::Stylize
-    } else if lower_match.contains("pin") || lower_match.contains("warp") || lower_match.contains("distort") {
+    } else if lower_match.contains("pin")
+        || lower_match.contains("warp")
+        || lower_match.contains("distort")
+    {
         EffectCategory::Distort
-    } else if lower_match.contains("text") || lower_match.contains("graphic") || lower_match.contains("mogrt") {
+    } else if lower_match.contains("text")
+        || lower_match.contains("graphic")
+        || lower_match.contains("mogrt")
+    {
         EffectCategory::Title
     } else if lower_match.contains("dissolve") || lower_match.contains("morph") {
         EffectCategory::Transition
@@ -3187,11 +3277,17 @@ fn parse_marker_owner(
         let details = json.get("DVAMarker").unwrap_or(&json);
         let start_ticks = details
             .pointer("/mStartTime/ticks")
-            .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+            .and_then(|v| {
+                v.as_i64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+            })
             .unwrap_or(0);
         let dur_ticks = details
             .pointer("/mDuration/ticks")
-            .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+            .and_then(|v| {
+                v.as_i64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+            })
             .unwrap_or(0);
         let name = details
             .get("mName")
@@ -3229,41 +3325,41 @@ fn extract_premiere_marker_color(details: &serde_json::Value) -> Option<String> 
             && let Some(argb) = parsed
                 .get("color")
                 .and_then(|v| v.as_u64().or_else(|| v.as_i64().map(|n| n as u32 as u64)))
-            {
-                let color_name = match argb as u32 {
-                    4285640049 => "Green",
-                    4291314231 => "Red",
-                    4289825711 => "Purple",
-                    4293496637 => "Orange",
-                    4293774903 => "Yellow",
-                    4294967295 => "White",
-                    4282552534 => "Blue",
-                    4283018442 => "Cyan",
-                    4293418162 => "Pink",
-                    other => {
-                        // Classify unknown ARGB color by dominant RGB channel
-                        let r = ((other >> 16) & 0xFF) as i32;
-                        let g = ((other >> 8) & 0xFF) as i32;
-                        let b = (other & 0xFF) as i32;
-                        if r > 220 && g > 220 && b > 220 {
-                            "White"
-                        } else if r > g + 40 && r > b + 40 {
-                            if g > 140 { "Orange" } else { "Red" }
-                        } else if g > r + 30 && g > b + 30 {
-                            "Green"
-                        } else if r > 180 && g > 180 && b < 120 {
-                            "Yellow"
-                        } else if g > 160 && b > 160 && r < 120 {
-                            "Cyan"
-                        } else if r > 140 && b > 140 && g < 130 {
-                            "Purple"
-                        } else {
-                            "Blue"
-                        }
+        {
+            let color_name = match argb as u32 {
+                4285640049 => "Green",
+                4291314231 => "Red",
+                4289825711 => "Purple",
+                4293496637 => "Orange",
+                4293774903 => "Yellow",
+                4294967295 => "White",
+                4282552534 => "Blue",
+                4283018442 => "Cyan",
+                4293418162 => "Pink",
+                other => {
+                    // Classify unknown ARGB color by dominant RGB channel
+                    let r = ((other >> 16) & 0xFF) as i32;
+                    let g = ((other >> 8) & 0xFF) as i32;
+                    let b = (other & 0xFF) as i32;
+                    if r > 220 && g > 220 && b > 220 {
+                        "White"
+                    } else if r > g + 40 && r > b + 40 {
+                        if g > 140 { "Orange" } else { "Red" }
+                    } else if g > r + 30 && g > b + 30 {
+                        "Green"
+                    } else if r > 180 && g > 180 && b < 120 {
+                        "Yellow"
+                    } else if g > 160 && b > 160 && r < 120 {
+                        "Cyan"
+                    } else if r > 140 && b > 140 && g < 130 {
+                        "Purple"
+                    } else {
+                        "Blue"
                     }
-                };
-                return Some(color_name.to_string());
-            }
+                }
+            };
+            return Some(color_name.to_string());
+        }
     }
     None
 }

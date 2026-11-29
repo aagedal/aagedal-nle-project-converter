@@ -36,7 +36,10 @@ impl PluginFormat {
             (self, target_nle),
             (Self::PremiereMediaCore, NleFormat::PremierePro)
                 | (Self::OpenFx, NleFormat::DaVinciResolve)
-                | (Self::FxPlug | Self::MotionEffectTemplate, NleFormat::FinalCutPro)
+                | (
+                    Self::FxPlug | Self::MotionEffectTemplate,
+                    NleFormat::FinalCutPro
+                )
         )
     }
 }
@@ -131,8 +134,9 @@ impl InstalledPluginRegistry {
                 "/Library/Application Support/Adobe/Common/Plug-ins/7.0/MediaCore",
             )];
             if let Some(ref h) = home {
-                premiere_dirs
-                    .push(h.join("Library/Application Support/Adobe/Common/Plug-ins/7.0/MediaCore"));
+                premiere_dirs.push(
+                    h.join("Library/Application Support/Adobe/Common/Plug-ins/7.0/MediaCore"),
+                );
             }
             for dir in premiere_dirs {
                 scan_premiere_mediacore_dir(&dir, &mut plugins);
@@ -301,7 +305,12 @@ impl InstalledPluginRegistry {
         // 1. Collect normalized candidate names/aliases from the effect itself
         let mut query_names: HashSet<String> = HashSet::new();
         let mut query_aliases: HashSet<String> = HashSet::new();
-        collect_query_tokens(match_name, display_name, &mut query_names, &mut query_aliases);
+        collect_query_tokens(
+            match_name,
+            display_name,
+            &mut query_names,
+            &mut query_aliases,
+        );
 
         // 2. If the source plugin itself is installed locally for `source_format`, enrich the query
         //    with its canonical display name & aliases (e.g. `AE.AGDL Multi-Layer Anonymizer` ->
@@ -338,9 +347,7 @@ impl InstalledPluginRegistry {
 
         scored.sort_by(|a, b| {
             b.0.cmp(&a.0)
-                .then_with(|| {
-                    format_priority(b.1.format).cmp(&format_priority(a.1.format))
-                })
+                .then_with(|| format_priority(b.1.format).cmp(&format_priority(a.1.format)))
                 .then_with(|| a.1.name.cmp(&b.1.name))
         });
 
@@ -586,12 +593,14 @@ fn build_aliases(
         }
         // Strip leading 3-5 letter vendor acronym (e.g. "AGDL Multi-Layer Anonymizer" -> "multilayeranonymizer")
         if let Some((first, rest)) = item.trim().split_once(' ')
-            && first.len() <= 5 && first.chars().all(|c| c.is_ascii_alphanumeric()) {
-                let rs = compact_slug(rest);
-                if rs.len() >= 6 {
-                    set.insert(rs);
-                }
+            && first.len() <= 5
+            && first.chars().all(|c| c.is_ascii_alphanumeric())
+        {
+            let rs = compact_slug(rest);
+            if rs.len() >= 6 {
+                set.insert(rs);
             }
+        }
     }
     if let Some(bid) = bundle_id {
         let bid_lower = bid.trim().to_ascii_lowercase();
@@ -635,8 +644,7 @@ pub fn parse_pipl_rsrc(data: &[u8]) -> Option<PiplMetadata> {
             break;
         }
         let tag = &data[pos + 4..pos + 8];
-        let prop_len =
-            u32::from_be_bytes(data[pos + 12..pos + 16].try_into().ok()?) as usize;
+        let prop_len = u32::from_be_bytes(data[pos + 12..pos + 16].try_into().ok()?) as usize;
         let val_start = pos + 16;
         if val_start + prop_len > data.len() {
             idx = pos + 4;
@@ -672,11 +680,7 @@ pub fn parse_pipl_rsrc(data: &[u8]) -> Option<PiplMetadata> {
         idx = val_start + padded;
     }
 
-    if found_any {
-        Some(meta)
-    } else {
-        None
-    }
+    if found_any { Some(meta) } else { None }
 }
 
 fn decode_pascal_string(val: &[u8]) -> Option<String> {
@@ -689,11 +693,7 @@ fn decode_pascal_string(val: &[u8]) -> Option<String> {
         .trim_matches('\0')
         .trim()
         .to_string();
-    if s.is_empty() {
-        None
-    } else {
-        Some(s)
-    }
+    if s.is_empty() { None } else { Some(s) }
 }
 
 #[cfg(target_os = "macos")]
@@ -738,10 +738,11 @@ fn scan_premiere_mediacore_dir_depth(dir: &Path, depth: usize, out: &mut Vec<Ins
                     .and_then(|s| s.to_str())
                     .is_some_and(|e| e.eq_ignore_ascii_case("rsrc"))
                     && let Ok(bytes) = fs::read(&rp)
-                        && let Some(parsed) = parse_pipl_rsrc(&bytes) {
-                            pipl = Some(parsed);
-                            break;
-                        }
+                    && let Some(parsed) = parse_pipl_rsrc(&bytes)
+                {
+                    pipl = Some(parsed);
+                    break;
+                }
             }
         }
 
@@ -827,10 +828,7 @@ fn scan_ofx_dir(dir: &Path, depth: usize, out: &mut Vec<InstalledPlugin>) {
         if !path.is_dir() {
             continue;
         }
-        let fname = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
+        let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
         if fname.to_ascii_lowercase().ends_with(".ofx.bundle") {
             let plist = read_xml_plist_file(&path.join("Contents/Info.plist"));
             let stem = fname
@@ -861,9 +859,7 @@ fn scan_ofx_dir(dir: &Path, depth: usize, out: &mut Vec<InstalledPlugin>) {
                         .or_else(|| p.str_val("CFBundleVersion"))
                 })
                 .map(|s| s.to_string());
-            let native_id = bundle_id
-                .clone()
-                .unwrap_or_else(|| format!("ofx.{stem}"));
+            let native_id = bundle_id.clone().unwrap_or_else(|| format!("ofx.{stem}"));
             let normalized_name = normalize_plugin_name(&display_name);
             let match_aliases = build_aliases(
                 &display_name,
@@ -967,9 +963,7 @@ fn extract_fxplug_entries_from_plist(
         }
     }
 
-    let bundle_id = plist
-        .str_val("CFBundleIdentifier")
-        .map(|s| s.to_string());
+    let bundle_id = plist.str_val("CFBundleIdentifier").map(|s| s.to_string());
     let bundle_ver = plist
         .str_val("CFBundleShortVersionString")
         .or_else(|| plist.str_val("CFBundleVersion"))
@@ -1015,11 +1009,7 @@ fn extract_fxplug_entries_from_plist(
 }
 
 #[cfg(target_os = "macos")]
-fn scan_motion_effects_dir(
-    effects_root: &Path,
-    uid_prefix: &str,
-    out: &mut Vec<InstalledPlugin>,
-) {
+fn scan_motion_effects_dir(effects_root: &Path, uid_prefix: &str, out: &mut Vec<InstalledPlugin>) {
     let Ok(categories) = fs::read_dir(effects_root) else {
         return;
     };
@@ -1059,10 +1049,7 @@ fn scan_motion_effects_dir(
                     .and_then(|s| s.to_str())
                     .is_some_and(|e| e.eq_ignore_ascii_case("moef"))
                 {
-                    let fname = fp
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("");
+                    let fname = fp.file_name().and_then(|s| s.to_str()).unwrap_or("");
                     let display_name = fp
                         .file_stem()
                         .and_then(|s| s.to_str())
@@ -1148,10 +1135,7 @@ fn scan_audio_plugins_dir_depth(
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_string();
-        if stem.is_empty()
-            || stem.starts_with("Apple")
-            || stem.starts_with("ASAF ")
-        {
+        if stem.is_empty() || stem.starts_with("Apple") || stem.starts_with("ASAF ") {
             continue;
         }
         let plist = read_xml_plist_file(&path.join("Contents/Info.plist"));
@@ -1234,11 +1218,7 @@ impl XmlPlistDict {
                         _ => None,
                     })
                     .collect();
-                if dicts.is_empty() {
-                    None
-                } else {
-                    Some(dicts)
-                }
+                if dicts.is_empty() { None } else { Some(dicts) }
             }
             _ => None,
         }
@@ -1288,9 +1268,9 @@ fn parse_plist_dict_node(node: Node<'_, '_>) -> XmlPlistDict {
 
 fn parse_plist_val_node(node: Node<'_, '_>) -> Option<XmlPlistVal> {
     match node.tag_name().name() {
-        "string" | "integer" | "real" => {
-            Some(XmlPlistVal::Str(node.text().unwrap_or("").trim().to_string()))
-        }
+        "string" | "integer" | "real" => Some(XmlPlistVal::Str(
+            node.text().unwrap_or("").trim().to_string(),
+        )),
         "dict" => Some(XmlPlistVal::Dict(parse_plist_dict_node(node))),
         "array" => {
             let items = node
@@ -1331,7 +1311,10 @@ mod tests {
         assert_eq!(meta.kind.as_deref(), Some("eFKT"));
         assert_eq!(meta.name.as_deref(), Some("Redact Anonymizer"));
         assert_eq!(meta.category.as_deref(), Some("Aagedal"));
-        assert_eq!(meta.match_name.as_deref(), Some("AGDL Multi-Layer Anonymizer"));
+        assert_eq!(
+            meta.match_name.as_deref(),
+            Some("AGDL Multi-Layer Anonymizer")
+        );
     }
 
     #[test]
@@ -1384,7 +1367,9 @@ mod tests {
             bundle_id: Some("me.aagedal.premiere.anonymizer".into()),
             category: Some("Aagedal".into()),
             version: Some("2.0.0".into()),
-            path: "/Library/Application Support/Adobe/Common/Plug-ins/7.0/MediaCore/Anonymizer.plugin".into(),
+            path:
+                "/Library/Application Support/Adobe/Common/Plug-ins/7.0/MediaCore/Anonymizer.plugin"
+                    .into(),
             match_aliases: build_aliases(
                 "Redact Anonymizer",
                 "redact anonymizer",
@@ -1425,7 +1410,10 @@ mod tests {
             TrackKind::Video,
         );
         assert_eq!(to_resolve.len(), 1);
-        assert_eq!(to_resolve[0].native_id, "me.aagedal.ofx.MultiLayerAnonymizer");
+        assert_eq!(
+            to_resolve[0].native_id,
+            "me.aagedal.ofx.MultiLayerAnonymizer"
+        );
 
         // Premiere -> Final Cut Pro FxPlug
         let to_fcp = reg.find_target_matches(

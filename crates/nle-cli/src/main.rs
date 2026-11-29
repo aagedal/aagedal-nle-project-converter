@@ -1,11 +1,11 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use nle_core::{
-    flatten_nested_and_multicam_clips, ConversionMessage, ConversionOptions, NleFormat, Project,
-    ProjectInspection, SequenceKind, Severity,
+    ConversionMessage, ConversionOptions, NleFormat, Project, ProjectInspection, SequenceKind,
+    Severity, flatten_nested_and_multicam_clips,
 };
 use nle_effects::{
-    analyze_project_effects, apply_effect_decisions, EffectMappingPreset, InstalledPluginRegistry,
-    MappingAction, UserEffectDecisions,
+    EffectMappingPreset, InstalledPluginRegistry, MappingAction, UserEffectDecisions,
+    analyze_project_effects, apply_effect_decisions,
 };
 use std::path::{Path, PathBuf};
 
@@ -97,9 +97,7 @@ enum Commands {
         json: bool,
     },
     /// Generate a sample .prproj file containing bins, Lumetri, Motion, and app-exclusive effects
-    Demo {
-        output: PathBuf,
-    },
+    Demo { output: PathBuf },
     /// Scan locally installed third-party NLE plugins (Premiere MediaCore, Resolve OFX, FCP FxPlug, AU/VST3)
     Plugins {
         /// Show all installed third-party plugins (by default shows plugins installed in 2+ NLEs)
@@ -293,7 +291,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
 
-            println!("Project: {} ({})", inspection.name, inspection.source_format.display_name());
+            println!(
+                "Project: {} ({})",
+                inspection.name,
+                inspection.source_format.display_name()
+            );
             println!(
                 "Bins: {} | Media: {} ({} missing) | Sequences: {}",
                 inspection.bin_count,
@@ -385,10 +387,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             no_fx_markers,
             json,
         } => {
-            let out_ext = output
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or("");
+            let out_ext = output.extension().and_then(|s| s.to_str()).unwrap_or("");
             let target_fmt = writable_format_from_ext(out_ext).ok_or_else(|| {
                 format!(
                     "Unsupported output extension '.{out_ext}'. Supported writable outputs: .drp, .prproj, .fcpxml, .otio, .xml, .edl, .aaf"
@@ -445,7 +444,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if !preserve_source_markers && options.inject_effect_review_markers {
                 for seq in &mut project.sequences {
                     seq.markers.clear();
-                    for tr in seq.video_tracks.iter_mut().chain(seq.audio_tracks.iter_mut()) {
+                    for tr in seq
+                        .video_tracks
+                        .iter_mut()
+                        .chain(seq.audio_tracks.iter_mut())
+                    {
                         tr.markers.clear();
                         for clip in &mut tr.clips {
                             clip.markers.clear();
@@ -454,7 +457,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
 
-            let plan = analyze_project_effects(&project, &options.selected_sequence_ids, target_fmt);
+            let plan =
+                analyze_project_effects(&project, &options.selected_sequence_ids, target_fmt);
             let mut decisions = UserEffectDecisions::default();
             if effect_policy != EffectPolicyArg::Recommended {
                 for fx in &plan.effects {
@@ -503,15 +507,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             let mut report = match target_fmt {
-                NleFormat::PremierePro => nle_premiere::write_prproj_file(&project, &output, &options)?,
-                NleFormat::DaVinciResolve => nle_resolve::write_drp_file(&project, &output, &options)?,
-                NleFormat::FinalCutPro => nle_interchange::write_fcpxml_file(&project, &output, &options)?,
-                NleFormat::OpenTimelineIo => nle_interchange::write_otio_file(&project, &output, &options)?,
-                NleFormat::Fcp7Xml => nle_interchange::write_fcp7_xml_file(&project, &output, &options)?,
+                NleFormat::PremierePro => {
+                    nle_premiere::write_prproj_file(&project, &output, &options)?
+                }
+                NleFormat::DaVinciResolve => {
+                    nle_resolve::write_drp_file(&project, &output, &options)?
+                }
+                NleFormat::FinalCutPro => {
+                    nle_interchange::write_fcpxml_file(&project, &output, &options)?
+                }
+                NleFormat::OpenTimelineIo => {
+                    nle_interchange::write_otio_file(&project, &output, &options)?
+                }
+                NleFormat::Fcp7Xml => {
+                    nle_interchange::write_fcp7_xml_file(&project, &output, &options)?
+                }
                 NleFormat::Edl => nle_interchange::write_edl_file(&project, &output, &options)?,
                 NleFormat::Aaf => nle_interchange::write_aaf_file(&project, &output, &options)?,
                 other => {
-                    return Err(format!("Direct writing to {} is not implemented yet.", other.display_name()).into());
+                    return Err(format!(
+                        "Direct writing to {} is not implemented yet.",
+                        other.display_name()
+                    )
+                    .into());
                 }
             };
             report.effect_markers_injected = fx_summary.markers_injected;

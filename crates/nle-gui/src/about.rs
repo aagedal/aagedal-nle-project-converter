@@ -3,9 +3,11 @@ use crate::assets;
 use crate::theme::{self, PillTone};
 use gpui_kit::{
     component::{
+        ActiveTheme as _, IconName, Sizable as _,
         button::{Button, ButtonVariants as _},
+        h_flex,
         scroll::ScrollableElement as _,
-        ActiveTheme as _, IconName, Sizable as _, h_flex, v_flex,
+        v_flex,
     },
     *,
 };

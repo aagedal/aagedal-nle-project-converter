@@ -62,17 +62,18 @@ pub fn parse_lumetri_component(
         // in order: [Shadows, Midtones, Highlights, (optional) Specular].
         if pid == "47" {
             if let Some(wheel_b64) = child_text(param, "StartKeyframeValue")
-                && let Some([sh, mid, hi]) = decode_color_wheels_param47(&wheel_b64) {
-                    if !sh.is_neutral() {
-                        data.shadows_wheel = Some(sh);
-                    }
-                    if !mid.is_neutral() {
-                        data.midtones_wheel = Some(mid);
-                    }
-                    if !hi.is_neutral() {
-                        data.highlights_wheel = Some(hi);
-                    }
+                && let Some([sh, mid, hi]) = decode_color_wheels_param47(&wheel_b64)
+            {
+                if !sh.is_neutral() {
+                    data.shadows_wheel = Some(sh);
                 }
+                if !mid.is_neutral() {
+                    data.midtones_wheel = Some(mid);
+                }
+                if !hi.is_neutral() {
+                    data.highlights_wheel = Some(hi);
+                }
+            }
             continue;
         }
 
@@ -248,7 +249,10 @@ fn inspect_lumetri_blob(b64: &str, data: &mut LumetriData) {
     if root.tag_name().name() != "Lumetri" {
         return;
     }
-    let kfs: Vec<_> = root.children().filter(|n| n.has_tag_name("keyframe")).collect();
+    let kfs: Vec<_> = root
+        .children()
+        .filter(|n| n.has_tag_name("keyframe"))
+        .collect();
     if kfs.len() > 1 {
         data.is_animated = true;
     }

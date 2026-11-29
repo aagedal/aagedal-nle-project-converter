@@ -2,8 +2,8 @@ pub mod reader;
 pub mod time;
 pub mod writer;
 
-pub use reader::{parse_fcpxml_str, read_fcpxml_file, FcpXmlReader};
-pub use writer::{write_fcpxml_file, FcpXmlWriter};
+pub use reader::{FcpXmlReader, parse_fcpxml_str, read_fcpxml_file};
+pub use writer::{FcpXmlWriter, write_fcpxml_file};
 
 #[cfg(test)]
 mod tests {
@@ -94,7 +94,11 @@ mod tests {
         let c0 = &seq.video_tracks[0].clips[0];
         assert_eq!(c0.start_frame, 0);
         assert_eq!(c0.end_frame, 80);
-        assert!(c0.effects.iter().any(|e| e.match_name == "fcp.stabilization"));
+        assert!(
+            c0.effects
+                .iter()
+                .any(|e| e.match_name == "fcp.stabilization")
+        );
 
         // Clip 2: vertical 4K 60fps clip with scale=122% and rotation=+13.6905 deg CW
         let c1 = &seq.video_tracks[0].clips[1];
@@ -108,10 +112,11 @@ mod tests {
         assert_eq!(c2.start_frame, 137);
         assert_eq!(c2.end_frame, 411);
         assert_eq!(c2.source_in_frame, 469);
-        assert!(c2
-            .effects
-            .iter()
-            .any(|e| e.display_name == "Redact Anonymizer"));
+        assert!(
+            c2.effects
+                .iter()
+                .any(|e| e.display_name == "Redact Anonymizer")
+        );
 
         // V2 connected clip ShortPlantHDR at frame 325..595 with Overlay blend mode
         let v2 = &seq.video_tracks[1].clips[0];
@@ -240,7 +245,16 @@ mod tests {
                             solo: false,
                             audio_channels: 0,
                             output_bus_id: None,
-                            clips: vec![make_clip("mc-a", "CamA.mov", "m-cam-a", "/Volumes/Edit/Cam A/Søndag_01.mov", 0, 200, 0, 200)],
+                            clips: vec![make_clip(
+                                "mc-a",
+                                "CamA.mov",
+                                "m-cam-a",
+                                "/Volumes/Edit/Cam A/Søndag_01.mov",
+                                0,
+                                200,
+                                0,
+                                200,
+                            )],
                             transitions: vec![],
                             markers: vec![],
                         },
@@ -254,7 +268,16 @@ mod tests {
                             solo: false,
                             audio_channels: 0,
                             output_bus_id: None,
-                            clips: vec![make_clip("mc-b", "CamB.mov", "m-cam-b", "/Volumes/Edit/CamB.mov", 0, 200, 0, 200)],
+                            clips: vec![make_clip(
+                                "mc-b",
+                                "CamB.mov",
+                                "m-cam-b",
+                                "/Volumes/Edit/CamB.mov",
+                                0,
+                                200,
+                                0,
+                                200,
+                            )],
                             transitions: vec![],
                             markers: vec![],
                         },
@@ -288,7 +311,16 @@ mod tests {
                             output_bus_id: None,
                             clips: vec![
                                 {
-                                    let mut c = make_clip("c1", "CamA.mov", "m-cam-a", "/Volumes/Edit/Cam A/Søndag_01.mov", 0, 100, 25, 125);
+                                    let mut c = make_clip(
+                                        "c1",
+                                        "CamA.mov",
+                                        "m-cam-a",
+                                        "/Volumes/Edit/Cam A/Søndag_01.mov",
+                                        0,
+                                        100,
+                                        25,
+                                        125,
+                                    );
                                     c.link_group_id = Some("lg1".into());
                                     c.motion.scale = 115.0;
                                     c.motion.position_x = 0.1;
@@ -299,13 +331,31 @@ mod tests {
                                     c
                                 },
                                 {
-                                    let mut c = make_clip("c2", "CamB_Rev", "m-cam-b", "/Volumes/Edit/CamB.mov", 100, 200, 50, 150);
+                                    let mut c = make_clip(
+                                        "c2",
+                                        "CamB_Rev",
+                                        "m-cam-b",
+                                        "/Volumes/Edit/CamB.mov",
+                                        100,
+                                        200,
+                                        50,
+                                        150,
+                                    );
                                     c.reversed = true;
                                     c.speed_percent = 100.0;
                                     c
                                 },
                                 {
-                                    let mut c = make_clip("c3", "Interview_MC", "seq-mc", "", 200, 300, 0, 100);
+                                    let mut c = make_clip(
+                                        "c3",
+                                        "Interview_MC",
+                                        "seq-mc",
+                                        "",
+                                        200,
+                                        300,
+                                        0,
+                                        100,
+                                    );
                                     c.source_kind = ClipSourceKind::MulticamClip;
                                     c.active_angle = Some("Camera B".into());
                                     c
@@ -330,7 +380,16 @@ mod tests {
                             solo: false,
                             audio_channels: 0,
                             output_bus_id: None,
-                            clips: vec![make_clip("c-overlay", "CamB.mov", "m-cam-b", "/Volumes/Edit/CamB.mov", 25, 75, 10, 60)],
+                            clips: vec![make_clip(
+                                "c-overlay",
+                                "CamB.mov",
+                                "m-cam-b",
+                                "/Volumes/Edit/CamB.mov",
+                                25,
+                                75,
+                                10,
+                                60,
+                            )],
                             transitions: vec![],
                             markers: vec![],
                         },
@@ -347,7 +406,16 @@ mod tests {
                             audio_channels: 2,
                             output_bus_id: None,
                             clips: vec![{
-                                let mut a = make_clip("a1", "CamA.mov", "m-cam-a", "/Volumes/Edit/Cam A/Søndag_01.mov", 0, 100, 25, 125);
+                                let mut a = make_clip(
+                                    "a1",
+                                    "CamA.mov",
+                                    "m-cam-a",
+                                    "/Volumes/Edit/Cam A/Søndag_01.mov",
+                                    0,
+                                    100,
+                                    25,
+                                    125,
+                                );
                                 a.link_group_id = Some("lg1".into());
                                 a.audio_channel = 1;
                                 a
@@ -366,7 +434,16 @@ mod tests {
                             audio_channels: 2,
                             output_bus_id: None,
                             clips: vec![{
-                                let mut a = make_clip("a-music", "Score.wav", "m-music", "/Volumes/Edit/Score.wav", 0, 250, 0, 250);
+                                let mut a = make_clip(
+                                    "a-music",
+                                    "Score.wav",
+                                    "m-music",
+                                    "/Volumes/Edit/Score.wav",
+                                    0,
+                                    250,
+                                    0,
+                                    250,
+                                );
                                 a.media_kind = MediaKind::Audio;
                                 a.audio_channel = 1;
                                 a
@@ -450,9 +527,17 @@ mod tests {
         assert_eq!(ov.end_frame, 75);
 
         // Verify audio tracks include linked CamA + connected Score.wav
-        let all_audio: Vec<&Clip> = main.audio_tracks.iter().flat_map(|t| t.clips.iter()).collect();
+        let all_audio: Vec<&Clip> = main
+            .audio_tracks
+            .iter()
+            .flat_map(|t| t.clips.iter())
+            .collect();
         assert!(all_audio.iter().any(|c| c.name == "CamA.mov"));
-        assert!(all_audio.iter().any(|c| c.name == "Score.wav" && c.end_frame == 250));
+        assert!(
+            all_audio
+                .iter()
+                .any(|c| c.name == "Score.wav" && c.end_frame == 250)
+        );
 
         // Verify marker survived with exact frame & color
         assert_eq!(main.markers.len(), 1);
@@ -476,7 +561,16 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let xml_path = dir.join("dtd_check.fcpxml");
 
-        let mut c1 = make_clip("c1", "VertClip.mov", "m-vert", "/Volumes/Media/VertClip.mov", 0, 100, 0, 100);
+        let mut c1 = make_clip(
+            "c1",
+            "VertClip.mov",
+            "m-vert",
+            "/Volumes/Media/VertClip.mov",
+            0,
+            100,
+            0,
+            100,
+        );
         c1.source_width = 1080;
         c1.source_height = 1920;
         c1.effects.push(EffectInstance {
@@ -574,7 +668,16 @@ mod tests {
                         solo: false,
                         audio_channels: 0,
                         output_bus_id: None,
-                        clips: vec![make_clip("sub-1", "UhdClip.mov", "m-uhd", "/Volumes/Media/UhdClip.mov", 0, 50, 0, 50)],
+                        clips: vec![make_clip(
+                            "sub-1",
+                            "UhdClip.mov",
+                            "m-uhd",
+                            "/Volumes/Media/UhdClip.mov",
+                            0,
+                            50,
+                            0,
+                            50,
+                        )],
                         transitions: vec![],
                         markers: vec![],
                     }],
@@ -619,7 +722,16 @@ mod tests {
                             solo: false,
                             audio_channels: 0,
                             output_bus_id: None,
-                            clips: vec![make_clip("v2-1", "UhdClip.mov", "m-uhd", "/Volumes/Media/UhdClip.mov", 20, 60, 0, 40)],
+                            clips: vec![make_clip(
+                                "v2-1",
+                                "UhdClip.mov",
+                                "m-uhd",
+                                "/Volumes/Media/UhdClip.mov",
+                                20,
+                                60,
+                                0,
+                                40,
+                            )],
                             transitions: vec![],
                             markers: vec![],
                         },
@@ -670,11 +782,16 @@ mod tests {
             .find(|s| s.name == "Main_Edit")
             .expect("Main_Edit");
         assert_eq!(main.video_tracks[0].clips.len(), 2);
-        assert_eq!(main.video_tracks[0].clips[1].source_kind, ClipSourceKind::CompoundClip);
-        assert!(main.video_tracks[0].clips[0]
-            .effects
-            .iter()
-            .any(|e| e.display_name == "Gaussian Blur"));
+        assert_eq!(
+            main.video_tracks[0].clips[1].source_kind,
+            ClipSourceKind::CompoundClip
+        );
+        assert!(
+            main.video_tracks[0].clips[0]
+                .effects
+                .iter()
+                .any(|e| e.display_name == "Gaussian Blur")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

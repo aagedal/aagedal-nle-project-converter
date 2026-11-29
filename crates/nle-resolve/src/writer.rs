@@ -1,11 +1,11 @@
 use crate::audio::{
-    mono_channel_mapping, rebuild_fairlight_track_model, stereo_channel_mapping, FairlightBusSpec,
-    FairlightTrackSpec,
+    FairlightBusSpec, FairlightTrackSpec, mono_channel_mapping, rebuild_fairlight_track_model,
+    stereo_channel_mapping,
 };
 use crate::binary::{
-    decode_flag_prefixed_hex, decode_keyed_fields, decode_protobuf, decode_wrapper_hex,
-    encode_flag_prefixed_hex, encode_keyed_fields, encode_protobuf, encode_utf16be, encode_utf16le,
-    encode_wrapper_hex, hex_decode, hex_encode, replace_subslice, ProtoField, ProtoValue,
+    ProtoField, ProtoValue, decode_flag_prefixed_hex, decode_keyed_fields, decode_protobuf,
+    decode_wrapper_hex, encode_flag_prefixed_hex, encode_keyed_fields, encode_protobuf,
+    encode_utf16be, encode_utf16le, encode_wrapper_hex, hex_decode, hex_encode, replace_subslice,
 };
 use crate::grade::{build_grade_and_effects_body, build_version_table_xml};
 use crate::state::{
@@ -14,13 +14,13 @@ use crate::state::{
     premiere_label_to_resolve_color, sequence_lockable_blob_xml,
 };
 use crate::timemap::{
-    build_freeze_timemap, build_media_timemap, build_speed_ramp_timemap, build_still_timemap,
-    retimed_source_in, STILL_SOURCE_IN,
+    STILL_SOURCE_IN, build_freeze_timemap, build_media_timemap, build_speed_ramp_timemap,
+    build_still_timemap, retimed_source_in,
 };
 use nle_core::{
-    flatten_nested_and_multicam_clips, AlphaMode, Clip, ClipSourceKind, ConversionMessage,
-    ConversionOptions, ConversionReport, DataLevels, MediaKind, NleError, NleFormat, NleResult,
-    Project, ProjectWriter, RetimeInterpolation, Sequence, SequenceKind, Severity,
+    AlphaMode, Clip, ClipSourceKind, ConversionMessage, ConversionOptions, ConversionReport,
+    DataLevels, MediaKind, NleError, NleFormat, NleResult, Project, ProjectWriter,
+    RetimeInterpolation, Sequence, SequenceKind, Severity, flatten_nested_and_multicam_clips,
 };
 use regex::Regex;
 use std::borrow::Cow;
@@ -89,19 +89,24 @@ pub fn write_drp_file(
     // so MediaRef links are never dangling.
     let mut selected_ids: std::collections::HashSet<&str> =
         selected_sequences.iter().map(|s| s.id.as_str()).collect();
-    let seq_by_id: HashMap<&str, &Sequence> =
-        project.sequences.iter().map(|s| (s.id.as_str(), s)).collect();
+    let seq_by_id: HashMap<&str, &Sequence> = project
+        .sequences
+        .iter()
+        .map(|s| (s.id.as_str(), s))
+        .collect();
     let mut scan_idx = 0usize;
     while scan_idx < selected_sequences.len() {
         let seq = selected_sequences[scan_idx];
         scan_idx += 1;
         for track in seq.video_tracks.iter().chain(seq.audio_tracks.iter()) {
             for clip in &track.clips {
-                if clip.source_kind != ClipSourceKind::Media && !clip.media_id.is_empty()
+                if clip.source_kind != ClipSourceKind::Media
+                    && !clip.media_id.is_empty()
                     && let Some(&dep_seq) = seq_by_id.get(clip.media_id.as_str())
-                        && selected_ids.insert(dep_seq.id.as_str()) {
-                            selected_sequences.push(dep_seq);
-                        }
+                    && selected_ids.insert(dep_seq.id.as_str())
+                {
+                    selected_sequences.push(dep_seq);
+                }
             }
         }
     }
@@ -203,7 +208,9 @@ pub fn write_drp_file(
         .ok_or_else(|| NleError::InvalidFormat("Template missing audio Sm2TiTrack".into()))?;
 
     let orig_container_id = extract_attr(&orig_seq_xml, "Sm2SequenceContainer", "DbId")
-        .ok_or_else(|| NleError::InvalidFormat("Template missing Sm2SequenceContainer DbId".into()))?;
+        .ok_or_else(|| {
+            NleError::InvalidFormat("Template missing Sm2SequenceContainer DbId".into())
+        })?;
     let orig_sequence_ref = extract_tag_inner(&orig_seq_xml, "Sequence")
         .ok_or_else(|| NleError::InvalidFormat("Template missing <Sequence> ref".into()))?;
     let template_master_folder_id = extract_attr(&orig_pool_xml, "Sm2MpFolder", "DbId")
@@ -282,7 +289,12 @@ pub fn write_drp_file(
         .iter()
         .copied()
         .find(|s| s.kind == SequenceKind::Timeline && s.total_clip_count() > 0)
-        .or_else(|| selected_sequences.iter().copied().find(|s| s.total_clip_count() > 0))
+        .or_else(|| {
+            selected_sequences
+                .iter()
+                .copied()
+                .find(|s| s.total_clip_count() > 0)
+        })
         .unwrap_or(selected_sequences[0]);
     let default_w = primary_seq.width;
     let default_h = primary_seq.height;
@@ -309,7 +321,10 @@ pub fn write_drp_file(
             for clip in &track.clips {
                 let db_id = Uuid::new_v4().to_string();
                 if let Some(lg) = &clip.link_group_id {
-                    link_groups.entry(lg.clone()).or_default().push(db_id.clone());
+                    link_groups
+                        .entry(lg.clone())
+                        .or_default()
+                        .push(db_id.clone());
                 }
                 ids.push(db_id);
             }
@@ -320,7 +335,10 @@ pub fn write_drp_file(
             for clip in &track.clips {
                 let db_id = Uuid::new_v4().to_string();
                 if let Some(lg) = &clip.link_group_id {
-                    link_groups.entry(lg.clone()).or_default().push(db_id.clone());
+                    link_groups
+                        .entry(lg.clone())
+                        .or_default()
+                        .push(db_id.clone());
                 }
                 ids.push(db_id);
             }
@@ -377,17 +395,22 @@ pub fn write_drp_file(
                         (mref, clip.media_path.clone(), clip.source_fps.as_f64(), dur)
                     };
 
-                let chosen_tpl = if clip.media_kind == MediaKind::Image && container_target.is_none() {
-                    &ti_still_tpl
-                } else {
-                    &ti_video_tpl
-                };
+                let chosen_tpl =
+                    if clip.media_kind == MediaKind::Image && container_target.is_none() {
+                        &ti_still_tpl
+                    } else {
+                        &ti_video_tpl
+                    };
                 let clip_db_id = video_clip_db_ids[t_idx][c_idx].clone();
                 let mut node = replace_root_db_id(chosen_tpl, &clip_db_id);
                 let abs_start = tc_offset + clip.start_frame.max(0);
                 node = set_child_text(&node, "Name", &xml_escape(&clip.name));
                 node = set_child_text(&node, "Start", &abs_start.to_string());
-                node = set_child_text(&node, "Duration", &clip.duration_frames().max(1).to_string());
+                node = set_child_text(
+                    &node,
+                    "Duration",
+                    &clip.duration_frames().max(1).to_string(),
+                );
 
                 let signed_speed = if clip.reversed && clip.speed_percent > 0.0 {
                     -clip.speed_percent
@@ -487,7 +510,11 @@ pub fn write_drp_file(
                         message: "Animated Motion/Crop keyframes without explicit curve data converted using initial values; review animation in Resolve.".into(),
                     });
                 }
-                node = set_child_text(&node, "EffectFiltersBA", motion_hex.as_deref().unwrap_or(""));
+                node = set_child_text(
+                    &node,
+                    "EffectFiltersBA",
+                    motion_hex.as_deref().unwrap_or(""),
+                );
 
                 // Lumetri Color -> native DRX grade attachment, and/or activated Inspector Stabilization
                 let lumetri_slice: &[nle_core::LumetriData] = if options.include_lumetri_grades {
@@ -513,7 +540,12 @@ pub fn write_drp_file(
                     seq.height,
                 ) {
                     let ver_table = build_version_table_xml(&body);
-                    node = replace_or_insert_block(&node, "pLmVerTable", &ver_table, "</Sm2TiVideoClip>");
+                    node = replace_or_insert_block(
+                        &node,
+                        "pLmVerTable",
+                        &ver_table,
+                        "</Sm2TiVideoClip>",
+                    );
                     if !lumetri_slice.is_empty() {
                         total_grades += 1;
                     }
@@ -551,7 +583,9 @@ pub fn write_drp_file(
             }
 
             for tr in &track.transitions {
-                if let Some((tr_xml, approximated)) = build_resolve_transition_xml(tr, tc_offset, false) {
+                if let Some((tr_xml, approximated)) =
+                    build_resolve_transition_xml(tr, tc_offset, false)
+                {
                     if approximated {
                         messages.push(ConversionMessage {
                             severity: Severity::Warning,
@@ -627,7 +661,13 @@ pub fn write_drp_file(
                             .max(clip.source_out_frame)
                             .max(clip.duration_frames())
                             .max(2);
-                        (mref, clip.media_path.clone(), video_backed, clip.source_fps.as_f64(), dur)
+                        (
+                            mref,
+                            clip.media_path.clone(),
+                            video_backed,
+                            clip.source_fps.as_f64(),
+                            dur,
+                        )
                     };
 
                 let chosen_tpl = if is_video_backed {
@@ -640,7 +680,11 @@ pub fn write_drp_file(
                 let abs_start = tc_offset + clip.start_frame.max(0);
                 node = set_child_text(&node, "Name", &xml_escape(&clip.name));
                 node = set_child_text(&node, "Start", &abs_start.to_string());
-                node = set_child_text(&node, "Duration", &clip.duration_frames().max(1).to_string());
+                node = set_child_text(
+                    &node,
+                    "Duration",
+                    &clip.duration_frames().max(1).to_string(),
+                );
                 let is_stereo_track = track.audio_channels != 1;
                 let vat_hex = if is_stereo_track {
                     stereo_channel_mapping(clip.audio_channel.max(1))
@@ -699,7 +743,11 @@ pub fn write_drp_file(
                     .and_then(|s| s.trim().parse::<i64>().ok())
                     .unwrap_or(clip.source_in_frame.max(0));
                 let audio_fx_hex = build_audio_effects_payload(clip, resolve_in_frame, seq_fps);
-                node = set_child_text(&node, "EffectFiltersBA", audio_fx_hex.as_deref().unwrap_or(""));
+                node = set_child_text(
+                    &node,
+                    "EffectFiltersBA",
+                    audio_fx_hex.as_deref().unwrap_or(""),
+                );
 
                 let sibling_ids: Vec<String> = clip
                     .link_group_id
@@ -743,7 +791,9 @@ pub fn write_drp_file(
             }
 
             for tr in &track.transitions {
-                if let Some((tr_xml, approximated)) = build_resolve_transition_xml(tr, tc_offset, true) {
+                if let Some((tr_xml, approximated)) =
+                    build_resolve_transition_xml(tr, tc_offset, true)
+                {
                     if approximated {
                         messages.push(ConversionMessage {
                             severity: Severity::Warning,
@@ -783,8 +833,10 @@ pub fn write_drp_file(
         // - SequenceKind::CompoundClip -> <Sm2MpCompoundClip> (SequenceType=1)
         // - SequenceKind::MulticamClip -> <Sm2MpMulticamClip> (SequenceType=2)
         // - SequenceKind::Timeline     -> <Sm2MpTimelineClip> (added to TimelineHandles)
-        let tl_block = if matches!(seq.kind, SequenceKind::CompoundClip | SequenceKind::MulticamClip)
-        {
+        let tl_block = if matches!(
+            seq.kind,
+            SequenceKind::CompoundClip | SequenceKind::MulticamClip
+        ) {
             let tag = if seq.kind == SequenceKind::CompoundClip {
                 "Sm2MpCompoundClip"
             } else {
@@ -814,14 +866,22 @@ pub fn write_drp_file(
             let ext_hex = hex_encode(&ext_bytes);
 
             let seq_blob_entries = vec![
-                ("SequenceType".into(), 2u32, seq_type_code.to_be_bytes().to_vec()),
+                (
+                    "SequenceType".into(),
+                    2u32,
+                    seq_type_code.to_be_bytes().to_vec(),
+                ),
                 ("SeqRef".into(), 10u32, encode_utf16be(&new_container_id)),
                 ("IsRenderCacheBAVersioned".into(), 1u32, vec![1u8]),
             ];
             let seq_blob_hex = hex_encode(&encode_keyed_fields(&seq_blob_entries));
 
             let vm_entries = vec![
-                ("UniqueId".into(), 10u32, encode_utf16be(&Uuid::new_v4().to_string())),
+                (
+                    "UniqueId".into(),
+                    10u32,
+                    encode_utf16be(&Uuid::new_v4().to_string()),
+                ),
                 ("DbType".into(), 10u32, encode_utf16be("BtVideoMetadata")),
             ];
             let vm_hex = hex_encode(&encode_keyed_fields(&vm_entries));
@@ -864,7 +924,12 @@ pub fn write_drp_file(
             )
         } else {
             let mut tl_block = mp_timeline_template.clone();
-            tl_block = replace_attr_first(&tl_block, "Sm2MpTimelineClip", "DbId", &new_timeline_clip_id);
+            tl_block = replace_attr_first(
+                &tl_block,
+                "Sm2MpTimelineClip",
+                "DbId",
+                &new_timeline_clip_id,
+            );
             tl_block = set_child_text(&tl_block, "UniqueMediaPoolItemId", &new_unique_mp_id);
             tl_block = replace_attr_first(&tl_block, "Sm2Timeline", "DbId", &new_timeline_id);
             tl_block = set_child_text(&tl_block, "MpTimelineClip", &new_timeline_clip_id);
@@ -875,16 +940,18 @@ pub fn write_drp_file(
             // Update sequence names (closure avoids regex `$` expansion on names containing `$`)
             let escaped_seq_name = xml_escape(&seq.name);
             static RE_TL_NAME: OnceLock<Regex> = OnceLock::new();
-            let re_tl_name = RE_TL_NAME
-                .get_or_init(|| Regex::new(r"(?s)(<Sm2Timeline\b[^>]*>.*?<Name>).*?(</Name>)").unwrap());
+            let re_tl_name = RE_TL_NAME.get_or_init(|| {
+                Regex::new(r"(?s)(<Sm2Timeline\b[^>]*>.*?<Name>).*?(</Name>)").unwrap()
+            });
             tl_block = re_tl_name
                 .replace(&tl_block, |caps: &regex::Captures| {
                     format!("{}{escaped_seq_name}{}", &caps[1], &caps[2])
                 })
                 .into_owned();
             static RE_MP_NAME: OnceLock<Regex> = OnceLock::new();
-            let re_mp_name = RE_MP_NAME
-                .get_or_init(|| Regex::new(r"(?s)(<Sm2MpTimelineClip\b[^>]*>.*?<Name>).*?(</Name>)").unwrap());
+            let re_mp_name = RE_MP_NAME.get_or_init(|| {
+                Regex::new(r"(?s)(<Sm2MpTimelineClip\b[^>]*>.*?<Name>).*?(</Name>)").unwrap()
+            });
             tl_block = re_mp_name
                 .replace(&tl_block, |caps: &regex::Captures| {
                     format!("{}{escaped_seq_name}{}", &caps[1], &caps[2])
@@ -934,8 +1001,10 @@ pub fn write_drp_file(
             if !seq.audio_tracks.is_empty() || !seq.audio_buses.is_empty() || needs_custom_setup {
                 static RE_SEQ_BLOB: OnceLock<Regex> = OnceLock::new();
                 let re_seq_blob = RE_SEQ_BLOB.get_or_init(|| {
-                    Regex::new(r"(?s)(<Sm2Sequence\b[^>]*>.*?<FieldsBlob>)([0-9a-fA-F]+)(</FieldsBlob>)")
-                        .unwrap()
+                    Regex::new(
+                        r"(?s)(<Sm2Sequence\b[^>]*>.*?<FieldsBlob>)([0-9a-fA-F]+)(</FieldsBlob>)",
+                    )
+                    .unwrap()
                 });
                 if let Some(caps) = re_seq_blob.captures(&tl_block) {
                     let mut blob_bytes = hex_decode(&caps[2])?;
@@ -1000,19 +1069,22 @@ pub fn write_drp_file(
                                     code: "FAIRLIGHT_MODEL".into(),
                                     sequence: Some(seq.name.clone()),
                                     clip: None,
-                                    message: format!("Could not rebuild Fairlight strip model: {err}"),
+                                    message: format!(
+                                        "Could not rebuild Fairlight strip model: {err}"
+                                    ),
                                 });
                             }
                         }
                     }
-                    if needs_custom_setup
-                        && let Ok(mut kfields) = decode_keyed_fields(&blob_bytes) {
-                            kfields.retain(|(k, _, _)| k != "SequenceSetup");
-                            let setup_blob = build_sequence_setup_blob(seq.width, seq.height, seq_fps_int);
-                            let insert_pos = usize::from(!kfields.is_empty());
-                            kfields.insert(insert_pos, ("SequenceSetup".into(), 12, setup_blob));
-                            blob_bytes = encode_keyed_fields(&kfields);
-                        }
+                    if needs_custom_setup && let Ok(mut kfields) = decode_keyed_fields(&blob_bytes)
+                    {
+                        kfields.retain(|(k, _, _)| k != "SequenceSetup");
+                        let setup_blob =
+                            build_sequence_setup_blob(seq.width, seq.height, seq_fps_int);
+                        let insert_pos = usize::from(!kfields.is_empty());
+                        kfields.insert(insert_pos, ("SequenceSetup".into(), 12, setup_blob));
+                        blob_bytes = encode_keyed_fields(&kfields);
+                    }
                     let m = caps.get(2).unwrap();
                     let mut updated = String::with_capacity(tl_block.len());
                     updated.push_str(&tl_block[..m.start()]);
@@ -1104,11 +1176,12 @@ pub fn write_drp_file(
         }
 
         if let Some(master_children) = children_by_parent.get(&master_id)
-            && let Some(orig_master_blob) = extract_tag_inner(&base_pool, "FieldsBlob") {
-                let updated_master_blob =
-                    inject_child_folders_into_blob(&orig_master_blob, master_children);
-                base_pool = set_child_text(&base_pool, "FieldsBlob", &updated_master_blob);
-            }
+            && let Some(orig_master_blob) = extract_tag_inner(&base_pool, "FieldsBlob")
+        {
+            let updated_master_blob =
+                inject_child_folders_into_blob(&orig_master_blob, master_children);
+            base_pool = set_child_text(&base_pool, "FieldsBlob", &updated_master_blob);
+        }
 
         let mut media_to_bin: HashMap<String, String> = HashMap::new();
         let mut seq_to_bin: HashMap<String, String> = HashMap::new();
@@ -1118,7 +1191,9 @@ pub fn write_drp_file(
                 media_to_bin.entry(k).or_insert_with(|| b.id.clone());
             }
             for sid in &b.sequence_ids {
-                seq_to_bin.entry(sid.clone()).or_insert_with(|| b.id.clone());
+                seq_to_bin
+                    .entry(sid.clone())
+                    .or_insert_with(|| b.id.clone());
             }
         }
 
@@ -1184,7 +1259,11 @@ pub fn write_drp_file(
         }
     }
 
-    let final_pool = set_tag_inner(&base_pool, "MediaVec", &format!("\n{}\n", master_items.join("\n")));
+    let final_pool = set_tag_inner(
+        &base_pool,
+        "MediaVec",
+        &format!("\n{}\n", master_items.join("\n")),
+    );
     members.insert(pool_key, final_pool.into_bytes());
 
     // Configure project.xml (color science, SetupBA resolution/fps, TimelineHandleVec, lockable blobs, ProjectName)
@@ -1216,15 +1295,19 @@ pub fn write_drp_file(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(&project.name);
     let escaped_proj_name = xml_escape(out_name);
-    project_xml = project_xml.replace("_mcp_pr2resolve_codec_template_20260915", &escaped_proj_name);
+    project_xml = project_xml.replace(
+        "_mcp_pr2resolve_codec_template_20260915",
+        &escaped_proj_name,
+    );
     project_xml = set_child_text(&project_xml, "ProjectName", &escaped_proj_name);
     members.insert("project.xml".into(), project_xml.into_bytes());
 
     // Write final .drp ZIP archive
     if let Some(parent) = output_path.parent()
-        && !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
     let file = File::create(output_path)?;
     let mut zip = ZipWriter::new(file);
     let zip_opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
@@ -1308,7 +1391,10 @@ fn infer_resolve_codecs(
 
     let video_codec = if is_still || is_standalone_audio {
         None
-    } else if let Some(vc) = explicit_video_codec.map(str::trim).filter(|s| !s.is_empty()) {
+    } else if let Some(vc) = explicit_video_codec
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(vc.to_string())
     } else {
         match ext.as_str() {
@@ -1356,7 +1442,10 @@ fn infer_resolve_codecs(
 
     let audio_codec = if is_still {
         None
-    } else if let Some(ac) = explicit_audio_codec.map(str::trim).filter(|s| !s.is_empty()) {
+    } else if let Some(ac) = explicit_audio_codec
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(ac.to_string())
     } else {
         match ext.as_str() {
@@ -1400,11 +1489,7 @@ fn ensure_media_pool_item(
     };
     let is_still = is_video && clip.media_kind == MediaKind::Image;
     let tpl = if is_video {
-        if is_still {
-            mp_still_tpl
-        } else {
-            mp_video_tpl
-        }
+        if is_still { mp_still_tpl } else { mp_video_tpl }
     } else {
         mp_audio_tpls.select_for_path(&full_path)
     };
@@ -1462,10 +1547,11 @@ fn ensure_media_pool_item(
     node = rewritten;
 
     if let (Some(a), Some(info_id)) = (asset, primary_info_id.as_deref())
-        && let Some(blob) = media_metadata_lockable_blob_xml(info_id, &a.metadata, &a.custom_metadata)
-        {
-            lockable_blobs.push(blob);
-        }
+        && let Some(blob) =
+            media_metadata_lockable_blob_xml(info_id, &a.metadata, &a.custom_metadata)
+    {
+        lockable_blobs.push(blob);
+    }
 
     media_pool_entries.push((
         pkey.to_string(),
@@ -1499,11 +1585,7 @@ fn ensure_media_pool_asset(
     };
     let is_still = is_video && asset.media_kind == MediaKind::Image;
     let tpl = if is_video {
-        if is_still {
-            mp_still_tpl
-        } else {
-            mp_video_tpl
-        }
+        if is_still { mp_still_tpl } else { mp_video_tpl }
     } else {
         mp_audio_tpls.select_for_path(&full_path)
     };
@@ -1556,9 +1638,9 @@ fn ensure_media_pool_asset(
     if let Some(info_id) = primary_info_id.as_deref()
         && let Some(blob) =
             media_metadata_lockable_blob_xml(info_id, &asset.metadata, &asset.custom_metadata)
-        {
-            lockable_blobs.push(blob);
-        }
+    {
+        lockable_blobs.push(blob);
+    }
 
     media_pool_entries.push((
         pkey.to_string(),
@@ -1636,114 +1718,128 @@ fn rewrite_media_pool_av_blobs(
 
             if let Some(clip_hex) = extract_tag_inner(&block, "Clip")
                 && let Ok(raw) = decode_wrapper_hex(&clip_hex)
-                    && let Ok(mut fields) = decode_protobuf(&raw) {
-                        let desired_codec = if info_tag == "BtVideoInfo" {
-                            video_codec
-                        } else {
-                            audio_codec
-                        };
-                        let mut saw_codec_field = false;
-                        for f in &mut fields {
-                            if let ProtoValue::Bytes(ref mut bytes) = f.value {
-                                match f.number {
-                                    1 => *bytes = parent_dir.as_bytes().to_vec(),
-                                    2 => *bytes = file_name.as_bytes().to_vec(),
-                                    5 => {
-                                        saw_codec_field = true;
-                                        if let Some(c) = desired_codec {
-                                            *bytes = c.as_bytes().to_vec();
-                                        }
-                                    }
-                                    6 if info_tag == "BtVideoInfo" => {
-                                        *bytes = file_name.as_bytes().to_vec()
-                                    }
-                                    7 if info_tag == "BtVideoInfo" => {
-                                        *bytes = video_uuid.as_bytes().to_vec()
-                                    }
-                                    _ => {}
+                && let Ok(mut fields) = decode_protobuf(&raw)
+            {
+                let desired_codec = if info_tag == "BtVideoInfo" {
+                    video_codec
+                } else {
+                    audio_codec
+                };
+                let mut saw_codec_field = false;
+                for f in &mut fields {
+                    if let ProtoValue::Bytes(ref mut bytes) = f.value {
+                        match f.number {
+                            1 => *bytes = parent_dir.as_bytes().to_vec(),
+                            2 => *bytes = file_name.as_bytes().to_vec(),
+                            5 => {
+                                saw_codec_field = true;
+                                if let Some(c) = desired_codec {
+                                    *bytes = c.as_bytes().to_vec();
                                 }
                             }
-                        }
-                        if desired_codec.is_none() {
-                            // Strip placeholder codec (e.g. template "avc1" / "AAC") so Resolve probes accurately
-                            fields.retain(|f| f.number != 5);
-                        } else if !saw_codec_field
-                            && let Some(c) = desired_codec {
-                                let insert_pos = fields
-                                    .iter()
-                                    .position(|f| f.number > 5)
-                                    .unwrap_or(fields.len());
-                                fields.insert(insert_pos, ProtoField::bytes(5, c.as_bytes().to_vec()));
+                            6 if info_tag == "BtVideoInfo" => {
+                                *bytes = file_name.as_bytes().to_vec()
                             }
-                        let new_hex = encode_wrapper_hex(&encode_protobuf(&fields));
-                        block = set_child_text(&block, "Clip", &new_hex);
+                            7 if info_tag == "BtVideoInfo" => {
+                                *bytes = video_uuid.as_bytes().to_vec()
+                            }
+                            _ => {}
+                        }
                     }
+                }
+                if desired_codec.is_none() {
+                    // Strip placeholder codec (e.g. template "avc1" / "AAC") so Resolve probes accurately
+                    fields.retain(|f| f.number != 5);
+                } else if !saw_codec_field && let Some(c) = desired_codec {
+                    let insert_pos = fields
+                        .iter()
+                        .position(|f| f.number > 5)
+                        .unwrap_or(fields.len());
+                    fields.insert(insert_pos, ProtoField::bytes(5, c.as_bytes().to_vec()));
+                }
+                let new_hex = encode_wrapper_hex(&encode_protobuf(&fields));
+                block = set_child_text(&block, "Clip", &new_hex);
+            }
 
             if info_tag == "BtVideoInfo" {
                 if let Some(time_hex) = extract_tag_inner(&block, "Time")
-                    && let Ok(mut raw) = hex_decode(&time_hex) {
+                    && let Ok(mut raw) = hex_decode(&time_hex)
+                {
+                    patch_utf16_keyed_bytes(
+                        &mut raw,
+                        "StartFrame",
+                        2,
+                        &(source_start as i32).to_be_bytes(),
+                    );
+                    if duration > 0 {
                         patch_utf16_keyed_bytes(
                             &mut raw,
-                            "StartFrame",
+                            "NumFrames",
                             2,
-                            &(source_start as i32).to_be_bytes(),
+                            &(duration as i32).to_be_bytes(),
                         );
-                        if duration > 0 {
-                            patch_utf16_keyed_bytes(
-                                &mut raw,
-                                "NumFrames",
-                                2,
-                                &(duration as i32).to_be_bytes(),
-                            );
-                        }
-                        if fps > 0.0 {
-                            let mut fr = Vec::with_capacity(20);
-                            fr.extend_from_slice(&16u32.to_be_bytes());
-                            fr.extend_from_slice(&fps.to_le_bytes());
-                            fr.extend_from_slice(&[0u8; 8]);
-                            patch_utf16_keyed_bytes(&mut raw, "FrameRate", 12, &fr);
-                        }
-                        block = set_child_text(&block, "Time", &hex_encode(&raw));
                     }
-                if width > 0 && height > 0
+                    if fps > 0.0 {
+                        let mut fr = Vec::with_capacity(20);
+                        fr.extend_from_slice(&16u32.to_be_bytes());
+                        fr.extend_from_slice(&fps.to_le_bytes());
+                        fr.extend_from_slice(&[0u8; 8]);
+                        patch_utf16_keyed_bytes(&mut raw, "FrameRate", 12, &fr);
+                    }
+                    block = set_child_text(&block, "Time", &hex_encode(&raw));
+                }
+                if width > 0
+                    && height > 0
                     && let Some(geo_hex) = extract_tag_inner(&block, "Geometry")
-                        && let Ok(mut raw) = hex_decode(&geo_hex) {
-                            let mut res = Vec::with_capacity(20);
-                            res.extend_from_slice(&16u32.to_be_bytes());
-                            res.extend_from_slice(&(width as u64).to_be_bytes());
-                            res.extend_from_slice(&(height as u64).to_be_bytes());
-                            patch_utf16_keyed_bytes(&mut raw, "Resolution", 12, &res);
-                            block = set_child_text(&block, "Geometry", &hex_encode(&raw));
-                        }
-            } else if info_tag == "BtAudioInfo" && duration > 0 && fps > 0.0
+                    && let Ok(mut raw) = hex_decode(&geo_hex)
+                {
+                    let mut res = Vec::with_capacity(20);
+                    res.extend_from_slice(&16u32.to_be_bytes());
+                    res.extend_from_slice(&(width as u64).to_be_bytes());
+                    res.extend_from_slice(&(height as u64).to_be_bytes());
+                    patch_utf16_keyed_bytes(&mut raw, "Resolution", 12, &res);
+                    block = set_child_text(&block, "Geometry", &hex_encode(&raw));
+                }
+            } else if info_tag == "BtAudioInfo"
+                && duration > 0
+                && fps > 0.0
                 && let Some(tracks_hex) = extract_tag_inner(&block, "TracksBA")
-                    && let Ok(raw) = hex_decode(&tracks_hex)
-                        && let Ok(mut phys) = decode_keyed_fields(&raw) {
-                            for (_, _, track_raw) in &mut phys {
-                                if let Ok(mut tfields) = decode_keyed_fields(track_raw) {
-                                    let rate = if sample_rate > 0 { sample_rate } else { 48_000 };
-                                    let sample_dur = ((duration as f64 / fps) * rate as f64).round() as i64;
-                                    let ch = if audio_channels > 0 { audio_channels } else { 2 };
-                                    for (k, _, v) in &mut tfields {
-                                        if k == "SampleRate" {
-                                            *v = rate.to_be_bytes().to_vec();
-                                        } else if k == "Duration" {
-                                            *v = sample_dur.to_be_bytes().to_vec();
-                                        } else if k == "NumChannels" && (is_standalone_audio || audio_channels > 0) {
-                                            *v = ch.to_be_bytes().to_vec();
-                                        } else if k == "CodecName"
-                                            && let Some(ac) = audio_codec {
-                                                *v = encode_utf16be(ac);
-                                            }
-                                    }
-                                    if audio_codec.is_none() {
-                                        tfields.retain(|(k, _, _)| k != "CodecName");
-                                    }
-                                    *track_raw = encode_keyed_fields(&tfields);
-                                }
+                && let Ok(raw) = hex_decode(&tracks_hex)
+                && let Ok(mut phys) = decode_keyed_fields(&raw)
+            {
+                for (_, _, track_raw) in &mut phys {
+                    if let Ok(mut tfields) = decode_keyed_fields(track_raw) {
+                        let rate = if sample_rate > 0 { sample_rate } else { 48_000 };
+                        let sample_dur = ((duration as f64 / fps) * rate as f64).round() as i64;
+                        let ch = if audio_channels > 0 {
+                            audio_channels
+                        } else {
+                            2
+                        };
+                        for (k, _, v) in &mut tfields {
+                            if k == "SampleRate" {
+                                *v = rate.to_be_bytes().to_vec();
+                            } else if k == "Duration" {
+                                *v = sample_dur.to_be_bytes().to_vec();
+                            } else if k == "NumChannels"
+                                && (is_standalone_audio || audio_channels > 0)
+                            {
+                                *v = ch.to_be_bytes().to_vec();
+                            } else if k == "CodecName"
+                                && let Some(ac) = audio_codec
+                            {
+                                *v = encode_utf16be(ac);
                             }
-                            block = set_child_text(&block, "TracksBA", &hex_encode(&encode_keyed_fields(&phys)));
                         }
+                        if audio_codec.is_none() {
+                            tfields.retain(|(k, _, _)| k != "CodecName");
+                        }
+                        *track_raw = encode_keyed_fields(&tfields);
+                    }
+                }
+                block =
+                    set_child_text(&block, "TracksBA", &hex_encode(&encode_keyed_fields(&phys)));
+            }
 
             out = out.replacen(&orig_block, &block, 1);
 
@@ -1755,17 +1851,18 @@ fn rewrite_media_pool_av_blobs(
                         .unwrap()
                 });
                 if let Some(caps) = re_root_blob.captures(&out)
-                    && let Ok(raw) = decode_wrapper_hex(&caps[2]) {
-                        let old_u16 = encode_utf16le(&old_info_id);
-                        let new_u16 = encode_utf16le(&new_info_id);
-                        let updated_raw = replace_subslice(&raw, &old_u16, &new_u16);
-                        let m = caps.get(2).unwrap();
-                        let mut next = String::with_capacity(out.len());
-                        next.push_str(&out[..m.start()]);
-                        next.push_str(&encode_wrapper_hex(&updated_raw));
-                        next.push_str(&out[m.end()..]);
-                        out = next;
-                    }
+                    && let Ok(raw) = decode_wrapper_hex(&caps[2])
+                {
+                    let old_u16 = encode_utf16le(&old_info_id);
+                    let new_u16 = encode_utf16le(&new_info_id);
+                    let updated_raw = replace_subslice(&raw, &old_u16, &new_u16);
+                    let m = caps.get(2).unwrap();
+                    let mut next = String::with_capacity(out.len());
+                    next.push_str(&out[..m.start()]);
+                    next.push_str(&encode_wrapper_hex(&updated_raw));
+                    next.push_str(&out[m.end()..]);
+                    out = next;
+                }
             }
         }
     }
@@ -1777,7 +1874,10 @@ fn patch_utf16_keyed_bytes(raw: &mut [u8], key: &str, value_type: u32, new_val: 
     let mut marker = encode_utf16be(key);
     marker.extend_from_slice(&value_type.to_be_bytes());
     marker.push(0);
-    if let Some(pos) = raw.windows(marker.len()).position(|w| w == marker.as_slice()) {
+    if let Some(pos) = raw
+        .windows(marker.len())
+        .position(|w| w == marker.as_slice())
+    {
         let start = pos + marker.len();
         if start + new_val.len() <= raw.len() {
             raw[start..start + new_val.len()].copy_from_slice(new_val);
@@ -1788,7 +1888,11 @@ fn patch_utf16_keyed_bytes(raw: &mut [u8], key: &str, value_type: u32, new_val: 
 /// Patch Resolve 21.2 `BtVideoInfo/Radiometry` protobuf (`0x80` / `0x81`) with
 /// `AlphaMode` (`f6`: `1` = Premultiplied, `3` = Straight, omitted = None) and
 /// `DataLevels` (`f13`: `1` = Video, `2` = Full, omitted = Auto).
-fn patch_bt_radiometry(hex: &str, alpha_mode: AlphaMode, data_levels: DataLevels) -> Option<String> {
+fn patch_bt_radiometry(
+    hex: &str,
+    alpha_mode: AlphaMode,
+    data_levels: DataLevels,
+) -> Option<String> {
     let raw = decode_flag_prefixed_hex(hex).ok()?;
     let mut fields = decode_protobuf(&raw).ok()?;
 
@@ -1931,10 +2035,7 @@ fn build_video_effects_payload(
     }
     .max(1e-6);
     let zoom = (motion.scale / 100.0) / fit;
-    let zoom_y = motion
-        .scale_y
-        .map(|sy| (sy / 100.0) / fit)
-        .unwrap_or(zoom);
+    let zoom_y = motion.scale_y.map(|sy| (sy / 100.0) / fit).unwrap_or(zoom);
 
     let has_transform = any_transform_kf
         || (zoom - 1.0).abs() > 1e-4
@@ -2081,10 +2182,26 @@ fn build_video_effects_payload(
         // Resolve Filter 6 (Cropping): params 54=CropLeft, 55=CropRight, 56=CropTop, 57=CropBottom
         // (normalized 0.0..=1.0, static via f3 or animated via compact f10 `0x000C` array)
         let crop_specs: [(u64, f64, &[nle_core::ScalarKeyframe]); 4] = [
-            (54, (motion.crop_left / 100.0).clamp(0.0, 1.0), &motion.crop_left_keyframes),
-            (55, (motion.crop_right / 100.0).clamp(0.0, 1.0), &motion.crop_right_keyframes),
-            (56, (motion.crop_top / 100.0).clamp(0.0, 1.0), &motion.crop_top_keyframes),
-            (57, (motion.crop_bottom / 100.0).clamp(0.0, 1.0), &motion.crop_bottom_keyframes),
+            (
+                54,
+                (motion.crop_left / 100.0).clamp(0.0, 1.0),
+                &motion.crop_left_keyframes,
+            ),
+            (
+                55,
+                (motion.crop_right / 100.0).clamp(0.0, 1.0),
+                &motion.crop_right_keyframes,
+            ),
+            (
+                56,
+                (motion.crop_top / 100.0).clamp(0.0, 1.0),
+                &motion.crop_top_keyframes,
+            ),
+            (
+                57,
+                (motion.crop_bottom / 100.0).clamp(0.0, 1.0),
+                &motion.crop_bottom_keyframes,
+            ),
         ];
         let mut crop_fields = vec![ProtoField::varint(1, 6)];
         if has_crop_kfs {
@@ -2096,7 +2213,10 @@ fn build_video_effects_payload(
                     .iter()
                     .map(|k| (to_frame(k.time_sec), (k.value / 100.0).clamp(0.0, 1.0)))
                     .collect();
-                crop_fields.push(ProtoField::bytes(9, encode_keyframed_scalar_param(pid, &pts)));
+                crop_fields.push(ProtoField::bytes(
+                    9,
+                    encode_keyframed_scalar_param(pid, &pts),
+                ));
             } else if val.abs() > 1e-6 {
                 crop_fields.push(ProtoField::bytes(9, encode_static_f64_param(pid, val)));
             } else {
@@ -2653,7 +2773,12 @@ fn set_tag_inner(xml: &str, tag: &str, inner: &str) -> String {
     xml.to_string()
 }
 
-fn replace_or_insert_block(xml: &str, tag: &str, replacement: &str, closing_parent: &str) -> String {
+fn replace_or_insert_block(
+    xml: &str,
+    tag: &str,
+    replacement: &str,
+    closing_parent: &str,
+) -> String {
     if let Some((start, _, _, close_end)) = find_paired_tag(xml, tag, 0) {
         let mut out = String::with_capacity(xml.len() + replacement.len());
         out.push_str(&xml[..start]);

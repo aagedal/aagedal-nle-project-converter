@@ -1,7 +1,7 @@
 use crate::binary::{decode_keyed_fields, encode_keyed_fields, hex_decode, hex_encode};
+use flate2::Compression;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
-use flate2::Compression;
 use nle_core::{AudioBus, NleError, NleResult};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -155,9 +155,10 @@ pub fn decode_fairlight_mixer(fields_blob: &[u8]) -> Option<FairlightMixerData> 
         .iter()
         .find_map(|(f, _, v)| {
             if *f == 0xBC
-                && let RowValues::Names(names) = v {
-                    return Some(names.clone());
-                }
+                && let RowValues::Names(names) = v
+            {
+                return Some(names.clone());
+            }
             None
         })
         .unwrap_or_default();
@@ -169,9 +170,10 @@ pub fn decode_fairlight_mixer(fields_blob: &[u8]) -> Option<FairlightMixerData> 
         .iter()
         .find_map(|(f, _, v)| {
             if *f == 0xAA
-                && let RowValues::Ints(ints) = v {
-                    return Some(ints.clone());
-                }
+                && let RowValues::Ints(ints) = v
+            {
+                return Some(ints.clone());
+            }
             None
         })
         .unwrap_or_default();
@@ -180,9 +182,10 @@ pub fn decode_fairlight_mixer(fields_blob: &[u8]) -> Option<FairlightMixerData> 
         .iter()
         .find_map(|(f, _, v)| {
             if *f == 0x40B
-                && let RowValues::Ints(ints) = v {
-                    return Some(ints.clone());
-                }
+                && let RowValues::Ints(ints) = v
+            {
+                return Some(ints.clone());
+            }
             None
         })
         .unwrap_or_default();
@@ -190,7 +193,8 @@ pub fn decode_fairlight_mixer(fields_blob: &[u8]) -> Option<FairlightMixerData> 
     let mut buses = Vec::with_capacity(bus_names.len());
     for (idx, name) in bus_names.iter().enumerate() {
         let parent_raw = bus_parent_idx.get(idx).copied().unwrap_or(0xFFFF_FFFF);
-        let parent_bus_id = if parent_raw != 0xFFFF_FFFF && (parent_raw as usize) < bus_names.len() {
+        let parent_bus_id = if parent_raw != 0xFFFF_FFFF && (parent_raw as usize) < bus_names.len()
+        {
             Some(format!("bus-{parent_raw}"))
         } else {
             None
@@ -211,23 +215,26 @@ pub fn decode_fairlight_mixer(fields_blob: &[u8]) -> Option<FairlightMixerData> 
 
     let tr_ids = track_rows.iter().find_map(|(f, _, v)| {
         if *f == 0x458
-            && let RowValues::Ints(ints) = v {
-                return Some(ints.clone());
-            }
+            && let RowValues::Ints(ints) = v
+        {
+            return Some(ints.clone());
+        }
         None
     });
     let tr_bus = track_rows.iter().find_map(|(f, _, v)| {
         if *f == 0x40B
-            && let RowValues::Ints(ints) = v {
-                return Some(ints.clone());
-            }
+            && let RowValues::Ints(ints) = v
+        {
+            return Some(ints.clone());
+        }
         None
     });
     let tr_width = track_rows.iter().find_map(|(f, _, v)| {
         if *f == 0xBA
-            && let RowValues::Ints(ints) = v {
-                return Some(ints.clone());
-            }
+            && let RowValues::Ints(ints) = v
+        {
+            return Some(ints.clone());
+        }
         None
     });
 
@@ -241,14 +248,17 @@ pub fn decode_fairlight_mixer(fields_blob: &[u8]) -> Option<FairlightMixerData> 
             let tid_usize = tid as usize;
             if let Some(ref widths) = tr_width
                 && let Some(&w) = widths.get(ch_idx)
-                    && w > 0 {
-                        track_channels.insert(tid_usize, w);
-                    }
+                && w > 0
+            {
+                track_channels.insert(tid_usize, w);
+            }
             if let Some(ref b_assign) = tr_bus
                 && let Some(&bidx) = b_assign.get(ch_idx)
-                    && bidx != 0xFFFF_FFFF && (bidx as usize) < buses.len() {
-                        track_bus_ids.insert(tid_usize, format!("bus-{bidx}"));
-                    }
+                && bidx != 0xFFFF_FFFF
+                && (bidx as usize) < buses.len()
+            {
+                track_bus_ids.insert(tid_usize, format!("bus-{bidx}"));
+            }
         }
     }
 
@@ -270,11 +280,16 @@ pub fn rebuild_fairlight_track_model(
         return Ok(fields_blob.to_vec());
     }
     let mut fields = decode_keyed_fields(fields_blob)?;
-    let Some((_, kind, wrapped)) = fields.iter_mut().find(|(k, _, _)| k == "FLStudioModelBA") else {
-        return Err(NleError::InvalidFormat("Sequence FieldsBlob missing FLStudioModelBA".into()));
+    let Some((_, kind, wrapped)) = fields.iter_mut().find(|(k, _, _)| k == "FLStudioModelBA")
+    else {
+        return Err(NleError::InvalidFormat(
+            "Sequence FieldsBlob missing FLStudioModelBA".into(),
+        ));
     };
     if *kind != 12 || wrapped.len() < 4 {
-        return Err(NleError::InvalidFormat("Invalid FLStudioModelBA envelope".into()));
+        return Err(NleError::InvalidFormat(
+            "Invalid FLStudioModelBA envelope".into(),
+        ));
     }
     let expected_len = u32::from_be_bytes(wrapped[0..4].try_into().unwrap()) as usize;
     let mut decoder = ZlibDecoder::new(&wrapped[4..]);
@@ -283,7 +298,9 @@ pub fn rebuild_fairlight_track_model(
         .read_to_end(&mut payload)
         .map_err(|e| NleError::Archive(format!("Failed to inflate FLStudioModelBA: {e}")))?;
     if payload.len() != expected_len {
-        return Err(NleError::InvalidFormat("FLStudioModelBA decompressed size mismatch".into()));
+        return Err(NleError::InvalidFormat(
+            "FLStudioModelBA decompressed size mismatch".into(),
+        ));
     }
 
     let default_buses = [FairlightBusSpec {
@@ -385,7 +402,9 @@ fn parse_columnar_table(data: &[u8], start: usize) -> NleResult<(usize, Vec<Colu
                 let str_end = pos
                     .checked_add(len)
                     .filter(|&e| e <= data.len())
-                    .ok_or_else(|| NleError::InvalidFormat("Invalid Fairlight name bounds".into()))?;
+                    .ok_or_else(|| {
+                        NleError::InvalidFormat("Invalid Fairlight name bounds".into())
+                    })?;
                 names.push(String::from_utf8_lossy(&data[pos..str_end]).into_owned());
                 pos = str_end;
             }
@@ -420,17 +439,17 @@ fn rebuild_model_payload(
     let last_client = find_bytes(data, b"LastClient", 0)
         .ok_or_else(|| NleError::InvalidFormat("Fairlight payload missing LastClient".into()))?;
     if last_client < 16 {
-        return Err(NleError::InvalidFormat("Fairlight LastClient offset invalid".into()));
+        return Err(NleError::InvalidFormat(
+            "Fairlight LastClient offset invalid".into(),
+        ));
     }
     let section = last_client - 16;
 
     // 1. Rebuild Section 0 (Track Channels)
-    let start_marker: Vec<u8> = [1u32, 1, 2]
-        .iter()
-        .flat_map(|v| v.to_le_bytes())
-        .collect();
-    let track_start = find_bytes(data, &start_marker, section + 100)
-        .ok_or_else(|| NleError::InvalidFormat("Fairlight template missing channel records".into()))?;
+    let start_marker: Vec<u8> = [1u32, 1, 2].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let track_start = find_bytes(data, &start_marker, section + 100).ok_or_else(|| {
+        NleError::InvalidFormat("Fairlight template missing channel records".into())
+    })?;
     let (track_end, track_rows) = parse_columnar_table(data, track_start)?;
 
     let mut track_parts: Vec<u8> = Vec::new();
@@ -483,7 +502,11 @@ fn rebuild_model_payload(
                         }
                     }
                     if *field == 0x458 {
-                        val = if ch == 0 { track_idx as u32 } else { 0xFFFF_FFFF };
+                        val = if ch == 0 {
+                            track_idx as u32
+                        } else {
+                            0xFFFF_FFFF
+                        };
                     } else if *field == 0x2 {
                         val = if spec.enabled { 0 } else { 1 };
                     } else if *field == 0xDB {
@@ -503,7 +526,11 @@ fn rebuild_model_payload(
 
     // 2. Rebuild Section 7 (Buses) inside the post-track suffix
     let suffix_raw = &data[track_end..];
-    let track_len = if tracks.is_empty() { 1 } else { tracks.len() as u32 };
+    let track_len = if tracks.is_empty() {
+        1
+    } else {
+        tracks.len() as u32
+    };
     let bus_len = buses.len() as u32;
 
     let mut suffix = if let Some(bus_sec_pos) = find_table_start(suffix_raw, 0, 7) {

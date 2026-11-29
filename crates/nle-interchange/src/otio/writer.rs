@@ -1,10 +1,10 @@
 use crate::fcpxml::time::path_to_file_url;
 use nle_core::{
-    flatten_nested_and_multicam_clips, BlendMode, Clip, ClipSourceKind, ConversionMessage,
-    ConversionOptions, ConversionReport, MediaAsset, NleError, NleFormat, NleResult, Project,
-    ProjectWriter, Sequence, SequenceKind, Severity, Track, TrackKind,
+    BlendMode, Clip, ClipSourceKind, ConversionMessage, ConversionOptions, ConversionReport,
+    MediaAsset, NleError, NleFormat, NleResult, Project, ProjectWriter, Sequence, SequenceKind,
+    Severity, Track, TrackKind, flatten_nested_and_multicam_clips,
 };
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
@@ -36,10 +36,11 @@ pub fn write_otio_file(
     options: &ConversionOptions,
 ) -> NleResult<ConversionReport> {
     let has_nested = project.sequences.iter().any(|s| {
-        s.video_tracks
-            .iter()
-            .chain(s.audio_tracks.iter())
-            .any(|t| t.clips.iter().any(|c| c.source_kind != ClipSourceKind::Media))
+        s.video_tracks.iter().chain(s.audio_tracks.iter()).any(|t| {
+            t.clips
+                .iter()
+                .any(|c| c.source_kind != ClipSourceKind::Media)
+        })
     });
     let mut messages: Vec<ConversionMessage> = Vec::new();
     let project_cow: Cow<'_, Project> = if options.flatten_nested_and_multicam || has_nested {
@@ -102,13 +103,8 @@ pub fn write_otio_file(
     let mut timelines_json = Vec::with_capacity(export_timelines.len());
 
     for seq in &export_timelines {
-        let (tl_val, v_cnt, a_cnt, m_cnt) = serialize_timeline(
-            seq,
-            proj_name,
-            options,
-            &assets_by_id,
-            &assets_by_path,
-        );
+        let (tl_val, v_cnt, a_cnt, m_cnt) =
+            serialize_timeline(seq, proj_name, options, &assets_by_id, &assets_by_path);
         timelines_json.push(tl_val);
         total_v += v_cnt;
         total_a += a_cnt;
@@ -177,13 +173,8 @@ fn serialize_timeline(
     let mut total_markers = 0usize;
 
     for track in seq.video_tracks.iter().chain(seq.audio_tracks.iter()) {
-        let (track_val, track_markers_written) = serialize_track(
-            track,
-            rate,
-            options,
-            assets_by_id,
-            assets_by_path,
-        );
+        let (track_val, track_markers_written) =
+            serialize_track(track, rate, options, assets_by_id, assets_by_path);
         tracks_json.push(track_val);
         total_markers += track_markers_written;
         if track.kind == TrackKind::Video {
@@ -319,7 +310,10 @@ fn serialize_clip_metadata(clip: &Clip, include_clip_colors: bool) -> Value {
             motion_map.insert("crop_top_keyframes".into(), json!(m.crop_top_keyframes));
         }
         if m.crop_bottom_keyframes.len() > 1 {
-            motion_map.insert("crop_bottom_keyframes".into(), json!(m.crop_bottom_keyframes));
+            motion_map.insert(
+                "crop_bottom_keyframes".into(),
+                json!(m.crop_bottom_keyframes),
+            );
         }
         meta.insert("motion".into(), Value::Object(motion_map));
     }
@@ -344,8 +338,7 @@ fn serialize_clip_metadata(clip: &Clip, include_clip_colors: bool) -> Value {
     if clip.fade_out_frames > 0 {
         meta.insert("fade_out_frames".into(), json!(clip.fade_out_frames));
     }
-    if include_clip_colors
-        && let Some(label) = clip.label_name.as_deref().filter(|s| !s.is_empty())
+    if include_clip_colors && let Some(label) = clip.label_name.as_deref().filter(|s| !s.is_empty())
     {
         meta.insert("label_name".into(), json!(label));
     }
@@ -439,7 +432,10 @@ fn serialize_track(
             ext_ref.insert("name".into(), json!(clip.name));
             ext_ref.insert("target_url".into(), json!(target_url));
             if asset_tc > 0 || asset_dur > 0 {
-                let avail_dur = asset_dur.max(clip.source_out_frame).max(clip.duration_frames()).max(1);
+                let avail_dur = asset_dur
+                    .max(clip.source_out_frame)
+                    .max(clip.duration_frames())
+                    .max(1);
                 ext_ref.insert(
                     "available_range".into(),
                     json!({

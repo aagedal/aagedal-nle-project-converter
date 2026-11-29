@@ -13,7 +13,10 @@ pub struct FcpTime {
 impl Ord for FcpTime {
     fn cmp(&self, other: &Self) -> Ordering {
         // Invariant: denominators are positive after `FcpTime::new`.
-        match (self.num.checked_mul(other.den), other.num.checked_mul(self.den)) {
+        match (
+            self.num.checked_mul(other.den),
+            other.num.checked_mul(self.den),
+        ) {
             (Some(lhs), Some(rhs)) => lhs.cmp(&rhs),
             _ => self
                 .as_f64()
@@ -198,11 +201,7 @@ pub fn file_url_to_path(url: &str) -> String {
     let decoded = percent_decode(rest);
     // Windows drive letter path: `/C:/Users/...` -> `C:/Users/...`
     let bytes = decoded.as_bytes();
-    if bytes.len() >= 3
-        && bytes[0] == b'/'
-        && bytes[1].is_ascii_alphabetic()
-        && bytes[2] == b':'
-    {
+    if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
         decoded[1..].to_string()
     } else {
         decoded
@@ -240,12 +239,14 @@ fn percent_decode(input: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
         out.push(bytes[i]);
         i += 1;
     }
@@ -257,7 +258,25 @@ fn percent_encode_path(path: &str) -> String {
     for (idx, &b) in path.as_bytes().iter().enumerate() {
         let is_drive_colon = b == b':' && idx == 1 && path.as_bytes()[0].is_ascii_alphabetic();
         if b.is_ascii_alphanumeric()
-            || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=' | b'@')
+            || matches!(
+                b,
+                b'-' | b'.'
+                    | b'_'
+                    | b'~'
+                    | b'/'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+                    | b'@'
+            )
             || is_drive_colon
         {
             out.push(b as char);
@@ -302,7 +321,10 @@ mod tests {
 
         let fps23976 = parse_frame_duration_to_fps("1001/24000s").unwrap();
         assert_eq!(fps23976, Rational::FPS_23_976);
-        assert_eq!(FcpTime::parse("1001/2400s").unwrap().to_frames(fps23976), 10);
+        assert_eq!(
+            FcpTime::parse("1001/2400s").unwrap().to_frames(fps23976),
+            10
+        );
 
         let fps25 = parse_frame_duration_to_fps("100/2500s").unwrap();
         assert_eq!(fps25, Rational::FPS_25);

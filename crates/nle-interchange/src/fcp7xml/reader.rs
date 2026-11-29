@@ -1649,6 +1649,7 @@ fn build_effect_instance(
         is_intrinsic: false,
         is_animated,
         parameters,
+        masks: Vec::new(),
     }
 }
 

@@ -284,7 +284,12 @@ pub fn builtin_effect_catalog() -> Vec<EffectRule> {
         EffectRule {
             id: "pr_essential_graphics".into(),
             source_nle: NleFormat::PremierePro,
-            match_patterns: vec!["graphic".into(), "ae.adbe text".into(), "mogrt".into()],
+            match_patterns: vec![
+                "ae.adbe graphic".into(),
+                "essential graphics".into(),
+                "ae.adbe text".into(),
+                "mogrt".into(),
+            ],
             source_display_name: "Essential Graphics / Text".into(),
             category: EffectCategory::Title,
             fidelity: MappingFidelity::AskUserSuggested,
@@ -404,7 +409,7 @@ pub fn builtin_effect_catalog() -> Vec<EffectRule> {
                     display_name: "Fairlight → Voice Isolation & Track EQ / Dynamics".into(),
                     target_nle: NleFormat::DaVinciResolve,
                     category: EffectCategory::Audio,
-                    studio_only: false,
+                    studio_only: true,
                     notes: "Rebuilt using Fairlight Voice Isolation / Noise Reduction, EQ, and Dynamics.".into(),
                 },
                 TargetEffectOption {
@@ -455,7 +460,14 @@ pub fn builtin_effect_catalog() -> Vec<EffectRule> {
         EffectRule {
             id: "pr_parametric_eq".into(),
             source_nle: NleFormat::PremierePro,
-            match_patterns: vec!["parametric eq".into(), "eq".into(), "highpass".into(), "lowpass".into()],
+            match_patterns: vec![
+                "parametric eq".into(),
+                "graphic equalizer".into(),
+                "equalizer".into(),
+                "ae.adbe eq".into(),
+                "highpass".into(),
+                "lowpass".into(),
+            ],
             source_display_name: "Parametric Equalizer".into(),
             category: EffectCategory::Audio,
             fidelity: MappingFidelity::AskUserSuggested,
@@ -522,6 +534,33 @@ pub fn builtin_effect_catalog() -> Vec<EffectRule> {
                     category: EffectCategory::Stabilization,
                     studio_only: false,
                     notes: "Built-in Final Cut Pro stabilizer.".into(),
+                },
+            ],
+        },
+        EffectRule {
+            id: "resolve_smooth_cut".into(),
+            source_nle: NleFormat::DaVinciResolve,
+            match_patterns: vec!["smooth cut".into()],
+            source_display_name: "Smooth Cut".into(),
+            category: EffectCategory::Transition,
+            fidelity: MappingFidelity::AskUserSuggested,
+            notes: "Optical-flow jump-cut smoothing transition.".into(),
+            targets: vec![
+                TargetEffectOption {
+                    id: "premiere.morph_cut".into(),
+                    display_name: "Video Transitions → Dissolve → Morph Cut".into(),
+                    target_nle: NleFormat::PremierePro,
+                    category: EffectCategory::Transition,
+                    studio_only: false,
+                    notes: "Direct Premiere Pro optical-flow equivalent to Smooth Cut.".into(),
+                },
+                TargetEffectOption {
+                    id: "fcp.flow".into(),
+                    display_name: "Transitions → Dissolves → Flow".into(),
+                    target_nle: NleFormat::FinalCutPro,
+                    category: EffectCategory::Transition,
+                    studio_only: false,
+                    notes: "Direct Final Cut Pro optical-flow equivalent.".into(),
                 },
             ],
         },
@@ -602,7 +641,7 @@ pub fn builtin_effect_catalog() -> Vec<EffectRule> {
         EffectRule {
             id: "fcp_gaussian_blur".into(),
             source_nle: NleFormat::FinalCutPro,
-            match_patterns: vec!["fcp.gaussian".into(), "gaussian".into(), "blur".into()],
+            match_patterns: vec!["fcp.gaussian".into(), "gaussian blur".into(), "gaussian".into()],
             source_display_name: "Gaussian Blur (FCP)".into(),
             category: EffectCategory::Blur,
             fidelity: MappingFidelity::AskUserSuggested,
@@ -716,7 +755,7 @@ pub fn builtin_effect_catalog() -> Vec<EffectRule> {
         EffectRule {
             id: "fcp_flow".into(),
             source_nle: NleFormat::FinalCutPro,
-            match_patterns: vec!["fcp.flow".into(), "flow".into()],
+            match_patterns: vec!["fcp.flow".into(), "flow transition".into()],
             source_display_name: "Flow Transition (FCP)".into(),
             category: EffectCategory::Transition,
             fidelity: MappingFidelity::AskUserSuggested,
@@ -756,6 +795,44 @@ pub fn find_catalog_rule<'a>(
             .iter()
             .any(|pat| m_lower.contains(pat) || d_lower.contains(pat))
     })
+}
+
+fn rule_matches_media_kind(rule: &EffectRule, media_kind: nle_core::TrackKind) -> bool {
+    match media_kind {
+        nle_core::TrackKind::Audio => rule.category == EffectCategory::Audio,
+        nle_core::TrackKind::Video => rule.category != EffectCategory::Audio,
+    }
+}
+
+/// Find the best matching catalog rule preferring rules authored for `source_nle` and matching `media_kind`.
+pub fn find_catalog_rule_for_source_and_kind<'a>(
+    catalog: &'a [EffectRule],
+    source_nle: NleFormat,
+    media_kind: nle_core::TrackKind,
+    match_name: &str,
+    display_name: &str,
+) -> Option<&'a EffectRule> {
+    let m_lower = match_name.to_ascii_lowercase();
+    let d_lower = display_name.to_ascii_lowercase();
+    catalog
+        .iter()
+        .find(|rule| {
+            rule.source_nle == source_nle
+                && rule_matches_media_kind(rule, media_kind)
+                && rule
+                    .match_patterns
+                    .iter()
+                    .any(|pat| m_lower.contains(pat) || d_lower.contains(pat))
+        })
+        .or_else(|| {
+            catalog.iter().find(|rule| {
+                rule_matches_media_kind(rule, media_kind)
+                    && rule
+                        .match_patterns
+                        .iter()
+                        .any(|pat| m_lower.contains(pat) || d_lower.contains(pat))
+            })
+        })
 }
 
 /// Find the best matching catalog rule preferring rules authored for `source_nle`.

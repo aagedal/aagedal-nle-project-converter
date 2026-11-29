@@ -273,4 +273,14 @@ M2   AX       -024.0          01:00:10:00
         assert_eq!(seq.markers[0].color, "Green");
         assert_eq!(seq.markers[0].comment, "Good performance");
     }
+
+    #[test]
+    fn handles_utf8_non_ascii_edl_lines_without_panicking() {
+        let edl = "TITLE: Økt_Å_Test\nFCM: NON-DROP FRAME\n\n\
+                   001  AX       V     C        00:00:00:00 00:00:02:00 01:00:00:00 01:00:02:00\n\
+                   * FROM CLIP NAME: Søndag_Å_Klipp.mov\n\
+                   * ÅÆØ comment that previously sliced mid-UTF8-char\n";
+        let proj = parse_edl_str(edl, "utf8_test").expect("parse utf-8 edl");
+        assert_eq!(proj.sequences[0].video_tracks[0].clips[0].name, "Søndag_Å_Klipp.mov");
+    }
 }

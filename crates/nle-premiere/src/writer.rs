@@ -4,8 +4,8 @@ use nle_core::{
     flatten_nested_and_multicam_clips, AlphaMode, BlendMode, Clip, ClipSourceKind, ConversionMessage,
     ConversionOptions, ConversionReport, DataLevels, LumetriData, Marker, MediaAsset, MediaKind,
     MotionTransform, NleError, NleFormat, NleResult, PointKeyframe, Project, ProjectWriter,
-    Rational, RetimeInterpolation, ScalarKeyframe, Sequence, SequenceKind, Severity, Track,
-    TrackKind, Transition, ADOBE_TICKS_PER_SECOND, AUDIO_SILENCE_DB,
+    Rational, RetimeInterpolation, ScalarKeyframe, Sequence, SequenceKind, Severity, SpeedKeyframe,
+    Track, TrackKind, Transition, ADOBE_TICKS_PER_SECOND, AUDIO_SILENCE_DB,
 };
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -316,8 +316,39 @@ impl<'a> PrprojBuilder<'a> {
         );
 
         // 3. Emit Media assets + MasterClips + ClipProjectItems
-        // Collect declared assets plus any inline clip media paths not listed in media_assets.
-        let mut all_assets: Vec<MediaAsset> = project.media_assets.clone();
+        // Collect declared assets (optionally filtering out unplaced media when `include_unused_media == false`)
+        // plus any inline clip media paths not listed in media_assets.
+        let mut all_assets: Vec<MediaAsset> = if self.options.include_unused_media {
+            project.media_assets.clone()
+        } else {
+            let mut used_ids: HashSet<&str> = HashSet::new();
+            let mut used_paths: HashSet<String> = HashSet::new();
+            for seq in sequences {
+                for track in seq.video_tracks.iter().chain(seq.audio_tracks.iter()) {
+                    for clip in &track.clips {
+                        if clip.source_kind != ClipSourceKind::Media {
+                            continue;
+                        }
+                        if !clip.media_id.is_empty() {
+                            used_ids.insert(clip.media_id.as_str());
+                        }
+                        if !clip.media_path.is_empty() {
+                            used_paths.insert(clip.media_path.replace('\\', "/").to_ascii_lowercase());
+                        }
+                    }
+                }
+            }
+            project
+                .media_assets
+                .iter()
+                .filter(|a| {
+                    (!a.id.is_empty() && used_ids.contains(a.id.as_str()))
+                        || (!a.path.is_empty()
+                            && used_paths.contains(&a.path.replace('\\', "/").to_ascii_lowercase()))
+                })
+                .cloned()
+                .collect()
+        };
         let mut seen_keys: HashSet<String> = all_assets
             .iter()
             .flat_map(|a| {
@@ -662,7 +693,11 @@ impl<'a> PrprojBuilder<'a> {
             Rational::FPS_25
         };
         let frame_ticks = fps.frames_to_adobe_ticks(1);
-        let dur_frames = asset.duration_frames.max(250);
+        let dur_frames = if asset.duration_frames > 0 {
+            asset.duration_frames
+        } else {
+            250
+        };
         let dur_ticks = fps.frames_to_adobe_ticks(dur_frames);
         let start_tc_ticks = fps.frames_to_adobe_ticks(asset.source_tc_frame.max(0));
         let is_video = asset.media_kind != MediaKind::Audio;
@@ -1602,6 +1637,7 @@ impl<'a> PrprojBuilder<'a> {
                 clip,
                 seq,
                 fps,
+                track.audio_channels,
                 head_by_clip.get(&clip_idx).copied(),
                 tail_by_clip.get(&clip_idx).copied(),
                 report,
@@ -1966,18 +2002,31 @@ impl<'a> PrprojBuilder<'a> {
             let end_ticks = fps.frames_to_adobe_ticks(tr.end_frame);
             let dur_ticks = (end_ticks - start_ticks).max(1);
 
-            // Find outgoing / incoming clips touching this transition span.
+            // Find outgoing / incoming clips touching this transition's cut point.
+            let cut_frame = match tr.alignment.as_str() {
+                "start" => tr.start_frame,
+                "end" => tr.end_frame,
+                _ => (tr.start_frame + tr.end_frame) / 2,
+            };
             let mut out_idx: Option<usize> = None;
             let mut in_idx: Option<usize> = None;
             for (ci, clip) in track.clips.iter().enumerate() {
-                if clip.end_frame >= tr.start_frame && clip.end_frame <= tr.end_frame + 1
-                    && tr.alignment != "start" {
-                        out_idx = Some(ci);
-                    }
-                if clip.start_frame >= tr.start_frame - 1 && clip.start_frame <= tr.end_frame
-                    && tr.alignment != "end" {
-                        in_idx = Some(ci);
-                    }
+                if (clip.end_frame - cut_frame).abs() <= 1
+                    || (tr.alignment == "center"
+                        && clip.end_frame >= tr.start_frame
+                        && clip.end_frame <= tr.end_frame
+                        && out_idx.is_none())
+                {
+                    out_idx = Some(ci);
+                }
+                if (clip.start_frame - cut_frame).abs() <= 1
+                    || (tr.alignment == "center"
+                        && clip.start_frame >= tr.start_frame
+                        && clip.start_frame <= tr.end_frame
+                        && in_idx.is_none())
+                {
+                    in_idx = Some(ci);
+                }
             }
 
             let (has_out, has_in, alignment_ticks) = match (out_idx.is_some(), in_idx.is_some()) {
@@ -2124,8 +2173,32 @@ impl<'a> PrprojBuilder<'a> {
 
         let start_ticks = fps.frames_to_adobe_ticks(clip.start_frame.max(0));
         let end_ticks = fps.frames_to_adobe_ticks(clip.end_frame.max(clip.start_frame + 1));
-        let (in_ticks, out_ticks, speed_xml, reverse_xml) =
-            self.compute_clip_source_timing(clip, fps, end_ticks - start_ticks, asset_dur_ticks);
+        let clip_dur_sec =
+            ((clip.end_frame - clip.start_frame).max(1) as f64) / fps.as_f64().max(1.0);
+        let ramp_segments = extract_speed_ramp_segments(&clip.speed_keyframes, clip_dur_sec);
+        let has_native_speed_ramp = ramp_segments.len() >= 2;
+
+        let (in_ticks, out_ticks, speed_xml, reverse_xml) = if has_native_speed_ramp {
+            let first_src = clip.speed_keyframes[0].source_sec.max(0.0);
+            let max_src = clip
+                .speed_keyframes
+                .iter()
+                .map(|kf| kf.source_sec.max(0.0))
+                .fold(first_src, f64::max);
+            let in_t = clip
+                .source_in_ticks
+                .unwrap_or_else(|| (first_src * ADOBE_TICKS_PER_SECOND as f64).round() as i64);
+            let out_t = clip
+                .source_out_ticks
+                .filter(|&o| o > in_t)
+                .unwrap_or_else(|| {
+                    ((max_src * ADOBE_TICKS_PER_SECOND as f64).round() as i64).max(in_t + 1)
+                });
+            // Time Remapping owns playback speed & direction on <VideoClip>, so omit <PlaybackSpeed> / <PlayBackwards>.
+            (in_t, out_t, String::new(), String::new())
+        } else {
+            self.compute_clip_source_timing(clip, fps, end_ticks - start_ticks, asset_dur_ticks)
+        };
 
         // Clip markers (if present and enabled)
         let markers_id = if self.options.include_markers && !clip.markers.is_empty() {
@@ -2149,23 +2222,16 @@ impl<'a> PrprojBuilder<'a> {
             RetimeInterpolation::OpticalFlow => "\t\t<TimeInterpolationType>2</TimeInterpolationType>\n",
             RetimeInterpolation::Default => "",
         };
-        if clip.speed_keyframes.len() > 2 {
-            let curve_preview: String = clip
-                .speed_keyframes
-                .iter()
-                .take(6)
-                .map(|kf| format!("{:.2}s→{:.2}s", kf.timeline_sec, kf.source_sec))
-                .collect::<Vec<_>>()
-                .join(", ");
+        if has_native_speed_ramp {
             report.messages.push(ConversionMessage {
-                severity: Severity::Warning,
-                code: "SPEED_RAMP".into(),
+                severity: Severity::Info,
+                code: "SPEED_RAMP_NATIVE".into(),
                 sequence: Some(seq.name.clone()),
                 clip: Some(clip.name.clone()),
                 message: format!(
-                    "Variable speed ramp ({} keyframes: {curve_preview}) approximated with average constant speed ({:.1}%) in Premiere Pro; review Time Remapping curve.",
+                    "Encoded variable speed ramp ({} keyframes, {} speed segment(s)) natively as Premiere Time Remapping (AE.ADBE Time Remapping).",
                     clip.speed_keyframes.len(),
-                    clip.speed_percent
+                    ramp_segments.len()
                 ),
             });
         }
@@ -2205,10 +2271,18 @@ impl<'a> PrprojBuilder<'a> {
         } else {
             1.0
         };
-        let clip_dur_sec =
-            ((clip.end_frame - clip.start_frame).max(1) as f64) / fps.as_f64().max(1.0);
-        let chain_id =
-            self.emit_video_component_chain(clip, in_ticks, speed_factor, clip_dur_sec, report);
+        let chain_id = self.emit_video_component_chain(
+            clip,
+            in_ticks,
+            speed_factor,
+            clip_dur_sec,
+            if has_native_speed_ramp {
+                Some(&ramp_segments)
+            } else {
+                None
+            },
+            report,
+        );
 
         let ti_id = self.alloc_id();
         let start_el = if start_ticks > 0 {
@@ -2263,11 +2337,13 @@ impl<'a> PrprojBuilder<'a> {
         Some(ti_id)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_audio_clip_item(
         &mut self,
         clip: &Clip,
         _seq: &Sequence,
         fps: Rational,
+        track_channels: u32,
         head_tr: Option<u64>,
         tail_tr: Option<u64>,
         report: &mut ConversionReport,
@@ -2279,6 +2355,18 @@ impl<'a> PrprojBuilder<'a> {
         let end_ticks = fps.frames_to_adobe_ticks(clip.end_frame.max(clip.start_frame + 1));
         let (in_ticks, out_ticks, speed_xml, reverse_xml) =
             self.compute_clip_source_timing(clip, fps, end_ticks - start_ticks, asset_dur_ticks);
+        if clip.speed_keyframes.len() > 2 {
+            report.messages.push(ConversionMessage {
+                severity: Severity::Warning,
+                code: "AUDIO_SPEED_RAMP".into(),
+                sequence: None,
+                clip: Some(clip.name.clone()),
+                message: format!(
+                    "Premiere Pro does not support variable speed ramps on audio clips; approximated with average constant speed ({:.1}%).",
+                    clip.speed_percent
+                ),
+            });
+        }
 
         let markers_id = if self.options.include_markers && !clip.markers.is_empty() {
             report.markers_written += clip.markers.len();
@@ -2294,7 +2382,13 @@ impl<'a> PrprojBuilder<'a> {
             .map(|h| h.is_stereo)
             .unwrap_or(true);
         let start_ch = clip.audio_channel.saturating_sub(1);
-        let ch_count = if is_stereo && start_ch == 0 { 2 } else { 1 };
+        let ch_count = if track_channels == 1 {
+            1
+        } else if track_channels >= 2 || (is_stereo && start_ch == 0) {
+            2
+        } else {
+            1
+        };
         let audio_layout = if ch_count >= 2 { LAYOUT_STEREO } else { LAYOUT_MONO };
         let sec_ids = self.emit_secondary_contents(source_id, ch_count, start_ch);
         let mut sec_xml = String::new();
@@ -2482,7 +2576,14 @@ impl<'a> PrprojBuilder<'a> {
             }
 
         let source_span = ((timeline_dur_ticks as f64) * speed_factor).round().max(1.0) as i64;
-        let raw_in_ticks = seq_fps.frames_to_adobe_ticks(clip.source_in_frame.max(0));
+        let in_rate = if self.source_format == NleFormat::DaVinciResolve && !is_freeze {
+            seq_fps
+        } else if clip.source_fps.num > 0 && clip.source_fps.den > 0 {
+            clip.source_fps
+        } else {
+            seq_fps
+        };
+        let raw_in_ticks = in_rate.frames_to_adobe_ticks(clip.source_in_frame.max(0));
 
         // Resolve stores <In> in record-domain frames for retimed clips and from-end for reversed clips.
         // Freeze frames already decoded their exact source hold frame in `source_in_frame`.
@@ -2541,7 +2642,9 @@ impl<'a> PrprojBuilder<'a> {
         clip_dur_sec: f64,
     ) -> u64 {
         let has_volume = clip.volume_db.abs() > 0.05 || clip.volume_keyframes.len() > 1;
-        if !has_volume {
+        let has_pan = clip.pan.abs() > 1e-3 || clip.pan_keyframes.len() > 1;
+        let has_pitch = clip.pitch_semitones.is_finite() && clip.pitch_semitones.abs() > 1e-4;
+        if !has_volume && !has_pan && !has_pitch {
             let chain_id = self.alloc_id();
             self.push(format!(
                 "\t<AudioComponentChain ObjectID=\"{chain_id}\" ClassID=\"3cb131d1-d3c0-47ae-a19a-bdf75ea11674\" Version=\"4\">\n\
@@ -2597,7 +2700,7 @@ impl<'a> PrprojBuilder<'a> {
                  \t</AudioComponentParam>"
             ));
         } else {
-            let amp = db_to_premiere_clip_level(clip.volume_db);
+            let amp = db_to_premiere_clip_level(if has_volume { clip.volume_db } else { 0.0 });
             self.push(format!(
                 "\t<AudioComponentParam ObjectID=\"{level_param_id}\" ClassID=\"a714635e-a628-4b27-9d59-77eba47dbc1a\" Version=\"10\">\n\
                  \t\t<StartKeyframe>{START_KF_SENTINEL},{amp:.12},0,0,0,0,0,0</StartKeyframe>\n\
@@ -2623,6 +2726,7 @@ impl<'a> PrprojBuilder<'a> {
             )
         };
 
+        let mut audio_comp_ids: Vec<u64> = Vec::new();
         let vol_comp_id = self.alloc_id();
         self.push(format!(
             "\t<AudioFilterComponent ObjectID=\"{vol_comp_id}\" ClassID=\"d77a90a0-6c9e-44bf-9b20-de8c21168fe1\" Version=\"4\">\n\
@@ -2646,6 +2750,135 @@ impl<'a> PrprojBuilder<'a> {
              \t\t<FilterIndex>-1</FilterIndex>\n\
              \t</AudioFilterComponent>"
         ));
+        audio_comp_ids.push(vol_comp_id);
+
+        let mut next_audio_comp_id = 3u32;
+        if has_pan {
+            let pan_param_id = self.alloc_id();
+            if clip.pan_keyframes.len() > 1 {
+                let mut kfs_str = String::new();
+                for kf in &clip.pan_keyframes {
+                    let t = in_ticks
+                        + (kf.time_sec.clamp(0.0, clip_dur_sec)
+                            * speed_factor.max(1e-4)
+                            * ADOBE_TICKS_PER_SECOND as f64)
+                            .round() as i64;
+                    let v = kf.value.clamp(-100.0, 100.0);
+                    kfs_str.push_str(&format!("{t},{v:.6},0,0,0,0,0,0;"));
+                }
+                let cur_v = clip.pan_keyframes[0].value.clamp(-100.0, 100.0);
+                self.push(format!(
+                    "\t<AudioComponentParam ObjectID=\"{pan_param_id}\" ClassID=\"a714635e-a628-4b27-9d59-77eba47dbc1a\" Version=\"10\">\n\
+                     \t\t<CurrentValue>{cur_v:.6}</CurrentValue>\n\
+                     \t\t<IsTimeVarying>true</IsTimeVarying>\n\
+                     \t\t<Keyframes>{kfs_str}</Keyframes>\n\
+                     \t\t<Name>Balance</Name>\n\
+                     \t\t<ParameterID>1</ParameterID>\n\
+                     \t\t<UnitsString>%</UnitsString>\n\
+                     \t\t<LowerBound>-100</LowerBound>\n\
+                     \t\t<UpperBound>100</UpperBound>\n\
+                     \t</AudioComponentParam>"
+                ));
+            } else {
+                let v = clip.pan.clamp(-100.0, 100.0);
+                self.push(format!(
+                    "\t<AudioComponentParam ObjectID=\"{pan_param_id}\" ClassID=\"a714635e-a628-4b27-9d59-77eba47dbc1a\" Version=\"10\">\n\
+                     \t\t<StartKeyframe>{START_KF_SENTINEL},{v:.6},0,0,0,0,0,0</StartKeyframe>\n\
+                     \t\t<CurrentValue>{v:.6}</CurrentValue>\n\
+                     \t\t<IsTimeVarying>false</IsTimeVarying>\n\
+                     \t\t<Name>Balance</Name>\n\
+                     \t\t<ParameterID>1</ParameterID>\n\
+                     \t\t<UnitsString>%</UnitsString>\n\
+                     \t\t<LowerBound>-100</LowerBound>\n\
+                     \t\t<UpperBound>100</UpperBound>\n\
+                     \t</AudioComponentParam>"
+                ));
+            }
+            let pan_comp_id = self.alloc_id();
+            self.push(format!(
+                "\t<AudioFilterComponent ObjectID=\"{pan_comp_id}\" ClassID=\"d77a90a0-6c9e-44bf-9b20-de8c21168fe1\" Version=\"4\">\n\
+                 \t\t<AudioComponent Version=\"3\">\n\
+                 \t\t\t<Component Version=\"7\">\n\
+                 \t\t\t\t<Params Version=\"1\">\n\
+                 \t\t\t\t\t<Param Index=\"0\" ObjectRef=\"{pan_param_id}\" />\n\
+                 \t\t\t\t</Params>\n\
+                 \t\t\t\t<ID>{next_audio_comp_id}</ID>\n\
+                 \t\t\t\t<DisplayName>Panner</DisplayName>\n\
+                 \t\t\t\t<Intrinsic>true</Intrinsic>\n\
+                 \t\t\t</Component>\n\
+                 \t\t\t<AudioChannelLayout>{audio_layout}</AudioChannelLayout>\n\
+                 \t\t\t<AudioComponentType>0</AudioComponentType>\n\
+                 \t\t\t<FrameRate>{TICKS_PER_48KHZ_SAMPLE}</FrameRate>\n\
+                 \t\t\t<ChannelType>{channel_type}</ChannelType>\n\
+                 \t\t</AudioComponent>\n\
+                 \t\t<FilterPreset>0</FilterPreset>\n\
+                 \t\t<ChannelConfigData>{channel_config}</ChannelConfigData>\n\
+                 \t\t<FilterMatchName>AE.ADBE Panner</FilterMatchName>\n\
+                 \t\t<FilterIndex>-1</FilterIndex>\n\
+                 \t</AudioFilterComponent>"
+            ));
+            audio_comp_ids.push(pan_comp_id);
+            next_audio_comp_id += 1;
+        }
+
+        if has_pitch {
+            let clamped = clip.pitch_semitones.clamp(-24.0, 24.0);
+            let semi = clamped.trunc();
+            let cents = (clamped - semi) * 100.0;
+            let semi_param_id = self.alloc_id();
+            self.push(format!(
+                "\t<AudioComponentParam ObjectID=\"{semi_param_id}\" ClassID=\"a714635e-a628-4b27-9d59-77eba47dbc1a\" Version=\"10\">\n\
+                 \t\t<StartKeyframe>{START_KF_SENTINEL},{semi:.6},0,0,0,0,0,0</StartKeyframe>\n\
+                 \t\t<CurrentValue>{semi:.6}</CurrentValue>\n\
+                 \t\t<IsTimeVarying>false</IsTimeVarying>\n\
+                 \t\t<Name>Semi-tones</Name>\n\
+                 \t\t<ParameterID>1</ParameterID>\n\
+                 \t\t<LowerBound>-24</LowerBound>\n\
+                 \t\t<UpperBound>24</UpperBound>\n\
+                 \t</AudioComponentParam>"
+            ));
+            let cents_param_id = self.alloc_id();
+            self.push(format!(
+                "\t<AudioComponentParam ObjectID=\"{cents_param_id}\" ClassID=\"a714635e-a628-4b27-9d59-77eba47dbc1a\" Version=\"10\">\n\
+                 \t\t<StartKeyframe>{START_KF_SENTINEL},{cents:.6},0,0,0,0,0,0</StartKeyframe>\n\
+                 \t\t<CurrentValue>{cents:.6}</CurrentValue>\n\
+                 \t\t<IsTimeVarying>false</IsTimeVarying>\n\
+                 \t\t<Name>Cents</Name>\n\
+                 \t\t<ParameterID>2</ParameterID>\n\
+                 \t\t<LowerBound>-100</LowerBound>\n\
+                 \t\t<UpperBound>100</UpperBound>\n\
+                 \t</AudioComponentParam>"
+            ));
+            let pitch_comp_id = self.alloc_id();
+            self.push(format!(
+                "\t<AudioFilterComponent ObjectID=\"{pitch_comp_id}\" ClassID=\"d77a90a0-6c9e-44bf-9b20-de8c21168fe1\" Version=\"4\">\n\
+                 \t\t<AudioComponent Version=\"3\">\n\
+                 \t\t\t<Component Version=\"7\">\n\
+                 \t\t\t\t<Params Version=\"1\">\n\
+                 \t\t\t\t\t<Param Index=\"0\" ObjectRef=\"{semi_param_id}\" />\n\
+                 \t\t\t\t\t<Param Index=\"1\" ObjectRef=\"{cents_param_id}\" />\n\
+                 \t\t\t\t</Params>\n\
+                 \t\t\t\t<ID>{next_audio_comp_id}</ID>\n\
+                 \t\t\t\t<DisplayName>Pitch Shifter</DisplayName>\n\
+                 \t\t\t</Component>\n\
+                 \t\t\t<AudioChannelLayout>{audio_layout}</AudioChannelLayout>\n\
+                 \t\t\t<AudioComponentType>0</AudioComponentType>\n\
+                 \t\t\t<FrameRate>{TICKS_PER_48KHZ_SAMPLE}</FrameRate>\n\
+                 \t\t\t<ChannelType>{channel_type}</ChannelType>\n\
+                 \t\t</AudioComponent>\n\
+                 \t\t<FilterPreset>0</FilterPreset>\n\
+                 \t\t<ChannelConfigData>{channel_config}</ChannelConfigData>\n\
+                 \t\t<FilterMatchName>AE.ADBE PitchShifter</FilterMatchName>\n\
+                 \t\t<FilterIndex>-1</FilterIndex>\n\
+                 \t</AudioFilterComponent>"
+            ));
+            audio_comp_ids.push(pitch_comp_id);
+        }
+
+        let mut comps_xml = String::new();
+        for (i, cid) in audio_comp_ids.iter().enumerate() {
+            comps_xml.push_str(&format!("\t\t\t\t<Component Index=\"{i}\" ObjectRef=\"{cid}\" />\n"));
+        }
 
         let chain_id = self.alloc_id();
         self.push(format!(
@@ -2659,7 +2892,7 @@ impl<'a> PrprojBuilder<'a> {
              \t\t\t\t</Properties>\n\
              \t\t\t</Node>\n\
              \t\t\t<Components Version=\"1\">\n\
-             \t\t\t\t<Component Index=\"0\" ObjectRef=\"{vol_comp_id}\" />\n\
+             {comps_xml}\
              \t\t\t</Components>\n\
              \t\t</ComponentChain>\n\
              \t\t<AudioChannelLayout>{audio_layout}</AudioChannelLayout>\n\
@@ -2669,19 +2902,33 @@ impl<'a> PrprojBuilder<'a> {
         chain_id
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_video_component_chain(
         &mut self,
         clip: &Clip,
         in_ticks: i64,
         speed_factor: f64,
         clip_dur_sec: f64,
+        ramp_segments: Option<&[(f64, f64, f64)]>,
         report: &mut ConversionReport,
     ) -> u64 {
         let mut comp_ids: Vec<u64> = Vec::new();
         let has_custom_opacity = (clip.opacity - 100.0).abs() > 1e-3
             || !clip.blend_mode.is_normal()
             || clip.opacity_keyframes.len() > 1;
-        let has_custom_motion = !clip.motion.is_identity();
+        let m = &clip.motion;
+        let has_custom_motion = (m.scale - 100.0).abs() >= 1e-6
+            || m.scale_y.is_some()
+            || m.position_x.abs() >= 1e-6
+            || m.position_y.abs() >= 1e-6
+            || m.rotation.abs() >= 1e-6
+            || m.anchor_x.abs() >= 1e-6
+            || m.anchor_y.abs() >= 1e-6
+            || m.crop_left.abs() >= 1e-6
+            || m.crop_right.abs() >= 1e-6
+            || m.crop_top.abs() >= 1e-6
+            || m.crop_bottom.abs() >= 1e-6
+            || m.has_any_keyframes();
 
         if has_custom_motion {
             comp_ids.push(self.emit_motion_component(
@@ -2702,6 +2949,28 @@ impl<'a> PrprojBuilder<'a> {
             ));
         }
         let mut next_comp_id = 3u32;
+        if let Some(segs) = ramp_segments
+            && segs.len() >= 2
+        {
+            comp_ids.push(self.emit_time_remapping_component(segs, next_comp_id));
+            next_comp_id += 1;
+        }
+        if clip.motion.flip_h {
+            comp_ids.push(self.emit_generic_video_filter_component(
+                "Horizontal Flip",
+                "AE.ADBE Horizontal Flip",
+                next_comp_id,
+            ));
+            next_comp_id += 1;
+        }
+        if clip.motion.flip_v {
+            comp_ids.push(self.emit_generic_video_filter_component(
+                "Vertical Flip",
+                "AE.ADBE Vertical Flip",
+                next_comp_id,
+            ));
+            next_comp_id += 1;
+        }
         if self.options.include_lumetri_grades {
             for lum in &clip.lumetri_effects {
                 comp_ids.push(self.emit_lumetri_component(lum, next_comp_id));
@@ -2734,6 +3003,9 @@ impl<'a> PrprojBuilder<'a> {
                 || lower.contains("adbe opacity")
                 || lower.contains("lumetri")
                 || lower.contains("subspacestabilizer")
+                || lower.contains("time remapping")
+                || lower.contains("horizontal flip")
+                || lower.contains("vertical flip")
             {
                 continue;
             }
@@ -3024,6 +3296,21 @@ impl<'a> PrprojBuilder<'a> {
                 temp = (temp + (or - ob) * 120.0).clamp(-100.0, 100.0);
                 tint = (tint + ((or + ob) * 0.5 - og) * 120.0).clamp(-100.0, 100.0);
             }
+        let has_basic = lum.temperature.is_some()
+            || temp.abs() > 1e-6
+            || lum.tint.is_some()
+            || tint.abs() > 1e-6
+            || lum.exposure.is_some()
+            || exp.abs() > 1e-6
+            || lum.contrast.is_some()
+            || lum.highlights.is_some()
+            || lum.shadows.is_some()
+            || lum.whites.is_some()
+            || lum.blacks.is_some()
+            || lum.saturation.is_some();
+        if has_basic {
+            params.push(self.emit_bool_param(" ", 3, true));
+        }
         if lum.temperature.is_some() || temp.abs() > 1e-6 {
             params.push(self.emit_float_param("Temperature", 7, temp, -100.0, 100.0, None, None));
         }
@@ -3050,6 +3337,9 @@ impl<'a> PrprojBuilder<'a> {
         }
         if let Some(v) = lum.saturation {
             params.push(self.emit_float_param("Saturation", 20, v, 0.0, 200.0, None, None));
+        }
+        if lum.sharpen.is_some() || lum.vibrance.is_some() {
+            params.push(self.emit_bool_param(" ", 23, true));
         }
         if let Some(v) = lum.sharpen {
             params.push(self.emit_float_param("Sharpen", 29, v, -100.0, 100.0, None, None));
@@ -3088,6 +3378,63 @@ impl<'a> PrprojBuilder<'a> {
              \t\t<MatchName>AE.ADBE Lumetri</MatchName>\n\
              \t</VideoFilterComponent>",
             xml_escape(&lum.display_name)
+        ));
+        cid
+    }
+
+    fn emit_time_remapping_component(
+        &mut self,
+        segments: &[(f64, f64, f64)],
+        comp_id_num: u32,
+    ) -> u64 {
+        let mut kfs_str = String::new();
+        let mut prev_tick: i64 = -1;
+        let first_speed = segments[0].2;
+
+        for &(t0, t1, spd) in segments {
+            let mut tick0 = (t0.max(0.0) * ADOBE_TICKS_PER_SECOND as f64).round() as i64;
+            if tick0 <= prev_tick {
+                // Step transition: start next segment 1 tick after previous segment's end keyframe.
+                tick0 = prev_tick + 1;
+            }
+            kfs_str.push_str(&format!("{tick0},{spd:.6},0,0,0,0,0,0;"));
+            prev_tick = tick0;
+            let mut tick1 = (t1.max(t0) * ADOBE_TICKS_PER_SECOND as f64).round() as i64;
+            if tick1 <= prev_tick {
+                tick1 = prev_tick + 1;
+            }
+            kfs_str.push_str(&format!("{tick1},{spd:.6},0,0,0,0,0,0;"));
+            prev_tick = tick1;
+        }
+
+        let speed_param_id = self.alloc_id();
+        self.push(format!(
+            "\t<VideoComponentParam ObjectID=\"{speed_param_id}\" ClassID=\"fe47129e-6c94-4fc0-95d5-c056a517aaf3\" Version=\"10\">\n\
+             \t\t<Name>Speed</Name>\n\
+             \t\t<ParameterID>1</ParameterID>\n\
+             \t\t<UnitsString>%</UnitsString>\n\
+             \t\t<IsTimeVarying>true</IsTimeVarying>\n\
+             \t\t<StartKeyframe>{START_KF_SENTINEL},{first_speed:.6},0,0,0,0,0,0</StartKeyframe>\n\
+             \t\t<Keyframes>{kfs_str}</Keyframes>\n\
+             \t\t<LowerBound>-10000</LowerBound>\n\
+             \t\t<UpperBound>10000</UpperBound>\n\
+             \t</VideoComponentParam>"
+        ));
+
+        let cid = self.alloc_id();
+        self.push(format!(
+            "\t<VideoFilterComponent ObjectID=\"{cid}\" ClassID=\"d10da199-beea-4dd1-b941-ed3a78766d50\" Version=\"9\">\n\
+             \t\t<Component Version=\"7\">\n\
+             \t\t\t<Params Version=\"1\">\n\
+             \t\t\t\t<Param Index=\"0\" ObjectRef=\"{speed_param_id}\" />\n\
+             \t\t\t</Params>\n\
+             \t\t\t<ID>{comp_id_num}</ID>\n\
+             \t\t\t<DisplayName>Time Remapping</DisplayName>\n\
+             \t\t\t<Intrinsic>true</Intrinsic>\n\
+             \t\t</Component>\n\
+             \t\t<VideoFilterType>2</VideoFilterType>\n\
+             \t\t<MatchName>AE.ADBE Time Remapping</MatchName>\n\
+             \t</VideoFilterComponent>"
         ));
         cid
     }
@@ -3687,6 +4034,50 @@ fn canonical_meta_to_premiere_column_tag(key: &str) -> Option<&'static str> {
         "camera #" => Some("Column.PropertyText.CameraLabel"),
         _ => None,
     }
+}
+
+/// Convert a canonical `SpeedKeyframe` curve (`timeline_sec -> source_sec`) into merged
+/// piecewise-constant `(t0_local_sec, t1_local_sec, speed_percent)` segments for Premiere's
+/// `AE.ADBE Time Remapping` `Speed` parameter. Returns empty when there are fewer than 2
+/// distinct speed segments.
+fn extract_speed_ramp_segments(
+    keyframes: &[SpeedKeyframe],
+    clip_dur_sec: f64,
+) -> Vec<(f64, f64, f64)> {
+    if keyframes.len() <= 2 {
+        return Vec::new();
+    }
+    let t_origin = keyframes[0].timeline_sec;
+    let max_t = clip_dur_sec.max(1e-3);
+    let mut segs: Vec<(f64, f64, f64)> = Vec::new();
+    for win in keyframes.windows(2) {
+        let dt = win[1].timeline_sec - win[0].timeline_sec;
+        if !dt.is_finite() || dt <= 1e-6 {
+            continue;
+        }
+        let dsrc = win[1].source_sec - win[0].source_sec;
+        if !dsrc.is_finite() {
+            continue;
+        }
+        let spd = ((dsrc / dt) * 100.0).clamp(-10_000.0, 10_000.0);
+        let t0 = (win[0].timeline_sec - t_origin).clamp(0.0, max_t);
+        let t1 = (win[1].timeline_sec - t_origin).clamp(t0, max_t);
+        if t1 - t0 <= 1e-6 {
+            continue;
+        }
+        if let Some(last) = segs.last_mut()
+            && (last.2 - spd).abs() < 0.05
+            && (t0 - last.1).abs() < 1e-4
+        {
+            last.1 = t1;
+        } else {
+            segs.push((t0, t1, spd));
+        }
+    }
+    if segs.len() < 2 {
+        return Vec::new();
+    }
+    segs
 }
 
 /// Convert canonical dB into Premiere Pro clip `AudioComponentParam` (`Level`) normalized amplitude.

@@ -613,14 +613,19 @@ impl Fcp7ParseCtx {
         // Resolve source: either nested <sequence> or <file>
         let (source_kind, media_id, media_path, media_kind, source_fps, source_w, source_h) =
             if let Some(nested_seq_node) = child_elem(node, "sequence") {
-                let nested_id = nested_seq_node
-                    .attribute("id")
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| Uuid::new_v4().to_string());
-                if let Some(nested_seq) = self.parse_sequence(nested_seq_node, seen_seq_ids) {
+                let nested_id = if let Some(nested_seq) =
+                    self.parse_sequence(nested_seq_node, seen_seq_ids)
+                {
+                    let id = nested_seq.id.clone();
                     self.extra_sequences.push(nested_seq);
-                }
+                    id
+                } else {
+                    nested_seq_node
+                        .attribute("id")
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| Uuid::new_v4().to_string())
+                };
                 (
                     ClipSourceKind::NestedSequence,
                     nested_id,
@@ -873,6 +878,9 @@ impl Fcp7ParseCtx {
             blend_mode,
             volume_db,
             volume_keyframes,
+            pan: 0.0,
+            pan_keyframes: Vec::new(),
+            pitch_semitones: 0.0,
             fade_in_frames: 0,
             fade_out_frames: 0,
             lumetri_effects: Vec::new(),
@@ -1015,18 +1023,6 @@ fn merge_file_node(info: &mut Fcp7FileInfo, node: Node<'_, '_>) {
     if let Some(d) = child_i64(node, "duration").filter(|&d| d > 0) {
         info.duration_frames = info.duration_frames.max(d);
     }
-    if let Some(tc_node) = child_elem(node, "timecode") {
-        let fps = info.frame_rate.unwrap_or(Rational::FPS_25);
-        if let Some(tc_f) = parse_timecode_frame(tc_node, fps) {
-            info.source_tc_frame = tc_f;
-        }
-        if let Some(reel) = child_elem(tc_node, "reel")
-            .and_then(|r| child_text(r, "name"))
-            .filter(|s| !s.is_empty())
-        {
-            info.reel_name = Some(reel);
-        }
-    }
     if let Some(media) = child_elem(node, "media") {
         if let Some(vid) = child_elem(media, "video") {
             info.has_video = true;
@@ -1061,6 +1057,18 @@ fn merge_file_node(info: &mut Fcp7FileInfo, node: Node<'_, '_>) {
             {
                 info.audio_sample_rate = sr as u32;
             }
+        }
+    }
+    if let Some(tc_node) = child_elem(node, "timecode") {
+        let fps = info.frame_rate.unwrap_or(Rational::FPS_25);
+        if let Some(tc_f) = parse_timecode_frame(tc_node, fps) {
+            info.source_tc_frame = tc_f;
+        }
+        if let Some(reel) = child_elem(tc_node, "reel")
+            .and_then(|r| child_text(r, "name"))
+            .filter(|s| !s.is_empty())
+        {
+            info.reel_name = Some(reel);
         }
     }
 }

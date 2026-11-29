@@ -29,18 +29,65 @@ struct MainWindowRef {
 
 impl Global for MainWindowRef {}
 
+fn open_main_window(cx: &mut App) -> (AnyWindowHandle, Entity<ConverterApp>) {
+    let bounds = Bounds::centered(None, size(px(1220.), px(840.)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(size(px(960.), px(640.))),
+        titlebar: Some(TitlebarOptions {
+            title: Some("Aagedal NLE Project Converter".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    gpui_kit::open_window(options, cx, |window, cx| {
+        cx.new(|cx| ConverterApp::new(window, cx))
+    })
+    .expect("failed to open Aagedal NLE Project Converter window")
+}
+
 fn dispatch_to_main_window(
     cx: &mut App,
     f: impl FnOnce(&mut ConverterApp, &mut Window, &mut Context<ConverterApp>),
 ) {
-    let Some(main) = cx.try_global::<MainWindowRef>() else {
+    let existing = cx
+        .try_global::<MainWindowRef>()
+        .map(|m| (m.handle, m.view.clone()));
+    if let Some((handle, view)) = existing {
+        let mut cb = Some(f);
+        let ok = cx.update_window(handle, |_, window, cx| {
+            window.activate_window();
+            if let Some(func) = cb.take() {
+                view.update(cx, |app, cx| func(app, window, cx));
+            }
+        });
+        if ok.is_ok() {
+            return;
+        }
+        // Main window was closed while an auxiliary window (e.g. About) remained open:
+        // recreate it and invoke the action on the new window.
+        let (new_handle, new_view) = open_main_window(cx);
+        cx.set_global(MainWindowRef {
+            handle: new_handle,
+            view: new_view.clone(),
+        });
+        if let Some(func) = cb.take() {
+            let _ = cx.update_window(new_handle, |_, window, cx| {
+                window.activate_window();
+                new_view.update(cx, |app, cx| func(app, window, cx));
+            });
+        }
         return;
-    };
-    let handle = main.handle;
-    let view = main.view.clone();
-    let _ = cx.update_window(handle, |_, window, cx| {
+    }
+    let (new_handle, new_view) = open_main_window(cx);
+    cx.set_global(MainWindowRef {
+        handle: new_handle,
+        view: new_view.clone(),
+    });
+    let _ = cx.update_window(new_handle, |_, window, cx| {
         window.activate_window();
-        view.update(cx, |app, cx| f(app, window, cx));
+        new_view.update(cx, |app, cx| f(app, window, cx));
     });
 }
 
@@ -121,22 +168,7 @@ fn main() {
             actions::bind_default_keys(cx);
             cx.set_menus(actions::build_app_menus());
 
-            let bounds = Bounds::centered(None, size(px(1220.), px(840.)), cx);
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(960.), px(640.))),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Aagedal NLE Project Converter".into()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            };
-
-            let (handle, view) = gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| ConverterApp::new(window, cx))
-            })
-            .expect("failed to open Aagedal NLE Project Converter window");
-
+            let (handle, view) = open_main_window(cx);
             cx.set_global(MainWindowRef { handle, view });
 
             cx.activate(true);

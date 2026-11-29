@@ -1299,7 +1299,11 @@ fn walk_bundle_spine_items(
                     end_frame: tr_start + dur_frames,
                     alignment: "center".to_string(),
                 };
-                builder.add_video_transition(lane.max(0) as usize, tr);
+                if lane < 0 {
+                    builder.add_audio_transition((-lane - 1) as usize, tr);
+                } else {
+                    builder.add_video_transition(lane as usize, tr);
+                }
             }
             continue;
         }
@@ -2516,7 +2520,7 @@ fn extract_bundle_retiming(
         .and_then(PlistValue::as_f64)
         && rate.is_finite() && (rate - 1.0).abs() > 1e-4 {
             let pct = if rate.abs() <= 20.0 { rate * 100.0 } else { rate };
-            return (pct, pct < 0.0, Vec::new());
+            return (pct.abs(), pct < 0.0, Vec::new());
         }
 
     // 2. Inspect child timeMap / FFTimeMap nodes (if present)
@@ -2566,14 +2570,14 @@ fn extract_bundle_retiming(
                 if dt.abs() > 1e-6 {
                     let speed = (dv / dt) * 100.0;
                     let kfs = if pts.len() > 2 { pts } else { Vec::new() };
-                    return (speed, speed < 0.0, kfs);
+                    return (speed.abs(), speed < 0.0, kfs);
                 }
             }
         }
         if let Some(rate) = tpl.get("rate").and_then(PlistValue::as_f64)
             && rate.is_finite() && (rate - 1.0).abs() > 1e-4 {
                 let pct = if rate.abs() <= 20.0 { rate * 100.0 } else { rate };
-                return (pct, pct < 0.0, Vec::new());
+                return (pct.abs(), pct < 0.0, Vec::new());
             }
     }
 
@@ -3193,6 +3197,11 @@ impl BundleTrackBuilder {
         self.video_tracks[track_idx].transitions.push(tr);
     }
 
+    fn add_audio_transition(&mut self, track_idx: usize, tr: Transition) {
+        self.ensure_audio_track(track_idx, 2);
+        self.audio_tracks[track_idx].transitions.push(tr);
+    }
+
     fn place_video_clip(&mut self, preferred_idx: usize, clip: Clip) {
         let mut idx = preferred_idx;
         loop {
@@ -3236,11 +3245,13 @@ impl BundleTrackBuilder {
             t.index = i + 1;
             t.name = format!("V{}", i + 1);
             t.clips.sort_by_key(|c| c.start_frame);
+            t.transitions.sort_by_key(|tr| tr.start_frame);
         }
         for (i, t) in self.audio_tracks.iter_mut().enumerate() {
             t.index = i + 1;
             t.name = format!("A{}", i + 1);
             t.clips.sort_by_key(|c| c.start_frame);
+            t.transitions.sort_by_key(|tr| tr.start_frame);
         }
         (self.video_tracks, self.audio_tracks)
     }

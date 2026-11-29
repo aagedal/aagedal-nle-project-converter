@@ -243,9 +243,39 @@ impl ProjectInspection {
     }
 }
 
+/// Match `from_prefix` against a `/`-normalized path on a path-segment boundary
+/// (case-insensitive, separator-normalized), returning the remaining suffix (either `""`
+/// or starting with `'/'`).
+fn relink_prefix_tail<'a>(
+    norm_path: &'a str,
+    norm_path_lower: &str,
+    from_prefix: &str,
+) -> Option<&'a str> {
+    let from_trimmed = from_prefix.trim();
+    if from_trimmed.is_empty() {
+        return None;
+    }
+    let norm_from = from_trimmed.replace('\\', "/");
+    let base = norm_from.trim_end_matches('/');
+    if base.is_empty() {
+        // Root prefix ("/" or "\\"): match absolute POSIX paths
+        return norm_path.starts_with('/').then_some(norm_path);
+    }
+    let base_lower = base.to_ascii_lowercase();
+    if !norm_path_lower.starts_with(&base_lower) {
+        return None;
+    }
+    let rest = &norm_path[base.len()..];
+    if rest.is_empty() || rest.starts_with('/') {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
 /// Apply path prefix relinking rules to all media references in a project clone.
-/// Matches prefixes case-insensitively with normalized `/` / `\` separators so
-/// Windows and POSIX paths relink reliably across platforms.
+/// Matches prefixes case-insensitively on directory boundaries with normalized `/` / `\`
+/// separators so Windows and POSIX paths relink reliably across platforms.
 pub fn apply_relink_rules(project: &mut Project, rules: &[PathRelinkRule]) {
     if rules.is_empty() {
         return;
@@ -257,36 +287,28 @@ pub fn apply_relink_rules(project: &mut Project, rules: &[PathRelinkRule]) {
         let norm_path = path.replace('\\', "/");
         let norm_path_lower = norm_path.to_ascii_lowercase();
         for rule in rules {
-            let from = rule.from_prefix.trim();
-            if from.is_empty() {
+            let Some(tail) = relink_prefix_tail(&norm_path, &norm_path_lower, &rule.from_prefix)
+            else {
                 continue;
-            }
-            if path.starts_with(from) {
-                let tail = &path[from.len()..];
-                let to_uses_backslash =
-                    rule.to_prefix.contains('\\') && !rule.to_prefix.contains('/');
-                let formatted_tail = if to_uses_backslash {
-                    tail.replace('/', "\\")
+            };
+            let to = rule.to_prefix.trim();
+            let to_uses_backslash = to.contains('\\') && !to.contains('/');
+            let to_clean = to.trim_end_matches(['/', '\\']);
+            let formatted_tail = if to_uses_backslash {
+                tail.replace('/', "\\")
+            } else {
+                tail.to_string()
+            };
+            if to_clean.is_empty() {
+                if !formatted_tail.is_empty() {
+                    *path = formatted_tail;
                 } else {
-                    tail.replace('\\', "/")
-                };
-                *path = format!("{}{}", rule.to_prefix, formatted_tail);
-                break;
+                    *path = to.to_string();
+                }
+            } else {
+                *path = format!("{to_clean}{formatted_tail}");
             }
-            let norm_from = from.replace('\\', "/");
-            let norm_from_lower = norm_from.to_ascii_lowercase();
-            if norm_path_lower.starts_with(&norm_from_lower) {
-                let tail = &norm_path[norm_from.len()..];
-                let to_uses_backslash =
-                    rule.to_prefix.contains('\\') && !rule.to_prefix.contains('/');
-                let formatted_tail = if to_uses_backslash {
-                    tail.replace('/', "\\")
-                } else {
-                    tail.to_string()
-                };
-                *path = format!("{}{}", rule.to_prefix, formatted_tail);
-                break;
-            }
+            break;
         }
     };
     for asset in &mut project.media_assets {
@@ -307,7 +329,7 @@ pub fn apply_relink_rules(project: &mut Project, rules: &[PathRelinkRule]) {
 }
 
 /// Count how many non-empty media asset paths in `project` match at least one active relink rule
-/// using the same separator- and case-normalized prefix matching as `apply_relink_rules`.
+/// using the same directory-boundary, separator-, and case-normalized prefix matching as `apply_relink_rules`.
 /// Returns `(matched_count, total_non_empty_paths)`.
 pub fn count_matching_relink_rules(project: &Project, rules: &[PathRelinkRule]) -> (usize, usize) {
     let total = project
@@ -315,12 +337,12 @@ pub fn count_matching_relink_rules(project: &Project, rules: &[PathRelinkRule]) 
         .iter()
         .filter(|a| !a.path.is_empty())
         .count();
-    let needles: Vec<String> = rules
+    let active_rules: Vec<&str> = rules
         .iter()
-        .map(|r| r.from_prefix.trim().replace('\\', "/").to_ascii_lowercase())
+        .map(|r| r.from_prefix.trim())
         .filter(|n| !n.is_empty())
         .collect();
-    if needles.is_empty() {
+    if active_rules.is_empty() {
         return (0, total);
     }
     let matched = project
@@ -330,8 +352,11 @@ pub fn count_matching_relink_rules(project: &Project, rules: &[PathRelinkRule]) 
             if a.path.is_empty() {
                 return false;
             }
-            let norm = a.path.replace('\\', "/").to_ascii_lowercase();
-            needles.iter().any(|n| norm.starts_with(n))
+            let norm = a.path.replace('\\', "/");
+            let norm_lower = norm.to_ascii_lowercase();
+            active_rules
+                .iter()
+                .any(|from| relink_prefix_tail(&norm, &norm_lower, from).is_some())
         })
         .count();
     (matched, total)
@@ -489,6 +514,27 @@ mod tests {
             }],
         );
         assert_eq!(project.media_assets[0].path, r"E:\Edit\Media\Shoot\Clip.mov");
+
+        // Must NOT partially match sibling directories sharing a string prefix
+        let mut sibling = Project {
+            media_assets: vec![MediaAsset {
+                path: "/Volumes/MediaBackup/Clip.mov".into(),
+                ..project.media_assets[0].clone()
+            }],
+            ..Default::default()
+        };
+        let rules = [PathRelinkRule {
+            from_prefix: "/Volumes/Media/".into(),
+            to_prefix: "/Volumes/RAID".into(),
+        }];
+        assert_eq!(count_matching_relink_rules(&sibling, &rules), (0, 1));
+        apply_relink_rules(&mut sibling, &rules);
+        assert_eq!(sibling.media_assets[0].path, "/Volumes/MediaBackup/Clip.mov");
+
+        // Mismatched trailing slashes should join cleanly with a single separator
+        sibling.media_assets[0].path = "/Volumes/Media/Clip.mov".into();
+        apply_relink_rules(&mut sibling, &rules);
+        assert_eq!(sibling.media_assets[0].path, "/Volumes/RAID/Clip.mov");
     }
 
     #[test]

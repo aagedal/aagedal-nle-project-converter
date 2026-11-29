@@ -761,6 +761,15 @@ pub struct Clip {
     /// Optional clip-local audio volume animation curve (`time_sec -> dB`).
     #[serde(default)]
     pub volume_keyframes: Vec<ScalarKeyframe>,
+    /// Clip-level stereo pan / balance in `-100.0..=100.0` (`-100` = full left, `0` = center, `+100` = full right).
+    #[serde(default)]
+    pub pan: f64,
+    /// Optional clip-local pan / balance animation curve (`time_sec -> -100.0..=100.0`).
+    #[serde(default)]
+    pub pan_keyframes: Vec<ScalarKeyframe>,
+    /// Clip-level audio pitch shift in semitones (`0.0` = neutral, typically `-24.0..=24.0`).
+    #[serde(default)]
+    pub pitch_semitones: f64,
     /// Clip-level fade-in handle duration in sequence frames (audio volume fade on audio clips,
     /// opacity fade on video clips).
     #[serde(default)]
@@ -808,6 +817,9 @@ impl Default for Clip {
             blend_mode: BlendMode::Normal,
             volume_db: 0.0,
             volume_keyframes: Vec::new(),
+            pan: 0.0,
+            pan_keyframes: Vec::new(),
+            pitch_semitones: 0.0,
             fade_in_frames: 0,
             fade_out_frames: 0,
             lumetri_effects: Vec::new(),
@@ -836,6 +848,12 @@ pub struct MotionTransform {
     pub crop_right: f64,
     pub crop_top: f64,
     pub crop_bottom: f64,
+    /// Horizontal mirror flip (`FlipX` in Resolve, `AE.ADBE Horizontal Flip` in Premiere).
+    #[serde(default)]
+    pub flip_h: bool,
+    /// Vertical mirror flip (`FlipY` in Resolve, `AE.ADBE Vertical Flip` in Premiere).
+    #[serde(default)]
+    pub flip_v: bool,
     pub has_keyframes: bool,
     /// Optional clip-local position animation curve (`x`, `y` normalized like `position_x`/`position_y`).
     #[serde(default)]
@@ -877,6 +895,8 @@ impl Default for MotionTransform {
             crop_right: 0.0,
             crop_top: 0.0,
             crop_bottom: 0.0,
+            flip_h: false,
+            flip_v: false,
             has_keyframes: false,
             position_keyframes: Vec::new(),
             scale_keyframes: Vec::new(),
@@ -917,6 +937,8 @@ impl MotionTransform {
             && self.crop_right.abs() < 1e-6
             && self.crop_top.abs() < 1e-6
             && self.crop_bottom.abs() < 1e-6
+            && !self.flip_h
+            && !self.flip_v
             && !self.has_any_keyframes()
     }
 }

@@ -14,8 +14,8 @@ use crate::state::{
     premiere_label_to_resolve_color, sequence_lockable_blob_xml,
 };
 use crate::timemap::{
-    build_media_timemap, build_speed_ramp_timemap, build_still_timemap, retimed_source_in,
-    STILL_SOURCE_IN,
+    build_freeze_timemap, build_media_timemap, build_speed_ramp_timemap, build_still_timemap,
+    retimed_source_in, STILL_SOURCE_IN,
 };
 use nle_core::{
     flatten_nested_and_multicam_clips, AlphaMode, Clip, ClipSourceKind, ConversionMessage,
@@ -394,8 +394,19 @@ pub fn write_drp_file(
                 } else {
                     clip.speed_percent
                 };
-                let source_in = if clip.media_kind == MediaKind::Image && container_target.is_none() {
+                let is_still = clip.media_kind == MediaKind::Image && container_target.is_none();
+                let is_freeze = !is_still && signed_speed.is_finite() && signed_speed.abs() < 1e-6;
+                let ramp_timemap = if !is_still && clip.speed_keyframes.len() > 2 {
+                    build_speed_ramp_timemap(&clip.speed_keyframes)
+                } else {
+                    None
+                };
+                let source_in = if is_still {
                     STILL_SOURCE_IN.to_string()
+                } else if is_freeze || ramp_timemap.is_some() {
+                    // Freeze hold offset and speed-ramp source_sec are already encoded inside
+                    // MediaTimemapBA starting at x = 0.0, so <In> must be 0 to avoid double-offset.
+                    "0".to_string()
                 } else {
                     retimed_source_in(
                         clip.source_in_frame,
@@ -419,11 +430,13 @@ pub fn write_drp_file(
                 fps_bytes.extend_from_slice(&[0u8; 8]);
                 node = set_child_text(&node, "MediaFrameRate", &hex_encode(&fps_bytes));
 
-                let timemap = if clip.media_kind == MediaKind::Image && container_target.is_none() {
+                let timemap = if is_still {
                     build_still_timemap()
-                } else if clip.speed_keyframes.len() > 2 {
-                    build_speed_ramp_timemap(&clip.speed_keyframes)
-                        .unwrap_or_else(|| build_media_timemap(asset_dur, src_fps, signed_speed, false))
+                } else if let Some(ramp) = ramp_timemap {
+                    ramp
+                } else if is_freeze {
+                    let hold_sec = clip.source_in_frame.max(0) as f64 / src_fps.max(1.0);
+                    build_freeze_timemap(hold_sec)
                 } else {
                     build_media_timemap(asset_dur, src_fps, signed_speed, false)
                 };
@@ -460,7 +473,11 @@ pub fn write_drp_file(
                     || clip.motion.scale_keyframes.len() > 1
                     || clip.motion.scale_y_keyframes.len() > 1
                     || clip.motion.rotation_keyframes.len() > 1
-                    || clip.motion.anchor_keyframes.len() > 1;
+                    || clip.motion.anchor_keyframes.len() > 1
+                    || clip.motion.crop_left_keyframes.len() > 1
+                    || clip.motion.crop_right_keyframes.len() > 1
+                    || clip.motion.crop_top_keyframes.len() > 1
+                    || clip.motion.crop_bottom_keyframes.len() > 1;
                 if clip.motion.has_keyframes && !has_explicit_motion_kfs {
                     messages.push(ConversionMessage {
                         severity: Severity::Warning,
@@ -531,7 +548,19 @@ pub fn write_drp_file(
             }
 
             for tr in &track.transitions {
-                if let Some(tr_xml) = build_resolve_transition_xml(tr, tc_offset, false) {
+                if let Some((tr_xml, approximated)) = build_resolve_transition_xml(tr, tc_offset, false) {
+                    if approximated {
+                        messages.push(ConversionMessage {
+                            severity: Severity::Warning,
+                            code: "TRANSITION_APPROX".into(),
+                            sequence: Some(seq.name.clone()),
+                            clip: None,
+                            message: format!(
+                                "Video transition '{}' has no direct Resolve match; approximated as Cross Dissolve.",
+                                tr.name
+                            ),
+                        });
+                    }
                     let abs_start = tc_offset + tr.start_frame.max(0);
                     timed_items.push((abs_start, 1, format!("<Element>{tr_xml}</Element>")));
                 }
@@ -571,11 +600,12 @@ pub fn write_drp_file(
                         )
                     } else {
                         let pkey = path_key(&clip.media_path, &clip.name);
-                        let video_backed = video_clip_paths.contains(&pkey);
                         let matched_asset = asset_by_id
                             .get(clip.media_id.as_str())
                             .copied()
                             .or_else(|| asset_by_path.get(&pkey).copied());
+                        let video_backed = video_clip_paths.contains(&pkey)
+                            || matched_asset.is_some_and(|a| a.media_kind == MediaKind::Video);
                         let mref = ensure_media_pool_item(
                             &pkey,
                             clip,
@@ -608,7 +638,7 @@ pub fn write_drp_file(
                 node = set_child_text(&node, "Name", &xml_escape(&clip.name));
                 node = set_child_text(&node, "Start", &abs_start.to_string());
                 node = set_child_text(&node, "Duration", &clip.duration_frames().max(1).to_string());
-                let is_stereo_track = track.audio_channels >= 2;
+                let is_stereo_track = track.audio_channels != 1;
                 let vat_hex = if is_stereo_track {
                     stereo_channel_mapping(clip.audio_channel.max(1))
                 } else {
@@ -621,15 +651,25 @@ pub fn write_drp_file(
                 } else {
                     clip.speed_percent
                 };
-                let source_in = retimed_source_in(
-                    clip.source_in_frame,
-                    clip.source_out_frame,
-                    asset_dur,
-                    src_fps,
-                    seq_fps,
-                    signed_speed,
-                    clip.reversed,
-                );
+                let is_freeze = signed_speed.is_finite() && signed_speed.abs() < 1e-6;
+                let ramp_timemap = if clip.speed_keyframes.len() > 2 {
+                    build_speed_ramp_timemap(&clip.speed_keyframes)
+                } else {
+                    None
+                };
+                let source_in = if is_freeze || ramp_timemap.is_some() {
+                    "0".to_string()
+                } else {
+                    retimed_source_in(
+                        clip.source_in_frame,
+                        clip.source_out_frame,
+                        asset_dur,
+                        src_fps,
+                        seq_fps,
+                        signed_speed,
+                        clip.reversed,
+                    )
+                };
                 node = set_child_text(&node, "In", &source_in);
                 node = set_child_text(&node, "MediaRef", &media_ref_id);
                 node = set_child_text(&node, "MediaFilePath", &xml_escape(&effective_media_path));
@@ -641,9 +681,11 @@ pub fn write_drp_file(
                 fps_bytes.extend_from_slice(&[0u8; 8]);
                 node = set_child_text(&node, "MediaFrameRate", &hex_encode(&fps_bytes));
 
-                let timemap = if clip.speed_keyframes.len() > 2 {
-                    build_speed_ramp_timemap(&clip.speed_keyframes)
-                        .unwrap_or_else(|| build_media_timemap(asset_dur, src_fps, signed_speed, true))
+                let timemap = if let Some(ramp) = ramp_timemap {
+                    ramp
+                } else if is_freeze {
+                    let hold_sec = clip.source_in_frame.max(0) as f64 / src_fps.max(1.0);
+                    build_freeze_timemap(hold_sec)
                 } else {
                     build_media_timemap(asset_dur, src_fps, signed_speed, true)
                 };
@@ -698,7 +740,19 @@ pub fn write_drp_file(
             }
 
             for tr in &track.transitions {
-                if let Some(tr_xml) = build_resolve_transition_xml(tr, tc_offset, true) {
+                if let Some((tr_xml, approximated)) = build_resolve_transition_xml(tr, tc_offset, true) {
+                    if approximated {
+                        messages.push(ConversionMessage {
+                            severity: Severity::Warning,
+                            code: "TRANSITION_APPROX".into(),
+                            sequence: Some(seq.name.clone()),
+                            clip: None,
+                            message: format!(
+                                "Audio transition '{}' has no direct Resolve match; approximated as Cross Fade +3DB.",
+                                tr.name
+                            ),
+                        });
+                    }
                     let abs_start = tc_offset + tr.start_frame.max(0);
                     timed_items.push((abs_start, 1, format!("<Element>{tr_xml}</Element>")));
                 }
@@ -815,19 +869,23 @@ pub fn write_drp_file(
             tl_block = set_child_text(&tl_block, "UniqueSequenceId", &new_unique_seq_id);
             tl_block = set_child_text(&tl_block, "Parent", &new_timeline_id);
 
-            // Update sequence names
+            // Update sequence names (closure avoids regex `$` expansion on names containing `$`)
             let escaped_seq_name = xml_escape(&seq.name);
             static RE_TL_NAME: OnceLock<Regex> = OnceLock::new();
             let re_tl_name = RE_TL_NAME
                 .get_or_init(|| Regex::new(r"(?s)(<Sm2Timeline\b[^>]*>.*?<Name>).*?(</Name>)").unwrap());
             tl_block = re_tl_name
-                .replace(&tl_block, format!("${{1}}{escaped_seq_name}${{2}}"))
+                .replace(&tl_block, |caps: &regex::Captures| {
+                    format!("{}{escaped_seq_name}{}", &caps[1], &caps[2])
+                })
                 .into_owned();
             static RE_MP_NAME: OnceLock<Regex> = OnceLock::new();
             let re_mp_name = RE_MP_NAME
                 .get_or_init(|| Regex::new(r"(?s)(<Sm2MpTimelineClip\b[^>]*>.*?<Name>).*?(</Name>)").unwrap());
             tl_block = re_mp_name
-                .replace(&tl_block, format!("${{1}}{escaped_seq_name}${{2}}"))
+                .replace(&tl_block, |caps: &regex::Captures| {
+                    format!("{}{escaped_seq_name}{}", &caps[1], &caps[2])
+                })
                 .into_owned();
 
             // Update UTF-16LE hex container UUID inside Sm2Sequence FieldsBlob / SequenceContainer ref
@@ -853,10 +911,13 @@ pub fn write_drp_file(
             ext_bytes.extend_from_slice(&dur_sec.to_le_bytes());
             tl_block = set_child_text(&tl_block, "MediaExtents", &hex_encode(&ext_bytes));
 
-            let mark_in_str = seq.mark_in.map(|v| v.to_string()).unwrap_or_default();
+            let mark_in_str = seq
+                .mark_in
+                .map(|v| (tc_offset + v.max(0)).to_string())
+                .unwrap_or_default();
             let mark_out_str = seq
                 .mark_out
-                .map(|v| (v - 1).max(0).to_string())
+                .map(|v| (tc_offset + v - 1).max(0).to_string())
                 .unwrap_or_default();
             for kind in ["Audio", "Video"] {
                 tl_block = set_child_text(&tl_block, &format!("MarkIn{kind}"), &mark_in_str);
@@ -920,9 +981,9 @@ pub fn write_drp_file(
                                     .and_then(|bid| bus_idx_by_id.get(bid).copied())
                                     .unwrap_or(0);
                                 FairlightTrackSpec {
-                                    is_mono: t.audio_channels < 2,
+                                    is_mono: t.audio_channels == 1,
                                     name: t.name.clone(),
-                                    enabled: t.enabled,
+                                    enabled: t.enabled && !t.muted,
                                     locked: t.locked,
                                     bus_index,
                                 }
@@ -1085,7 +1146,8 @@ pub fn write_drp_file(
 
         let mut folder_paths: HashMap<String, String> = HashMap::new();
         for b in &project.bins {
-            let fpath = resolve_bin_zip_path(&b.id, &bins_by_id, &mut folder_paths);
+            let mut visiting = std::collections::HashSet::new();
+            let fpath = resolve_bin_zip_path(&b.id, &bins_by_id, &mut folder_paths, &mut visiting);
             let folder_id = &folder_db_ids[b.id.as_str()];
             let parent_folder_id = b
                 .parent_id
@@ -1152,10 +1214,7 @@ pub fn write_drp_file(
         .unwrap_or(&project.name);
     let escaped_proj_name = xml_escape(out_name);
     project_xml = project_xml.replace("_mcp_pr2resolve_codec_template_20260915", &escaped_proj_name);
-    let re_proj_name = Regex::new(r"<ProjectName>.*?</ProjectName>").unwrap();
-    project_xml = re_proj_name
-        .replace(&project_xml, format!("<ProjectName>{escaped_proj_name}</ProjectName>"))
-        .into_owned();
+    project_xml = set_child_text(&project_xml, "ProjectName", &escaped_proj_name);
     members.insert("project.xml".into(), project_xml.into_bytes());
 
     // Write final .drp ZIP archive
@@ -1819,6 +1878,12 @@ fn encode_static_f64_param(pid: u64, val: f64) -> Vec<u8> {
     encode_protobuf(&[ProtoField::varint(1, pid), ProtoField::bytes(3, curve)])
 }
 
+fn encode_static_bool_param(pid: u64, val: bool) -> Vec<u8> {
+    let kf = encode_protobuf(&[ProtoField::varint(5, if val { 1 } else { 0 })]);
+    let curve = encode_protobuf(&[ProtoField::bytes(1, kf)]);
+    encode_protobuf(&[ProtoField::varint(1, pid), ProtoField::bytes(3, curve)])
+}
+
 fn encode_keyframed_scalar_param(pid: u64, points: &[(i64, f64)]) -> Vec<u8> {
     encode_protobuf(&[
         ProtoField::varint(1, pid),
@@ -1854,14 +1919,30 @@ fn build_video_effects_payload(
     let any_transform_kf =
         has_pos_kfs || has_scale_kfs || has_scale_y_kfs || has_rot_kfs || has_anchor_kfs;
 
+    let (sw, sh) = source_geom;
+    let (tw, th) = timeline_geom;
+    let fit = if sw > 0 && sh > 0 && tw > 0 && th > 0 {
+        (tw as f64 / sw as f64).min(th as f64 / sh as f64)
+    } else {
+        1.0
+    }
+    .max(1e-6);
+    let zoom = (motion.scale / 100.0) / fit;
+    let zoom_y = motion
+        .scale_y
+        .map(|sy| (sy / 100.0) / fit)
+        .unwrap_or(zoom);
+
     let has_transform = any_transform_kf
-        || (motion.scale - 100.0).abs() > 1e-6
-        || motion.scale_y.is_some()
+        || (zoom - 1.0).abs() > 1e-4
+        || (zoom_y - 1.0).abs() > 1e-4
         || motion.position_x.abs() > 1e-6
         || motion.position_y.abs() > 1e-6
         || motion.rotation.abs() > 1e-6
         || motion.anchor_x.abs() > 1e-6
-        || motion.anchor_y.abs() > 1e-6;
+        || motion.anchor_y.abs() > 1e-6
+        || motion.flip_h
+        || motion.flip_v;
     let has_crop_kfs = motion.crop_left_keyframes.len() > 1
         || motion.crop_right_keyframes.len() > 1
         || motion.crop_top_keyframes.len() > 1
@@ -1890,20 +1971,6 @@ fn build_video_effects_payload(
     let to_frame = |time_sec: f64| -> i64 { in_frame + (time_sec.max(0.0) * fps).round() as i64 };
 
     if has_transform {
-        let (sw, sh) = source_geom;
-        let (tw, th) = timeline_geom;
-        let fit = if sw > 0 && sh > 0 && tw > 0 && th > 0 {
-            (tw as f64 / sw as f64).min(th as f64 / sh as f64)
-        } else {
-            1.0
-        }
-        .max(1e-6);
-        let zoom = (motion.scale / 100.0) / fit;
-        let zoom_y = motion
-            .scale_y
-            .map(|sy| (sy / 100.0) / fit)
-            .unwrap_or(zoom);
-
         // Verified Resolve 21.2 Filter 4 (Transform) slot layout:
         // slot 0: param 42 (ZoomX)
         // slot 1: param 43 (ZoomY)
@@ -1912,6 +1979,8 @@ fn build_video_effects_payload(
         // slot 4: param 41 (Tilt)
         // slot 5: param 47 (RotationAngle)
         // slot 6: param 48 (AnchorPoint 2D)
+        // slot 9: param 50 (FlipX bool)
+        // slot 10: param 51 (FlipY bool)
         let mut slots: Vec<Vec<u8>> = vec![Vec::new(); 12];
 
         slots[0] = if has_scale_kfs {
@@ -1932,7 +2001,7 @@ fn build_video_effects_payload(
                 .map(|kf| (to_frame(kf.time_sec), (kf.value / 100.0) / fit))
                 .collect();
             encode_keyframed_scalar_param(43, &pts)
-        } else if has_scale_kfs {
+        } else if has_scale_kfs && motion.scale_y.is_none() {
             let pts: Vec<(i64, f64)> = motion
                 .scale_keyframes
                 .iter()
@@ -1986,6 +2055,13 @@ fn build_video_effects_payload(
         } else if motion.anchor_x.abs() > 1e-6 || motion.anchor_y.abs() > 1e-6 {
             slots[6] =
                 encode_keyframed_point_param(48, &[(in_frame, motion.anchor_x, -motion.anchor_y)]);
+        }
+
+        if motion.flip_h {
+            slots[9] = encode_static_bool_param(50, true);
+        }
+        if motion.flip_v {
+            slots[10] = encode_static_bool_param(51, true);
         }
 
         let mut fields = vec![
@@ -2104,58 +2180,97 @@ fn build_video_effects_payload(
     Some(encode_wrapper_hex(&outer))
 }
 
-/// Encode Resolve Filter 124 (Audio Volume param 95 static/f10 dB + Audio Fade Handles
-/// param 97 FadeIn / param 98 FadeOut frames) for `<Sm2TiAudioClip>`.
+/// Encode Resolve audio Inspector filters for `<Sm2TiAudioClip>`:
+/// - Filter 124: Audio Volume (param 95 static/f10 dB) + Audio Fade Handles (param 97 FadeIn / param 98 FadeOut frames)
+/// - Filter 144: Audio Pan (param 96 static/f10 `-100..=100`)
+/// - Filter 134: Audio Pitch (param 140 static semitones)
 fn build_audio_effects_payload(clip: &Clip, in_frame: i64, seq_fps: f64) -> Option<String> {
     let has_vol_kfs = clip.volume_keyframes.len() > 1;
     let has_vol = has_vol_kfs || (clip.volume_db.is_finite() && clip.volume_db.abs() > 1e-3);
     let has_fade_in = clip.fade_in_frames > 0;
     let has_fade_out = clip.fade_out_frames > 0;
-    if !has_vol && !has_fade_in && !has_fade_out {
+    let has_pan_kfs = clip.pan_keyframes.len() > 1;
+    let has_pan = has_pan_kfs || (clip.pan.is_finite() && clip.pan.abs() > 1e-3);
+    let has_pitch = clip.pitch_semitones.is_finite() && clip.pitch_semitones.abs() > 1e-4;
+    if !has_vol && !has_fade_in && !has_fade_out && !has_pan && !has_pitch {
         return None;
     }
 
     let fps = seq_fps.max(1.0);
     let to_frame = |time_sec: f64| -> i64 { in_frame + (time_sec.max(0.0) * fps).round() as i64 };
+    let mut outer_fields: Vec<ProtoField> = Vec::new();
 
-    let slot0 = if has_vol_kfs {
-        let pts: Vec<(i64, f64)> = clip
-            .volume_keyframes
-            .iter()
-            .map(|kf| {
-                (
-                    to_frame(kf.time_sec),
-                    kf.value.clamp(nle_core::AUDIO_SILENCE_DB, 24.0),
-                )
-            })
-            .collect();
-        encode_keyframed_scalar_param(95, &pts)
-    } else if has_vol {
-        encode_static_f64_param(95, clip.volume_db.clamp(nle_core::AUDIO_SILENCE_DB, 24.0))
-    } else {
-        Vec::new()
-    };
-    let slot1 = if has_fade_in {
-        encode_static_f64_param(97, clip.fade_in_frames as f64)
-    } else {
-        Vec::new()
-    };
-    let slot2 = if has_fade_out {
-        encode_static_f64_param(98, clip.fade_out_frames as f64)
-    } else {
-        Vec::new()
-    };
+    if has_vol || has_fade_in || has_fade_out {
+        let slot0 = if has_vol_kfs {
+            let pts: Vec<(i64, f64)> = clip
+                .volume_keyframes
+                .iter()
+                .map(|kf| {
+                    (
+                        to_frame(kf.time_sec),
+                        kf.value.clamp(nle_core::AUDIO_SILENCE_DB, 24.0),
+                    )
+                })
+                .collect();
+            encode_keyframed_scalar_param(95, &pts)
+        } else if has_vol {
+            encode_static_f64_param(95, clip.volume_db.clamp(nle_core::AUDIO_SILENCE_DB, 24.0))
+        } else {
+            Vec::new()
+        };
+        let slot1 = if has_fade_in {
+            encode_static_f64_param(97, clip.fade_in_frames as f64)
+        } else {
+            Vec::new()
+        };
+        let slot2 = if has_fade_out {
+            encode_static_f64_param(98, clip.fade_out_frames as f64)
+        } else {
+            Vec::new()
+        };
 
-    let vol_fields = vec![
-        ProtoField::varint(1, 124),
-        ProtoField::varint(7, 0),
-        ProtoField::bytes(9, slot0),
-        ProtoField::bytes(9, slot1),
-        ProtoField::bytes(9, slot2),
-        ProtoField::bytes(9, Vec::new()),
-        ProtoField::bytes(9, Vec::new()),
-    ];
-    let outer = encode_protobuf(&[ProtoField::bytes(1, encode_protobuf(&vol_fields))]);
+        let vol_fields = vec![
+            ProtoField::varint(1, 124),
+            ProtoField::varint(7, 0),
+            ProtoField::bytes(9, slot0),
+            ProtoField::bytes(9, slot1),
+            ProtoField::bytes(9, slot2),
+            ProtoField::bytes(9, Vec::new()),
+            ProtoField::bytes(9, Vec::new()),
+        ];
+        outer_fields.push(ProtoField::bytes(1, encode_protobuf(&vol_fields)));
+    }
+
+    if has_pan {
+        let slot0 = if has_pan_kfs {
+            let pts: Vec<(i64, f64)> = clip
+                .pan_keyframes
+                .iter()
+                .map(|kf| (to_frame(kf.time_sec), kf.value.clamp(-100.0, 100.0)))
+                .collect();
+            encode_keyframed_scalar_param(96, &pts)
+        } else {
+            encode_static_f64_param(96, clip.pan.clamp(-100.0, 100.0))
+        };
+        let pan_fields = vec![
+            ProtoField::varint(1, 144),
+            ProtoField::varint(7, 0),
+            ProtoField::bytes(9, slot0),
+        ];
+        outer_fields.push(ProtoField::bytes(1, encode_protobuf(&pan_fields)));
+    }
+
+    if has_pitch {
+        let slot0 = encode_static_f64_param(140, clip.pitch_semitones.clamp(-24.0, 24.0));
+        let pitch_fields = vec![
+            ProtoField::varint(1, 134),
+            ProtoField::varint(7, 0),
+            ProtoField::bytes(9, slot0),
+        ];
+        outer_fields.push(ProtoField::bytes(1, encode_protobuf(&pitch_fields)));
+    }
+
+    let outer = encode_protobuf(&outer_fields);
     Some(encode_wrapper_hex(&outer))
 }
 
@@ -2163,7 +2278,7 @@ fn build_resolve_transition_xml(
     tr: &nle_core::Transition,
     tc_offset: i64,
     is_audio: bool,
-) -> Option<String> {
+) -> Option<(String, bool)> {
     let dur = tr.end_frame - tr.start_frame;
     if dur <= 0 {
         return None;
@@ -2171,7 +2286,7 @@ fn build_resolve_transition_xml(
     let id_lower = tr.effect_id.to_ascii_lowercase();
     let nm_lower = tr.name.to_ascii_lowercase();
 
-    let pretty_type = if is_audio {
+    let (pretty_type, approximated) = if is_audio {
         if id_lower.contains("exponential")
             || nm_lower.contains("exponential")
             || id_lower.contains("-3db")
@@ -2179,7 +2294,7 @@ fn build_resolve_transition_xml(
             || id_lower.contains("-3 db")
             || nm_lower.contains("-3 db")
         {
-            "Cross Fade -3DB"
+            ("Cross Fade -3DB", false)
         } else if id_lower.contains("constant gain")
             || nm_lower.contains("constant gain")
             || id_lower.contains("0db")
@@ -2189,7 +2304,7 @@ fn build_resolve_transition_xml(
             || id_lower.contains("custom fade")
             || nm_lower.contains("custom fade")
         {
-            "Cross Fade 0DB"
+            ("Cross Fade 0DB", false)
         } else if id_lower.contains("constant power")
             || nm_lower.contains("constant power")
             || id_lower.contains("+3db")
@@ -2201,9 +2316,9 @@ fn build_resolve_transition_xml(
             || id_lower.contains("fade")
             || nm_lower.contains("fade")
         {
-            "Cross Fade +3DB"
+            ("Cross Fade +3DB", false)
         } else {
-            return None;
+            ("Cross Fade +3DB", true)
         }
     } else if id_lower.contains("dip to black")
         || nm_lower.contains("dip to black")
@@ -2214,15 +2329,15 @@ fn build_resolve_transition_xml(
         || id_lower.contains("fade to color")
         || nm_lower.contains("fade to color")
     {
-        "Dip To Color Dissolve"
+        ("Dip To Color Dissolve", false)
     } else if id_lower.contains("non-additive")
         || nm_lower.contains("non-additive")
         || id_lower.contains("non additive")
         || nm_lower.contains("non additive")
     {
-        "Non-Additive Dissolve"
+        ("Non-Additive Dissolve", false)
     } else if id_lower.contains("additive dissolve") || nm_lower.contains("additive dissolve") {
-        "Additive Dissolve"
+        ("Additive Dissolve", false)
     } else if id_lower.contains("smooth cut")
         || nm_lower.contains("smooth cut")
         || id_lower.contains("morph cut")
@@ -2230,7 +2345,9 @@ fn build_resolve_transition_xml(
         || id_lower.contains("flow")
         || nm_lower.contains("flow")
     {
-        "Smooth Cut"
+        ("Smooth Cut", false)
+    } else if id_lower.contains("wipe") || nm_lower.contains("wipe") {
+        ("Edge Wipe", false)
     } else if id_lower.contains("cross dissolve")
         || nm_lower.contains("cross dissolve")
         || id_lower.contains("film dissolve")
@@ -2240,9 +2357,9 @@ fn build_resolve_transition_xml(
         || id_lower.contains("fade")
         || nm_lower.contains("fade")
     {
-        "Cross Dissolve"
+        ("Cross Dissolve", false)
     } else {
-        return None;
+        ("Cross Dissolve", true)
     };
 
     let align_code = match tr.alignment.as_str() {
@@ -2253,8 +2370,11 @@ fn build_resolve_transition_xml(
     let abs_start = tc_offset + tr.start_frame.max(0);
     let db_id = Uuid::new_v4();
 
-    Some(format!(
-        "<Sm2TiTransition DbId=\"{db_id}\"><FieldsBlob/><PrettyType>{pretty_type}</PrettyType><Name>Transition</Name><Start>{abs_start}</Start><Duration>{dur}</Duration><LinkedItemSync/><WasDisbanded>false</WasDisbanded><MarkersBA/><UiMemento>0</UiMemento><Flags>0</Flags><PriorityIndex>0</PriorityIndex><EffectFiltersBA/><ImportExportMetadataBA/><RenderTextEnabled>true</RenderTextEnabled><RenderTextGanged>true</RenderTextGanged><RenderTextPrefixed>true</RenderTextPrefixed><AlignmentType>{align_code}</AlignmentType><Position>{align_code}</Position></Sm2TiTransition>"
+    Some((
+        format!(
+            "<Sm2TiTransition DbId=\"{db_id}\"><FieldsBlob/><PrettyType>{pretty_type}</PrettyType><Name>Transition</Name><Start>{abs_start}</Start><Duration>{dur}</Duration><LinkedItemSync/><WasDisbanded>false</WasDisbanded><MarkersBA/><UiMemento>0</UiMemento><Flags>0</Flags><PriorityIndex>0</PriorityIndex><EffectFiltersBA/><ImportExportMetadataBA/><RenderTextEnabled>true</RenderTextEnabled><RenderTextGanged>true</RenderTextGanged><RenderTextPrefixed>true</RenderTextPrefixed><AlignmentType>{align_code}</AlignmentType><Position>{align_code}</Position></Sm2TiTransition>"
+        ),
+        approximated,
     ))
 }
 
@@ -2269,7 +2389,7 @@ fn build_track_xml(
     node = set_child_text(&node, "FusionCompHolderItems", "");
     node = set_child_text(&node, "LayersVec", "");
     if is_audio {
-        let sub_type = if track.audio_channels >= 2 { "0" } else { "1" };
+        let sub_type = if track.audio_channels == 1 { "1" } else { "0" };
         node = set_child_text(&node, "SubType", sub_type);
     }
     node = set_child_text(&node, "UserDefinedName", &xml_escape(&track.name));
@@ -2305,10 +2425,11 @@ fn inject_child_folders_into_blob(blob_hex: &str, child_folder_ids: &[String]) -
     encode_wrapper_hex(&encode_protobuf(&fields))
 }
 
-fn resolve_bin_zip_path(
-    bin_id: &str,
-    bins_by_id: &HashMap<&str, &nle_core::ProjectBin>,
+fn resolve_bin_zip_path<'a>(
+    bin_id: &'a str,
+    bins_by_id: &HashMap<&'a str, &'a nle_core::ProjectBin>,
     cache: &mut HashMap<String, String>,
+    visiting: &mut std::collections::HashSet<&'a str>,
 ) -> String {
     if let Some(p) = cache.get(bin_id) {
         return p.clone();
@@ -2316,12 +2437,16 @@ fn resolve_bin_zip_path(
     let Some(bin) = bins_by_id.get(bin_id) else {
         return "MediaPool/Master".to_string();
     };
+    if !visiting.insert(bin_id) {
+        return "MediaPool/Master".to_string();
+    }
     let parent_path = match bin.parent_id.as_deref() {
         Some(pid) if pid != bin_id && bins_by_id.contains_key(pid) => {
-            resolve_bin_zip_path(pid, bins_by_id, cache)
+            resolve_bin_zip_path(pid, bins_by_id, cache, visiting)
         }
         _ => "MediaPool/Master".to_string(),
     };
+    visiting.remove(bin_id);
     let safe_name: String = bin
         .name
         .chars()
@@ -2339,77 +2464,206 @@ fn path_key(path: &str, fallback_name: &str) -> String {
 }
 
 fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c if (c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r') => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Find the next opening tag `<{tag}...>` starting at or after `from`.
+/// Returns `(tag_start, open_end_exclusive, is_self_closing)`.
+fn find_open_tag(xml: &str, tag: &str, from: usize) -> Option<(usize, usize, bool)> {
+    let bytes = xml.as_bytes();
+    let tag_bytes = tag.as_bytes();
+    let mut pos = from;
+    while let Some(rel) = xml[pos..].find('<') {
+        let start = pos + rel;
+        let name_start = start + 1;
+        let name_end = name_start + tag_bytes.len();
+        if name_end <= bytes.len() && &bytes[name_start..name_end] == tag_bytes {
+            let next = bytes.get(name_end).copied();
+            if matches!(next, Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n'))
+                && let Some(gt_rel) = xml[name_end..].find('>')
+            {
+                let gt_pos = name_end + gt_rel;
+                let before_gt = xml[name_end..gt_pos].trim_end();
+                let is_self_closing = before_gt.ends_with('/');
+                return Some((start, gt_pos + 1, is_self_closing));
+            }
+        }
+        pos = start + 1;
+    }
+    None
+}
+
+/// Find the first paired `<{tag}...>...</{tag}>` element.
+/// Returns `(start, open_end, close_start, close_end)`.
+fn find_paired_tag(xml: &str, tag: &str, from: usize) -> Option<(usize, usize, usize, usize)> {
+    let close_pat = format!("</{tag}>");
+    let mut pos = from;
+    while let Some((start, open_end, is_self_closing)) = find_open_tag(xml, tag, pos) {
+        if is_self_closing {
+            pos = open_end;
+            continue;
+        }
+        let close_rel = xml[open_end..].find(&close_pat)?;
+        let close_start = open_end + close_rel;
+        let close_end = close_start + close_pat.len();
+        return Some((start, open_end, close_start, close_end));
+    }
+    None
+}
+
+/// Find the first self-closing `<{tag}.../>` element.
+fn find_self_closing_tag(xml: &str, tag: &str, from: usize) -> Option<(usize, usize)> {
+    let mut pos = from;
+    while let Some((start, open_end, is_self_closing)) = find_open_tag(xml, tag, pos) {
+        if is_self_closing {
+            return Some((start, open_end));
+        }
+        pos = open_end;
+    }
+    None
 }
 
 fn extract_elements_by_tag(xml: &str, tag: &str) -> Vec<String> {
-    let re = Regex::new(&format!(r"(?s)<{tag}\b[^>]*>.*?</{tag}>")).unwrap();
-    re.find_iter(xml).map(|m| m.as_str().to_string()).collect()
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while let Some((start, _, _, close_end)) = find_paired_tag(xml, tag, pos) {
+        out.push(xml[start..close_end].to_string());
+        pos = close_end;
+    }
+    out
 }
 
 fn extract_tag_inner(xml: &str, tag: &str) -> Option<String> {
-    let re = Regex::new(&format!(r"(?s)<{tag}\b[^>]*>(.*?)</{tag}>")).unwrap();
-    re.captures(xml).map(|c| c[1].to_string())
+    let (_, open_end, close_start, _) = find_paired_tag(xml, tag, 0)?;
+    Some(xml[open_end..close_start].to_string())
 }
 
 fn extract_attr(xml: &str, tag: &str, attr: &str) -> Option<String> {
-    let re = Regex::new(&format!(r#"<{tag}\b[^>]*\b{attr}="([^"]+)""#)).unwrap();
-    re.captures(xml).map(|c| c[1].to_string())
+    let (start, open_end, _) = find_open_tag(xml, tag, 0)?;
+    let header = &xml[start..open_end];
+    let needle = format!("{attr}=\"");
+    let attr_pos = header.find(&needle)?;
+    let val_start = attr_pos + needle.len();
+    let val_end = val_start + header[val_start..].find('"')?;
+    Some(header[val_start..val_end].to_string())
 }
 
 fn replace_root_db_id(xml: &str, new_id: &str) -> String {
-    let re = Regex::new(r#"(?s)(<[A-Za-z0-9_:]+\b[^>]*\bDbId=")[^"]+(")"#).unwrap();
-    re.replace(xml, format!("${{1}}{new_id}${{2}}")).into_owned()
+    let needle = "DbId=\"";
+    if let Some(attr_pos) = xml.find(needle) {
+        let val_start = attr_pos + needle.len();
+        if let Some(rel_end) = xml[val_start..].find('"') {
+            let val_end = val_start + rel_end;
+            let mut out = String::with_capacity(xml.len() + new_id.len());
+            out.push_str(&xml[..val_start]);
+            out.push_str(new_id);
+            out.push_str(&xml[val_end..]);
+            return out;
+        }
+    }
+    xml.to_string()
 }
 
 fn replace_attr_first(xml: &str, tag: &str, attr: &str, new_val: &str) -> String {
-    let re = Regex::new(&format!(r#"(<{tag}\b[^>]*\b{attr}=")[^"]+(")"#)).unwrap();
-    re.replace(xml, format!("${{1}}{new_val}${{2}}")).into_owned()
+    let Some((start, open_end, _)) = find_open_tag(xml, tag, 0) else {
+        return xml.to_string();
+    };
+    let header = &xml[start..open_end];
+    let needle = format!("{attr}=\"");
+    if let Some(attr_rel) = header.find(&needle) {
+        let val_start = start + attr_rel + needle.len();
+        if let Some(rel_end) = xml[val_start..open_end].find('"') {
+            let val_end = val_start + rel_end;
+            let mut out = String::with_capacity(xml.len() + new_val.len());
+            out.push_str(&xml[..val_start]);
+            out.push_str(new_val);
+            out.push_str(&xml[val_end..]);
+            return out;
+        }
+    }
+    xml.to_string()
 }
 
 fn set_child_text(xml: &str, tag: &str, value: &str) -> String {
-    let re_pair = Regex::new(&format!(r"(?s)<{tag}\b[^>]*>.*?</{tag}>")).unwrap();
-    if re_pair.is_match(xml) {
-        return re_pair
-            .replace(xml, format!("<{tag}>{value}</{tag}>"))
-            .into_owned();
+    if let Some((start, _, _, close_end)) = find_paired_tag(xml, tag, 0) {
+        let mut out = String::with_capacity(xml.len() + value.len());
+        out.push_str(&xml[..start]);
+        out.push('<');
+        out.push_str(tag);
+        out.push('>');
+        out.push_str(value);
+        out.push_str("</");
+        out.push_str(tag);
+        out.push('>');
+        out.push_str(&xml[close_end..]);
+        return out;
     }
-    let re_self = Regex::new(&format!(r"<{tag}\b[^>]*/\s*>")).unwrap();
-    if re_self.is_match(xml) {
-        return re_self
-            .replace(xml, format!("<{tag}>{value}</{tag}>"))
-            .into_owned();
+    if let Some((start, open_end)) = find_self_closing_tag(xml, tag, 0) {
+        let mut out = String::with_capacity(xml.len() + value.len() + tag.len() + 3);
+        out.push_str(&xml[..start]);
+        out.push('<');
+        out.push_str(tag);
+        out.push('>');
+        out.push_str(value);
+        out.push_str("</");
+        out.push_str(tag);
+        out.push('>');
+        out.push_str(&xml[open_end..]);
+        return out;
     }
     xml.to_string()
 }
 
 fn set_tag_inner(xml: &str, tag: &str, inner: &str) -> String {
-    let re = Regex::new(&format!(r"(?s)(<{tag}\b[^>]*>).*?(</{tag}>)")).unwrap();
-    if re.is_match(xml) {
-        return re
-            .replace(xml, format!("${{1}}{inner}${{2}}"))
-            .into_owned();
+    if let Some((_, open_end, close_start, _)) = find_paired_tag(xml, tag, 0) {
+        let mut out = String::with_capacity(xml.len() + inner.len());
+        out.push_str(&xml[..open_end]);
+        out.push_str(inner);
+        out.push_str(&xml[close_start..]);
+        return out;
     }
-    let re_self = Regex::new(&format!(r"<{tag}\b[^>]*/\s*>")).unwrap();
-    if re_self.is_match(xml) {
-        return re_self
-            .replace(xml, format!("<{tag}>{inner}</{tag}>"))
-            .into_owned();
+    if let Some((start, open_end)) = find_self_closing_tag(xml, tag, 0) {
+        let mut out = String::with_capacity(xml.len() + inner.len() + tag.len() + 3);
+        out.push_str(&xml[..start]);
+        out.push('<');
+        out.push_str(tag);
+        out.push('>');
+        out.push_str(inner);
+        out.push_str("</");
+        out.push_str(tag);
+        out.push('>');
+        out.push_str(&xml[open_end..]);
+        return out;
     }
     xml.to_string()
 }
 
 fn replace_or_insert_block(xml: &str, tag: &str, replacement: &str, closing_parent: &str) -> String {
-    let re_pair = Regex::new(&format!(r"(?s)<{tag}\b[^>]*>.*?</{tag}>")).unwrap();
-    if re_pair.is_match(xml) {
-        return re_pair.replace(xml, replacement).into_owned();
+    if let Some((start, _, _, close_end)) = find_paired_tag(xml, tag, 0) {
+        let mut out = String::with_capacity(xml.len() + replacement.len());
+        out.push_str(&xml[..start]);
+        out.push_str(replacement);
+        out.push_str(&xml[close_end..]);
+        return out;
     }
-    let re_self = Regex::new(&format!(r"<{tag}\b[^>]*/\s*>")).unwrap();
-    if re_self.is_match(xml) {
-        return re_self.replace(xml, replacement).into_owned();
+    if let Some((start, open_end)) = find_self_closing_tag(xml, tag, 0) {
+        let mut out = String::with_capacity(xml.len() + replacement.len());
+        out.push_str(&xml[..start]);
+        out.push_str(replacement);
+        out.push_str(&xml[open_end..]);
+        return out;
     }
     if let Some(pos) = xml.rfind(closing_parent) {
         let mut out = String::with_capacity(xml.len() + replacement.len());

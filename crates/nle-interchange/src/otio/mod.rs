@@ -628,6 +628,72 @@ mod tests {
         let proj_z = read_otio_file(&otioz_path).expect("read .otioz archive");
         assert_eq!(proj_z.sequences.len(), 3);
 
+        // Verify OTIO writer emits valid Clip.2 `media_references` + `active_media_reference_key`
+        // AND places transitions AFTER preceding Gaps!
+        let mut gap_proj = Project::default();
+        gap_proj.sequences.push(Sequence {
+            id: "s-gap".into(),
+            name: "GapFade".into(),
+            kind: SequenceKind::Timeline,
+            width: 1920,
+            height: 1080,
+            frame_rate: Rational::FPS_25,
+            duration_frames: 150,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![Track {
+                index: 1,
+                kind: TrackKind::Video,
+                name: "V1".into(),
+                enabled: true,
+                locked: false,
+                muted: false,
+                solo: false,
+                audio_channels: 0,
+                output_bus_id: None,
+                clips: vec![Clip {
+                    id: "c-after-gap".into(),
+                    name: "AfterGap.mov".into(),
+                    media_id: "m1".into(),
+                    media_path: "/Media/AfterGap.mov".into(),
+                    media_kind: MediaKind::Video,
+                    start_frame: 50,
+                    end_frame: 150,
+                    source_in_frame: 0,
+                    source_out_frame: 100,
+                    source_fps: Rational::FPS_25,
+                    ..Default::default()
+                }],
+                transitions: vec![Transition {
+                    name: "Fade In".into(),
+                    effect_id: "Cross Dissolve".into(),
+                    start_frame: 50,
+                    end_frame: 75,
+                    alignment: "start".into(),
+                }],
+                markers: vec![],
+            }],
+            audio_tracks: vec![],
+            audio_buses: vec![],
+            markers: vec![],
+            metadata: BTreeMap::new(),
+        });
+        let gap_out = dir.join("gap_fade.otio");
+        write_otio_file(&gap_proj, &gap_out, &ConversionOptions::default()).expect("write gap otio");
+        let gap_val: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&gap_out).unwrap()).unwrap();
+        let children = gap_val["tracks"]["children"][0]["children"].as_array().unwrap();
+        assert_eq!(children[0]["OTIO_SCHEMA"], "Gap.1");
+        assert_eq!(children[1]["OTIO_SCHEMA"], "Transition.1");
+        assert_eq!(children[2]["OTIO_SCHEMA"], "Clip.2");
+        assert_eq!(children[2]["active_media_reference_key"], "DEFAULT_MEDIA");
+        assert!(children[2]["media_references"]["DEFAULT_MEDIA"]["target_url"]
+            .as_str()
+            .unwrap()
+            .ends_with("/Media/AfterGap.mov"));
+        assert!(children[2].get("media_reference").is_none());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

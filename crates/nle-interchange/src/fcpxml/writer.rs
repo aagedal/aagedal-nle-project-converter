@@ -395,6 +395,19 @@ impl<'a> ResourceRegistry<'a> {
         }
     }
 
+    fn lookup_asset_for_clip(&self, clip: &Clip) -> Option<&RegisteredAsset> {
+        if !clip.media_id.is_empty()
+            && let Some(ma) = self.asset_by_id.get(clip.media_id.as_str())
+        {
+            let mkey = asset_key(&ma.path, &ma.name);
+            if let Some(reg) = self.assets.get(&mkey) {
+                return Some(reg);
+            }
+        }
+        let key = asset_key(&clip.media_path, &clip.name);
+        self.assets.get(&key)
+    }
+
     fn ensure_asset_for_clip(&mut self, clip: &Clip) -> String {
         let key = asset_key(&clip.media_path, &clip.name);
         if let Some(existing) = self.assets.get_mut(&key) {
@@ -1223,14 +1236,10 @@ fn write_clip_element(
         ClipSourceKind::CompoundClip | ClipSourceKind::NestedSequence => {
             if let Some(mid) = res.media_seq_ids.get(&clip.media_id) {
                 ("ref-clip", mid.as_str(), None, false)
+            } else if let Some(reg) = res.lookup_asset_for_clip(clip) {
+                ("asset-clip", reg.res_id.as_str(), None, false)
             } else {
-                let key = asset_key(&clip.media_path, &clip.name);
-                let rid = res
-                    .assets
-                    .get(&key)
-                    .map(|a| a.res_id.as_str())
-                    .unwrap_or("r2");
-                ("asset-clip", rid, None, false)
+                return;
             }
         }
         ClipSourceKind::MulticamClip => {
@@ -1247,30 +1256,23 @@ fn write_clip_element(
                         .or_else(|| angles.first().map(|(_, id)| id.as_str()))
                 });
                 ("mc-clip", mid.as_str(), angle_id, false)
+            } else if let Some(reg) = res.lookup_asset_for_clip(clip) {
+                ("asset-clip", reg.res_id.as_str(), None, false)
             } else {
-                let key = asset_key(&clip.media_path, &clip.name);
-                let rid = res
-                    .assets
-                    .get(&key)
-                    .map(|a| a.res_id.as_str())
-                    .unwrap_or("r2");
-                ("asset-clip", rid, None, false)
+                return;
             }
         }
         ClipSourceKind::Media => {
-            let key = asset_key(&clip.media_path, &clip.name);
-            let reg = res.assets.get(&key);
-            let rid = reg.map(|a| a.res_id.as_str()).unwrap_or("r2");
-            let mute_av_audio = !is_audio_only
-                && !has_embedded_audio
-                && reg.map(|a| a.has_video && a.has_audio).unwrap_or(false);
-            ("asset-clip", rid, None, mute_av_audio)
+            let Some(reg) = res.lookup_asset_for_clip(clip) else {
+                return;
+            };
+            let mute_av_audio = !is_audio_only && !has_embedded_audio && reg.has_video && reg.has_audio;
+            ("asset-clip", reg.res_id.as_str(), None, mute_av_audio)
         }
     };
 
     let src_enable_attr = if tag == "asset-clip" && is_audio_only {
-        let key = asset_key(&clip.media_path, &clip.name);
-        if res.assets.get(&key).map(|a| a.has_video).unwrap_or(false) {
+        if res.lookup_asset_for_clip(clip).map(|a| a.has_video).unwrap_or(false) {
             " srcEnable=\"audio\""
         } else {
             ""
@@ -1290,16 +1292,27 @@ fn write_clip_element(
     ));
 
     let cpad = " ".repeat(indent + 2);
+    let is_mc_clip = tag == "mc-clip";
+    // Per FCPXML 1.11 DTD, <mc-clip> places video intrinsic params and <filter-video> inside <mc-source>,
+    // whereas <asset-clip> and <ref-clip> place them directly under the clip element.
+    let mut mc_video_inner = String::new();
+    let v_indent_pad = if is_mc_clip {
+        " ".repeat(indent + 4)
+    } else {
+        cpad.clone()
+    };
 
     // 1. Retiming (<timeMap>)
     let is_retimed =
         (clip.speed_percent - 100.0).abs() > 0.05 || clip.reversed || clip.speed_keyframes.len() > 2;
     if is_retimed {
-        write_timemap_element(clip, local_start, dur, res, &cpad, xml);
+        write_timemap_element(clip, local_start, dur, seq.frame_rate, res, &cpad, xml);
     }
 
-    // 2. Crop (<adjust-crop>)
+    // 2. Crop (<adjust-crop>), 3. Transform (<adjust-transform>), 4. Opacity/Blend (<adjust-blend>)
     if !is_audio_only {
+        let xml: &mut String = if is_mc_clip { &mut mc_video_inner } else { xml };
+        let cpad = &v_indent_pad;
         let m = &clip.motion;
         let aspect = if seq.height > 0 {
             seq.width as f64 / seq.height as f64
@@ -1375,10 +1388,14 @@ fn write_clip_element(
             || m.rotation.abs() > 1e-4
             || m.anchor_x.abs() > 1e-4
             || m.anchor_y.abs() > 1e-4
+            || m.flip_h
+            || m.flip_v
             || has_transform_kfs;
         if has_transform {
-            let sx = m.scale / 100.0;
-            let sy = m.scale_y.unwrap_or(m.scale) / 100.0;
+            let sx_sign = if m.flip_h { -1.0 } else { 1.0 };
+            let sy_sign = if m.flip_v { -1.0 } else { 1.0 };
+            let sx = (m.scale / 100.0) * sx_sign;
+            let sy = (m.scale_y.unwrap_or(m.scale) / 100.0) * sy_sign;
             let px = m.position_x * aspect * 100.0;
             let py = m.position_y * 100.0;
             let rot = -m.rotation; // IR CW-positive -> FCPXML CCW-positive
@@ -1416,12 +1433,12 @@ fn write_clip_element(
                     ));
                     for (i, kf) in m.scale_keyframes.iter().enumerate() {
                         let t = fcpxml_kf_time(local_start, kf.time_sec, seq.frame_rate);
-                        let ksx = kf.value / 100.0;
+                        let ksx = (kf.value / 100.0) * sx_sign;
                         let ksy = m
                             .scale_y_keyframes
                             .get(i)
-                            .map(|y| y.value / 100.0)
-                            .unwrap_or(ksx);
+                            .map(|y| (y.value / 100.0) * sy_sign)
+                            .unwrap_or((kf.value / 100.0) * sy_sign);
                         xml.push_str(&format!(
                             "{cpad}      <keyframe time=\"{}\" value=\"{ksx:.4} {ksy:.4}\"/>\n",
                             t.to_fcpxml_string()
@@ -1560,9 +1577,33 @@ fn write_clip_element(
                 xml.push_str(&format!("{cpad}</adjust-volume>\n"));
             }
         }
+        let has_pan = ac.pan.abs() > 1e-3;
+        let has_pan_kfs = ac.pan_keyframes.len() > 1;
+        if has_pan || has_pan_kfs {
+            let pan_val = ac.pan.clamp(-100.0, 100.0);
+            if !has_pan_kfs {
+                xml.push_str(&format!("{cpad}<adjust-panner amount=\"{pan_val:.2}\"/>\n"));
+            } else {
+                xml.push_str(&format!("{cpad}<adjust-panner amount=\"{pan_val:.2}\">\n"));
+                xml.push_str(&format!(
+                    "{cpad}  <param name=\"amount\">\n{cpad}    <keyframeAnimation>\n"
+                ));
+                for kf in &ac.pan_keyframes {
+                    let t = fcpxml_kf_time(local_start, kf.time_sec, seq.frame_rate);
+                    xml.push_str(&format!(
+                        "{cpad}      <keyframe time=\"{}\" value=\"{:.2}\"/>\n",
+                        t.to_fcpxml_string(),
+                        kf.value.clamp(-100.0, 100.0)
+                    ));
+                }
+                xml.push_str(&format!(
+                    "{cpad}    </keyframeAnimation>\n{cpad}  </param>\n{cpad}</adjust-panner>\n"
+                ));
+            }
+        }
     }
 
-    // 5. Multicam <mc-source>
+    // 5. Multicam <mc-source> (contains video intrinsic params + <filter-video> per FCPXML 1.11 DTD)
     if let Some(aid) = mc_angle_id {
         let src_enable = if is_audio_only {
             "audio"
@@ -1571,10 +1612,27 @@ fn write_clip_element(
         } else {
             "video"
         };
-        xml.push_str(&format!(
-            "{cpad}<mc-source angleID=\"{}\" srcEnable=\"{src_enable}\"/>\n",
-            xml_escape(aid)
-        ));
+        if !is_audio_only {
+            for eff in &clip.effects {
+                if let Some((fx_rid, fx_name)) = res.clip_filter_effect_id(eff) {
+                    mc_video_inner.push_str(&format!(
+                        "{v_indent_pad}<filter-video ref=\"{fx_rid}\" name=\"{}\"/>\n",
+                        xml_escape(fx_name)
+                    ));
+                }
+            }
+        }
+        if mc_video_inner.is_empty() {
+            xml.push_str(&format!(
+                "{cpad}<mc-source angleID=\"{}\" srcEnable=\"{src_enable}\"/>\n",
+                xml_escape(aid)
+            ));
+        } else {
+            xml.push_str(&format!(
+                "{cpad}<mc-source angleID=\"{}\" srcEnable=\"{src_enable}\">\n{mc_video_inner}{cpad}</mc-source>\n",
+                xml_escape(aid)
+            ));
+        }
     }
 
     // 6. Connected clips anchored to this clip
@@ -1615,8 +1673,9 @@ fn write_clip_element(
     }
 
     // 8. Matched native FCP FxPlug / Motion Effect filters (<filter-video>)
-    // Per FCPXML 1.11 DTD, <filter-video> MUST follow <mc-source>, connected clips, and <marker>s.
-    if !is_audio_only {
+    // Per FCPXML 1.11 DTD, <filter-video> follows connected clips and <marker>s on <asset-clip>/<ref-clip>
+    // (on <mc-clip> it is already emitted inside <mc-source> above).
+    if !is_audio_only && !is_mc_clip {
         for eff in &clip.effects {
             if let Some((fx_rid, fx_name)) = res.clip_filter_effect_id(eff) {
                 xml.push_str(&format!(
@@ -1634,14 +1693,13 @@ fn write_timemap_element(
     clip: &Clip,
     local_start: FcpTime,
     dur: FcpTime,
+    seq_fps: Rational,
     res: &ResourceRegistry<'_>,
     pad: &str,
     xml: &mut String,
 ) {
-    let key = asset_key(&clip.media_path, &clip.name);
     let asset_tc = res
-        .assets
-        .get(&key)
+        .lookup_asset_for_clip(clip)
         .map(|a| FcpTime::from_frames(a.start_tc_frame, a.fps))
         .unwrap_or(FcpTime::ZERO);
 
@@ -1656,9 +1714,9 @@ fn write_timemap_element(
     if clip.speed_keyframes.len() > 2 {
         xml.push_str(&format!("{pad}<timeMap>\n"));
         for pt in &clip.speed_keyframes {
-            let t_frames = (pt.timeline_sec * clip.source_fps.as_f64()).round() as i64;
+            let t_frames = (pt.timeline_sec * seq_fps.as_f64()).round() as i64;
             let v_frames = (pt.source_sec * clip.source_fps.as_f64()).round() as i64;
-            let t_time = FcpTime::from_frames(t_frames.max(0), clip.source_fps);
+            let t_time = FcpTime::from_frames(t_frames.max(0), seq_fps);
             let v_time = asset_tc + FcpTime::from_frames(v_frames.max(0), clip.source_fps);
             xml.push_str(&format!(
                 "{pad}  <timept time=\"{}\" value=\"{}\" interp=\"smooth2\"/>\n",
@@ -1677,11 +1735,11 @@ fn write_timemap_element(
         // Reversed: play from src_out down to src_in
         (src_out, src_in)
     } else {
-        // Forward speed change
-        let span_frames = ((clip.duration_frames().max(1) as f64) * (clip.speed_percent / 100.0))
+        // Forward speed change (convert timeline duration seconds to source frames at clip.source_fps)
+        let span_src_frames = (dur.as_f64() * (clip.speed_percent / 100.0) * clip.source_fps.as_f64())
             .round()
             .max(1.0) as i64;
-        let end_v = local_start + FcpTime::from_frames(span_frames, clip.source_fps);
+        let end_v = local_start + FcpTime::from_frames(span_src_frames, clip.source_fps);
         (local_start, end_v)
     };
 
@@ -1764,9 +1822,7 @@ fn write_marker_element(
 
 fn clip_local_start_time(clip: &Clip, res: &ResourceRegistry<'_>) -> FcpTime {
     let base_tc = if clip.source_kind == ClipSourceKind::Media {
-        let key = asset_key(&clip.media_path, &clip.name);
-        res.assets
-            .get(&key)
+        res.lookup_asset_for_clip(clip)
             .map(|a| FcpTime::from_frames(a.start_tc_frame, a.fps))
             .unwrap_or(FcpTime::ZERO)
     } else {

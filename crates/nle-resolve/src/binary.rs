@@ -135,30 +135,34 @@ pub fn decode_protobuf(data: &[u8]) -> NleResult<Vec<ProtoField>> {
         let value = match wire {
             0 => ProtoValue::Varint(read_varint(data, &mut pos)?),
             1 => {
-                if pos + 8 > data.len() {
-                    return Err(NleError::InvalidFormat("Truncated protobuf fixed64".into()));
-                }
+                let end = pos
+                    .checked_add(8)
+                    .filter(|&e| e <= data.len())
+                    .ok_or_else(|| NleError::InvalidFormat("Truncated protobuf fixed64".into()))?;
                 let mut arr = [0u8; 8];
-                arr.copy_from_slice(&data[pos..pos + 8]);
-                pos += 8;
+                arr.copy_from_slice(&data[pos..end]);
+                pos = end;
                 ProtoValue::Fixed64(arr)
             }
             2 => {
-                let len = read_varint(data, &mut pos)? as usize;
-                if pos + len > data.len() {
-                    return Err(NleError::InvalidFormat("Truncated protobuf length-delimited field".into()));
-                }
-                let bytes = data[pos..pos + len].to_vec();
-                pos += len;
+                let raw_len = read_varint(data, &mut pos)?;
+                let len = usize::try_from(raw_len)
+                    .map_err(|_| NleError::InvalidFormat("Oversized protobuf length".into()))?;
+                let end = pos.checked_add(len).filter(|&e| e <= data.len()).ok_or_else(|| {
+                    NleError::InvalidFormat("Truncated protobuf length-delimited field".into())
+                })?;
+                let bytes = data[pos..end].to_vec();
+                pos = end;
                 ProtoValue::Bytes(bytes)
             }
             5 => {
-                if pos + 4 > data.len() {
-                    return Err(NleError::InvalidFormat("Truncated protobuf fixed32".into()));
-                }
+                let end = pos
+                    .checked_add(4)
+                    .filter(|&e| e <= data.len())
+                    .ok_or_else(|| NleError::InvalidFormat("Truncated protobuf fixed32".into()))?;
                 let mut arr = [0u8; 4];
-                arr.copy_from_slice(&data[pos..pos + 4]);
-                pos += 4;
+                arr.copy_from_slice(&data[pos..end]);
+                pos = end;
                 ProtoValue::Fixed32(arr)
             }
             _ => return Err(NleError::InvalidFormat(format!("Unsupported protobuf wire type {wire}"))),
@@ -277,14 +281,19 @@ pub fn decode_keyed_fields(data: &[u8]) -> NleResult<Vec<(String, u32, Vec<u8>)>
     }
     let count = u32::from_be_bytes([data[4], data[5], data[6], data[7]]) as usize;
     let mut offset = 8usize;
-    let mut entries = Vec::with_capacity(count);
+    let mut entries = Vec::with_capacity(count.min(1024));
     for _ in 0..count {
-        if offset + 4 > data.len() {
-            return Err(NleError::InvalidFormat("Truncated keyed field key length".into()));
-        }
-        let key_len = u32::from_be_bytes(data[offset..offset + 4].try_into().unwrap()) as usize;
-        offset += 4;
-        if !key_len.is_multiple_of(2) || offset + key_len + 5 > data.len() {
+        let len_end = offset
+            .checked_add(4)
+            .filter(|&e| e <= data.len())
+            .ok_or_else(|| NleError::InvalidFormat("Truncated keyed field key length".into()))?;
+        let key_len = u32::from_be_bytes(data[offset..len_end].try_into().unwrap()) as usize;
+        offset = len_end;
+        let key_end = offset
+            .checked_add(key_len)
+            .and_then(|e| e.checked_add(5))
+            .filter(|&e| e <= data.len());
+        if !key_len.is_multiple_of(2) || key_end.is_none() {
             return Err(NleError::InvalidFormat("Invalid keyed field key bounds".into()));
         }
         let key = decode_utf16be(&data[offset..offset + key_len])?;
@@ -296,24 +305,28 @@ pub fn decode_keyed_fields(data: &[u8]) -> NleResult<Vec<(String, u32, Vec<u8>)>
             return Err(NleError::InvalidFormat("Unsupported null keyed field".into()));
         }
         let val_len = match kind {
-            1 => 1,
+            1 => 1usize,
             2 | 3 => 4,
             4 | 6 => 8,
             10 | 12 => {
-                if offset + 4 > data.len() {
-                    return Err(NleError::InvalidFormat("Truncated keyed field value length".into()));
-                }
-                let l = u32::from_be_bytes(data[offset..offset + 4].try_into().unwrap()) as usize;
-                offset += 4;
+                let vl_end = offset
+                    .checked_add(4)
+                    .filter(|&e| e <= data.len())
+                    .ok_or_else(|| {
+                        NleError::InvalidFormat("Truncated keyed field value length".into())
+                    })?;
+                let l = u32::from_be_bytes(data[offset..vl_end].try_into().unwrap()) as usize;
+                offset = vl_end;
                 l
             }
             _ => return Err(NleError::InvalidFormat(format!("Unsupported keyed field type {kind}"))),
         };
-        if offset + val_len > data.len() {
-            return Err(NleError::InvalidFormat("Invalid keyed field value bounds".into()));
-        }
-        entries.push((key, kind, data[offset..offset + val_len].to_vec()));
-        offset += val_len;
+        let val_end = offset
+            .checked_add(val_len)
+            .filter(|&e| e <= data.len())
+            .ok_or_else(|| NleError::InvalidFormat("Invalid keyed field value bounds".into()))?;
+        entries.push((key, kind, data[offset..val_end].to_vec()));
+        offset = val_end;
     }
     Ok(entries)
 }

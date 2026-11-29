@@ -367,10 +367,11 @@ fn render_sequence_xml(
     ));
     if seq.start_tc_frame > 0 {
         let tc_str = nle_core::frames_to_timecode(seq.start_tc_frame, seq.frame_rate);
+        let is_df = seq.frame_rate.is_ntsc() && matches!(seq.frame_rate.timebase(), 30 | 60);
         xml.push_str(&format!(
             "{indent}  <timecode><rate><timebase>{tb}</timebase><ntsc>{ntsc}</ntsc></rate><string>{tc_str}</string><frame>{}</frame><displayformat>{}</displayformat></timecode>\n",
             seq.start_tc_frame,
-            if seq.frame_rate.is_ntsc() { "DF" } else { "NDF" }
+            if is_df { "DF" } else { "NDF" }
         ));
     }
     xml.push_str(&format!("{indent}  <media>\n{indent}    <video>\n"));
@@ -386,7 +387,24 @@ fn render_sequence_xml(
 
     for (ti, track) in seq.video_tracks.iter().enumerate() {
         xml.push_str(&format!("{indent}      <track>\n"));
+        let track_transitions = collect_fcp7_transitions_with_fades(track, false);
+        let mut emitted_tr = vec![false; track_transitions.len()];
+        let seq_fps_f = seq.frame_rate.as_f64().max(1.0);
         for (ci, clip) in track.clips.iter().enumerate() {
+            let mut has_head_tr = false;
+            let mut has_tail_tr = false;
+            for (tri, tr) in track_transitions.iter().enumerate() {
+                if !emitted_tr[tri] && tr.start_frame <= clip.start_frame && tr.end_frame >= clip.start_frame {
+                    xml.push_str(&render_transition_item(tr, tb, ntsc, false));
+                    emitted_tr[tri] = true;
+                    has_head_tr = true;
+                }
+            }
+            for tr in &track_transitions {
+                if tr.start_frame <= clip.end_frame && tr.end_frame >= clip.end_frame {
+                    has_tail_tr = true;
+                }
+            }
             let ci_id = &video_clip_ids[ti][ci];
             let asset = assets_by_id
                 .get(clip.media_id.as_str())
@@ -404,10 +422,14 @@ fn render_sequence_xml(
             );
             let enabled_str = if clip.enabled { "TRUE" } else { "FALSE" };
             let composite_xml = if clip.blend_mode != BlendMode::Normal {
-                format!(
-                    "<compositemode>{}</compositemode>",
-                    esc(&clip.blend_mode.display_name().to_ascii_lowercase())
-                )
+                let mode_tok: String = clip
+                    .blend_mode
+                    .display_name()
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect();
+                format!("<compositemode>{}</compositemode>", esc(&mode_tok))
             } else {
                 String::new()
             };
@@ -426,7 +448,7 @@ fn render_sequence_xml(
                 render_motion_filter(clip, seq.frame_rate),
                 render_crop_filter(clip, seq.frame_rate),
                 render_opacity_filter(clip, seq.frame_rate),
-                render_speed_filter(clip),
+                render_speed_filter(clip, false),
             );
             let markers_xml = if options.include_markers {
                 total_markers += clip.markers.len();
@@ -434,19 +456,29 @@ fn render_sequence_xml(
             } else {
                 String::new()
             };
+            let src_fps_f = clip.source_fps.as_f64();
+            let (in_seq, out_seq) = if src_fps_f > 0.0 && (src_fps_f - seq_fps_f).abs() > 1e-3 {
+                let ratio = seq_fps_f / src_fps_f;
+                (
+                    ((clip.source_in_frame as f64) * ratio).round() as i64,
+                    ((clip.source_out_frame as f64) * ratio).round() as i64,
+                )
+            } else {
+                (clip.source_in_frame, clip.source_out_frame)
+            };
+            let start_val = if has_head_tr { -1 } else { clip.start_frame };
+            let end_val = if has_tail_tr { -1 } else { clip.end_frame };
             xml.push_str(&format!(
-                "{indent}        <clipitem id=\"{ci_id}\"><name>{}</name><duration>{}</duration><rate><timebase>{tb}</timebase><ntsc>{ntsc}</ntsc></rate><start>{}</start><end>{}</end><in>{}</in><out>{}</out><enabled>{enabled_str}</enabled>{composite_xml}{file_xml}{links_xml}{filters_xml}{label_xml}{markers_xml}</clipitem>\n",
+                "{indent}        <clipitem id=\"{ci_id}\"><name>{}</name><duration>{}</duration><rate><timebase>{tb}</timebase><ntsc>{ntsc}</ntsc></rate><start>{start_val}</start><end>{end_val}</end><in>{in_seq}</in><out>{out_seq}</out><enabled>{enabled_str}</enabled>{composite_xml}{file_xml}{links_xml}{filters_xml}{label_xml}{markers_xml}</clipitem>\n",
                 esc(&clip.name),
                 clip.duration_frames().max(1),
-                clip.start_frame,
-                clip.end_frame,
-                clip.source_in_frame,
-                clip.source_out_frame,
             ));
             total_v += 1;
         }
-        for tr in &collect_fcp7_transitions_with_fades(track, false) {
-            xml.push_str(&render_transition_item(tr, tb, ntsc, false));
+        for (tri, tr) in track_transitions.iter().enumerate() {
+            if !emitted_tr[tri] {
+                xml.push_str(&render_transition_item(tr, tb, ntsc, false));
+            }
         }
         xml.push_str(&format!(
             "{indent}        <enabled>{}</enabled><locked>{}</locked>\n{indent}      </track>\n",
@@ -458,7 +490,24 @@ fn render_sequence_xml(
 
     for (ti, track) in seq.audio_tracks.iter().enumerate() {
         xml.push_str(&format!("{indent}      <track>\n"));
+        let track_transitions = collect_fcp7_transitions_with_fades(track, true);
+        let mut emitted_tr = vec![false; track_transitions.len()];
+        let seq_fps_f = seq.frame_rate.as_f64().max(1.0);
         for (ci, clip) in track.clips.iter().enumerate() {
+            let mut has_head_tr = false;
+            let mut has_tail_tr = false;
+            for (tri, tr) in track_transitions.iter().enumerate() {
+                if !emitted_tr[tri] && tr.start_frame <= clip.start_frame && tr.end_frame >= clip.start_frame {
+                    xml.push_str(&render_transition_item(tr, tb, ntsc, true));
+                    emitted_tr[tri] = true;
+                    has_head_tr = true;
+                }
+            }
+            for tr in &track_transitions {
+                if tr.start_frame <= clip.end_frame && tr.end_frame >= clip.end_frame {
+                    has_tail_tr = true;
+                }
+            }
             let ci_id = &audio_clip_ids[ti][ci];
             let asset = assets_by_id
                 .get(clip.media_id.as_str())
@@ -479,7 +528,7 @@ fn render_sequence_xml(
             let speed_xml = format!(
                 "{}{}",
                 render_audio_levels_filter(clip, seq.frame_rate),
-                render_speed_filter(clip),
+                render_speed_filter(clip, true),
             );
             let label_xml = if options.include_clip_colors {
                 clip.label_name
@@ -496,20 +545,30 @@ fn render_sequence_xml(
             } else {
                 String::new()
             };
+            let src_fps_f = clip.source_fps.as_f64();
+            let (in_seq, out_seq) = if src_fps_f > 0.0 && (src_fps_f - seq_fps_f).abs() > 1e-3 {
+                let ratio = seq_fps_f / src_fps_f;
+                (
+                    ((clip.source_in_frame as f64) * ratio).round() as i64,
+                    ((clip.source_out_frame as f64) * ratio).round() as i64,
+                )
+            } else {
+                (clip.source_in_frame, clip.source_out_frame)
+            };
+            let start_val = if has_head_tr { -1 } else { clip.start_frame };
+            let end_val = if has_tail_tr { -1 } else { clip.end_frame };
             xml.push_str(&format!(
-                "{indent}        <clipitem id=\"{ci_id}\"><name>{}</name><duration>{}</duration><rate><timebase>{tb}</timebase><ntsc>{ntsc}</ntsc></rate><start>{}</start><end>{}</end><in>{}</in><out>{}</out><enabled>{enabled_str}</enabled>{file_xml}<sourcetrack><mediatype>audio</mediatype><trackindex>{}</trackindex></sourcetrack>{links_xml}{speed_xml}{label_xml}{markers_xml}</clipitem>\n",
+                "{indent}        <clipitem id=\"{ci_id}\"><name>{}</name><duration>{}</duration><rate><timebase>{tb}</timebase><ntsc>{ntsc}</ntsc></rate><start>{start_val}</start><end>{end_val}</end><in>{in_seq}</in><out>{out_seq}</out><enabled>{enabled_str}</enabled>{file_xml}<sourcetrack><mediatype>audio</mediatype><trackindex>{}</trackindex></sourcetrack>{links_xml}{speed_xml}{label_xml}{markers_xml}</clipitem>\n",
                 esc(&clip.name),
                 clip.duration_frames().max(1),
-                clip.start_frame,
-                clip.end_frame,
-                clip.source_in_frame,
-                clip.source_out_frame,
                 clip.audio_channel.max(1)
             ));
             total_a += 1;
         }
-        for tr in &collect_fcp7_transitions_with_fades(track, true) {
-            xml.push_str(&render_transition_item(tr, tb, ntsc, true));
+        for (tri, tr) in track_transitions.iter().enumerate() {
+            if !emitted_tr[tri] {
+                xml.push_str(&render_transition_item(tr, tb, ntsc, true));
+            }
         }
         xml.push_str(&format!(
             "{indent}        <enabled>{}</enabled><locked>{}</locked>\n{indent}      </track>\n",
@@ -805,7 +864,7 @@ fn render_audio_levels_filter(clip: &Clip, seq_fps: Rational) -> String {
     )
 }
 
-fn render_speed_filter(clip: &Clip) -> String {
+fn render_speed_filter(clip: &Clip, is_audio: bool) -> String {
     let is_reversed = clip.reversed || clip.speed_percent < 0.0;
     let abs_speed = clip.speed_percent.abs();
     let has_ramp = clip.speed_keyframes.len() > 2;
@@ -841,8 +900,9 @@ fn render_speed_filter(clip: &Clip) -> String {
         }
         params.push_str("</parameter>");
     }
+    let media_type = if is_audio { "audio" } else { "video" };
     format!(
-        "<filter><effect><name>Time Remap</name><effectid>timeremap</effectid><effectcategory>motion</effectcategory><effecttype>motion</effecttype><mediatype>video</mediatype>{params}</effect></filter>"
+        "<filter><effect><name>Time Remap</name><effectid>timeremap</effectid><effectcategory>motion</effectcategory><effecttype>motion</effecttype><mediatype>{media_type}</mediatype>{params}</effect></filter>"
     )
 }
 
@@ -917,11 +977,12 @@ fn render_file_ref(
         .unwrap_or(duration)
         .max(1);
 
-    let tc_xml = asset
+        let tc_xml = asset
         .filter(|a| a.source_tc_frame > 0)
         .map(|a| {
             let tc_str = nle_core::frames_to_timecode(a.source_tc_frame, a.frame_rate);
-            let df = if a.frame_rate.is_ntsc() { "DF" } else { "NDF" };
+            let is_df = a.frame_rate.is_ntsc() && matches!(a.frame_rate.timebase(), 30 | 60);
+            let df = if is_df { "DF" } else { "NDF" };
             format!(
                 "<timecode><rate><timebase>{file_tb}</timebase><ntsc>{file_ntsc}</ntsc></rate><string>{tc_str}</string><frame>{}</frame><displayformat>{df}</displayformat></timecode>",
                 a.source_tc_frame

@@ -164,14 +164,20 @@ impl InstalledPluginRegistry {
             }
 
             // 4. Final Cut Pro Motion Effect templates (.moef)
-            let mut motion_dirs = vec![PathBuf::from(
-                "/Library/Application Support/Final Cut Pro/Templates.localized/Effects.localized",
+            let mut motion_dirs: Vec<(PathBuf, &str)> = vec![(
+                PathBuf::from(
+                    "/Library/Application Support/Final Cut Pro/Templates.localized/Effects.localized",
+                ),
+                ".../Effects.localized",
             )];
             if let Some(ref h) = home {
-                motion_dirs.push(h.join("Movies/Motion Templates.localized/Effects.localized"));
+                motion_dirs.push((
+                    h.join("Movies/Motion Templates.localized/Effects.localized"),
+                    "~/Effects.localized",
+                ));
             }
-            for dir in motion_dirs {
-                scan_motion_effects_dir(&dir, &mut plugins);
+            for (dir, uid_prefix) in motion_dirs {
+                scan_motion_effects_dir(&dir, uid_prefix, &mut plugins);
             }
 
             // 5. Cross-NLE Audio Units (.component -> Premiere, Resolve, Final Cut Pro)
@@ -449,6 +455,7 @@ fn collect_query_tokens(
         .strip_prefix("AE.")
         .or_else(|| match_name.trim().strip_prefix("ae."))
         .or_else(|| match_name.trim().strip_prefix("ofx:"))
+        .or_else(|| match_name.trim().strip_prefix("OFX:"))
         .unwrap_or(match_name.trim());
 
     if let Some(rest) = stripped
@@ -690,6 +697,14 @@ fn decode_pascal_string(val: &[u8]) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn scan_premiere_mediacore_dir(dir: &Path, out: &mut Vec<InstalledPlugin>) {
+    scan_premiere_mediacore_dir_depth(dir, 0, out);
+}
+
+#[cfg(target_os = "macos")]
+fn scan_premiere_mediacore_dir_depth(dir: &Path, depth: usize, out: &mut Vec<InstalledPlugin>) {
+    if depth > 2 {
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -701,6 +716,9 @@ fn scan_premiere_mediacore_dir(dir: &Path, out: &mut Vec<InstalledPlugin>) {
             .unwrap_or("")
             .to_ascii_lowercase();
         if ext != "plugin" {
+            if path.is_dir() && ext.is_empty() {
+                scan_premiere_mediacore_dir_depth(&path, depth + 1, out);
+            }
             continue;
         }
         let plist = read_xml_plist_file(&path.join("Contents/Info.plist"));
@@ -996,7 +1014,11 @@ fn extract_fxplug_entries_from_plist(
 }
 
 #[cfg(target_os = "macos")]
-fn scan_motion_effects_dir(effects_root: &Path, out: &mut Vec<InstalledPlugin>) {
+fn scan_motion_effects_dir(
+    effects_root: &Path,
+    uid_prefix: &str,
+    out: &mut Vec<InstalledPlugin>,
+) {
     let Ok(categories) = fs::read_dir(effects_root) else {
         return;
     };
@@ -1045,7 +1067,7 @@ fn scan_motion_effects_dir(effects_root: &Path, out: &mut Vec<InstalledPlugin>) 
                         .and_then(|s| s.to_str())
                         .unwrap_or(&tpl_name)
                         .to_string();
-                    let uid = format!("~/Effects.localized/{cat_name}/{tpl_name}/{fname}");
+                    let uid = format!("{uid_prefix}/{cat_name}/{tpl_name}/{fname}");
                     let normalized_name = normalize_plugin_name(&display_name);
                     let match_aliases = build_aliases(
                         &display_name,
@@ -1081,6 +1103,20 @@ fn scan_audio_plugins_dir(
     format: PluginFormat,
     out: &mut Vec<InstalledPlugin>,
 ) {
+    scan_audio_plugins_dir_depth(dir, expected_ext, format, 0, out);
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn scan_audio_plugins_dir_depth(
+    dir: &Path,
+    expected_ext: &str,
+    format: PluginFormat,
+    depth: usize,
+    out: &mut Vec<InstalledPlugin>,
+) {
+    if depth > 2 {
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -1101,6 +1137,9 @@ fn scan_audio_plugins_dir(
             .and_then(|s| s.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case(expected_ext))
         {
+            if path.is_dir() && path.extension().is_none() {
+                scan_audio_plugins_dir_depth(&path, expected_ext, format, depth + 1, out);
+            }
             continue;
         }
         let stem = path

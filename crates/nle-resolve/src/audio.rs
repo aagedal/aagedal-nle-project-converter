@@ -374,31 +374,36 @@ fn parse_columnar_table(data: &[u8], start: usize) -> NleResult<(usize, Vec<Colu
         }
         let mut pos = offset + 12;
         let values = if field == 0xBC {
-            let mut names = Vec::with_capacity(count as usize);
+            let mut names = Vec::with_capacity((count as usize).min(1024));
             for _ in 0..count {
-                if pos + 4 > data.len() {
-                    return Err(NleError::InvalidFormat("Truncated Fairlight name".into()));
-                }
-                let len = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
-                pos += 4;
-                if pos + len > data.len() {
-                    return Err(NleError::InvalidFormat("Invalid Fairlight name bounds".into()));
-                }
-                names.push(String::from_utf8_lossy(&data[pos..pos + len]).into_owned());
-                pos += len;
+                let len_end = pos
+                    .checked_add(4)
+                    .filter(|&e| e <= data.len())
+                    .ok_or_else(|| NleError::InvalidFormat("Truncated Fairlight name".into()))?;
+                let len = u32::from_le_bytes(data[pos..len_end].try_into().unwrap()) as usize;
+                pos = len_end;
+                let str_end = pos
+                    .checked_add(len)
+                    .filter(|&e| e <= data.len())
+                    .ok_or_else(|| NleError::InvalidFormat("Invalid Fairlight name bounds".into()))?;
+                names.push(String::from_utf8_lossy(&data[pos..str_end]).into_owned());
+                pos = str_end;
             }
             RowValues::Names(names)
         } else {
-            let byte_len = (count as usize) * 4;
-            if pos + byte_len > data.len() {
-                return Err(NleError::InvalidFormat("Invalid Fairlight value bounds".into()));
-            }
-            let mut ints = Vec::with_capacity(count as usize);
+            let byte_len = (count as usize)
+                .checked_mul(4)
+                .ok_or_else(|| NleError::InvalidFormat("Overflow Fairlight value bounds".into()))?;
+            let val_end = pos
+                .checked_add(byte_len)
+                .filter(|&e| e <= data.len())
+                .ok_or_else(|| NleError::InvalidFormat("Invalid Fairlight value bounds".into()))?;
+            let mut ints = Vec::with_capacity((count as usize).min(1024));
             for i in 0..count as usize {
                 let p = pos + i * 4;
                 ints.push(u32::from_le_bytes(data[p..p + 4].try_into().unwrap()));
             }
-            pos += byte_len;
+            pos = val_end;
             RowValues::Ints(ints)
         };
         rows.push((field, count, values));

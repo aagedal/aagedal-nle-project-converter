@@ -913,6 +913,9 @@ pub fn has_resolve_stabilization(body_hex: &str) -> bool {
                     && corr_fields
                         .iter()
                         .any(|cf| cf.number == 1 && matches!(cf.value, ProtoValue::Varint(DRX_STAB_CORRECTOR_ID)))
+                    && !corr_fields
+                        .iter()
+                        .any(|cf| cf.number == 3 && matches!(cf.value, ProtoValue::Varint(0)))
                     {
                         return true;
                     }

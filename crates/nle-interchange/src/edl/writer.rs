@@ -189,7 +189,22 @@ pub fn write_edl_file(
             }
 
             let reel = derive_reel_name(clip, asset);
-            let asset_tc = asset.map(|a| a.source_tc_frame.max(0)).unwrap_or(0);
+            let src_fps = if clip.source_fps.num > 0 && clip.source_fps.den > 0 {
+                clip.source_fps
+            } else {
+                fps
+            };
+            let fps_ratio = src_fps.as_f64() / fps.as_f64().max(1.0);
+            let asset_tc = asset
+                .map(|a| {
+                    let tc = a.source_tc_frame.max(0);
+                    if a.frame_rate != src_fps && a.frame_rate.num > 0 && a.frame_rate.den > 0 {
+                        ((tc as f64) * (src_fps.as_f64() / a.frame_rate.as_f64())).round() as i64
+                    } else {
+                        tc
+                    }
+                })
+                .unwrap_or(0);
             let mut rec_in = clip.start_frame;
             let mut rec_out = clip.end_frame;
             let mut src_in = asset_tc + clip.source_in_frame.max(0);
@@ -199,13 +214,15 @@ pub fn write_edl_file(
                 // CMX 3600 dissolve incoming event starts at tr.start_frame (half transition earlier)
                 let shift = (rec_in - tr.start_frame).max(0);
                 rec_in = tr.start_frame;
-                src_in = (src_in - shift).max(0);
+                let src_shift = ((shift as f64) * fps_ratio).round() as i64;
+                src_in = (src_in - src_shift).max(0);
             }
             if let Some(tr) = outgoing_tr {
                 // Outgoing clip stops at tr.start_frame; dissolve carries through tr.end_frame
                 let trim = (rec_out - tr.start_frame).max(0);
                 rec_out = tr.start_frame.max(rec_in);
-                src_out = (src_out - trim).max(src_in);
+                let src_trim = ((trim as f64) * fps_ratio).round() as i64;
+                src_out = (src_out - src_trim).max(src_in);
             }
 
             let edit_col = if let Some(tr) = incoming_tr {
@@ -220,13 +237,13 @@ pub fn write_edl_file(
                 event_num,
                 reel,
                 edit_col,
-                frames_to_timecode(src_in, fps),
-                frames_to_timecode(src_out, fps),
+                frames_to_timecode(src_in, src_fps),
+                frames_to_timecode(src_out, src_fps),
                 frames_to_timecode(rec_offset + rec_in, fps),
                 frames_to_timecode(rec_offset + rec_out, fps),
             ));
 
-            emit_m2_and_comments(&mut out, clip, &reel, fps, src_in, options.include_clip_colors);
+            emit_m2_and_comments(&mut out, clip, &reel, src_fps, src_in, options.include_clip_colors);
 
             // Attach sequence markers falling inside this clip's record span using * LOC: with exact TC
             if options.include_markers {
@@ -274,7 +291,21 @@ pub fn write_edl_file(
                 .or_else(|| assets_by_path.get(clip.media_path.as_str()))
                 .copied();
             let reel = derive_reel_name(clip, asset);
-            let asset_tc = asset.map(|a| a.source_tc_frame.max(0)).unwrap_or(0);
+            let src_fps = if clip.source_fps.num > 0 && clip.source_fps.den > 0 {
+                clip.source_fps
+            } else {
+                fps
+            };
+            let asset_tc = asset
+                .map(|a| {
+                    let tc = a.source_tc_frame.max(0);
+                    if a.frame_rate != src_fps && a.frame_rate.num > 0 && a.frame_rate.den > 0 {
+                        ((tc as f64) * (src_fps.as_f64() / a.frame_rate.as_f64())).round() as i64
+                    } else {
+                        tc
+                    }
+                })
+                .unwrap_or(0);
             let src_in = asset_tc + clip.source_in_frame.max(0);
             let src_out = asset_tc + clip.source_out_frame.max(clip.source_in_frame);
             out.push_str(&format!(
@@ -282,12 +313,12 @@ pub fn write_edl_file(
                 event_num,
                 reel,
                 track_code,
-                frames_to_timecode(src_in, fps),
-                frames_to_timecode(src_out, fps),
+                frames_to_timecode(src_in, src_fps),
+                frames_to_timecode(src_out, src_fps),
                 frames_to_timecode(rec_offset + clip.start_frame, fps),
                 frames_to_timecode(rec_offset + clip.end_frame, fps),
             ));
-            emit_m2_and_comments(&mut out, clip, &reel, fps, src_in, options.include_clip_colors);
+            emit_m2_and_comments(&mut out, clip, &reel, src_fps, src_in, options.include_clip_colors);
             out.push('\n');
             event_num += 1;
             total_a += 1;
@@ -377,10 +408,15 @@ fn emit_m2_and_comments(
         if is_reversed {
             eff_fps = -eff_fps;
         }
+        let rate_str = if (eff_fps * 10.0 - (eff_fps * 10.0).round()).abs() < 1e-3 {
+            format!("{:>05.1}", eff_fps)
+        } else {
+            format!("{:>06.3}", eff_fps)
+        };
         out.push_str(&format!(
-            "M2   {:<8} {:>05.1}           {}\n",
+            "M2   {:<8} {:<15} {}\n",
             reel,
-            eff_fps,
+            rate_str,
             frames_to_timecode(src_in, fps)
         ));
     }

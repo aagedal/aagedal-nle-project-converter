@@ -1,13 +1,23 @@
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use nle_core::{
-    flatten_nested_and_multicam_clips, ConversionOptions, NleFormat, Project, ProjectInspection,
-    SequenceKind,
+    flatten_nested_and_multicam_clips, ConversionMessage, ConversionOptions, NleFormat, Project,
+    ProjectInspection, SequenceKind, Severity,
 };
 use nle_effects::{
     analyze_project_effects, apply_effect_decisions, EffectMappingPreset, InstalledPluginRegistry,
-    UserEffectDecisions,
+    MappingAction, UserEffectDecisions,
 };
 use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum EffectPolicyArg {
+    /// Use recommended native / equivalent mappings (default)
+    Recommended,
+    /// Convert all non-native effects to timeline review markers only
+    Markers,
+    /// Skip all non-native effects
+    Skip,
+}
 
 #[derive(Parser)]
 #[command(
@@ -25,8 +35,12 @@ enum Commands {
     /// Inspect a .prproj, .drp/.drt, .fcpxml/.fcpxmld, .fcpbundle, .otio/.otiod/.otioz, .xml, .edl, or .aaf project
     Inspect {
         input: PathBuf,
-        #[arg(long, default_value = "drp")]
-        target: String,
+        /// Target format for effect mapping analysis (drp, prproj, fcpxml, otio, xml, edl, aaf; defaults automatically to the opposite NLE)
+        #[arg(long)]
+        target: Option<String>,
+        /// Optional sequence ID or exact name to scope effect inspection / saved preset (repeatable)
+        #[arg(long = "sequence")]
+        sequences: Vec<String>,
         /// Emit machine-readable JSON inspection and effect plan output
         #[arg(long)]
         json: bool,
@@ -45,7 +59,10 @@ enum Commands {
         /// Optional JSON effect mapping decisions or GUI-saved EffectMappingPreset file
         #[arg(long)]
         preset: Option<PathBuf>,
-        /// Optional path relink rule in FROM=TO format
+        /// Default policy for detected effects when not overridden by --preset
+        #[arg(long, value_enum, default_value_t = EffectPolicyArg::Recommended)]
+        effect_policy: EffectPolicyArg,
+        /// Optional path relink rule in FROM=TO format (repeatable)
         #[arg(long)]
         relink: Vec<String>,
         /// Optional output project name override
@@ -63,7 +80,7 @@ enum Commands {
         /// Do not include unplaced project bin media assets
         #[arg(long)]
         no_unused_media: bool,
-        /// Do not preserve timeline markers
+        /// Do not preserve original timeline markers
         #[arg(long)]
         no_markers: bool,
         /// Do not preserve clip label colors
@@ -92,6 +109,65 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+}
+
+fn writable_format_from_ext(ext: &str) -> Option<NleFormat> {
+    match ext.trim_start_matches('.').to_ascii_lowercase().as_str() {
+        "prproj" => Some(NleFormat::PremierePro),
+        "drp" => Some(NleFormat::DaVinciResolve),
+        "fcpxml" => Some(NleFormat::FinalCutPro),
+        "otio" => Some(NleFormat::OpenTimelineIo),
+        "xml" => Some(NleFormat::Fcp7Xml),
+        "edl" => Some(NleFormat::Edl),
+        "aaf" => Some(NleFormat::Aaf),
+        _ => None,
+    }
+}
+
+fn default_target_for_source(source: NleFormat) -> NleFormat {
+    match source {
+        NleFormat::DaVinciResolve => NleFormat::PremierePro,
+        _ => NleFormat::DaVinciResolve,
+    }
+}
+
+fn resolve_selected_sequences(
+    project: &Project,
+    selectors: &[String],
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    if selectors.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut selected = Vec::new();
+    let mut unmatched = Vec::new();
+    for q in selectors {
+        let mut matched_any = false;
+        for s in &project.sequences {
+            if q == &s.id || q.eq_ignore_ascii_case(&s.name) {
+                if !selected.contains(&s.id) {
+                    selected.push(s.id.clone());
+                }
+                matched_any = true;
+            }
+        }
+        if !matched_any {
+            unmatched.push(q.as_str());
+        }
+    }
+    if !unmatched.is_empty() {
+        let available: Vec<&str> = project.sequences.iter().map(|s| s.name.as_str()).collect();
+        return Err(format!(
+            "Sequence(s) not found: {}. Available sequences: {}",
+            unmatched.join(", "),
+            if available.is_empty() {
+                "(none)".to_string()
+            } else {
+                available.join(", ")
+            }
+        )
+        .into());
+    }
+    Ok(selected)
 }
 
 fn load_project(path: &Path) -> Result<Project, Box<dyn std::error::Error>> {
@@ -167,18 +243,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Inspect {
             input,
             target,
+            sequences,
             json,
             missing_media,
             save_preset,
         } => {
             let project = load_project(&input)?;
             let inspection = ProjectInspection::from_project(&project);
-            let target_fmt = NleFormat::from_extension(&target).ok_or_else(|| {
-                format!(
-                    "Unsupported target format '{target}'. Supported: drp, prproj, fcpxml, otio, xml, edl, aaf"
-                )
-            })?;
-            let plan = analyze_project_effects(&project, &[], target_fmt);
+            let target_fmt = match target {
+                Some(t) => writable_format_from_ext(&t).ok_or_else(|| {
+                    format!(
+                        "Unsupported target format '{t}'. Supported: drp, prproj, fcpxml, otio, xml, edl, aaf"
+                    )
+                })?,
+                None => default_target_for_source(project.source_format),
+            };
+            let selected_sequence_ids = resolve_selected_sequences(&project, &sequences)?;
+            let plan = analyze_project_effects(&project, &selected_sequence_ids, target_fmt);
 
             if let Some(preset_path) = save_preset {
                 let mut actions = std::collections::BTreeMap::new();
@@ -291,6 +372,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             input,
             output,
             preset,
+            effect_policy,
             relink,
             project_name,
             sequences,
@@ -303,38 +385,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             no_fx_markers,
             json,
         } => {
-            let mut project = load_project(&input)?;
             let out_ext = output
                 .extension()
                 .and_then(|s| s.to_str())
                 .unwrap_or("");
-            let target_fmt = NleFormat::from_extension(out_ext).ok_or_else(|| {
+            let target_fmt = writable_format_from_ext(out_ext).ok_or_else(|| {
                 format!(
-                    "Unsupported output extension '.{out_ext}'. Supported: .drp, .prproj, .fcpxml, .otio, .xml, .edl, .aaf"
+                    "Unsupported output extension '.{out_ext}'. Supported writable outputs: .drp, .prproj, .fcpxml, .otio, .xml, .edl, .aaf"
                 )
             })?;
 
-            let selected_sequence_ids: Vec<String> = if sequences.is_empty() {
-                Vec::new()
-            } else {
-                project
-                    .sequences
-                    .iter()
-                    .filter(|s| {
-                        sequences
-                            .iter()
-                            .any(|q| q == &s.id || q.eq_ignore_ascii_case(&s.name))
-                    })
-                    .map(|s| s.id.clone())
-                    .collect()
-            };
-            if !sequences.is_empty() && selected_sequence_ids.is_empty() {
-                return Err(format!(
-                    "No sequences matched --sequence filter: {}",
-                    sequences.join(", ")
-                )
-                .into());
+            let mut relink_rules = Vec::with_capacity(relink.len());
+            for r in relink {
+                let Some((from, to)) = r.split_once('=') else {
+                    return Err(format!(
+                        "Invalid --relink value '{r}': expected FROM=TO format (e.g. \"D:\\Media=/Volumes/RAID/Media\")"
+                    )
+                    .into());
+                };
+                if from.trim().is_empty() {
+                    return Err(format!(
+                        "Invalid --relink value '{r}': FROM prefix before '=' cannot be empty"
+                    )
+                    .into());
+                }
+                relink_rules.push(nle_core::PathRelinkRule {
+                    from_prefix: from.to_string(),
+                    to_prefix: to.to_string(),
+                });
             }
+
+            let mut project = load_project(&input)?;
+            let selected_sequence_ids = resolve_selected_sequences(&project, &sequences)?;
 
             let mut options = ConversionOptions {
                 target_format: target_fmt,
@@ -347,16 +429,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 include_lumetri_grades: !no_grades,
                 inject_effect_review_markers: !no_fx_markers,
                 flatten_nested_and_multicam: flatten_nested,
-                relink_rules: Vec::new(),
+                relink_rules,
             };
-            for r in relink {
-                if let Some((from, to)) = r.split_once('=') {
-                    options.relink_rules.push(nle_core::PathRelinkRule {
-                        from_prefix: from.to_string(),
-                        to_prefix: to.to_string(),
-                    });
-                }
-            }
             nle_core::apply_relink_rules(&mut project, &options.relink_rules);
 
             let mut pre_messages = Vec::new();
@@ -366,19 +440,64 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 options.flatten_nested_and_multicam = false;
             }
 
+            // Decouple --no-markers (source timeline markers) from --no-fx-markers (injected review markers)
+            let preserve_source_markers = options.include_markers;
+            if !preserve_source_markers && options.inject_effect_review_markers {
+                for seq in &mut project.sequences {
+                    seq.markers.clear();
+                    for tr in seq.video_tracks.iter_mut().chain(seq.audio_tracks.iter_mut()) {
+                        tr.markers.clear();
+                        for clip in &mut tr.clips {
+                            clip.markers.clear();
+                        }
+                    }
+                }
+            }
+
             let plan = analyze_project_effects(&project, &options.selected_sequence_ids, target_fmt);
-            let decisions = if let Some(preset_path) = preset {
-                let text = std::fs::read_to_string(preset_path)?;
-                UserEffectDecisions::from_json_str(&text)?
-            } else {
-                UserEffectDecisions::default()
-            };
+            let mut decisions = UserEffectDecisions::default();
+            if effect_policy != EffectPolicyArg::Recommended {
+                for fx in &plan.effects {
+                    let action = match effect_policy {
+                        EffectPolicyArg::Recommended => fx.default_action.clone(),
+                        EffectPolicyArg::Markers => MappingAction::PlaceMarkerOnly,
+                        EffectPolicyArg::Skip => MappingAction::Skip,
+                    };
+                    decisions.actions.insert(fx.key.clone(), action);
+                }
+            }
+            if let Some(preset_path) = preset {
+                let text = std::fs::read_to_string(&preset_path)?;
+                if let Ok(full_preset) = serde_json::from_str::<EffectMappingPreset>(&text) {
+                    if full_preset.target_format != target_fmt {
+                        pre_messages.push(ConversionMessage {
+                            severity: Severity::Warning,
+                            code: "PRESET_TARGET_MISMATCH".into(),
+                            sequence: None,
+                            clip: None,
+                            message: format!(
+                                "Preset '{}' targets {} but output format is {}; applying matching keys.",
+                                full_preset.name,
+                                full_preset.target_format.short_name(),
+                                target_fmt.short_name()
+                            ),
+                        });
+                    }
+                    decisions.actions.extend(full_preset.decisions.actions);
+                } else {
+                    let parsed = UserEffectDecisions::from_json_str(&text)?;
+                    decisions.actions.extend(parsed.actions);
+                }
+            }
             let fx_summary = apply_effect_decisions(
                 &mut project,
                 &plan,
                 &decisions,
                 options.inject_effect_review_markers,
             );
+            if !preserve_source_markers && fx_summary.markers_injected > 0 {
+                options.include_markers = true;
+            }
             if fx_summary.disable_lumetri_native {
                 options.include_lumetri_grades = false;
             }

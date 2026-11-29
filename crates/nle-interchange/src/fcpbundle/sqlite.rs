@@ -196,21 +196,28 @@ impl SqliteDb {
                         continue;
                     }
                     let (payload_len_u64, n1) = read_varint(&page[cell_off..]);
-                    let (rowid_u64, n2) = read_varint(&page[cell_off + n1..]);
-                    let payload_len = payload_len_u64 as usize;
+                    let Some(after_n1) = cell_off.checked_add(n1).filter(|&p| p <= page.len()) else {
+                        continue;
+                    };
+                    let (rowid_u64, n2) = read_varint(&page[after_n1..]);
+                    let Ok(payload_len) = usize::try_from(payload_len_u64) else {
+                        continue;
+                    };
                     let rowid = rowid_u64 as i64;
-                    let payload_start = cell_off + n1 + n2;
+                    let Some(payload_start) = after_n1.checked_add(n2).filter(|&p| p <= page.len()) else {
+                        continue;
+                    };
 
                     let payload = if payload_len <= max_local {
-                        let end = (payload_start + payload_len).min(page.len());
+                        let end = payload_start.saturating_add(payload_len).min(page.len());
                         page[payload_start..end].to_vec()
                     } else {
                         let k = min_local
                             + ((payload_len.saturating_sub(min_local))
                                 % self.usable_size.saturating_sub(4).max(1));
                         let local_len = if k <= max_local { k } else { min_local };
-                        let mut buf = Vec::with_capacity(payload_len);
-                        let local_end = (payload_start + local_len).min(page.len());
+                        let mut buf = Vec::with_capacity(payload_len.min(self.bytes.len()));
+                        let local_end = payload_start.saturating_add(local_len).min(page.len());
                         buf.extend_from_slice(&page[payload_start..local_end]);
 
                         if local_end + 4 <= page.len() {
@@ -377,16 +384,16 @@ fn decode_record(payload: &[u8]) -> Option<Vec<SqlValue>> {
             9 => SqlValue::Int(1),
             10 | 11 => SqlValue::Null,
             n if n >= 12 && n % 2 == 0 => {
-                let len = ((n - 12) / 2) as usize;
-                let end = (data_pos + len).min(payload.len());
-                let b = payload[data_pos..end].to_vec();
+                let len = usize::try_from((n - 12) / 2).ok()?;
+                let end = data_pos.saturating_add(len).min(payload.len());
+                let b = payload.get(data_pos..end)?.to_vec();
                 data_pos = end;
                 SqlValue::Blob(b)
             }
             n => {
-                let len = ((n - 13) / 2) as usize;
-                let end = (data_pos + len).min(payload.len());
-                let s = String::from_utf8_lossy(&payload[data_pos..end]).into_owned();
+                let len = usize::try_from((n - 13) / 2).ok()?;
+                let end = data_pos.saturating_add(len).min(payload.len());
+                let s = String::from_utf8_lossy(payload.get(data_pos..end)?).into_owned();
                 data_pos = end;
                 SqlValue::Text(s)
             }

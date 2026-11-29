@@ -4,10 +4,11 @@ set -euo pipefail
 # Package Aagedal NLE Project Converter as a macOS .app bundle (+ .zip and .dmg) in dist/.
 #
 # Usage:
-#   ./scripts/package_macos.sh [--target <rust-triple>] [--skip-build] [--no-dmg]
+#   ./scripts/package_macos.sh [--target <rust-triple>] [--skip-build] [--no-dmg] [--notarize-profile <profile>]
 #
 # Environment variables:
 #   CODESIGN_IDENTITY   Optional Developer ID Application identity (defaults to ad-hoc "-")
+#   NOTARY_PROFILE      Optional `xcrun notarytool` keychain profile name to notarize & staple .app/.zip/.dmg
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
@@ -15,6 +16,7 @@ cd "$ROOT_DIR"
 TARGET=""
 SKIP_BUILD=0
 BUILD_DMG=1
+NOTARY_PROFILE="${NOTARY_PROFILE:-}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -30,8 +32,12 @@ while [[ $# -gt 0 ]]; do
       BUILD_DMG=0
       shift
       ;;
+    --notarize-profile)
+      NOTARY_PROFILE="${2:?missing value for --notarize-profile}"
+      shift 2
+      ;;
     -h|--help)
-      sed -n '3,11p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '3,12p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -152,11 +158,35 @@ EOF
 
 SIGN_ID="${CODESIGN_IDENTITY:--}"
 echo "Signing app bundle with identity: $SIGN_ID"
-codesign --force --deep --sign "$SIGN_ID" "$APP_DIR"
+if [[ "$SIGN_ID" == "-" ]]; then
+  codesign --force --deep --sign "-" "$APP_DIR"
+else
+  # Sign inner executables first, then the outer .app bundle with Hardened Runtime + secure timestamp.
+  codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$MACOS_DIR/$CLI_BIN"
+  codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$MACOS_DIR/$GUI_BIN"
+  codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$APP_DIR"
+  codesign --verify --deep --strict --verbose=2 "$APP_DIR"
+fi
 
 ZIP_PATH="$DIST_DIR/aagedal-nle-project-converter-${VERSION}-${ARCH_LABEL}.zip"
 rm -f "$ZIP_PATH"
 ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "$ZIP_PATH"
+
+if [[ -n "$NOTARY_PROFILE" ]]; then
+  if [[ "$SIGN_ID" == "-" ]]; then
+    echo "Cannot notarize an ad-hoc signed app; set CODESIGN_IDENTITY to a Developer ID Application certificate." >&2
+    exit 1
+  fi
+  echo "Submitting app archive for notarization (profile: $NOTARY_PROFILE)..."
+  xcrun notarytool submit "$ZIP_PATH" --keychain-profile "$NOTARY_PROFILE" --wait
+  echo "Stapling notarization ticket to $APP_DIR..."
+  xcrun stapler staple "$APP_DIR"
+  xcrun stapler validate "$APP_DIR"
+  spctl --assess --type execute --verbose "$APP_DIR"
+  # Re-archive the stapled .app bundle so the downloadable .zip carries the ticket.
+  rm -f "$ZIP_PATH"
+  ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "$ZIP_PATH"
+fi
 echo "Created $ZIP_PATH"
 
 if [[ "$BUILD_DMG" -eq 1 ]]; then
@@ -175,5 +205,17 @@ if [[ "$BUILD_DMG" -eq 1 ]]; then
     "$DMG_PATH"
   rm -rf "$DMG_STAGE"
   trap - EXIT
+  if [[ "$SIGN_ID" != "-" ]]; then
+    echo "Signing DMG with identity: $SIGN_ID"
+    codesign --force --timestamp --sign "$SIGN_ID" "$DMG_PATH"
+    codesign --verify --verbose=2 "$DMG_PATH"
+  fi
+  if [[ -n "$NOTARY_PROFILE" ]]; then
+    echo "Submitting DMG for notarization (profile: $NOTARY_PROFILE)..."
+    xcrun notarytool submit "$DMG_PATH" --keychain-profile "$NOTARY_PROFILE" --wait
+    echo "Stapling notarization ticket to $DMG_PATH..."
+    xcrun stapler staple "$DMG_PATH"
+    xcrun stapler validate "$DMG_PATH"
+  fi
   echo "Created $DMG_PATH"
 fi

@@ -377,18 +377,19 @@ fn serialize_track(
     let mut markers_written = 0usize;
 
     for clip in &sorted {
-        // Interleave any transition whose cut boundary lands at or near clip.start_frame
-        for (ti, tr) in transitions.iter().enumerate() {
-            if !used_tr[ti]
-                && tr.start_frame <= clip.start_frame
-                && tr.end_frame >= clip.start_frame
-            {
-                children.push(serialize_transition(tr, rate));
-                used_tr[ti] = true;
-            }
-        }
-
+        // If there is a gap before this clip, emit any fade-out transition at `cursor` first,
+        // then the Gap, and only afterwards emit transitions entering `clip.start_frame`.
         if clip.start_frame > cursor {
+            for (ti, tr) in transitions.iter().enumerate() {
+                if !used_tr[ti]
+                    && tr.start_frame <= cursor
+                    && tr.end_frame >= cursor
+                    && tr.end_frame <= clip.start_frame
+                {
+                    children.push(serialize_transition(tr, rate));
+                    used_tr[ti] = true;
+                }
+            }
             children.push(json!({
                 "OTIO_SCHEMA": "Gap.1",
                 "name": "",
@@ -398,6 +399,17 @@ fn serialize_track(
                     "duration": { "OTIO_SCHEMA": "RationalTime.1", "rate": rate, "value": (clip.start_frame - cursor) as f64 }
                 }
             }));
+        }
+
+        // Interleave any transition whose cut boundary lands at or near clip.start_frame
+        for (ti, tr) in transitions.iter().enumerate() {
+            if !used_tr[ti]
+                && tr.start_frame <= clip.start_frame
+                && tr.end_frame >= clip.start_frame
+            {
+                children.push(serialize_transition(tr, rate));
+                used_tr[ti] = true;
+            }
         }
 
         let asset = assets_by_id
@@ -488,7 +500,10 @@ fn serialize_track(
             "OTIO_SCHEMA": "Clip.2",
             "name": clip.name,
             "enabled": clip.enabled,
-            "media_reference": media_ref,
+            "active_media_reference_key": "DEFAULT_MEDIA",
+            "media_references": {
+                "DEFAULT_MEDIA": media_ref
+            },
             "source_range": {
                 "OTIO_SCHEMA": "TimeRange.1",
                 "start_time": { "OTIO_SCHEMA": "RationalTime.1", "rate": src_rate, "value": src_start_val },

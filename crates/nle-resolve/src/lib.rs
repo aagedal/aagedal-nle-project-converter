@@ -1492,4 +1492,365 @@ mod tests {
 
         let _ = std::fs::remove_file(&out_path);
     }
+
+    #[test]
+    fn dollar_signs_4k_punch_in_freeze_offset_marks_and_cyclic_bins_roundtrip_safely() {
+        let project = Project {
+            name: "Promo_$100 & Cut_$1".into(),
+            source_format: NleFormat::PremierePro,
+            bins: vec![
+                ProjectBin {
+                    id: "bin-a".into(),
+                    name: "Bin_$1".into(),
+                    parent_id: Some("bin-b".into()),
+                    media_paths: vec!["/Volumes/Share$/Shot_$100.mov".into()],
+                    sequence_ids: vec![],
+                    custom_metadata: BTreeMap::new(),
+                },
+                ProjectBin {
+                    id: "bin-b".into(),
+                    name: "Bin_$2".into(),
+                    parent_id: Some("bin-a".into()), // cycle A <-> B must not stack overflow
+                    media_paths: vec![],
+                    sequence_ids: vec![],
+                    custom_metadata: BTreeMap::new(),
+                },
+            ],
+            media_assets: vec![MediaAsset {
+                id: "m-4k".into(),
+                name: "Shot_$100.mov".into(),
+                path: "/Volumes/Share$/Shot_$100.mov".into(),
+                media_kind: MediaKind::Video,
+                width: 3840,
+                height: 2160,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 500,
+                source_tc_frame: 0,
+                source_tc_string: "00:00:00:00".into(),
+                audio_channels: 2,
+                audio_sample_rate: 48_000,
+                color_space: None,
+                video_codec: Some("apcn".into()),
+                audio_codec: Some("Linear PCM".into()),
+                alpha_mode: AlphaMode::Default,
+                data_levels: DataLevels::Auto,
+                pixel_aspect_ratio: None,
+                metadata: BTreeMap::new(),
+                custom_metadata: BTreeMap::new(),
+            }],
+            sequences: vec![Sequence {
+                id: "seq-edge".into(),
+                name: "Cut_$2_Master".into(),
+                kind: SequenceKind::Timeline,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 200,
+                start_tc_frame: 90_000, // 01:00:00:00 @ 25fps
+                mark_in: Some(15),
+                mark_out: Some(180),
+                video_tracks: vec![Track {
+                    index: 1,
+                    kind: TrackKind::Video,
+                    name: "V1_$1".into(),
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 0,
+                    output_bus_id: None,
+                    clips: vec![
+                        // 4K clip on 1080p timeline at native 100% scale (= Zoom 2.0 in Resolve)
+                        Clip {
+                            id: "c-4k".into(),
+                            name: "Shot_$100.mov".into(),
+                            media_id: "m-4k".into(),
+                            media_path: "/Volumes/Share$/Shot_$100.mov".into(),
+                            media_kind: MediaKind::Video,
+                            start_frame: 0,
+                            end_frame: 100,
+                            source_in_frame: 20,
+                            source_out_frame: 120,
+                            source_fps: Rational::FPS_25,
+                            source_width: 3840,
+                            source_height: 2160,
+                            motion: MotionTransform {
+                                scale: 100.0,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                        // Freeze frame at source frame 75 (3.0s @ 25fps) — must NOT freeze at frame 0
+                        Clip {
+                            id: "c-freeze".into(),
+                            name: "Freeze_$50".into(),
+                            media_id: "m-4k".into(),
+                            media_path: "/Volumes/Share$/Shot_$100.mov".into(),
+                            media_kind: MediaKind::Video,
+                            start_frame: 100,
+                            end_frame: 175,
+                            source_in_frame: 75,
+                            source_out_frame: 75,
+                            source_fps: Rational::FPS_25,
+                            source_width: 3840,
+                            source_height: 2160,
+                            speed_percent: 0.0,
+                            ..Default::default()
+                        },
+                    ],
+                    transitions: vec![],
+                    markers: vec![],
+                }],
+                audio_tracks: vec![],
+                audio_buses: vec![],
+                markers: vec![],
+                metadata: BTreeMap::new(),
+            }],
+            ..Default::default()
+        };
+
+        let out_path = std::env::temp_dir().join("aagedal_nle_resolve_edge_fixes.drp");
+        write_drp_file(&project, &out_path, &ConversionOptions::default()).expect("write .drp");
+
+        let reread = read_drp_file(&out_path).expect("re-read .drp");
+        assert_eq!(reread.name, "Promo_$100 & Cut_$1");
+        assert_eq!(reread.sequences[0].name, "Cut_$2_Master");
+        assert_eq!(reread.sequences[0].start_tc_frame, 90_000);
+        assert_eq!(reread.sequences[0].mark_in, Some(15));
+        assert_eq!(reread.sequences[0].mark_out, Some(180));
+
+        let c_4k = &reread.sequences[0].video_tracks[0].clips[0];
+        assert_eq!(c_4k.name, "Shot_$100.mov");
+        assert_eq!(c_4k.media_path, "/Volumes/Share$/Shot_$100.mov");
+        assert!(
+            (c_4k.motion.scale - 100.0).abs() < 1e-3,
+            "4K clip at 100% scale on 1080p must round-trip at 100% (Zoom=2.0), got {}",
+            c_4k.motion.scale
+        );
+
+        let c_freeze = &reread.sequences[0].video_tracks[0].clips[1];
+        assert!(c_freeze.speed_percent.abs() < 1e-4);
+        assert_eq!(c_freeze.source_in_frame, 75);
+
+        // Malformed binary blobs with absurd counts must return Err instead of panicking/OOMing
+        let mut bogus_keyed = Vec::new();
+        bogus_keyed.extend_from_slice(&1u32.to_be_bytes());
+        bogus_keyed.extend_from_slice(&u32::MAX.to_be_bytes());
+        assert!(crate::binary::decode_keyed_fields(&bogus_keyed).is_err());
+
+        let _ = std::fs::remove_file(&out_path);
+    }
+
+    #[test]
+    fn roundtrips_flip_audio_pan_keyframes_pitch_and_speed_ramp() {
+        use nle_core::{ScalarKeyframe, SpeedKeyframe};
+
+        let project = Project {
+            name: "FlipPanPitchRamp".into(),
+            source_format: NleFormat::PremierePro,
+            media_assets: vec![MediaAsset {
+                id: "m1".into(),
+                name: "Action.mov".into(),
+                path: "/Media/Action.mov".into(),
+                media_kind: MediaKind::Video,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 500,
+                source_tc_frame: 0,
+                source_tc_string: "00:00:00:00".into(),
+                audio_channels: 2,
+                audio_sample_rate: 48_000,
+                color_space: None,
+                video_codec: None,
+                audio_codec: None,
+                alpha_mode: AlphaMode::Default,
+                data_levels: DataLevels::Auto,
+                pixel_aspect_ratio: None,
+                metadata: BTreeMap::new(),
+                custom_metadata: BTreeMap::new(),
+            }],
+            sequences: vec![Sequence {
+                id: "s1".into(),
+                name: "Main".into(),
+                kind: SequenceKind::Timeline,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 200,
+                start_tc_frame: 0,
+                mark_in: None,
+                mark_out: None,
+                video_tracks: vec![Track {
+                    index: 1,
+                    kind: TrackKind::Video,
+                    name: "V1".into(),
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 0,
+                    output_bus_id: None,
+                    clips: vec![
+                        Clip {
+                            id: "v1".into(),
+                            name: "FlipH.mov".into(),
+                            media_id: "m1".into(),
+                            media_path: "/Media/Action.mov".into(),
+                            media_kind: MediaKind::Video,
+                            start_frame: 0,
+                            end_frame: 50,
+                            source_in_frame: 0,
+                            source_out_frame: 50,
+                            source_fps: Rational::FPS_25,
+                            source_width: 1920,
+                            source_height: 1080,
+                            motion: MotionTransform {
+                                flip_h: true,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                        Clip {
+                            id: "v2".into(),
+                            name: "FlipVAndRamp.mov".into(),
+                            media_id: "m1".into(),
+                            media_path: "/Media/Action.mov".into(),
+                            media_kind: MediaKind::Video,
+                            start_frame: 50,
+                            end_frame: 150,
+                            source_in_frame: 50,
+                            source_out_frame: 175,
+                            source_fps: Rational::FPS_25,
+                            source_width: 1920,
+                            source_height: 1080,
+                            speed_percent: 125.0,
+                            speed_keyframes: vec![
+                                SpeedKeyframe {
+                                    timeline_sec: 0.0,
+                                    source_sec: 2.0,
+                                },
+                                SpeedKeyframe {
+                                    timeline_sec: 2.0,
+                                    source_sec: 3.0,
+                                },
+                                SpeedKeyframe {
+                                    timeline_sec: 4.0,
+                                    source_sec: 7.0,
+                                },
+                            ],
+                            motion: MotionTransform {
+                                flip_v: true,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                    ],
+                    transitions: vec![],
+                    markers: vec![],
+                }],
+                audio_tracks: vec![Track {
+                    index: 1,
+                    kind: TrackKind::Audio,
+                    name: "A1".into(),
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 2,
+                    output_bus_id: None,
+                    clips: vec![
+                        Clip {
+                            id: "a1".into(),
+                            name: "StaticPanPitch.mov".into(),
+                            media_id: "m1".into(),
+                            media_path: "/Media/Action.mov".into(),
+                            media_kind: MediaKind::Audio,
+                            start_frame: 0,
+                            end_frame: 50,
+                            source_in_frame: 0,
+                            source_out_frame: 50,
+                            source_fps: Rational::FPS_25,
+                            audio_channel: 1,
+                            volume_db: -6.5,
+                            pan: -35.0,
+                            pitch_semitones: 2.0,
+                            ..Default::default()
+                        },
+                        Clip {
+                            id: "a2".into(),
+                            name: "KeyframedPanPitch.mov".into(),
+                            media_id: "m1".into(),
+                            media_path: "/Media/Action.mov".into(),
+                            media_kind: MediaKind::Audio,
+                            start_frame: 50,
+                            end_frame: 150,
+                            source_in_frame: 25,
+                            source_out_frame: 125,
+                            source_fps: Rational::FPS_25,
+                            audio_channel: 1,
+                            pan: -80.0,
+                            pan_keyframes: vec![
+                                ScalarKeyframe {
+                                    time_sec: 0.0,
+                                    value: -80.0,
+                                },
+                                ScalarKeyframe {
+                                    time_sec: 2.0,
+                                    value: 0.0,
+                                },
+                                ScalarKeyframe {
+                                    time_sec: 4.0,
+                                    value: 80.0,
+                                },
+                            ],
+                            pitch_semitones: -3.5,
+                            ..Default::default()
+                        },
+                    ],
+                    transitions: vec![],
+                    markers: vec![],
+                }],
+                audio_buses: vec![],
+                markers: vec![],
+                metadata: BTreeMap::new(),
+            }],
+            ..Default::default()
+        };
+
+        let out_path = std::env::temp_dir().join("aagedal_nle_resolve_flip_pan_pitch.drp");
+        write_drp_file(&project, &out_path, &ConversionOptions::default()).expect("write .drp");
+
+        let reread = read_drp_file(&out_path).expect("re-read .drp");
+        let seq = &reread.sequences[0];
+
+        let v1 = &seq.video_tracks[0].clips[0];
+        assert!(v1.motion.flip_h);
+        assert!(!v1.motion.flip_v);
+
+        let v2 = &seq.video_tracks[0].clips[1];
+        assert!(!v2.motion.flip_h);
+        assert!(v2.motion.flip_v);
+        assert_eq!(v2.source_in_frame, 50);
+        assert_eq!(v2.speed_keyframes.len(), 3);
+        assert!((v2.speed_keyframes[0].source_sec - 2.0).abs() < 1e-4);
+        assert!((v2.speed_keyframes[1].source_sec - 3.0).abs() < 1e-4);
+        assert!((v2.speed_keyframes[2].source_sec - 7.0).abs() < 1e-4);
+
+        let a1 = &seq.audio_tracks[0].clips[0];
+        assert!((a1.volume_db - (-6.5)).abs() < 1e-3);
+        assert!((a1.pan - (-35.0)).abs() < 1e-3);
+        assert!(a1.pan_keyframes.is_empty());
+        assert!((a1.pitch_semitones - 2.0).abs() < 1e-3);
+
+        let a2 = &seq.audio_tracks[0].clips[1];
+        assert!((a2.pan - (-80.0)).abs() < 1e-3);
+        assert_eq!(a2.pan_keyframes.len(), 3);
+        assert!((a2.pan_keyframes[1].time_sec - 2.0).abs() < 1e-3);
+        assert!((a2.pan_keyframes[1].value - 0.0).abs() < 1e-3);
+        assert!((a2.pan_keyframes[2].value - 80.0).abs() < 1e-3);
+        assert!((a2.pitch_semitones - (-3.5)).abs() < 1e-3);
+
+        let _ = std::fs::remove_file(&out_path);
+    }
 }

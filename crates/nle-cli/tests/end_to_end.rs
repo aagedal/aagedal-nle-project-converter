@@ -1492,3 +1492,400 @@ fn roundtrips_keyframes_volume_and_fade_handles_across_formats() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_binary_inspect_convert_no_markers_and_validation() {
+    use std::process::Command;
+
+    let bin = env!("CARGO_BIN_EXE_nle-convert");
+    let dir = std::env::temp_dir().join("aagedal_nle_cli_binary_e2e");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let pr_path = dir.join("demo.prproj");
+    let drp_path = dir.join("out.drp");
+    let drp_no_src_markers = dir.join("out_no_src_markers.drp");
+
+    // 1. `demo` subcommand
+    let out = Command::new(bin)
+        .args(["demo", pr_path.to_str().unwrap()])
+        .output()
+        .expect("run nle-convert demo");
+    assert!(out.status.success(), "demo failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(pr_path.exists());
+
+    // 2. `inspect --json` defaults to Resolve target for .prproj and emits valid JSON
+    let inspect_out = Command::new(bin)
+        .args(["inspect", pr_path.to_str().unwrap(), "--json"])
+        .output()
+        .expect("run nle-convert inspect");
+    assert!(inspect_out.status.success());
+    let inspect_json: serde_json::Value =
+        serde_json::from_slice(&inspect_out.stdout).expect("valid inspect json");
+    assert_eq!(inspect_json["effect_plan"]["target_format"], "da_vinci_resolve");
+
+    // 3. `convert --no-markers` strips source timeline markers while STILL writing effect review markers!
+    let conv_out = Command::new(bin)
+        .args([
+            "convert",
+            pr_path.to_str().unwrap(),
+            "-o",
+            drp_no_src_markers.to_str().unwrap(),
+            "--no-markers",
+            "--json",
+        ])
+        .output()
+        .expect("run nle-convert convert --no-markers");
+    assert!(
+        conv_out.status.success(),
+        "convert failed: {}",
+        String::from_utf8_lossy(&conv_out.stderr)
+    );
+    let report_json: serde_json::Value =
+        serde_json::from_slice(&conv_out.stdout).expect("valid convert json");
+    let fx_injected = report_json["effect_markers_injected"].as_u64().unwrap();
+    let markers_written = report_json["markers_written"].as_u64().unwrap();
+    assert!(fx_injected > 0, "expected effect review markers injected");
+    assert_eq!(
+        markers_written, fx_injected,
+        "--no-markers must omit source markers while preserving injected effect review markers"
+    );
+
+    // 4. `convert --effect-policy skip` skips all effects without injecting review markers
+    let skip_out = Command::new(bin)
+        .args([
+            "convert",
+            pr_path.to_str().unwrap(),
+            "-o",
+            drp_path.to_str().unwrap(),
+            "--effect-policy",
+            "skip",
+            "--json",
+        ])
+        .output()
+        .expect("run nle-convert convert --effect-policy skip");
+    assert!(skip_out.status.success());
+    let skip_json: serde_json::Value =
+        serde_json::from_slice(&skip_out.stdout).expect("valid skip json");
+    assert_eq!(skip_json["effect_markers_injected"].as_u64().unwrap(), 0);
+
+    // 5. `inspect` on a .drp defaults automatically to Premiere Pro (not DaVinci Resolve)
+    let drp_inspect = Command::new(bin)
+        .args(["inspect", drp_path.to_str().unwrap(), "--json"])
+        .output()
+        .expect("run nle-convert inspect on drp");
+    assert!(drp_inspect.status.success());
+    let drp_inspect_json: serde_json::Value =
+        serde_json::from_slice(&drp_inspect.stdout).expect("valid drp inspect json");
+    assert_eq!(drp_inspect_json["effect_plan"]["target_format"], "premiere_pro");
+
+    // 6. Strict validation: malformed --relink, unknown --sequence, and non-writable .fcpbundle output fail cleanly
+    let bad_relink = Command::new(bin)
+        .args([
+            "convert",
+            pr_path.to_str().unwrap(),
+            "-o",
+            dir.join("bad.drp").to_str().unwrap(),
+            "--relink",
+            "missing_equals_sign",
+        ])
+        .output()
+        .expect("run bad relink");
+    assert!(!bad_relink.status.success());
+
+    let bad_seq = Command::new(bin)
+        .args([
+            "convert",
+            pr_path.to_str().unwrap(),
+            "-o",
+            dir.join("bad2.drp").to_str().unwrap(),
+            "--sequence",
+            "DoesNotExist",
+        ])
+        .output()
+        .expect("run bad sequence");
+    assert!(!bad_seq.status.success());
+
+    let bad_ext = Command::new(bin)
+        .args([
+            "convert",
+            pr_path.to_str().unwrap(),
+            "-o",
+            dir.join("bad.fcpbundle").to_str().unwrap(),
+        ])
+        .output()
+        .expect("run bad output ext");
+    assert!(!bad_ext.status.success());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bidirectional_premiere_resolve_time_remapping_flip_pan_and_pitch() {
+    use nle_core::{
+        AlphaMode, Clip, ConversionOptions, DataLevels, MediaAsset, MediaKind, MotionTransform,
+        NleFormat, Project, Rational, ScalarKeyframe, Sequence, SequenceKind, SpeedKeyframe, Track,
+        TrackKind,
+    };
+    use std::collections::BTreeMap;
+
+    let dir = std::env::temp_dir().join("aagedal_nle_pr_drp_ramp_flip_pan_pitch");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let source_project = Project {
+        name: "BiDirPremiereResolve".into(),
+        source_format: NleFormat::PremierePro,
+        media_assets: vec![MediaAsset {
+            id: "m1".into(),
+            name: "Hero.mov".into(),
+            path: "/Media/Hero.mov".into(),
+            media_kind: MediaKind::Video,
+            width: 1920,
+            height: 1080,
+            frame_rate: Rational::FPS_25,
+            duration_frames: 500,
+            source_tc_frame: 0,
+            source_tc_string: "00:00:00:00".into(),
+            audio_channels: 2,
+            audio_sample_rate: 48_000,
+            color_space: None,
+            video_codec: None,
+            audio_codec: None,
+            alpha_mode: AlphaMode::Default,
+            data_levels: DataLevels::Auto,
+            pixel_aspect_ratio: None,
+            metadata: BTreeMap::new(),
+            custom_metadata: BTreeMap::new(),
+        }],
+        sequences: vec![Sequence {
+            id: "s1".into(),
+            name: "MainEdit".into(),
+            kind: SequenceKind::Timeline,
+            width: 1920,
+            height: 1080,
+            frame_rate: Rational::FPS_25,
+            duration_frames: 200,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![Track {
+                index: 1,
+                kind: TrackKind::Video,
+                name: "V1".into(),
+                enabled: true,
+                locked: false,
+                muted: false,
+                solo: false,
+                audio_channels: 0,
+                output_bus_id: None,
+                clips: vec![
+                    Clip {
+                        id: "v1".into(),
+                        name: "RampedFlipH.mov".into(),
+                        media_id: "m1".into(),
+                        media_path: "/Media/Hero.mov".into(),
+                        media_kind: MediaKind::Video,
+                        start_frame: 0,
+                        end_frame: 100,
+                        source_in_frame: 25,
+                        source_out_frame: 150,
+                        source_fps: Rational::FPS_25,
+                        source_width: 1920,
+                        source_height: 1080,
+                        speed_percent: 125.0,
+                        speed_keyframes: vec![
+                            SpeedKeyframe {
+                                timeline_sec: 0.0,
+                                source_sec: 1.0,
+                            },
+                            SpeedKeyframe {
+                                timeline_sec: 2.0,
+                                source_sec: 2.0,
+                            },
+                            SpeedKeyframe {
+                                timeline_sec: 4.0,
+                                source_sec: 6.0,
+                            },
+                        ],
+                        motion: MotionTransform {
+                            flip_h: true,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    Clip {
+                        id: "v2".into(),
+                        name: "FlipV.mov".into(),
+                        media_id: "m1".into(),
+                        media_path: "/Media/Hero.mov".into(),
+                        media_kind: MediaKind::Video,
+                        start_frame: 100,
+                        end_frame: 150,
+                        source_in_frame: 0,
+                        source_out_frame: 50,
+                        source_fps: Rational::FPS_25,
+                        source_width: 1920,
+                        source_height: 1080,
+                        motion: MotionTransform {
+                            flip_v: true,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                ],
+                transitions: vec![],
+                markers: vec![],
+            }],
+            audio_tracks: vec![Track {
+                index: 1,
+                kind: TrackKind::Audio,
+                name: "A1".into(),
+                enabled: true,
+                locked: false,
+                muted: false,
+                solo: false,
+                audio_channels: 2,
+                output_bus_id: None,
+                clips: vec![
+                    Clip {
+                        id: "a1".into(),
+                        name: "Dialogue.mov".into(),
+                        media_id: "m1".into(),
+                        media_path: "/Media/Hero.mov".into(),
+                        media_kind: MediaKind::Audio,
+                        start_frame: 0,
+                        end_frame: 50,
+                        source_in_frame: 0,
+                        source_out_frame: 50,
+                        source_fps: Rational::FPS_25,
+                        audio_channel: 1,
+                        volume_db: -3.5,
+                        pan: -35.0,
+                        pitch_semitones: 2.0,
+                        ..Default::default()
+                    },
+                    Clip {
+                        id: "a2".into(),
+                        name: "Whoosh.mov".into(),
+                        media_id: "m1".into(),
+                        media_path: "/Media/Hero.mov".into(),
+                        media_kind: MediaKind::Audio,
+                        start_frame: 50,
+                        end_frame: 150,
+                        source_in_frame: 25,
+                        source_out_frame: 125,
+                        source_fps: Rational::FPS_25,
+                        audio_channel: 1,
+                        pan: -80.0,
+                        pan_keyframes: vec![
+                            ScalarKeyframe {
+                                time_sec: 0.0,
+                                value: -80.0,
+                            },
+                            ScalarKeyframe {
+                                time_sec: 2.0,
+                                value: 0.0,
+                            },
+                            ScalarKeyframe {
+                                time_sec: 4.0,
+                                value: 80.0,
+                            },
+                        ],
+                        pitch_semitones: -3.5,
+                        ..Default::default()
+                    },
+                ],
+                transitions: vec![],
+                markers: vec![],
+            }],
+            audio_buses: vec![],
+            markers: vec![],
+            metadata: BTreeMap::new(),
+        }],
+        ..Default::default()
+    };
+
+    // 1. Write initial Premiere Pro .prproj
+    let pr1_path = dir.join("step1.prproj");
+    nle_premiere::write_prproj_file(
+        &source_project,
+        &pr1_path,
+        &ConversionOptions {
+            target_format: NleFormat::PremierePro,
+            ..Default::default()
+        },
+    )
+    .expect("write initial .prproj");
+
+    // 2. Read Premiere .prproj -> write DaVinci Resolve .drp
+    let parsed_pr1 = nle_premiere::read_prproj_file(&pr1_path).expect("read initial .prproj");
+    let drp_path = dir.join("step2.drp");
+    nle_resolve::write_drp_file(
+        &parsed_pr1,
+        &drp_path,
+        &ConversionOptions {
+            target_format: NleFormat::DaVinciResolve,
+            ..Default::default()
+        },
+    )
+    .expect("write .drp from .prproj");
+
+    // 3. Read Resolve .drp -> verify all attributes survived PR -> DRP
+    let parsed_drp = nle_resolve::read_drp_file(&drp_path).expect("read .drp");
+    let drp_seq = &parsed_drp.sequences[0];
+    let drp_v1 = &drp_seq.video_tracks[0].clips[0];
+    assert!(drp_v1.motion.flip_h && !drp_v1.motion.flip_v);
+    assert_eq!(drp_v1.speed_keyframes.len(), 3);
+    assert!((drp_v1.speed_keyframes[0].source_sec - 1.0).abs() < 1e-3);
+    assert!((drp_v1.speed_keyframes[1].source_sec - 2.0).abs() < 1e-3);
+    assert!((drp_v1.speed_keyframes[2].source_sec - 6.0).abs() < 1e-3);
+    let drp_v2 = &drp_seq.video_tracks[0].clips[1];
+    assert!(!drp_v2.motion.flip_h && drp_v2.motion.flip_v);
+    let drp_a1 = &drp_seq.audio_tracks[0].clips[0];
+    assert!((drp_a1.pan - (-35.0)).abs() < 1e-3);
+    assert!((drp_a1.pitch_semitones - 2.0).abs() < 1e-3);
+    let drp_a2 = &drp_seq.audio_tracks[0].clips[1];
+    assert_eq!(drp_a2.pan_keyframes.len(), 3);
+    assert!((drp_a2.pan_keyframes[0].value - (-80.0)).abs() < 1e-3);
+    assert!((drp_a2.pan_keyframes[2].value - 80.0).abs() < 1e-3);
+    assert!((drp_a2.pitch_semitones - (-3.5)).abs() < 1e-3);
+
+    // 4. Write back to Premiere Pro .prproj -> re-read and verify DRP -> PR parity!
+    let pr2_path = dir.join("step3_back.prproj");
+    nle_premiere::write_prproj_file(
+        &parsed_drp,
+        &pr2_path,
+        &ConversionOptions {
+            target_format: NleFormat::PremierePro,
+            ..Default::default()
+        },
+    )
+    .expect("write .prproj from .drp");
+
+    let parsed_pr2 = nle_premiere::read_prproj_file(&pr2_path).expect("read round-tripped .prproj");
+    let pr2_seq = &parsed_pr2.sequences[0];
+    let pr2_v1 = &pr2_seq.video_tracks[0].clips[0];
+    assert!(pr2_v1.motion.flip_h && !pr2_v1.motion.flip_v);
+    assert!(pr2_v1.effects.is_empty());
+    assert_eq!(pr2_v1.speed_keyframes.len(), 3);
+    assert!((pr2_v1.speed_keyframes[0].source_sec - 1.0).abs() < 1e-3);
+    assert!((pr2_v1.speed_keyframes[1].source_sec - 2.0).abs() < 1e-3);
+    assert!((pr2_v1.speed_keyframes[2].source_sec - 6.0).abs() < 1e-3);
+    let pr2_v2 = &pr2_seq.video_tracks[0].clips[1];
+    assert!(!pr2_v2.motion.flip_h && pr2_v2.motion.flip_v);
+    let pr2_a1 = &pr2_seq.audio_tracks[0].clips[0];
+    assert!(pr2_a1.effects.is_empty());
+    assert!((pr2_a1.volume_db - (-3.5)).abs() < 0.05);
+    assert!((pr2_a1.pan - (-35.0)).abs() < 1e-3);
+    assert!((pr2_a1.pitch_semitones - 2.0).abs() < 1e-3);
+    let pr2_a2 = &pr2_seq.audio_tracks[0].clips[1];
+    assert!(pr2_a2.effects.is_empty());
+    assert_eq!(pr2_a2.pan_keyframes.len(), 3);
+    assert!((pr2_a2.pan_keyframes[0].value - (-80.0)).abs() < 1e-3);
+    assert!((pr2_a2.pan_keyframes[1].value - 0.0).abs() < 1e-3);
+    assert!((pr2_a2.pan_keyframes[2].value - 80.0).abs() < 1e-3);
+    assert!((pr2_a2.pitch_semitones - (-3.5)).abs() < 1e-3);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -591,8 +591,12 @@ struct RawEdlMarker {
 }
 
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&s[prefix.len()..])
+    let pb = prefix.as_bytes();
+    if s.as_bytes()
+        .get(..pb.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(pb))
+    {
+        Some(&s[pb.len()..])
     } else {
         None
     }

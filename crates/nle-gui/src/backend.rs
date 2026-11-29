@@ -106,6 +106,21 @@ pub fn run_conversion(
         options.flatten_nested_and_multicam = false;
     }
 
+    // Decouple original project markers (`include_markers`) from effect review markers
+    // (`inject_effect_review_markers`) so disabling timeline markers never silently drops review markers.
+    let preserve_source_markers = options.include_markers;
+    if !preserve_source_markers && options.inject_effect_review_markers {
+        for seq in &mut project.sequences {
+            seq.markers.clear();
+            for tr in seq.video_tracks.iter_mut().chain(seq.audio_tracks.iter_mut()) {
+                tr.markers.clear();
+                for clip in &mut tr.clips {
+                    clip.markers.clear();
+                }
+            }
+        }
+    }
+
     let plan = analyze_project_effects(
         &project,
         &options.selected_sequence_ids,
@@ -117,6 +132,9 @@ pub fn run_conversion(
         decisions,
         options.inject_effect_review_markers,
     );
+    if !preserve_source_markers && fx_summary.markers_injected > 0 {
+        options.include_markers = true;
+    }
     if fx_summary.disable_lumetri_native {
         options.include_lumetri_grades = false;
     }

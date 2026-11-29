@@ -169,7 +169,7 @@ pub struct ConverterApp {
     // Inputs & Selects
     target_select: Entity<SelectState<Vec<TargetFormatItem>>>,
     relink_rows: Vec<(Entity<InputState>, Entity<InputState>)>,
-    relink_subscriptions: Vec<Subscription>,
+    relink_subscriptions: Vec<(Subscription, Subscription)>,
     effect_selects: BTreeMap<String, Entity<SelectState<Vec<EffectActionItem>>>>,
     effect_filter: EffectFilter,
     show_missing_media: bool,
@@ -243,8 +243,11 @@ impl ConverterApp {
         let relink_from_obs = cx.observe(&relink_from, |_, _, cx| {
             cx.notify();
         });
+        let relink_to_obs = cx.observe(&relink_to, |_, _, cx| {
+            cx.notify();
+        });
         let relink_rows = vec![(relink_from, relink_to)];
-        let relink_subscriptions = vec![relink_from_obs];
+        let relink_subscriptions = vec![(relink_from_obs, relink_to_obs)];
 
         let target_sub = cx.subscribe_in(
             &target_select,
@@ -413,9 +416,10 @@ impl ConverterApp {
                 .placeholder("To prefix (e.g. /Volumes/RAID)")
                 .default_value(initial_to)
         });
-        let obs = cx.observe(&from_input, |_, _, cx| cx.notify());
+        let from_obs = cx.observe(&from_input, |_, _, cx| cx.notify());
+        let to_obs = cx.observe(&to_input, |_, _, cx| cx.notify());
         self.relink_rows.push((from_input, to_input));
-        self.relink_subscriptions.push(obs);
+        self.relink_subscriptions.push((from_obs, to_obs));
         cx.notify();
     }
 
@@ -463,12 +467,13 @@ impl ConverterApp {
             .iter()
             .filter_map(|(f, t)| {
                 let from_prefix = f.read(cx).value().to_string();
-                if from_prefix.trim().is_empty() {
+                let to_prefix = t.read(cx).value().to_string();
+                if from_prefix.trim().is_empty() || to_prefix.trim().is_empty() {
                     None
                 } else {
                     Some(PathRelinkRule {
                         from_prefix,
-                        to_prefix: t.read(cx).value().to_string(),
+                        to_prefix,
                     })
                 }
             })
@@ -511,11 +516,22 @@ impl ConverterApp {
         if self.loaded.is_none() || self.busy {
             return;
         }
+        let settings = self.current_settings(cx);
         self.loaded = None;
         self.selected_seq_ids.clear();
         self.decisions.clear();
         self.effect_selects.clear();
         self.effect_subscriptions.clear();
+        self.effect_filter = EffectFilter::All;
+        self.show_missing_media = false;
+        self.include_bins = settings.default_include_bins;
+        self.include_unused_media = settings.default_include_unused_media;
+        self.include_markers = settings.default_include_markers;
+        self.include_clip_colors = settings.default_include_clip_colors;
+        self.include_lumetri = settings.default_include_lumetri;
+        self.inject_fx_markers = settings.default_inject_fx_markers;
+        self.flatten_nested_and_multicam = settings.default_flatten_nested;
+        self.target_format = settings.default_target_format;
         self.report = None;
         self.error_msg = None;
         self.status_toast = None;
@@ -615,6 +631,13 @@ impl ConverterApp {
         self.target_format = target_fmt;
         self.selected_seq_ids = seq_set;
         self.decisions = default_actions;
+        self.include_bins = settings.default_include_bins;
+        self.include_unused_media = settings.default_include_unused_media;
+        self.include_markers = settings.default_include_markers;
+        self.include_clip_colors = settings.default_include_clip_colors;
+        self.include_lumetri = settings.default_include_lumetri;
+        self.inject_fx_markers = settings.default_inject_fx_markers;
+        self.flatten_nested_and_multicam = settings.default_flatten_nested;
         self.effect_filter = EffectFilter::All;
         self.show_missing_media = false;
         self.report = None;
@@ -623,9 +646,10 @@ impl ConverterApp {
         self.active_page = ActivePage::Converter;
         self.loaded = Some(payload);
 
+        // Reset relink rows when switching projects, then auto-fill defaults if enabled
+        self.clear_relink_rows(window, cx);
         if settings.auto_fill_relink
             && let Some((first_from, first_to)) = self.relink_rows.first()
-            && first_from.read(cx).value().trim().is_empty()
             && !settings.default_relink_from.trim().is_empty()
         {
             let rf = settings.default_relink_from.clone();
@@ -645,23 +669,41 @@ impl ConverterApp {
     }
 
     fn reanalyze_effects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let settings = self.current_settings(cx);
         let Some(loaded) = self.loaded.as_mut() else {
             return;
         };
-        let seqs: Vec<String> = self.selected_seq_ids.iter().cloned().collect();
-        let new_plan = analyze_project_effects(&loaded.project, &seqs, self.target_format);
+        let new_plan = if self.selected_seq_ids.is_empty() && !loaded.project.sequences.is_empty() {
+            nle_effects::EffectMappingPlan {
+                source_format: loaded.project.source_format,
+                target_format: self.target_format,
+                selected_sequence_ids: Vec::new(),
+                effects: Vec::new(),
+                native_auto_count: 0,
+                needs_user_review_count: 0,
+                unmapped_count: 0,
+            }
+        } else {
+            let seqs: Vec<String> = self.selected_seq_ids.iter().cloned().collect();
+            analyze_project_effects(&loaded.project, &seqs, self.target_format)
+        };
 
         // Preserve existing user decisions whenever the saved action is still valid for the new plan
         // (e.g. toggling a sequence checkbox no longer wipes customized mappings).
         let mut next_actions = BTreeMap::new();
         for fx in &new_plan.effects {
             let valid_items = effect_action_items(fx);
+            let default_for_policy = match settings.default_effect_policy {
+                DefaultEffectPolicy::Recommended => fx.default_action.clone(),
+                DefaultEffectPolicy::MarkerOnly => MappingAction::PlaceMarkerOnly,
+                DefaultEffectPolicy::SkipAll => MappingAction::Skip,
+            };
             let chosen = self
                 .decisions
                 .get(&fx.key)
                 .filter(|prev| valid_items.iter().any(|item| &item.action == *prev))
                 .cloned()
-                .unwrap_or_else(|| fx.default_action.clone());
+                .unwrap_or(default_for_policy);
             next_actions.insert(fx.key.clone(), chosen);
         }
 
@@ -748,7 +790,7 @@ impl ConverterApp {
         self.busy = true;
         self.busy_label = Some("Inspecting project...".into());
         self.error_msg = None;
-        let requested_target = self.target_format;
+        let requested_target = self.current_settings(cx).default_target_format;
         let remembered_path = path.clone();
         cx.notify();
 
@@ -761,9 +803,11 @@ impl ConverterApp {
             let _ = this.update_in(cx, |this, window, cx| {
                 this.busy = false;
                 this.busy_label = None;
-                this.remember_directory(&remembered_path, cx);
                 match result {
-                    Ok(payload) => this.apply_loaded_project(payload, window, cx),
+                    Ok(payload) => {
+                        this.remember_directory(&remembered_path, cx);
+                        this.apply_loaded_project(payload, window, cx);
+                    }
                     Err(err) => {
                         this.error_msg = Some(err);
                         cx.notify();
@@ -781,8 +825,9 @@ impl ConverterApp {
         self.busy = true;
         self.busy_label = Some("Opening project...".into());
         self.error_msg = None;
-        let requested_target = self.target_format;
-        let last_dir = self.current_settings(cx).last_dir_path();
+        let settings = self.current_settings(cx);
+        let requested_target = settings.default_target_format;
+        let last_dir = settings.last_dir_path();
         cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
@@ -798,6 +843,7 @@ impl ConverterApp {
                         "fcpxml",
                         "fcpxmld",
                         "otio",
+                        "otiod",
                         "otioz",
                         "xml",
                         "edl",
@@ -810,7 +856,7 @@ impl ConverterApp {
                     "Final Cut Pro Library / XML",
                     &["fcpbundle", "fcpxml", "fcpxmld"],
                 )
-                .add_filter("OpenTimelineIO", &["otio", "otioz"])
+                .add_filter("OpenTimelineIO", &["otio", "otiod", "otioz"])
                 .add_filter("FCP7 XML (XMEML)", &["xml"])
                 .add_filter("CMX 3600 EDL", &["edl"])
                 .add_filter("AAF (Advanced Authoring Format)", &["aaf"]);
@@ -838,9 +884,11 @@ impl ConverterApp {
             let _ = this.update_in(cx, |this, window, cx| {
                 this.busy = false;
                 this.busy_label = None;
-                this.remember_directory(&remembered_path, cx);
                 match result {
-                    Ok(payload) => this.apply_loaded_project(payload, window, cx),
+                    Ok(payload) => {
+                        this.remember_directory(&remembered_path, cx);
+                        this.apply_loaded_project(payload, window, cx);
+                    }
                     Err(err) => {
                         this.error_msg = Some(err);
                         cx.notify();
@@ -858,8 +906,9 @@ impl ConverterApp {
         self.busy = true;
         self.busy_label = Some("Opening project bundle...".into());
         self.error_msg = None;
-        let requested_target = self.target_format;
-        let last_dir = self.current_settings(cx).last_dir_path();
+        let settings = self.current_settings(cx);
+        let requested_target = settings.default_target_format;
+        let last_dir = settings.last_dir_path();
         cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
@@ -889,9 +938,11 @@ impl ConverterApp {
             let _ = this.update_in(cx, |this, window, cx| {
                 this.busy = false;
                 this.busy_label = None;
-                this.remember_directory(&remembered_path, cx);
                 match result {
-                    Ok(payload) => this.apply_loaded_project(payload, window, cx),
+                    Ok(payload) => {
+                        this.remember_directory(&remembered_path, cx);
+                        this.apply_loaded_project(payload, window, cx);
+                    }
                     Err(err) => {
                         this.error_msg = Some(err);
                         cx.notify();
@@ -909,7 +960,7 @@ impl ConverterApp {
         self.busy = true;
         self.busy_label = Some("Loading demo project...".into());
         self.error_msg = None;
-        let requested_target = self.target_format;
+        let requested_target = self.current_settings(cx).default_target_format;
         cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
@@ -934,17 +985,33 @@ impl ConverterApp {
     }
 
     fn on_convert(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || self.selected_seq_ids.is_empty() {
+        if self.busy {
             return;
         }
         let Some(loaded) = self.loaded.as_ref() else {
             return;
         };
+        if self.selected_seq_ids.is_empty() {
+            self.error_msg = Some("Select at least one sequence to convert.".into());
+            cx.notify();
+            return;
+        }
 
         let source_project = loaded.project.clone();
         let target_format = self.target_format;
         let ext = target_format.default_extension();
-        let default_name = format!("{}.{}", loaded.inspection.name, ext);
+        let safe_stem: String = loaded
+            .inspection
+            .name
+            .chars()
+            .map(|c| if "\\/:*?\"<>|".contains(c) { '_' } else { c })
+            .collect();
+        let safe_stem = safe_stem.trim();
+        let default_name = format!(
+            "{}.{}",
+            if safe_stem.is_empty() { "Converted_Project" } else { safe_stem },
+            ext
+        );
         let filter_name = target_format.display_name();
 
         let relink_rules = self.active_relink_rules(cx);
@@ -994,7 +1061,10 @@ impl ConverterApp {
                 return;
             };
 
-            let output_path = handle.path().to_path_buf();
+            let mut output_path = handle.path().to_path_buf();
+            if output_path.extension().is_none() {
+                output_path.set_extension(ext);
+            }
             let remembered_path = output_path.clone();
             let result = cx
                 .background_executor()
@@ -1006,9 +1076,9 @@ impl ConverterApp {
             let _ = this.update(cx, |this, cx| {
                 this.busy = false;
                 this.busy_label = None;
-                this.remember_directory(&remembered_path, cx);
                 match result {
                     Ok(report) => {
+                        this.remember_directory(&remembered_path, cx);
                         if auto_reveal {
                             cx.reveal_path(Path::new(&report.output_path));
                         }
@@ -1025,6 +1095,9 @@ impl ConverterApp {
     }
 
     fn on_save_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let Some(loaded) = self.loaded.as_ref() else {
             return;
         };
@@ -1060,9 +1133,9 @@ impl ConverterApp {
                 .await;
 
             let _ = this.update(cx, |this, cx| {
-                this.remember_directory(&remembered_path, cx);
                 match result {
                     Ok(()) => {
+                        this.remember_directory(&remembered_path, cx);
                         this.status_toast =
                             Some(format!("Saved effect mapping preset to {path_display}"));
                     }
@@ -1077,6 +1150,9 @@ impl ConverterApp {
     }
 
     fn on_load_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.loaded.is_none() {
+            return;
+        }
         let last_dir = self.current_settings(cx).last_dir_path();
         cx.spawn_in(window, async move |this, cx| {
             let mut dialog = rfd::AsyncFileDialog::new()
@@ -1098,22 +1174,68 @@ impl ConverterApp {
                 .await;
 
             let _ = this.update_in(cx, |this, window, cx| {
-                this.remember_directory(&remembered_path, cx);
                 match result {
                     Ok(preset) => {
-                        let total_detected = this.effect_selects.len();
+                        this.remember_directory(&remembered_path, cx);
+                        let Some(loaded) = this.loaded.as_ref() else {
+                            return;
+                        };
+                        let total_detected = loaded.effect_plan.effects.len();
                         let mut matched = 0usize;
-                        for (k, v) in preset.decisions.actions {
-                            if let Some(sel) = this.effect_selects.get(&k) {
+                        let mut incompatible = 0usize;
+                        for fx in &loaded.effect_plan.effects {
+                            let Some(raw_action) = preset.decisions.actions.get(&fx.key) else {
+                                continue;
+                            };
+                            let valid_items = effect_action_items(fx);
+                            let resolved_action = valid_items
+                                .iter()
+                                .find(|item| &item.action == raw_action)
+                                .or_else(|| {
+                                    // Allow MapToEquivalent match by target_effect_id regardless of add_review_marker
+                                    if let MappingAction::MapToEquivalent { target_effect_id, .. } =
+                                        raw_action
+                                    {
+                                        valid_items.iter().find(|item| {
+                                            matches!(
+                                                &item.action,
+                                                MappingAction::MapToEquivalent {
+                                                    target_effect_id: tid,
+                                                    ..
+                                                } if tid == target_effect_id
+                                            )
+                                        })
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .map(|item| item.action.clone());
+                            if let Some(valid_action) = resolved_action {
                                 matched += 1;
-                                sel.update(cx, |state, cx| {
-                                    state.set_selected_value(&v, window, cx);
-                                });
+                                if let Some(sel) = this.effect_selects.get(&fx.key) {
+                                    sel.update(cx, |state, cx| {
+                                        state.set_selected_value(&valid_action, window, cx);
+                                    });
+                                }
+                                this.decisions.insert(fx.key.clone(), valid_action);
+                            } else {
+                                incompatible += 1;
                             }
-                            this.decisions.insert(k, v);
                         }
+                        let target_note = if preset.target_format != this.target_format {
+                            format!(
+                                " (preset targets {}, current target is {}; {} incompatible skipped)",
+                                preset.target_format.short_name(),
+                                this.target_format.short_name(),
+                                incompatible
+                            )
+                        } else if incompatible > 0 {
+                            format!(" ({incompatible} incompatible skipped)")
+                        } else {
+                            String::new()
+                        };
                         this.status_toast = Some(format!(
-                            "Loaded preset '{}' ({matched} of {total_detected} detected effects matched)",
+                            "Loaded preset '{}' ({matched} of {total_detected} detected effects matched){target_note}",
                             preset.name
                         ));
                     }
@@ -2034,7 +2156,10 @@ impl ConverterApp {
             );
 
         let active_rules = self.active_relink_rules(cx);
-        let relink_has_input = !active_rules.is_empty() || self.relink_rows.len() > 1;
+        let relink_has_input = self.relink_rows.len() > 1
+            || self.relink_rows.iter().any(|(f, t)| {
+                !f.read(cx).value().trim().is_empty() || !t.read(cx).value().trim().is_empty()
+            });
         let (relink_matched, relink_total) =
             backend::count_matching_relink_rules(&loaded.project, &active_rules);
         let detected_prefix = backend::detect_common_media_prefix(&loaded.project);
@@ -2637,31 +2762,49 @@ impl Render for ConverterApp {
                 this.on_load_demo(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ConvertProject, window, cx| {
-                this.on_convert(window, cx);
+                if this.active_page == ActivePage::Converter {
+                    this.on_convert(window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &CloseProject, _, cx| {
-                this.trigger_close_project(cx);
+                if this.active_page == ActivePage::Converter {
+                    this.trigger_close_project(cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &LoadEffectPreset, window, cx| {
-                this.trigger_load_preset(window, cx);
+                if this.active_page == ActivePage::Converter {
+                    this.trigger_load_preset(window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &SaveEffectPreset, window, cx| {
-                this.trigger_save_preset(window, cx);
+                if this.active_page == ActivePage::Converter {
+                    this.trigger_save_preset(window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &SelectAllSequences, window, cx| {
-                this.trigger_select_all_sequences(window, cx);
+                if this.active_page == ActivePage::Converter {
+                    this.trigger_select_all_sequences(window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &DeselectAllSequences, window, cx| {
-                this.trigger_deselect_all_sequences(window, cx);
+                if this.active_page == ActivePage::Converter {
+                    this.trigger_deselect_all_sequences(window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &ApplyRecommendedEffects, window, cx| {
-                this.trigger_apply_recommended_effects(window, cx);
+                if this.active_page == ActivePage::Converter {
+                    this.trigger_apply_recommended_effects(window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &RevealOutput, _, cx| {
-                this.trigger_reveal_output(cx);
+                if this.active_page == ActivePage::Converter {
+                    this.trigger_reveal_output(cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &CopyConversionLog, _, cx| {
-                this.trigger_copy_conversion_log(cx);
+                if this.active_page == ActivePage::Converter {
+                    this.trigger_copy_conversion_log(cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
                 if this.active_page == ActivePage::Settings {

@@ -1,5 +1,6 @@
 use crate::catalog::{
-    builtin_effect_catalog, find_catalog_rule_for_source, MappingFidelity, TargetEffectOption,
+    builtin_effect_catalog, find_catalog_rule_for_source_and_kind, MappingFidelity,
+    TargetEffectOption,
 };
 use crate::plugins::{InstalledPlugin, InstalledPluginRegistry};
 use nle_core::{
@@ -48,6 +49,8 @@ pub struct DetectedEffectGroup {
 pub struct EffectMappingPlan {
     pub source_format: NleFormat,
     pub target_format: NleFormat,
+    #[serde(default)]
+    pub selected_sequence_ids: Vec<String>,
     pub effects: Vec<DetectedEffectGroup>,
     pub native_auto_count: usize,
     pub needs_user_review_count: usize,
@@ -225,12 +228,31 @@ pub fn analyze_project_effects_with_plugins(
     let mut unmapped_count = 0usize;
 
     for (key, acc) in groups {
-        let rule = find_catalog_rule_for_source(
-            &catalog,
-            project.source_format,
-            &acc.match_name,
-            &acc.display_name,
-        );
+        // For likely third-party plugins (e.g. Neat Video DeNoise, Valhalla Reverb, BCC Blur),
+        // check locally installed cross-NLE plugins BEFORE generic built-in catalog fallback so
+        // installed plugins aren't swallowed by generic built-in rules.
+        let installed_first = if is_likely_third_party_effect(&acc.match_name) {
+            plugin_registry.find_target_matches(
+                project.source_format,
+                target_format,
+                &acc.match_name,
+                &acc.display_name,
+                acc.media_kind,
+            )
+        } else {
+            Vec::new()
+        };
+        let rule = if installed_first.is_empty() {
+            find_catalog_rule_for_source_and_kind(
+                &catalog,
+                project.source_format,
+                acc.media_kind,
+                &acc.match_name,
+                &acc.display_name,
+            )
+        } else {
+            None
+        };
         let (fidelity, notes, available_targets, default_action, category, display_name) =
             if let Some(rule) = rule {
                 let targets: Vec<TargetEffectOption> = rule
@@ -290,13 +312,17 @@ pub fn analyze_project_effects_with_plugins(
                     },
                 )
             } else {
-                let installed_matches = plugin_registry.find_target_matches(
-                    project.source_format,
-                    target_format,
-                    &acc.match_name,
-                    &acc.display_name,
-                    acc.media_kind,
-                );
+                let installed_matches = if !installed_first.is_empty() {
+                    installed_first
+                } else {
+                    plugin_registry.find_target_matches(
+                        project.source_format,
+                        target_format,
+                        &acc.match_name,
+                        &acc.display_name,
+                        acc.media_kind,
+                    )
+                };
                 if !installed_matches.is_empty() {
                     let targets: Vec<TargetEffectOption> = installed_matches
                         .iter()
@@ -377,10 +403,66 @@ pub fn analyze_project_effects_with_plugins(
     EffectMappingPlan {
         source_format: project.source_format,
         target_format,
+        selected_sequence_ids: selected_sequence_ids.to_vec(),
         effects,
         native_auto_count,
         needs_user_review_count,
         unmapped_count,
+    }
+}
+
+fn is_likely_third_party_effect(match_name: &str) -> bool {
+    let lower = match_name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if lower.starts_with("ae.adbe ")
+        || lower.starts_with("premiere.")
+        || lower.starts_with("resolve.")
+        || lower.starts_with("fcp.")
+    {
+        return false;
+    }
+    lower.starts_with("ae.")
+        || lower.starts_with("ofx:")
+        || lower.contains("fxplug:")
+        || lower.contains(".moef")
+        || lower.starts_with("au:")
+        || lower.starts_with("vst3:")
+}
+
+fn format_lumetri_summary(grades: &[nle_core::LumetriData]) -> String {
+    let Some(g) = grades.first() else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    if let Some(v) = g.exposure && v.abs() > 1e-4 {
+        parts.push(format!("Exp={v:+.2}"));
+    }
+    if let Some(v) = g.contrast && v.abs() > 1e-4 {
+        parts.push(format!("Contrast={v:+.1}"));
+    }
+    if let Some(v) = g.saturation && (v - 100.0).abs() > 1e-4 {
+        parts.push(format!("Sat={v:.1}%"));
+    }
+    if let Some(v) = g.temperature && v.abs() > 1e-4 {
+        parts.push(format!("Temp={v:+.1}"));
+    }
+    if let Some(v) = g.tint && v.abs() > 1e-4 {
+        parts.push(format!("Tint={v:+.1}"));
+    }
+    if let Some(v) = g.highlights && v.abs() > 1e-4 {
+        parts.push(format!("Highlights={v:+.1}"));
+    }
+    if let Some(v) = g.shadows && v.abs() > 1e-4 {
+        parts.push(format!("Shadows={v:+.1}"));
+    }
+    if parts.is_empty() {
+        format!("{} grade node(s)", grades.len())
+    } else if grades.len() > 1 {
+        format!("{} (+{} more nodes)", parts.join(", "), grades.len() - 1)
+    } else {
+        parts.join(", ")
     }
 }
 
@@ -416,6 +498,9 @@ pub fn apply_effect_decisions(
     }
 
     for seq in &mut project.sequences {
+        if !plan.selected_sequence_ids.is_empty() && !plan.selected_sequence_ids.contains(&seq.id) {
+            continue;
+        }
         let mut new_markers: Vec<Marker> = Vec::new();
         for track in seq.video_tracks.iter_mut().chain(seq.audio_tracks.iter_mut()) {
             let track_prefix = if track.kind == TrackKind::Video {
@@ -428,46 +513,108 @@ pub fn apply_effect_decisions(
                 let clip_start = clip.start_frame;
                 let clip_dur = clip.duration_frames().max(1);
 
-                // Honor user decision to disable / marker-only native Motion transform
-                if summary.disable_motion_native && !clip.motion.is_identity() {
-                    if inject_markers && matches!(motion_action, Some(MappingAction::PlaceMarkerOnly))
+                // Honor user decision on Motion transform (skip / marker-only / mapped equivalent)
+                if !clip.motion.is_identity() {
+                    if summary.disable_motion_native {
+                        if inject_markers && matches!(motion_action, Some(MappingAction::PlaceMarkerOnly))
+                        {
+                            let m = &clip.motion;
+                            new_markers.push(Marker {
+                                frame: clip_start,
+                                duration_frames: clip_dur,
+                                name: "Skipped FX: Motion (Transform)".to_string(),
+                                comment: format!(
+                                    "[{track_prefix} · {clip_name}] Motion skipped per user choice | Scale={:.1}%, Pos=({:.3},{:.3}), Rot={:.1}°, Crop=({:.1}/{:.1}/{:.1}/{:.1}%)",
+                                    m.scale, m.position_x, m.position_y, m.rotation,
+                                    m.crop_left, m.crop_right, m.crop_top, m.crop_bottom
+                                ),
+                                color: "Yellow".to_string(),
+                                scope: MarkerScope::Sequence,
+                            });
+                            summary.markers_injected += 1;
+                        }
+                        clip.motion = nle_core::MotionTransform::default();
+                    } else if let Some(MappingAction::MapToEquivalent {
+                        ref target_display_name,
+                        add_review_marker,
+                        ..
+                    }) = motion_action
                     {
-                        let m = &clip.motion;
-                        new_markers.push(Marker {
-                            frame: clip_start,
-                            duration_frames: clip_dur,
-                            name: "Skipped FX: Motion (Transform)".to_string(),
-                            comment: format!(
-                                "[{track_prefix} · {clip_name}] Motion skipped per user choice | Scale={:.1}%, Pos=({:.3},{:.3}), Rot={:.1}°, Crop=({:.1}/{:.1}/{:.1}/{:.1}%)",
-                                m.scale, m.position_x, m.position_y, m.rotation,
-                                m.crop_left, m.crop_right, m.crop_top, m.crop_bottom
-                            ),
-                            color: "Yellow".to_string(),
-                            scope: MarkerScope::Sequence,
+                        if inject_markers && add_review_marker {
+                            let m = &clip.motion;
+                            new_markers.push(Marker {
+                                frame: clip_start,
+                                duration_frames: clip_dur,
+                                name: format!("FX → {target_display_name}"),
+                                comment: format!(
+                                    "[{track_prefix} · {clip_name}] Mapped Motion (Transform) → {target_display_name} | Scale={:.1}%, Pos=({:.3},{:.3}), Rot={:.1}°",
+                                    m.scale, m.position_x, m.position_y, m.rotation
+                                ),
+                                color: "Purple".to_string(),
+                                scope: MarkerScope::Sequence,
+                            });
+                            summary.markers_injected += 1;
+                        }
+                        summary.messages.push(ConversionMessage {
+                            severity: Severity::Info,
+                            code: "FX_MAPPED".into(),
+                            sequence: Some(seq.name.clone()),
+                            clip: Some(clip_name.clone()),
+                            message: format!("Motion (Transform) → {target_display_name}"),
                         });
-                        summary.markers_injected += 1;
                     }
-                    clip.motion = nle_core::MotionTransform::default();
                 }
 
-                // Honor user decision to place marker for skipped native Lumetri grades
-                if summary.disable_lumetri_native
-                    && !clip.lumetri_effects.is_empty()
-                    && inject_markers
-                    && matches!(lumetri_action, Some(MappingAction::PlaceMarkerOnly))
-                {
-                    new_markers.push(Marker {
-                        frame: clip_start,
-                        duration_frames: clip_dur,
-                        name: "Skipped FX: Lumetri Color".to_string(),
-                        comment: format!(
-                            "[{track_prefix} · {clip_name}] {} Lumetri color grade(s) replaced with marker per user choice",
-                            clip.lumetri_effects.len()
-                        ),
-                        color: "Yellow".to_string(),
-                        scope: MarkerScope::Sequence,
-                    });
-                    summary.markers_injected += 1;
+                // Honor user decision on Lumetri / primary color grades (skip / marker-only / mapped equivalent)
+                if !clip.lumetri_effects.is_empty() {
+                    if summary.disable_lumetri_native {
+                        if inject_markers
+                            && matches!(lumetri_action, Some(MappingAction::PlaceMarkerOnly))
+                        {
+                            let detail = format_lumetri_summary(&clip.lumetri_effects);
+                            new_markers.push(Marker {
+                                frame: clip_start,
+                                duration_frames: clip_dur,
+                                name: "Skipped FX: Lumetri Color".to_string(),
+                                comment: format!(
+                                    "[{track_prefix} · {clip_name}] Lumetri color grade replaced with marker per user choice | {detail}"
+                                ),
+                                color: "Yellow".to_string(),
+                                scope: MarkerScope::Sequence,
+                            });
+                            summary.markers_injected += 1;
+                        }
+                    } else if let Some(MappingAction::MapToEquivalent {
+                        ref target_display_name,
+                        add_review_marker,
+                        ..
+                    }) = lumetri_action
+                    {
+                        let detail = format_lumetri_summary(&clip.lumetri_effects);
+                        if inject_markers && add_review_marker {
+                            new_markers.push(Marker {
+                                frame: clip_start,
+                                duration_frames: clip_dur,
+                                name: format!("FX → {target_display_name}"),
+                                comment: format!(
+                                    "[{track_prefix} · {clip_name}] Mapped Lumetri Color → {target_display_name} | {detail}"
+                                ),
+                                color: "Purple".to_string(),
+                                scope: MarkerScope::Sequence,
+                            });
+                            summary.markers_injected += 1;
+                        }
+                        summary.messages.push(ConversionMessage {
+                            severity: Severity::Info,
+                            code: "FX_MAPPED".into(),
+                            sequence: Some(seq.name.clone()),
+                            clip: Some(clip_name.clone()),
+                            message: format!(
+                                "Lumetri Color → {target_display_name} (review marker {})",
+                                if inject_markers && add_review_marker { "placed" } else { "disabled" }
+                            ),
+                        });
+                    }
                 }
                 for eff in &mut clip.effects {
                     if eff.is_intrinsic {
@@ -635,9 +782,9 @@ pub fn apply_effect_decisions(
             }
 
             // Apply decisions to non-standard / third-party / app-exclusive transitions
-            for tr in &track.transitions {
+            track.transitions.retain(|tr| {
                 if is_standard_native_transition(&tr.effect_id, &tr.name) {
-                    continue;
+                    return true;
                 }
                 let match_name = if tr.effect_id.is_empty() {
                     tr.name.as_str()
@@ -652,7 +799,7 @@ pub fn apply_effect_decisions(
                 let dur = (tr.end_frame - tr.start_frame).max(1);
 
                 match action {
-                    MappingAction::NativeConvert => {}
+                    MappingAction::NativeConvert => true,
                     MappingAction::MapToEquivalent {
                         target_display_name,
                         add_review_marker,
@@ -684,6 +831,7 @@ pub fn apply_effect_decisions(
                                 if inject_markers && add_review_marker { "placed" } else { "disabled" }
                             ),
                         });
+                        true
                     }
                     MappingAction::PlaceMarkerOnly => {
                         if inject_markers {
@@ -710,6 +858,7 @@ pub fn apply_effect_decisions(
                                 tr.name, match_name
                             ),
                         });
+                        true
                     }
                     MappingAction::Skip => {
                         summary.messages.push(ConversionMessage {
@@ -719,9 +868,10 @@ pub fn apply_effect_decisions(
                             clip: None,
                             message: format!("Skipped transition '{}' per user choice", tr.name),
                         });
+                        false
                     }
                 }
-            }
+            });
         }
         seq.markers.extend(new_markers);
     }
@@ -1004,5 +1154,193 @@ mod tests {
         assert!(project.sequences[0].video_tracks[0].clips[0].motion.is_identity());
         assert_eq!(summary.markers_injected, 1);
         assert!(project.sequences[0].markers[0].name.contains("Motion"));
+    }
+
+    #[test]
+    fn scopes_effect_decisions_to_selected_sequences_removes_skipped_transitions_and_tightens_catalog() {
+        let mut project = Project::default();
+        project.sequences.push(Sequence {
+            id: "seq-selected".into(),
+            name: "Selected".into(),
+            kind: SequenceKind::Timeline,
+            width: 1920,
+            height: 1080,
+            frame_rate: Rational::FPS_25,
+            duration_frames: 100,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![Track {
+                index: 1,
+                kind: TrackKind::Video,
+                name: "V1".into(),
+                enabled: true,
+                locked: false,
+                muted: false,
+                solo: false,
+                audio_channels: 0,
+                output_bus_id: None,
+                clips: vec![Clip {
+                    id: "c1".into(),
+                    name: "A.mov".into(),
+                    start_frame: 0,
+                    end_frame: 100,
+                    lumetri_effects: vec![LumetriData {
+                        order: 0,
+                        display_name: "Lumetri Color".into(),
+                        exposure: Some(0.75),
+                        contrast: Some(12.0),
+                        ..Default::default()
+                    }],
+                    effects: vec![EffectInstance {
+                        id: "e1".into(),
+                        match_name: "AE.ADBE Equalize".into(),
+                        display_name: "Equalize".into(),
+                        category: EffectCategory::Color,
+                        media_kind: TrackKind::Video,
+                        enabled: true,
+                        is_intrinsic: false,
+                        is_animated: false,
+                        parameters: vec![],
+                    }],
+                    ..Default::default()
+                }],
+                transitions: vec![Transition {
+                    name: "Film Impact Whip".into(),
+                    effect_id: "AE.Impact_Whip".into(),
+                    start_frame: 40,
+                    end_frame: 60,
+                    alignment: "center".into(),
+                }],
+                markers: vec![],
+            }],
+            audio_tracks: vec![Track {
+                index: 1,
+                kind: TrackKind::Audio,
+                name: "A1".into(),
+                enabled: true,
+                locked: false,
+                muted: false,
+                solo: false,
+                audio_channels: 2,
+                output_bus_id: None,
+                clips: vec![Clip {
+                    id: "a1".into(),
+                    name: "A.mov".into(),
+                    media_kind: MediaKind::Audio,
+                    start_frame: 0,
+                    end_frame: 100,
+                    effects: vec![EffectInstance {
+                        id: "aeq".into(),
+                        match_name: "AE.ADBE Graphic Equalizer (10 Bands)".into(),
+                        display_name: "Graphic Equalizer (10 Bands)".into(),
+                        category: EffectCategory::Audio,
+                        media_kind: TrackKind::Audio,
+                        enabled: true,
+                        is_intrinsic: false,
+                        is_animated: false,
+                        parameters: vec![],
+                    }],
+                    ..Default::default()
+                }],
+                transitions: vec![],
+                markers: vec![],
+            }],
+            audio_buses: vec![],
+            markers: vec![],
+            metadata: BTreeMap::new(),
+        });
+        project.sequences.push(Sequence {
+            id: "seq-unselected".into(),
+            name: "Unselected".into(),
+            kind: SequenceKind::Timeline,
+            width: 1920,
+            height: 1080,
+            frame_rate: Rational::FPS_25,
+            duration_frames: 100,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![Track {
+                index: 1,
+                kind: TrackKind::Video,
+                name: "V1".into(),
+                enabled: true,
+                locked: false,
+                muted: false,
+                solo: false,
+                audio_channels: 0,
+                output_bus_id: None,
+                clips: vec![Clip {
+                    id: "c2".into(),
+                    name: "B.mov".into(),
+                    start_frame: 0,
+                    end_frame: 100,
+                    effects: vec![EffectInstance {
+                        id: "e2".into(),
+                        match_name: "AE.CustomUnselectedFX".into(),
+                        display_name: "Unselected FX".into(),
+                        category: EffectCategory::Other,
+                        media_kind: TrackKind::Video,
+                        enabled: true,
+                        is_intrinsic: false,
+                        is_animated: false,
+                        parameters: vec![],
+                    }],
+                    ..Default::default()
+                }],
+                transitions: vec![],
+                markers: vec![],
+            }],
+            audio_tracks: vec![],
+            audio_buses: vec![],
+            markers: vec![],
+            metadata: BTreeMap::new(),
+        });
+
+        let selected = vec!["seq-selected".to_string()];
+        let plan = analyze_project_effects(&project, &selected, NleFormat::FinalCutPro);
+
+        // Video "Equalize" must NOT match audio Parametric EQ
+        let eq_vid = plan
+            .effects
+            .iter()
+            .find(|e| e.key == "ae.adbe equalize")
+            .expect("video equalize");
+        assert_eq!(eq_vid.category, EffectCategory::Color);
+        assert_eq!(eq_vid.fidelity, MappingFidelity::Unmapped);
+
+        // Audio "Graphic Equalizer (10 Bands)" must match Audio Parametric EQ, NOT Video Essential Graphics Title!
+        let geq = plan
+            .effects
+            .iter()
+            .find(|e| e.key == "ae.adbe graphic equalizer (10 bands)")
+            .expect("audio graphic eq");
+        assert_eq!(geq.category, EffectCategory::Audio);
+
+        // Skip the non-standard transition; leave Lumetri on default MapToEquivalent -> FCP Color Wheels
+        let mut decisions = UserEffectDecisions::default();
+        decisions
+            .actions
+            .insert("ae.impact_whip".into(), MappingAction::Skip);
+        let summary = apply_effect_decisions(&mut project, &plan, &decisions, true);
+
+        // Unselected sequence must remain completely untouched (0 markers, 0 messages)
+        assert!(project.sequences[1].markers.is_empty());
+        assert!(
+            !summary
+                .messages
+                .iter()
+                .any(|m| m.sequence.as_deref() == Some("Unselected"))
+        );
+
+        // Skipped non-standard transition must actually be removed from the track
+        assert!(project.sequences[0].video_tracks[0].transitions.is_empty());
+
+        // Lumetri -> FCP Color Wheels MapToEquivalent must inject a review marker with actual values
+        assert!(project.sequences[0]
+            .markers
+            .iter()
+            .any(|m| m.comment.contains("Exp=+0.75") && m.comment.contains("Contrast=+12.0")));
     }
 }

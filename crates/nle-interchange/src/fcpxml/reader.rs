@@ -807,6 +807,7 @@ impl ParseContext {
         markers: &mut Vec<Marker>,
     ) {
         let children: Vec<Node<'_, '_>> = spine_node.children().filter(|n| n.is_element()).collect();
+        let is_secondary = spine_lane != 0;
         let mut cursor = spine_origin;
         for (idx, child) in children.iter().copied().enumerate() {
             let tag = child.tag_name().name();
@@ -826,13 +827,22 @@ impl ParseContext {
                     (true, false) => "end",
                     _ => "center",
                 };
-                self.parse_transition(child, cursor, spine_lane, alignment, tb, markers);
+                self.parse_transition(
+                    child,
+                    cursor,
+                    if is_secondary { Some(spine_origin) } else { None },
+                    spine_lane,
+                    alignment,
+                    tb,
+                    markers,
+                );
                 continue;
             }
-            let elem_offset = child
-                .attribute("offset")
-                .and_then(FcpTime::parse)
-                .unwrap_or(cursor);
+            let elem_offset = match child.attribute("offset").and_then(FcpTime::parse) {
+                Some(raw_off) if is_secondary => spine_origin + raw_off,
+                Some(raw_off) => raw_off,
+                None => cursor,
+            };
             let elem_dur = child
                 .attribute("duration")
                 .and_then(FcpTime::parse)
@@ -1042,6 +1052,9 @@ impl ParseContext {
                 blend_mode: adj.blend_mode,
                 volume_db: 0.0,
                 volume_keyframes: Vec::new(),
+                pan: 0.0,
+                pan_keyframes: Vec::new(),
+                pitch_semitones: 0.0,
                 fade_in_frames: adj.video_fade_in_frames,
                 fade_out_frames: adj.video_fade_out_frames,
                 lumetri_effects: Vec::new(),
@@ -1089,6 +1102,9 @@ impl ParseContext {
                 blend_mode: BlendMode::Normal,
                 volume_db: adj.volume_db,
                 volume_keyframes: adj.volume_keyframes,
+                pan: adj.pan,
+                pan_keyframes: adj.pan_keyframes,
+                pitch_semitones: 0.0,
                 fade_in_frames: adj.audio_fade_in_frames,
                 fade_out_frames: adj.audio_fade_out_frames,
                 lumetri_effects: Vec::new(),
@@ -1388,6 +1404,22 @@ impl ParseContext {
             }
         }
 
+        let (pan, pan_keyframes) = if !is_video {
+            let p = if own.pan.abs() > 1e-3 {
+                own.pan
+            } else {
+                parent_adj.map(|pa| pa.pan).unwrap_or(0.0)
+            };
+            let pk = if !own.pan_keyframes.is_empty() {
+                own.pan_keyframes
+            } else {
+                parent_adj.map(|pa| pa.pan_keyframes.clone()).unwrap_or_default()
+            };
+            (p, pk)
+        } else {
+            (0.0, Vec::new())
+        };
+
         let clip = Clip {
             id: self.alloc_id("clip"),
             name: clip_name,
@@ -1424,6 +1456,9 @@ impl ParseContext {
             blend_mode,
             volume_db,
             volume_keyframes,
+            pan,
+            pan_keyframes,
+            pitch_semitones: 0.0,
             fade_in_frames,
             fade_out_frames,
             lumetri_effects: Vec::new(),
@@ -1571,6 +1606,9 @@ impl ParseContext {
             blend_mode: adj.blend_mode,
             volume_db: 0.0,
             volume_keyframes: Vec::new(),
+            pan: 0.0,
+            pan_keyframes: Vec::new(),
+            pitch_semitones: 0.0,
             fade_in_frames: adj.video_fade_in_frames,
             fade_out_frames: adj.video_fade_out_frames,
             lumetri_effects: Vec::new(),
@@ -1612,6 +1650,9 @@ impl ParseContext {
                 blend_mode: BlendMode::Normal,
                 volume_db: adj.volume_db,
                 volume_keyframes: adj.volume_keyframes,
+                pan: adj.pan,
+                pan_keyframes: adj.pan_keyframes,
+                pitch_semitones: 0.0,
                 fade_in_frames: adj.audio_fade_in_frames,
                 fade_out_frames: adj.audio_fade_out_frames,
                 lumetri_effects: Vec::new(),
@@ -1664,9 +1705,11 @@ impl ParseContext {
         let enabled = node.attribute("enabled").map(|s| s != "0").unwrap_or(true);
 
         // Determine active video & audio angles from <mc-source angleID="..." srcEnable="..."/>
+        // and remember the active video <mc-source> node so its DTD-compliant video adjustments/filters are parsed.
         let mut video_angle: Option<String> = None;
         let mut audio_angle: Option<String> = None;
         let mut has_audio_source = false;
+        let mut video_mc_source: Option<Node<'_, '_>> = None;
         for src in node.children().filter(|n| n.is_element() && n.has_tag_name("mc-source")) {
             let aid = src.attribute("angleID").unwrap_or("");
             let resolved_angle = angle_names
@@ -1674,7 +1717,10 @@ impl ParseContext {
                 .cloned()
                 .or_else(|| if !aid.is_empty() { Some(aid.to_string()) } else { None });
             match src.attribute("srcEnable").unwrap_or("all") {
-                "video" => video_angle = resolved_angle,
+                "video" => {
+                    video_angle = resolved_angle;
+                    video_mc_source = Some(src);
+                }
                 "audio" => {
                     has_audio_source = true;
                     audio_angle = resolved_angle;
@@ -1683,6 +1729,7 @@ impl ParseContext {
                     video_angle = resolved_angle.clone();
                     audio_angle = resolved_angle;
                     has_audio_source = true;
+                    video_mc_source = Some(src);
                 }
             }
         }
@@ -1692,7 +1739,7 @@ impl ParseContext {
 
         let (speed_percent, reversed, src_in_frame, src_out_frame, speed_keyframes) =
             parse_retiming_and_source_range(node, local_start, dur_time, mc_start, mc_seq.frame_rate);
-        let adj = self.parse_clip_adjustments_and_effects(
+        let mut adj = self.parse_clip_adjustments_and_effects(
             node,
             local_start,
             dur_time,
@@ -1701,6 +1748,28 @@ impl ParseContext {
             tb.seq_height,
             TrackKind::Video,
         );
+        if let Some(v_src) = video_mc_source {
+            let src_adj = self.parse_clip_adjustments_and_effects(
+                v_src,
+                local_start,
+                dur_time,
+                tb.seq_fps,
+                tb.seq_width,
+                tb.seq_height,
+                TrackKind::Video,
+            );
+            if !src_adj.motion.is_identity() {
+                adj.motion = src_adj.motion;
+            }
+            if (src_adj.opacity - 100.0).abs() > 1e-4 || !src_adj.opacity_keyframes.is_empty() {
+                adj.opacity = src_adj.opacity;
+                adj.opacity_keyframes = src_adj.opacity_keyframes;
+            }
+            if !src_adj.blend_mode.is_normal() {
+                adj.blend_mode = src_adj.blend_mode;
+            }
+            adj.effects.extend(src_adj.effects);
+        }
 
         let emit_audio = has_audio_source && !mc_seq.audio_tracks.is_empty();
         let link_group_id = if emit_audio {
@@ -1741,6 +1810,9 @@ impl ParseContext {
             blend_mode: adj.blend_mode,
             volume_db: 0.0,
             volume_keyframes: Vec::new(),
+            pan: 0.0,
+            pan_keyframes: Vec::new(),
+            pitch_semitones: 0.0,
             fade_in_frames: adj.video_fade_in_frames,
             fade_out_frames: adj.video_fade_out_frames,
             lumetri_effects: Vec::new(),
@@ -1782,6 +1854,9 @@ impl ParseContext {
                 blend_mode: BlendMode::Normal,
                 volume_db: adj.volume_db,
                 volume_keyframes: adj.volume_keyframes,
+                pan: adj.pan,
+                pan_keyframes: adj.pan_keyframes,
+                pitch_semitones: 0.0,
                 fade_in_frames: adj.audio_fade_in_frames,
                 fade_out_frames: adj.audio_fade_out_frames,
                 lumetri_effects: Vec::new(),
@@ -1852,19 +1927,24 @@ impl ParseContext {
         self.walk_connected_children(node, timeline_offset, local_start, tb, markers);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn parse_transition(
         &mut self,
         node: Node<'_, '_>,
         fallback_offset: FcpTime,
+        secondary_origin: Option<FcpTime>,
         lane: i32,
         alignment: &str,
         tb: &mut TrackBuilder,
         markers: &mut Vec<Marker>,
     ) {
-        let offset = node
-            .attribute("offset")
-            .and_then(FcpTime::parse)
-            .unwrap_or(fallback_offset);
+        let offset = match node.attribute("offset").and_then(FcpTime::parse) {
+            Some(raw_off) => match secondary_origin {
+                Some(origin) => origin + raw_off,
+                None => raw_off,
+            },
+            None => fallback_offset,
+        };
         let dur = node
             .attribute("duration")
             .and_then(FcpTime::parse)
@@ -1973,6 +2053,8 @@ impl ParseContext {
         let mut blend_mode = BlendMode::Normal;
         let mut volume_db = 0.0_f64;
         let mut volume_keyframes: Vec<ScalarKeyframe> = Vec::new();
+        let mut pan = 0.0_f64;
+        let mut pan_keyframes: Vec<ScalarKeyframe> = Vec::new();
         let mut video_fade_in_frames = 0i64;
         let mut video_fade_out_frames = 0i64;
         let mut audio_fade_in_frames = 0i64;
@@ -1997,9 +2079,17 @@ impl ParseContext {
                     }
                     if let Some(sc) = child.attribute("scale")
                         && let Some((sx, sy)) = parse_f64_pair(sc) {
-                            motion.scale = sx * 100.0;
-                            if (sx - sy).abs() > 1e-4 {
-                                motion.scale_y = Some(sy * 100.0);
+                            if sx < 0.0 {
+                                motion.flip_h = true;
+                            }
+                            if sy < 0.0 {
+                                motion.flip_v = true;
+                            }
+                            let abs_x = sx.abs();
+                            let abs_y = sy.abs();
+                            motion.scale = abs_x * 100.0;
+                            if (abs_x - abs_y).abs() > 1e-4 {
+                                motion.scale_y = Some(abs_y * 100.0);
                             }
                         }
                     if let Some(rot) = child.attribute("rotation").and_then(|s| s.parse::<f64>().ok())
@@ -2042,18 +2132,27 @@ impl ParseContext {
                                     |sx, sy| (sx * 100.0, sy * 100.0),
                                 );
                                 if let Some(first) = kfs.first() {
-                                    motion.scale = first.x;
-                                    if (first.x - first.y).abs() > 1e-2 {
-                                        motion.scale_y = Some(first.y);
+                                    if first.x < 0.0 {
+                                        motion.flip_h = true;
+                                    }
+                                    if first.y < 0.0 {
+                                        motion.flip_v = true;
+                                    }
+                                    let ax = first.x.abs();
+                                    let ay = first.y.abs();
+                                    motion.scale = ax;
+                                    if (ax - ay).abs() > 1e-2 {
+                                        motion.scale_y = Some(ay);
                                     }
                                 }
                                 if kfs.len() > 1 {
-                                    let non_uniform = kfs.iter().any(|k| (k.x - k.y).abs() > 1e-2);
+                                    let non_uniform =
+                                        kfs.iter().any(|k| (k.x.abs() - k.y.abs()).abs() > 1e-2);
                                     motion.scale_keyframes = kfs
                                         .iter()
                                         .map(|k| ScalarKeyframe {
                                             time_sec: k.time_sec,
-                                            value: k.x,
+                                            value: k.x.abs(),
                                         })
                                         .collect();
                                     if non_uniform {
@@ -2061,7 +2160,7 @@ impl ParseContext {
                                             .iter()
                                             .map(|k| ScalarKeyframe {
                                                 time_sec: k.time_sec,
-                                                value: k.y,
+                                                value: k.y.abs(),
                                             })
                                             .collect();
                                     }
@@ -2324,6 +2423,41 @@ impl ParseContext {
                         }
                     }
                 }
+                "adjust-panner" => {
+                    if let Some(amt) = child
+                        .attribute("amount")
+                        .and_then(|s| s.trim().parse::<f64>().ok())
+                        .filter(|v| v.is_finite())
+                    {
+                        pan = amt.clamp(-100.0, 100.0);
+                    }
+                    for param in child
+                        .children()
+                        .filter(|n| n.is_element() && n.has_tag_name("param"))
+                    {
+                        let pname = param.attribute("name").unwrap_or("").to_ascii_lowercase();
+                        if pname == "amount" || pname == "pan" || pname.is_empty() {
+                            let kfs = parse_fcpxml_scalar_keyframes(
+                                param,
+                                clip_local_start,
+                                clip_dur_sec,
+                                |s| {
+                                    s.trim()
+                                        .parse::<f64>()
+                                        .ok()
+                                        .filter(|v| v.is_finite())
+                                        .map(|v| v.clamp(-100.0, 100.0))
+                                },
+                            );
+                            if let Some(first) = kfs.first() {
+                                pan = first.value;
+                            }
+                            if kfs.len() > 1 {
+                                pan_keyframes = kfs;
+                            }
+                        }
+                    }
+                }
                 "adjust-stabilization" => {
                     let stab_type = child.attribute("type").unwrap_or("automatic");
                     let mut params = vec![EffectParameter {
@@ -2418,6 +2552,8 @@ impl ParseContext {
             blend_mode,
             volume_db,
             volume_keyframes,
+            pan,
+            pan_keyframes,
             video_fade_in_frames,
             video_fade_out_frames,
             audio_fade_in_frames,
@@ -2755,6 +2891,8 @@ struct ClipAdjustments {
     blend_mode: BlendMode,
     volume_db: f64,
     volume_keyframes: Vec<ScalarKeyframe>,
+    pan: f64,
+    pan_keyframes: Vec<ScalarKeyframe>,
     video_fade_in_frames: i64,
     video_fade_out_frames: i64,
     audio_fade_in_frames: i64,

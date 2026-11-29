@@ -1297,4 +1297,288 @@ mod tests {
         assert!((aclip.volume_keyframes[1].value - 0.0).abs() < 0.05);
         assert!((aclip.volume_keyframes[2].value - 15.0).abs() < 0.05);
     }
+
+    #[test]
+    fn roundtrips_time_remapping_flip_and_audio_pan_pitch() {
+        use nle_core::*;
+        use std::collections::BTreeMap;
+
+        let project = Project {
+            name: "PremiereRampFlipPanPitch".into(),
+            source_format: NleFormat::DaVinciResolve,
+            media_assets: vec![MediaAsset {
+                id: "m1".into(),
+                name: "Action.mov".into(),
+                path: "/Media/Action.mov".into(),
+                media_kind: MediaKind::Video,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 500,
+                source_tc_frame: 0,
+                source_tc_string: "00:00:00:00".into(),
+                audio_channels: 2,
+                audio_sample_rate: 48_000,
+                color_space: None,
+                video_codec: None,
+                audio_codec: None,
+                alpha_mode: AlphaMode::Default,
+                data_levels: DataLevels::Auto,
+                pixel_aspect_ratio: None,
+                metadata: BTreeMap::new(),
+                custom_metadata: BTreeMap::new(),
+            }],
+            sequences: vec![Sequence {
+                id: "seq-1".into(),
+                name: "Main".into(),
+                kind: SequenceKind::Timeline,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 200,
+                start_tc_frame: 0,
+                mark_in: None,
+                mark_out: None,
+                video_tracks: vec![Track {
+                    index: 1,
+                    kind: TrackKind::Video,
+                    name: "V1".into(),
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 0,
+                    output_bus_id: None,
+                    clips: vec![
+                        Clip {
+                            id: "v1".into(),
+                            name: "RampAndFlipH.mov".into(),
+                            media_id: "m1".into(),
+                            media_path: "/Media/Action.mov".into(),
+                            media_kind: MediaKind::Video,
+                            start_frame: 0,
+                            end_frame: 100,
+                            source_in_frame: 50,
+                            source_out_frame: 175,
+                            source_fps: Rational::FPS_25,
+                            source_width: 1920,
+                            source_height: 1080,
+                            speed_percent: 125.0,
+                            speed_keyframes: vec![
+                                SpeedKeyframe {
+                                    timeline_sec: 0.0,
+                                    source_sec: 2.0,
+                                },
+                                SpeedKeyframe {
+                                    timeline_sec: 2.0,
+                                    source_sec: 3.0,
+                                },
+                                SpeedKeyframe {
+                                    timeline_sec: 4.0,
+                                    source_sec: 7.0,
+                                },
+                            ],
+                            motion: MotionTransform {
+                                flip_h: true,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                        Clip {
+                            id: "v2".into(),
+                            name: "FlipBothOnly.mov".into(),
+                            media_id: "m1".into(),
+                            media_path: "/Media/Action.mov".into(),
+                            media_kind: MediaKind::Video,
+                            start_frame: 100,
+                            end_frame: 150,
+                            source_in_frame: 0,
+                            source_out_frame: 50,
+                            source_fps: Rational::FPS_25,
+                            source_width: 1920,
+                            source_height: 1080,
+                            motion: MotionTransform {
+                                flip_h: true,
+                                flip_v: true,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                    ],
+                    transitions: vec![],
+                    markers: vec![],
+                }],
+                audio_tracks: vec![Track {
+                    index: 1,
+                    kind: TrackKind::Audio,
+                    name: "A1".into(),
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 2,
+                    output_bus_id: None,
+                    clips: vec![
+                        Clip {
+                            id: "a1".into(),
+                            name: "StaticPanPitch.mov".into(),
+                            media_id: "m1".into(),
+                            media_path: "/Media/Action.mov".into(),
+                            media_kind: MediaKind::Audio,
+                            start_frame: 0,
+                            end_frame: 50,
+                            source_in_frame: 0,
+                            source_out_frame: 50,
+                            source_fps: Rational::FPS_25,
+                            audio_channel: 1,
+                            volume_db: -4.0,
+                            pan: -35.0,
+                            pitch_semitones: 2.5,
+                            ..Default::default()
+                        },
+                        Clip {
+                            id: "a2".into(),
+                            name: "AnimPanPitch.mov".into(),
+                            media_id: "m1".into(),
+                            media_path: "/Media/Action.mov".into(),
+                            media_kind: MediaKind::Audio,
+                            start_frame: 50,
+                            end_frame: 150,
+                            source_in_frame: 25,
+                            source_out_frame: 125,
+                            source_fps: Rational::FPS_25,
+                            audio_channel: 1,
+                            pan: -75.0,
+                            pan_keyframes: vec![
+                                ScalarKeyframe {
+                                    time_sec: 0.0,
+                                    value: -75.0,
+                                },
+                                ScalarKeyframe {
+                                    time_sec: 2.0,
+                                    value: 0.0,
+                                },
+                                ScalarKeyframe {
+                                    time_sec: 4.0,
+                                    value: 75.0,
+                                },
+                            ],
+                            pitch_semitones: -3.0,
+                            ..Default::default()
+                        },
+                    ],
+                    transitions: vec![],
+                    markers: vec![],
+                }],
+                audio_buses: vec![],
+                markers: vec![],
+                metadata: BTreeMap::new(),
+            }],
+            ..Default::default()
+        };
+
+        let (xml, report) = build_prproj_xml(
+            &project,
+            &ConversionOptions {
+                target_format: NleFormat::PremierePro,
+                ..Default::default()
+            },
+        )
+        .expect("build prproj");
+        assert!(
+            report.messages.iter().any(|m| m.code == "SPEED_RAMP_NATIVE" && m.severity == Severity::Info),
+            "expected native Time Remapping info message"
+        );
+        assert!(
+            !report.messages.iter().any(|m| m.code == "SPEED_RAMP"),
+            "should not emit fallback SPEED_RAMP warning"
+        );
+
+        let reread = parse_prproj_xml(&xml, "Roundtrip").expect("reread prproj");
+        let seq = &reread.sequences[0];
+
+        let v1 = &seq.video_tracks[0].clips[0];
+        assert!(v1.effects.is_empty(), "Flip/Time Remapping must not leak into unmapped effects");
+        assert!(v1.motion.flip_h);
+        assert!(!v1.motion.flip_v);
+        assert_eq!(v1.speed_keyframes.len(), 3);
+        assert!((v1.speed_keyframes[0].timeline_sec - 0.0).abs() < 1e-4);
+        assert!((v1.speed_keyframes[0].source_sec - 2.0).abs() < 1e-4);
+        assert!((v1.speed_keyframes[1].timeline_sec - 2.0).abs() < 1e-4);
+        assert!((v1.speed_keyframes[1].source_sec - 3.0).abs() < 1e-4);
+        assert!((v1.speed_keyframes[2].timeline_sec - 4.0).abs() < 1e-4);
+        assert!((v1.speed_keyframes[2].source_sec - 7.0).abs() < 1e-4);
+        assert!((v1.speed_percent - 125.0).abs() < 1e-2);
+
+        let v2 = &seq.video_tracks[0].clips[1];
+        assert!(v2.motion.flip_h);
+        assert!(v2.motion.flip_v);
+        assert!(v2.effects.is_empty());
+
+        let a1 = &seq.audio_tracks[0].clips[0];
+        assert!(a1.effects.is_empty(), "Panner/PitchShifter must not leak into unmapped effects");
+        assert!((a1.volume_db - (-4.0)).abs() < 0.05);
+        assert!((a1.pan - (-35.0)).abs() < 1e-3);
+        assert!(a1.pan_keyframes.is_empty());
+        assert!((a1.pitch_semitones - 2.5).abs() < 1e-3);
+
+        let a2 = &seq.audio_tracks[0].clips[1];
+        assert!(a2.effects.is_empty());
+        assert!(a2.volume_db.abs() < 0.05);
+        assert!((a2.pan - (-75.0)).abs() < 1e-3);
+        assert_eq!(a2.pan_keyframes.len(), 3);
+        assert!((a2.pan_keyframes[1].time_sec - 2.0).abs() < 1e-3);
+        assert!((a2.pan_keyframes[1].value - 0.0).abs() < 1e-3);
+        assert!((a2.pan_keyframes[2].value - 75.0).abs() < 1e-3);
+        assert!((a2.pitch_semitones - (-3.0)).abs() < 1e-3);
+
+        // Also verify a 2-keyframe smooth acceleration ramp (50% -> 250% over 4s) subdivides into a parabolic curve
+        let two_kf_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<PremiereData Version="3">
+  <Sequence ObjectID="1" ObjectUID="seq-tr2">
+    <Name>TwoKfRamp</Name>
+    <TrackGroups><TrackGroup><Second ObjectRef="2"/></TrackGroup></TrackGroups>
+  </Sequence>
+  <VideoTrackGroup ObjectID="2">
+    <FrameRect>0,0,1920,1080</FrameRect>
+    <TrackGroup><FrameRate>10160640000</FrameRate><Tracks><Track ObjectRef="3"/></Tracks></TrackGroup>
+  </VideoTrackGroup>
+  <VideoClipTrack ObjectID="3">
+    <ClipTrack><ClipItems><TrackItems><TrackItem ObjectRef="4"/></TrackItems></ClipItems></ClipTrack>
+  </VideoClipTrack>
+  <VideoClipTrackItem ObjectID="4">
+    <ClipTrackItem>
+      <ComponentOwner><Components ObjectRef="10"/></ComponentOwner>
+      <TrackItem><Start>0</Start><End>1016064000000</End></TrackItem>
+      <SubClip ObjectRef="5"/>
+    </ClipTrackItem>
+  </VideoClipTrackItem>
+  <SubClip ObjectID="5"><Name>SmoothRamp.mov</Name><Clip ObjectRef="6"/></SubClip>
+  <VideoClip ObjectID="6"><Clip><Source ObjectRef="7"/><InPoint>0</InPoint><OutPoint>1524096000000</OutPoint></Clip></VideoClip>
+  <VideoMediaSource ObjectID="7"><MediaSource><Media ObjectURef="m-tr2"/></MediaSource></VideoMediaSource>
+  <Media ObjectUID="m-tr2"><FilePath>/Media/SmoothRamp.mov</FilePath></Media>
+  <VideoComponentChain ObjectID="10">
+    <ComponentChain><Components><Component ObjectRef="11"/></Components></ComponentChain>
+  </VideoComponentChain>
+  <VideoFilterComponent ObjectID="11">
+    <Component><DisplayName>Time Remapping</DisplayName><Params><Param ObjectRef="12"/></Params></Component>
+    <MatchName>AE.ADBE Time Remapping</MatchName>
+  </VideoFilterComponent>
+  <VideoComponentParam ObjectID="12">
+    <Name>Speed</Name>
+    <ParameterID>1</ParameterID>
+    <UnitsString>%</UnitsString>
+    <IsTimeVarying>true</IsTimeVarying>
+    <Keyframes>0,50.0,0,0,0,0,0,0;1016064000000,250.0,0,0,0,0,0,0;</Keyframes>
+  </VideoComponentParam>
+</PremiereData>"#;
+        let parsed2 = parse_prproj_xml(two_kf_xml, "SmoothRamp").expect("parse 2-kf ramp");
+        let c2 = &parsed2.sequences[0].video_tracks[0].clips[0];
+        assert_eq!(c2.speed_keyframes.len(), 5);
+        // At t=2.0s (u=0.5): source_sec = 2.0 * (50 + 0.5*0.5*200)/100 = 2.0s; at t=4.0s: 6.0s (150% avg)
+        assert!((c2.speed_keyframes[2].timeline_sec - 2.0).abs() < 1e-4);
+        assert!((c2.speed_keyframes[2].source_sec - 2.0).abs() < 1e-4);
+        assert!((c2.speed_keyframes[4].source_sec - 6.0).abs() < 1e-4);
+        assert!((c2.speed_percent - 150.0).abs() < 1e-2);
+    }
 }

@@ -401,9 +401,13 @@ fn expand_container_clip(
             let composed_opacity = ((inner.opacity / 100.0) * (outer.opacity / 100.0) * 100.0)
                 .clamp(0.0, 100.0);
 
-            // Preserve inner motion if non-identity, otherwise inherit outer motion.
+            // Preserve inner motion if non-identity (composing outer flip flags via XOR),
+            // otherwise inherit outer motion.
             let composed_motion = if !inner.motion.is_identity() {
-                inner.motion.clone()
+                let mut m = inner.motion.clone();
+                m.flip_h ^= outer.motion.flip_h;
+                m.flip_v ^= outer.motion.flip_v;
+                m
             } else {
                 outer.motion.clone()
             };
@@ -438,11 +442,14 @@ fn expand_container_clip(
             flat.enabled = outer.enabled && inner.enabled;
             flat.opacity = composed_opacity;
             flat.volume_db = (inner.volume_db + outer.volume_db).clamp(crate::AUDIO_SILENCE_DB, 24.0);
+            flat.pan = (inner.pan + outer.pan).clamp(-100.0, 100.0);
+            flat.pitch_semitones = (inner.pitch_semitones + outer.pitch_semitones).clamp(-24.0, 24.0);
             if trim_head_inner > 0.5 {
                 let trim_sec = trim_head_inner / inner_fps_f;
                 let max_sec = ((clipped_end - clipped_start).max(1) as f64) / parent_fps_f;
                 shift_scalar_keyframes(&mut flat.opacity_keyframes, trim_sec, max_sec);
                 shift_scalar_keyframes(&mut flat.volume_keyframes, trim_sec, max_sec);
+                shift_scalar_keyframes(&mut flat.pan_keyframes, trim_sec, max_sec);
                 flat.fade_in_frames = (flat.fade_in_frames - trim_head_inner.round() as i64).max(0);
             }
             if trim_tail_inner > 0.5 {

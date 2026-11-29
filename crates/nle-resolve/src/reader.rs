@@ -12,7 +12,8 @@ use nle_core::{
     frames_to_timecode, AlphaMode, BlendMode, Clip, ClipSourceKind, ColorConfig, DataLevels,
     EffectCategory, EffectInstance, Marker, MarkerScope, MediaAsset, MediaKind, MotionTransform,
     NleError, NleFormat, NleResult, PointKeyframe, Project, ProjectBin, ProjectReader, Rational,
-    RetimeInterpolation, ScalarKeyframe, Sequence, SequenceKind, Track, TrackKind, Transition,
+    RetimeInterpolation, ScalarKeyframe, Sequence, SequenceKind, SpeedKeyframe, Track, TrackKind,
+    Transition,
 };
 use roxmltree::{Document, Node};
 use std::collections::{BTreeMap, HashMap};
@@ -125,6 +126,8 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
         height: u32,
         fps: Rational,
         start_tc_frame: i64,
+        mark_in: Option<i64>,
+        mark_out: Option<i64>,
         fairlight: Option<FairlightMixerData>,
     }
 
@@ -187,6 +190,14 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
                             .map(|(start_sec, _)| (start_sec * fps.as_f64()).round() as i64)
                             .unwrap_or(0)
                             .max(0);
+                        let mark_in = child_text(node, "MarkInVideo")
+                            .or_else(|| child_text(node, "MarkInAudio"))
+                            .and_then(|s| s.trim().parse::<i64>().ok())
+                            .map(|v| (v - start_tc_frame).max(0));
+                        let mark_out = child_text(node, "MarkOutVideo")
+                            .or_else(|| child_text(node, "MarkOutAudio"))
+                            .and_then(|s| s.trim().parse::<i64>().ok())
+                            .map(|v| (v - start_tc_frame + 1).max(0));
                         let fairlight = child_text(seq_el, "FieldsBlob")
                             .and_then(|h| hex_decode(&h).ok())
                             .and_then(|b| decode_fairlight_mixer(&b));
@@ -205,6 +216,8 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
                                     height,
                                     fps,
                                     start_tc_frame,
+                                    mark_in,
+                                    mark_out,
                                     fairlight,
                                 },
                             );
@@ -427,8 +440,8 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
             frame_rate: fps,
             duration_frames: dur,
             start_tc_frame,
-            mark_in: None,
-            mark_out: None,
+            mark_in: meta.and_then(|m| m.mark_in),
+            mark_out: meta.and_then(|m| m.mark_out),
             video_tracks,
             audio_tracks,
             audio_buses,
@@ -573,12 +586,25 @@ fn parse_resolve_tracks(
                     None => (ClipSourceKind::Media, media_id.clone()),
                 };
 
-                let (speed_percent, reversed, freeze_hold_sec, speed_keyframes) =
+                let (mut speed_percent, mut reversed, freeze_hold_sec, mut speed_keyframes) =
                     child_text(cnode, "MediaTimemapBA")
                         .and_then(|h| decode_media_timemap_full(&h))
                         .unwrap_or((100.0, false, None, Vec::new()));
+                if speed_keyframes.len() > 2 && dur > 0 {
+                    let clip_in_sec = (in_frame.max(0) as f64) / seq_fps.as_f64().max(1.0);
+                    let clip_dur_sec = (dur as f64) / seq_fps.as_f64().max(1.0);
+                    if let Some((trimmed_kfs, trimmed_avg)) =
+                        trim_speed_curve_to_clip(&speed_keyframes, clip_in_sec, clip_dur_sec)
+                    {
+                        speed_keyframes = trimmed_kfs;
+                        speed_percent = trimmed_avg;
+                        reversed = trimmed_avg < 0.0;
+                    }
+                }
                 let effective_in_frame = if let Some(hold_sec) = freeze_hold_sec {
-                    (hold_sec * seq_fps.as_f64()).round() as i64
+                    (hold_sec * clip_fps.as_f64()).round() as i64
+                } else if let Some(first_kf) = speed_keyframes.first() {
+                    (first_kf.source_sec.max(0.0) * clip_fps.as_f64()).round() as i64
                 } else {
                     in_frame
                 };
@@ -588,7 +614,7 @@ fn parse_resolve_tracks(
                     .unwrap_or((None, None));
 
                 let mut fx = child_text(cnode, "EffectFiltersBA")
-                    .map(|h| decode_effect_filters(&h, effective_in_frame, dur, seq_fps))
+                    .map(|h| decode_effect_filters(&h, in_frame, dur, seq_fps))
                     .unwrap_or_default();
 
                 // Backfill MediaAsset full path when Resolve 21.2 zstd-compressed BtVideoInfo/Clip
@@ -677,25 +703,19 @@ fn parse_resolve_tracks(
 
                         if let Some(body) = active_body {
                             lumetri_effects = parse_resolve_grade_nodes(body);
-                        }
-
-                        let has_stab = vt
-                            .descendants()
-                            .filter(|n| n.has_tag_name("Body"))
-                            .filter_map(|b| b.text())
-                            .any(has_resolve_stabilization);
-                        if has_stab {
-                            clip_effects.push(EffectInstance {
-                                id: "resolve-stab".to_string(),
-                                match_name: "resolve.inspector.stabilization".to_string(),
-                                display_name: "Stabilization".to_string(),
-                                category: EffectCategory::Stabilization,
-                                media_kind: TrackKind::Video,
-                                enabled: true,
-                                is_intrinsic: false,
-                                is_animated: false,
-                                parameters: Vec::new(),
-                            });
+                            if has_resolve_stabilization(body) {
+                                clip_effects.push(EffectInstance {
+                                    id: "resolve-stab".to_string(),
+                                    match_name: "resolve.inspector.stabilization".to_string(),
+                                    display_name: "Stabilization".to_string(),
+                                    category: EffectCategory::Stabilization,
+                                    media_kind: TrackKind::Video,
+                                    enabled: true,
+                                    is_intrinsic: false,
+                                    is_animated: false,
+                                    parameters: Vec::new(),
+                                });
+                            }
                         }
                     }
 
@@ -751,6 +771,21 @@ fn parse_resolve_tracks(
                         fx.volume_keyframes
                     } else {
                         Vec::new()
+                    },
+                    pan: if kind == TrackKind::Audio {
+                        fx.pan
+                    } else {
+                        0.0
+                    },
+                    pan_keyframes: if kind == TrackKind::Audio {
+                        fx.pan_keyframes
+                    } else {
+                        Vec::new()
+                    },
+                    pitch_semitones: if kind == TrackKind::Audio {
+                        fx.pitch_semitones
+                    } else {
+                        0.0
                     },
                     fade_in_frames: if kind == TrackKind::Audio {
                         fx.audio_fade_in_frames
@@ -809,7 +844,14 @@ fn extract_simple_tag(xml: &str, tag: &str) -> Option<String> {
     let close = format!("</{tag}>");
     let s = xml.find(&open)? + open.len();
     let e = xml[s..].find(&close)?;
-    Some(xml[s..s + e].to_string())
+    let raw = &xml[s..s + e];
+    Some(
+        raw.replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&amp;", "&"),
+    )
 }
 
 fn child_text(node: Node<'_, '_>, tag: &str) -> Option<String> {
@@ -1097,6 +1139,9 @@ struct DecodedResolveEffects {
     retime_interpolation: RetimeInterpolation,
     volume_db: f64,
     volume_keyframes: Vec<ScalarKeyframe>,
+    pan: f64,
+    pan_keyframes: Vec<ScalarKeyframe>,
+    pitch_semitones: f64,
     video_fade_in_frames: i64,
     video_fade_out_frames: i64,
     audio_fade_in_frames: i64,
@@ -1113,6 +1158,9 @@ impl Default for DecodedResolveEffects {
             retime_interpolation: RetimeInterpolation::Default,
             volume_db: 0.0,
             volume_keyframes: Vec::new(),
+            pan: 0.0,
+            pan_keyframes: Vec::new(),
+            pitch_semitones: 0.0,
             video_fade_in_frames: 0,
             video_fade_out_frames: 0,
             audio_fade_in_frames: 0,
@@ -1170,6 +1218,73 @@ fn decode_resolve_f10_point(raw: &[u8]) -> Vec<(i64, f64, f64)> {
     }
     out.sort_by_key(|(f, _, _)| *f);
     out
+}
+
+/// Trim a Resolve `MediaTimemapBA` record-domain speed curve to the clip's visible
+/// `[clip_in_sec, clip_in_sec + clip_dur_sec]` window, shifting `timeline_sec` to be 0-based
+/// clip-local. Returns `(trimmed_keyframes, avg_speed_percent)` when the curve still contains
+/// interior speed breakpoints (or leaves a single-segment slice empty if trimmed past the ramp).
+fn trim_speed_curve_to_clip(
+    pts: &[SpeedKeyframe],
+    clip_in_sec: f64,
+    clip_dur_sec: f64,
+) -> Option<(Vec<SpeedKeyframe>, f64)> {
+    if pts.len() < 2 || clip_dur_sec <= 1e-6 {
+        return None;
+    }
+    let eval_at = |t: f64| -> f64 {
+        if t <= pts[0].timeline_sec {
+            return pts[0].source_sec;
+        }
+        let last = pts[pts.len() - 1];
+        if t >= last.timeline_sec {
+            return last.source_sec;
+        }
+        for w in pts.windows(2) {
+            let (t0, y0) = (w[0].timeline_sec, w[0].source_sec);
+            let (t1, y1) = (w[1].timeline_sec, w[1].source_sec);
+            if t >= t0 && t <= t1 {
+                if (t1 - t0).abs() < 1e-9 {
+                    return y1;
+                }
+                let a = (t - t0) / (t1 - t0);
+                return y0 + (y1 - y0) * a;
+            }
+        }
+        last.source_sec
+    };
+
+    let t_start = clip_in_sec.max(0.0);
+    let t_end = t_start + clip_dur_sec;
+    // Only trim if the curve actually extends beyond the clip window or starts before `t_start`.
+    let first_t = pts[0].timeline_sec;
+    let last_t = pts[pts.len() - 1].timeline_sec;
+    if (first_t - t_start).abs() < 1e-4 && (last_t - t_end).abs() < 1e-4 {
+        return None;
+    }
+    if t_start > last_t - 1e-4 || t_end < first_t + 1e-4 {
+        return None;
+    }
+
+    let mut out = vec![SpeedKeyframe {
+        timeline_sec: 0.0,
+        source_sec: eval_at(t_start),
+    }];
+    for pt in pts {
+        if pt.timeline_sec > t_start + 1e-4 && pt.timeline_sec < t_end - 1e-4 {
+            out.push(SpeedKeyframe {
+                timeline_sec: pt.timeline_sec - t_start,
+                source_sec: pt.source_sec,
+            });
+        }
+    }
+    out.push(SpeedKeyframe {
+        timeline_sec: clip_dur_sec,
+        source_sec: eval_at(t_end),
+    });
+    let avg_speed = ((out.last().unwrap().source_sec - out[0].source_sec) / clip_dur_sec) * 100.0;
+    let kfs = if out.len() > 2 { out } else { Vec::new() };
+    Some((kfs, avg_speed))
 }
 
 fn eval_scalar_curve_at(pts: &[(i64, f64)], frame: i64) -> f64 {
@@ -1498,6 +1613,24 @@ fn decode_effect_filters(
                                 out.volume_keyframes = trimmed;
                             }
                         }
+                        (144, 96) => {
+                            let mapped: Vec<(i64, f64)> = pts
+                                .into_iter()
+                                .map(|(fr, v)| (fr, v.clamp(-100.0, 100.0)))
+                                .collect();
+                            let trimmed =
+                                trim_scalar_curve_to_clip(&mapped, in_frame, dur_frames, fps);
+                            if let Some(first) = trimmed.first() {
+                                out.pan = first.value;
+                            }
+                            if trimmed.len() > 1 {
+                                out.pan_keyframes = trimmed;
+                            }
+                        }
+                        (134, 140) => {
+                            out.pitch_semitones =
+                                eval_scalar_curve_at(&pts, in_frame).clamp(-24.0, 24.0);
+                        }
                         (6, 54) => {
                             let mapped: Vec<(i64, f64)> = pts
                                 .into_iter()
@@ -1614,6 +1747,34 @@ fn decode_effect_filters(
                 continue;
             }
 
+            // Handle bool-valued parameters:
+            // - Filter 4 param 50: FlipX
+            // - Filter 4 param 51: FlipY
+            if filter_id == 4 && (pid == 50 || pid == 51) {
+                let first_bool = curve_fields.iter().find_map(|cf| {
+                    if cf.number != 1 {
+                        return None;
+                    }
+                    let ProtoValue::Bytes(kf_bytes) = &cf.value else {
+                        return None;
+                    };
+                    let kf_sub = decode_protobuf(kf_bytes).ok()?;
+                    kf_sub.iter().find_map(|k| match (k.number, &k.value) {
+                        (5, ProtoValue::Varint(v)) | (4, ProtoValue::Varint(v)) => Some(*v != 0),
+                        (2, ProtoValue::Fixed64(arr)) => Some(f64::from_le_bytes(*arr).abs() > 0.5),
+                        _ => None,
+                    })
+                });
+                if let Some(flag) = first_bool {
+                    if pid == 50 {
+                        out.motion.flip_h = flag;
+                    } else {
+                        out.motion.flip_v = flag;
+                    }
+                }
+                continue;
+            }
+
             let first_val = curve_fields.iter().find_map(|cf| {
                 if cf.number != 1 {
                     return None;
@@ -1648,6 +1809,10 @@ fn decode_effect_filters(
                 (124, 95) => out.volume_db = val.clamp(nle_core::AUDIO_SILENCE_DB, 24.0),
                 (124, 97) => out.audio_fade_in_frames = val.round().max(0.0) as i64,
                 (124, 98) => out.audio_fade_out_frames = val.round().max(0.0) as i64,
+                // Filter 144: Audio Pan (-100..=100)
+                (144, 96) => out.pan = val.clamp(-100.0, 100.0),
+                // Filter 134: Audio Pitch (semitones)
+                (134, 140) => out.pitch_semitones = val.clamp(-24.0, 24.0),
                 _ => {}
             }
         }
@@ -1668,7 +1833,7 @@ fn decode_effect_filters(
         let sx_trimmed = if !zx_pct.is_empty() {
             trim_scalar_curve_to_clip(&zx_pct, in_frame, dur_frames, fps)
         } else {
-            trim_scalar_curve_to_clip(&zy_pct, in_frame, dur_frames, fps)
+            Vec::new()
         };
         let sy_trimmed = if !zy_pct.is_empty() {
             trim_scalar_curve_to_clip(&zy_pct, in_frame, dur_frames, fps)
@@ -1680,7 +1845,8 @@ fn decode_effect_filters(
             out.motion.scale_keyframes = sx_trimmed;
         }
         let non_uniform = sy_trimmed.len() > 1
-            && (sy_trimmed.len() != out.motion.scale_keyframes.len()
+            && (out.motion.scale_keyframes.is_empty()
+                || sy_trimmed.len() != out.motion.scale_keyframes.len()
                 || sy_trimmed
                     .iter()
                     .zip(out.motion.scale_keyframes.iter())

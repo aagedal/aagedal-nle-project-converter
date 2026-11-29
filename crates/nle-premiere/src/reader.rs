@@ -166,7 +166,7 @@ pub fn parse_prproj_xml(xml_text: &str, project_name: &str) -> NleResult<Project
         {
             continue;
         }
-        if let Some(asset) = extract_media_asset(media_node, &by_id)
+        if let Some((asset, _)) = extract_media_asset(media_node, &by_id)
             && !media_map.contains_key(&asset.id) && !known_paths.contains(&asset.path) {
                 known_paths.insert(asset.path.clone());
                 media_map.insert(asset.id.clone(), asset);
@@ -472,11 +472,12 @@ fn extract_clip_project_item_metadata(
         };
 
         // Ensure unplaced bin media items exist in media_map with accurate properties
-        if let Some(mut asset) = extract_media_asset(media_node, by_id) {
+        if let Some((mut asset, has_explicit_fps)) = extract_media_asset(media_node, by_id) {
             if let Some(f) = log_fps
-                && asset.frame_rate == Rational::FPS_25 && f != Rational::FPS_25 {
-                    asset.frame_rate = f;
-                }
+                && !has_explicit_fps
+            {
+                asset.frame_rate = f;
+            }
             if let Some(tc) = log_tc_frame {
                 asset.source_tc_frame = tc;
                 asset.source_tc_string = frames_to_timecode(tc, asset.frame_rate);
@@ -660,7 +661,7 @@ fn extract_link_groups(
 fn extract_media_asset(
     media: Node<'_, '_>,
     by_id: &HashMap<&str, Node<'_, '_>>,
-) -> Option<MediaAsset> {
+) -> Option<(MediaAsset, bool)> {
     let path = child_text(media, "FilePath")
         .filter(|s| !s.is_empty())
         .or_else(|| child_text(media, "ActualMediaFilePath").filter(|s| !s.is_empty()))
@@ -689,9 +690,8 @@ fn extract_media_asset(
         .and_then(|vs| parse_frame_rect(child_text(vs, "FrameRect").as_deref()))
         .unwrap_or((0, 0));
 
-    let asset_fps = video_stream_node
-        .and_then(extract_video_stream_fps)
-        .unwrap_or(Rational::FPS_25);
+    let explicit_fps = video_stream_node.and_then(extract_video_stream_fps);
+    let asset_fps = explicit_fps.unwrap_or(Rational::FPS_25);
 
     let color_space = video_stream_node.and_then(extract_video_stream_color_space);
     let alpha_mode = video_stream_node
@@ -714,28 +714,31 @@ fn extract_media_asset(
         MediaKind::Audio
     };
 
-    Some(MediaAsset {
-        id,
-        name,
-        path,
-        media_kind,
-        width,
-        height,
-        frame_rate: asset_fps,
-        duration_frames: 0,
-        source_tc_frame: 0,
-        source_tc_string: "00:00:00:00".to_string(),
-        audio_channels: 2,
-        audio_sample_rate: 48_000,
-        color_space,
-        video_codec: None,
-        audio_codec: None,
-        alpha_mode,
-        data_levels: DataLevels::Auto,
-        pixel_aspect_ratio,
-        metadata: BTreeMap::new(),
-        custom_metadata: BTreeMap::new(),
-    })
+    Some((
+        MediaAsset {
+            id,
+            name,
+            path,
+            media_kind,
+            width,
+            height,
+            frame_rate: asset_fps,
+            duration_frames: 0,
+            source_tc_frame: 0,
+            source_tc_string: "00:00:00:00".to_string(),
+            audio_channels: 2,
+            audio_sample_rate: 48_000,
+            color_space,
+            video_codec: None,
+            audio_codec: None,
+            alpha_mode,
+            data_levels: DataLevels::Auto,
+            pixel_aspect_ratio,
+            metadata: BTreeMap::new(),
+            custom_metadata: BTreeMap::new(),
+        },
+        explicit_fps.is_some(),
+    ))
 }
 
 fn extract_video_stream_alpha_mode(vs: Node<'_, '_>) -> AlphaMode {
@@ -1475,11 +1478,11 @@ fn parse_clip(
                 );
                 if let Some(ip) = child_text(inner, "InPoint").and_then(|s| s.trim().parse::<i64>().ok()) {
                     source_in_ticks = Some(ip);
-                    source_in_frame = seq_fps.adobe_ticks_to_frames(ip);
+                    source_in_frame = source_fps.adobe_ticks_to_frames(ip);
                 }
                 if let Some(op) = child_text(inner, "OutPoint").and_then(|s| s.trim().parse::<i64>().ok()) {
                     source_out_ticks = Some(op);
-                    source_out_frame = seq_fps.adobe_ticks_to_frames(op);
+                    source_out_frame = source_fps.adobe_ticks_to_frames(op);
                 }
                 if let Some(ps) = child_text(inner, "PlaybackSpeed")
                     .or_else(|| child_text(clip_el, "PlaybackSpeed"))
@@ -1591,6 +1594,9 @@ fn parse_clip(
     let mut blend_mode = BlendMode::Normal;
     let mut volume_db = 0.0f64;
     let mut volume_keyframes: Vec<ScalarKeyframe> = Vec::new();
+    let mut pan = 0.0f64;
+    let mut pan_keyframes: Vec<ScalarKeyframe> = Vec::new();
+    let mut pitch_semitones = 0.0f64;
     let mut speed_keyframes: Vec<SpeedKeyframe> = Vec::new();
     let mut lumetri_effects: Vec<LumetriData> = Vec::new();
     let mut effects: Vec<EffectInstance> = Vec::new();
@@ -1640,6 +1646,15 @@ fn parse_clip(
                     .and_then(|n| n.text())
                     .map(|v| v.eq_ignore_ascii_case("true"))
                     .unwrap_or(false);
+                let is_bypassed = nested_text(component, &["Component", "Bypass"])
+                    .or_else(|| child_text(component, "Bypass"))
+                    .or_else(|| {
+                        find_descendant(component, "Bypass")
+                            .and_then(|n| n.text())
+                            .map(|s| s.to_string())
+                    })
+                    .map(|v| v.trim().eq_ignore_ascii_case("true"))
+                    .unwrap_or(false);
                 let display_name = child_text(component, "InstanceName")
                     .or_else(|| nested_text(component, &["Component", "DisplayName"]))
                     .or_else(|| find_descendant(component, "DisplayName").and_then(|n| n.text()).map(|s| s.to_string()))
@@ -1648,33 +1663,64 @@ fn parse_clip(
                     .unwrap_or_else(|| match_name.clone());
 
                 if lower.contains("adbe motion") {
-                    parse_motion_component(component, by_id, &kf_ctx, &mut motion);
+                    if !is_bypassed {
+                        parse_motion_component(component, by_id, &kf_ctx, &mut motion);
+                    }
                     continue;
                 }
                 if lower.contains("time remapping")
                     || lower.contains("timeremapping")
                     || display_name.eq_ignore_ascii_case("time remapping")
                 {
-                    if let Some((ramp_speed, ramp_rev, kfs)) = parse_time_remapping_component(
-                        component,
-                        by_id,
-                        start_frame,
-                        end_frame,
-                        source_in_frame,
-                        seq_fps,
-                    ) {
+                    if !is_bypassed
+                        && let Some((ramp_speed, ramp_rev, kfs)) = parse_time_remapping_component(
+                            component,
+                            by_id,
+                            start_frame,
+                            end_frame,
+                            source_in_frame,
+                            source_in_ticks,
+                            source_fps,
+                            seq_fps,
+                        )
+                    {
                         speed_percent = ramp_speed;
                         reversed = ramp_rev;
                         speed_keyframes = kfs;
                     }
                     continue;
                 }
+                if kind == TrackKind::Video
+                    && (lower == "ae.adbe horizontal flip"
+                        || lower.contains("horizontal flip")
+                        || display_name.eq_ignore_ascii_case("horizontal flip"))
+                {
+                    if !is_bypassed {
+                        motion.flip_h = !motion.flip_h;
+                    }
+                    continue;
+                }
+                if kind == TrackKind::Video
+                    && (lower == "ae.adbe vertical flip"
+                        || lower.contains("vertical flip")
+                        || display_name.eq_ignore_ascii_case("vertical flip"))
+                {
+                    if !is_bypassed {
+                        motion.flip_v = !motion.flip_v;
+                    }
+                    continue;
+                }
                 if lower.contains("lumetri") {
-                    let order = lumetri_effects.len();
-                    lumetri_effects.push(parse_lumetri_component(component, order, by_id));
+                    if !is_bypassed {
+                        let order = lumetri_effects.len();
+                        lumetri_effects.push(parse_lumetri_component(component, order, by_id));
+                    }
                     continue;
                 }
                 if lower.contains("adbe opacity") {
+                    if is_bypassed {
+                        continue;
+                    }
                     let params = extract_effect_params(component, by_id);
                     let mut has_unhandled_animation = false;
                     let mut p2_code: Option<i64> = None;
@@ -1751,16 +1797,49 @@ fn parse_clip(
                         || component.tag_name().name() == "AudioFader")
                     && !lower.contains("channel volume")
                 {
-                    parse_volume_component(
-                        component,
-                        by_id,
-                        &kf_ctx,
-                        &mut volume_db,
-                        &mut volume_keyframes,
-                    );
+                    if !is_bypassed {
+                        parse_volume_component(
+                            component,
+                            by_id,
+                            &kf_ctx,
+                            &mut volume_db,
+                            &mut volume_keyframes,
+                        );
+                    }
                     continue;
                 }
-                // Skip remaining intrinsic audio panner/channel volume components
+                // Parse intrinsic audio clip panner / balance (`AE.ADBE Panner` / `Internal Balance` / `*PanProcessor`)
+                if kind == TrackKind::Audio
+                    && (lower.contains("adbe panner")
+                        || lower.contains("adbe balance")
+                        || lower.starts_with("internal panner")
+                        || lower.starts_with("internal balance")
+                        || component.tag_name().name().ends_with("PanProcessor"))
+                {
+                    if !is_bypassed {
+                        parse_panner_component(
+                            component,
+                            by_id,
+                            &kf_ctx,
+                            &mut pan,
+                            &mut pan_keyframes,
+                        );
+                    }
+                    continue;
+                }
+                // Parse Premiere Pitch Shifter (`AE.ADBE PitchShifter` / `Pitch Shifter`)
+                if kind == TrackKind::Audio
+                    && (lower.contains("pitchshifter")
+                        || lower.contains("pitch shifter")
+                        || lower.contains("adbe pitch")
+                        || display_name.eq_ignore_ascii_case("pitch shifter"))
+                {
+                    if !is_bypassed {
+                        parse_pitch_shifter_component(component, by_id, &mut pitch_semitones);
+                    }
+                    continue;
+                }
+                // Skip remaining intrinsic audio channel volume components
                 if is_intrinsic
                     || lower.contains("adbe volume")
                     || lower.contains("adbe panner")
@@ -1781,7 +1860,7 @@ fn parse_clip(
                         display_name,
                         category,
                         media_kind: kind,
-                        enabled: true,
+                        enabled: !is_bypassed,
                         is_intrinsic: false,
                         is_animated,
                         parameters: params,
@@ -1869,6 +1948,9 @@ fn parse_clip(
         blend_mode,
         volume_db,
         volume_keyframes,
+        pan,
+        pan_keyframes,
+        pitch_semitones,
         fade_in_frames: 0,
         fade_out_frames: 0,
         lumetri_effects,
@@ -1887,31 +1969,36 @@ struct PremiereKeyframeCtx {
 }
 
 impl PremiereKeyframeCtx {
-    fn normalize_ticks(&self, raw_ticks: &[i64]) -> i64 {
+    /// Returns `(origin_ticks, is_timeline_domain)`.
+    fn normalize_ticks(&self, raw_ticks: &[i64]) -> (i64, bool) {
         let Some(&first) = raw_ticks.first() else {
-            return 0;
+            return (0, false);
         };
         let Some(&last) = raw_ticks.last() else {
-            return 0;
+            return (0, false);
         };
         let tol = ADOBE_TICKS_PER_SECOND / 2;
         if self.in_ticks > 0 && first >= self.in_ticks - tol && last <= self.out_ticks + tol {
-            self.in_ticks
+            (self.in_ticks, false)
         } else if self.start_ticks > 0
             && first >= self.start_ticks - tol
             && last <= self.end_ticks + tol
         {
-            self.start_ticks
+            (self.start_ticks, true)
         } else if (first as f64 / ADOBE_TICKS_PER_SECOND as f64) > self.clip_dur_sec * 1.05 {
-            first
+            (first, false)
         } else {
-            0
+            (0, false)
         }
     }
 
-    fn ticks_to_local_sec(&self, t: i64, origin: i64) -> f64 {
+    fn ticks_to_local_sec(&self, t: i64, origin: i64, is_timeline_domain: bool) -> f64 {
         let dt_ticks = (t - origin) as f64;
-        let denom = (ADOBE_TICKS_PER_SECOND as f64) * self.speed_factor.max(1e-4);
+        let denom = if is_timeline_domain {
+            ADOBE_TICKS_PER_SECOND as f64
+        } else {
+            (ADOBE_TICKS_PER_SECOND as f64) * self.speed_factor.max(1e-4)
+        };
         (dt_ticks / denom).clamp(0.0, self.clip_dur_sec)
     }
 }
@@ -1945,11 +2032,11 @@ fn parse_premiere_scalar_keyframes(
     }
     raw.sort_by_key(|(t, _)| *t);
     let ticks_only: Vec<i64> = raw.iter().map(|(t, _)| *t).collect();
-    let origin = ctx.normalize_ticks(&ticks_only);
+    let (origin, is_tl) = ctx.normalize_ticks(&ticks_only);
     let mut out: Vec<ScalarKeyframe> = raw
         .into_iter()
         .map(|(t, v)| ScalarKeyframe {
-            time_sec: ctx.ticks_to_local_sec(t, origin),
+            time_sec: ctx.ticks_to_local_sec(t, origin, is_tl),
             value: v,
         })
         .collect();
@@ -1988,11 +2075,11 @@ fn parse_premiere_point_keyframes(
     }
     raw.sort_by_key(|(t, _, _)| *t);
     let ticks_only: Vec<i64> = raw.iter().map(|(t, _, _)| *t).collect();
-    let origin = ctx.normalize_ticks(&ticks_only);
+    let (origin, is_tl) = ctx.normalize_ticks(&ticks_only);
     let mut out: Vec<PointKeyframe> = raw
         .into_iter()
         .map(|(t, x, y)| PointKeyframe {
-            time_sec: ctx.ticks_to_local_sec(t, origin),
+            time_sec: ctx.ticks_to_local_sec(t, origin, is_tl),
             x,
             y,
         })
@@ -2113,9 +2200,9 @@ fn parse_volume_component(
                 .collect();
             if let Some(first) = kfs.first() {
                 *volume_db = first.value;
-            }
-            if kfs.len() > 1 {
-                *volume_keyframes = kfs;
+                if kfs.len() > 1 {
+                    *volume_keyframes = kfs;
+                }
                 continue;
             }
         }
@@ -2132,6 +2219,146 @@ fn parse_volume_component(
     if muted {
         *volume_db = AUDIO_SILENCE_DB;
         volume_keyframes.clear();
+    }
+}
+
+fn parse_panner_component(
+    component: Node<'_, '_>,
+    by_id: &HashMap<&str, Node<'_, '_>>,
+    ctx: &PremiereKeyframeCtx,
+    pan: &mut f64,
+    pan_keyframes: &mut Vec<ScalarKeyframe>,
+) {
+    let Some(params_sec) = find_descendant(component, "Params") else {
+        return;
+    };
+    let is_pan_processor = component.tag_name().name().ends_with("PanProcessor");
+    for p_ref in params_sec.children().filter(|n| n.has_tag_name("Param")) {
+        let Some(oid) = p_ref.attribute("ObjectRef") else {
+            continue;
+        };
+        let Some(p) = by_id.get(oid).copied() else {
+            continue;
+        };
+        let pid = child_text(p, "ParameterID").unwrap_or_default();
+        let pname = child_text(p, "Name").unwrap_or_default().to_ascii_lowercase();
+        let is_pan_param = pid == "1"
+            || pname == "balance"
+            || pname == "pan"
+            || pname.contains("balance")
+            || pname.contains("pan");
+        if !is_pan_param {
+            continue;
+        }
+        let units = child_text(p, "UnitsString").unwrap_or_default();
+        let lower_bound = child_text(p, "LowerBound").and_then(|s| s.trim().parse::<f64>().ok());
+        let upper_bound = child_text(p, "UpperBound").and_then(|s| s.trim().parse::<f64>().ok());
+        let is_inverted = child_text(p, "IsInverted")
+            .map(|s| s.trim().eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+
+        let to_canonical_pan = |raw: f64| -> f64 {
+            let pct = if units.contains('%')
+                || upper_bound.is_some_and(|u| u >= 50.0)
+                || lower_bound.is_some_and(|l| l <= -50.0)
+            {
+                raw
+            } else if lower_bound.is_some_and(|l| l < -0.5) && upper_bound.is_some_and(|u| u > 0.5)
+            {
+                raw * 100.0
+            } else if is_pan_processor
+                || (lower_bound.is_some_and(|l| l >= -1e-6)
+                    && upper_bound.is_some_and(|u| (u - 1.0).abs() < 1e-3))
+            {
+                if is_inverted {
+                    (0.5 - raw) * 200.0
+                } else {
+                    (raw - 0.5) * 200.0
+                }
+            } else if raw.abs() > 1.5 {
+                raw
+            } else {
+                raw * 100.0
+            };
+            pct.clamp(-100.0, 100.0)
+        };
+
+        let raw_kf = child_text(p, "Keyframes").unwrap_or_default();
+        if !raw_kf.trim().is_empty() {
+            let kfs: Vec<ScalarKeyframe> = parse_premiere_scalar_keyframes(&raw_kf, ctx)
+                .into_iter()
+                .map(|kf| ScalarKeyframe {
+                    time_sec: kf.time_sec,
+                    value: to_canonical_pan(kf.value),
+                })
+                .collect();
+            if let Some(first) = kfs.first() {
+                *pan = first.value;
+                if kfs.len() > 1 {
+                    *pan_keyframes = kfs;
+                }
+                return;
+            }
+        }
+        if let Some(start_raw) = child_text(p, "StartKeyframe")
+            && let Some(val) = parse_keyframe_scalar(&start_raw)
+        {
+            *pan = to_canonical_pan(val);
+            return;
+        }
+        if let Some(cur_raw) = child_text(p, "CurrentValue")
+            && let Ok(val) = cur_raw.trim().parse::<f64>()
+            && val.is_finite()
+        {
+            *pan = to_canonical_pan(val);
+            return;
+        }
+    }
+}
+
+fn parse_pitch_shifter_component(
+    component: Node<'_, '_>,
+    by_id: &HashMap<&str, Node<'_, '_>>,
+    pitch_semitones: &mut f64,
+) {
+    let Some(params_sec) = find_descendant(component, "Params") else {
+        return;
+    };
+    let mut semi: Option<f64> = None;
+    let mut cents: f64 = 0.0;
+    for p_ref in params_sec.children().filter(|n| n.has_tag_name("Param")) {
+        let Some(oid) = p_ref.attribute("ObjectRef") else {
+            continue;
+        };
+        let Some(p) = by_id.get(oid).copied() else {
+            continue;
+        };
+        let pid = child_text(p, "ParameterID").unwrap_or_default();
+        let pname = child_text(p, "Name").unwrap_or_default().to_ascii_lowercase();
+        let val = child_text(p, "StartKeyframe")
+            .and_then(|s| parse_keyframe_scalar(&s))
+            .or_else(|| {
+                child_text(p, "CurrentValue")
+                    .and_then(|s| s.trim().parse::<f64>().ok())
+                    .filter(|v| v.is_finite())
+            });
+        let Some(val) = val else {
+            continue;
+        };
+        if pname.contains("cent") || pid == "2" && pname.is_empty() {
+            cents = val;
+        } else if pname.contains("semi")
+            || pname.contains("transpose")
+            || pname.contains("pitch")
+            || pid == "1"
+        {
+            semi = Some(val);
+        }
+    }
+    if let Some(s) = semi {
+        *pitch_semitones = (s + cents / 100.0).clamp(-24.0, 24.0);
+    } else if cents.abs() > 1e-4 {
+        *pitch_semitones = (cents / 100.0).clamp(-24.0, 24.0);
     }
 }
 
@@ -2166,7 +2393,8 @@ fn parse_motion_component(
             motion.has_keyframes = true;
         }
 
-        // Parse animated keyframes for Position, Scale, Scale Width, Rotation, Anchor Point
+        // Parse animated keyframes for Position, Scale, Scale Width, Rotation, Anchor Point, Crop
+        let mut parsed_from_kf = false;
         if !raw_kf.trim().is_empty() {
             match pid.as_str() {
                 "1" => {
@@ -2181,6 +2409,7 @@ fn parse_motion_component(
                     if let Some(first) = kfs.first() {
                         motion.position_x = first.x;
                         motion.position_y = first.y;
+                        parsed_from_kf = true;
                     }
                     if kfs.len() > 1 {
                         motion.position_keyframes = kfs;
@@ -2190,6 +2419,7 @@ fn parse_motion_component(
                     let kfs = parse_premiere_scalar_keyframes(&raw_kf, ctx);
                     if let Some(first) = kfs.first() {
                         scale_h = Some(first.value);
+                        parsed_from_kf = true;
                     }
                     if kfs.len() > 1 {
                         scale_h_kfs = kfs;
@@ -2199,6 +2429,7 @@ fn parse_motion_component(
                     let kfs = parse_premiere_scalar_keyframes(&raw_kf, ctx);
                     if let Some(first) = kfs.first() {
                         scale_w = Some(first.value);
+                        parsed_from_kf = true;
                     }
                     if kfs.len() > 1 {
                         scale_w_kfs = kfs;
@@ -2208,6 +2439,7 @@ fn parse_motion_component(
                     let kfs = parse_premiere_scalar_keyframes(&raw_kf, ctx);
                     if let Some(first) = kfs.first() {
                         motion.rotation = first.value;
+                        parsed_from_kf = true;
                     }
                     if kfs.len() > 1 {
                         motion.rotation_keyframes = kfs;
@@ -2225,42 +2457,59 @@ fn parse_motion_component(
                     if let Some(first) = kfs.first() {
                         motion.anchor_x = first.x;
                         motion.anchor_y = first.y;
+                        parsed_from_kf = true;
                     }
                     if kfs.len() > 1 {
                         motion.anchor_keyframes = kfs;
                     }
                 }
                 "8" => {
-                    let kfs = parse_premiere_scalar_keyframes(&raw_kf, ctx);
+                    let mut kfs = parse_premiere_scalar_keyframes(&raw_kf, ctx);
+                    for kf in &mut kfs {
+                        kf.value = kf.value.clamp(0.0, 100.0);
+                    }
                     if let Some(first) = kfs.first() {
-                        motion.crop_left = first.value.clamp(0.0, 100.0);
+                        motion.crop_left = first.value;
+                        parsed_from_kf = true;
                     }
                     if kfs.len() > 1 {
                         motion.crop_left_keyframes = kfs;
                     }
                 }
                 "9" => {
-                    let kfs = parse_premiere_scalar_keyframes(&raw_kf, ctx);
+                    let mut kfs = parse_premiere_scalar_keyframes(&raw_kf, ctx);
+                    for kf in &mut kfs {
+                        kf.value = kf.value.clamp(0.0, 100.0);
+                    }
                     if let Some(first) = kfs.first() {
-                        motion.crop_top = first.value.clamp(0.0, 100.0);
+                        motion.crop_top = first.value;
+                        parsed_from_kf = true;
                     }
                     if kfs.len() > 1 {
                         motion.crop_top_keyframes = kfs;
                     }
                 }
                 "10" => {
-                    let kfs = parse_premiere_scalar_keyframes(&raw_kf, ctx);
+                    let mut kfs = parse_premiere_scalar_keyframes(&raw_kf, ctx);
+                    for kf in &mut kfs {
+                        kf.value = kf.value.clamp(0.0, 100.0);
+                    }
                     if let Some(first) = kfs.first() {
-                        motion.crop_right = first.value.clamp(0.0, 100.0);
+                        motion.crop_right = first.value;
+                        parsed_from_kf = true;
                     }
                     if kfs.len() > 1 {
                         motion.crop_right_keyframes = kfs;
                     }
                 }
                 "11" => {
-                    let kfs = parse_premiere_scalar_keyframes(&raw_kf, ctx);
+                    let mut kfs = parse_premiere_scalar_keyframes(&raw_kf, ctx);
+                    for kf in &mut kfs {
+                        kf.value = kf.value.clamp(0.0, 100.0);
+                    }
                     if let Some(first) = kfs.first() {
-                        motion.crop_bottom = first.value.clamp(0.0, 100.0);
+                        motion.crop_bottom = first.value;
+                        parsed_from_kf = true;
                     }
                     if kfs.len() > 1 {
                         motion.crop_bottom_keyframes = kfs;
@@ -2268,6 +2517,9 @@ fn parse_motion_component(
                 }
                 _ => {}
             }
+        }
+        if parsed_from_kf {
+            continue;
         }
 
         let Some(start_raw) = child_text(p, "StartKeyframe") else {
@@ -2386,19 +2638,30 @@ fn parse_motion_component(
 /// Parse Premiere Pro's `Time Remapping` (`AE.ADBE Time Remapping`) `Speed` keyframe curve into
 /// canonical `(average_speed_percent, reversed, speed_keyframes)` mapping clip-local timeline seconds
 /// to source media seconds.
+#[allow(clippy::too_many_arguments)]
 fn parse_time_remapping_component(
     component: Node<'_, '_>,
     by_id: &HashMap<&str, Node<'_, '_>>,
     clip_start_frame: i64,
     clip_end_frame: i64,
     source_in_frame: i64,
+    source_in_ticks: Option<i64>,
+    source_fps: Rational,
     seq_fps: Rational,
 ) -> Option<(f64, bool, Vec<SpeedKeyframe>)> {
     let params_sec = find_descendant(component, "Params")?;
     let fps_f = seq_fps.as_f64().max(1.0);
+    let src_fps_f = if source_fps.num > 0 && source_fps.den > 0 {
+        source_fps.as_f64()
+    } else {
+        fps_f
+    };
     let clip_dur_sec = ((clip_end_frame - clip_start_frame).max(1) as f64) / fps_f;
     let start_ticks = seq_fps.frames_to_adobe_ticks(clip_start_frame.max(0));
     let end_ticks = seq_fps.frames_to_adobe_ticks(clip_end_frame.max(clip_start_frame + 1));
+    let dur_ticks = (end_ticks - start_ticks).max(1);
+    let in_ticks = source_in_ticks
+        .unwrap_or_else(|| source_fps.frames_to_adobe_ticks(source_in_frame.max(0)));
 
     for p_ref in params_sec.children().filter(|n| n.has_tag_name("Param")) {
         let Some(oid) = p_ref.attribute("ObjectRef") else {
@@ -2447,14 +2710,17 @@ fn parse_time_remapping_component(
             || upper_bound >= 100.0
             || raw_points.iter().any(|(_, v)| v.abs() > 10.0);
 
-        // Normalize timestamps to clip-local seconds.
+        // Normalize timestamps to clip-local seconds (supporting 0-based clip-local,
+        // timeline-domain [start_ticks, end_ticks], or source-domain [in_ticks, in_ticks+dur_ticks]).
         let first_t = raw_points[0].0;
         let last_t = raw_points.last().unwrap().0;
-        let shift_ticks = if start_ticks > 0
-            && first_t >= start_ticks
-            && last_t <= end_ticks + start_ticks
-        {
+        let tol = ADOBE_TICKS_PER_SECOND / 2;
+        let shift_ticks = if first_t >= 0 && last_t <= dur_ticks + tol {
+            0
+        } else if start_ticks > 0 && first_t >= start_ticks - tol && last_t <= end_ticks + tol {
             start_ticks
+        } else if in_ticks > 0 && first_t >= in_ticks - tol && last_t <= in_ticks + dur_ticks + tol {
+            in_ticks
         } else if (first_t as f64 / ADOBE_TICKS_PER_SECOND as f64) > clip_dur_sec * 0.99 {
             first_t
         } else {
@@ -2482,23 +2748,51 @@ fn parse_time_remapping_component(
             speed_pts.push((clip_dur_sec, last_spd));
         }
 
-        // Integrate piecewise-linear speed(t) -> source_sec(t) starting at source_in_frame / fps.
-        let mut cur_src_sec = (source_in_frame.max(0) as f64) / fps_f;
+        // Integrate piecewise-linear speed(t) -> source_sec(t) starting at clip source in-point.
+        let mut cur_src_sec = if let Some(in_t) = source_in_ticks {
+            (in_t.max(0) as f64) / (ADOBE_TICKS_PER_SECOND as f64)
+        } else {
+            (source_in_frame.max(0) as f64) / src_fps_f
+        };
         let mut curve: Vec<SpeedKeyframe> = Vec::with_capacity(speed_pts.len());
         curve.push(SpeedKeyframe {
             timeline_sec: speed_pts[0].0,
             source_sec: cur_src_sec,
         });
-        for win in speed_pts.windows(2) {
-            let (t0, s0) = win[0];
-            let (t1, s1) = win[1];
+
+        // Special case: a 2-keyframe smooth acceleration/deceleration ramp (s0 != s1) would
+        // collapse to a single straight chord (constant average speed) without parabolic subdivision.
+        if speed_pts.len() == 2 && (speed_pts[1].1 - speed_pts[0].1).abs() > 1.0 {
+            let (t0, s0) = speed_pts[0];
+            let (t1, s1) = speed_pts[1];
             let dt = (t1 - t0).max(0.0);
-            let avg_ratio = 0.5 * (s0 + s1) / 100.0;
-            cur_src_sec += dt * avg_ratio;
-            curve.push(SpeedKeyframe {
-                timeline_sec: t1,
-                source_sec: cur_src_sec,
-            });
+            let steps = 4usize;
+            for step in 1..=steps {
+                let u = (step as f64) / (steps as f64);
+                let seg_t = t0 + u * dt;
+                let seg_src = cur_src_sec + (u * dt) * (s0 + 0.5 * u * (s1 - s0)) / 100.0;
+                curve.push(SpeedKeyframe {
+                    timeline_sec: seg_t,
+                    source_sec: seg_src,
+                });
+            }
+        } else {
+            for win in speed_pts.windows(2) {
+                let (t0, s0) = win[0];
+                let (t1, s1) = win[1];
+                let dt = (t1 - t0).max(0.0);
+                // Step speed transitions (e.g. 1-tick hold pairs) switch speed instantaneously
+                // without emitting a duplicate timestamp into the canonical curve.
+                if dt < 1e-6 {
+                    continue;
+                }
+                let avg_ratio = 0.5 * (s0 + s1) / 100.0;
+                cur_src_sec += dt * avg_ratio;
+                curve.push(SpeedKeyframe {
+                    timeline_sec: t1,
+                    source_sec: cur_src_sec,
+                });
+            }
         }
 
         let total_dt = (curve.last().unwrap().timeline_sec - curve[0].timeline_sec).max(1e-6);
@@ -2648,7 +2942,9 @@ fn parse_marker_owner(
 fn extract_premiere_marker_color(details: &serde_json::Value) -> Option<String> {
     let cue_list = details.get("mCuePointList")?.as_array()?;
     for item in cue_list {
-        let raw_val = item.get("mValue").and_then(|v| v.as_str())?;
+        let Some(raw_val) = item.get("mValue").and_then(|v| v.as_str()) else {
+            continue;
+        };
         if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw_val)
             && let Some(argb) = parsed
                 .get("color")

@@ -27,8 +27,35 @@ pub fn build_still_timemap() -> String {
     hex_encode(&encode_keyed_fields(&entries))
 }
 
+/// Encode a DaVinci Resolve freeze-frame (0% speed) timemap holding `hold_sec` across a 60,000s span.
+pub fn build_freeze_timemap(hold_sec: f64) -> String {
+    let extent = 60_000.0_f64;
+    let hold = if hold_sec.is_finite() {
+        hold_sec.max(0.0)
+    } else {
+        0.0
+    };
+    let mut kf = vec![0x80, 0x0A, 0x09, 0x11];
+    kf.extend_from_slice(&hold.to_le_bytes());
+    kf.extend_from_slice(&[0x0A, 0x12, 0x09]);
+    kf.extend_from_slice(&extent.to_le_bytes());
+    kf.push(0x11);
+    kf.extend_from_slice(&hold.to_le_bytes());
+
+    let entries = vec![
+        ("YMin".into(), KEYED_DOUBLE, (-1.0_f64).to_be_bytes().to_vec()),
+        ("YMax".into(), KEYED_DOUBLE, (-1.0_f64).to_be_bytes().to_vec()),
+        ("XMax".into(), KEYED_DOUBLE, extent.to_be_bytes().to_vec()),
+        ("UniqueId".into(), KEYED_STRING, encode_utf16be(&Uuid::new_v4().to_string())),
+        ("LastValidYOffset".into(), KEYED_DOUBLE, hold.to_be_bytes().to_vec()),
+        ("KeyframesBA".into(), KEYED_BYTES, kf),
+        ("DbType".into(), KEYED_STRING, encode_utf16be("Sm2TimeMap")),
+    ];
+    hex_encode(&encode_keyed_fields(&entries))
+}
+
 /// Build `MediaTimemapBA` hex for identity (100%), constant forward speed, reverse speed (`< 0`),
-/// or freeze frame (`== 0`).
+/// or freeze frame (`== 0`, holding at frame 0; use `build_freeze_timemap` for non-zero hold offsets).
 pub fn build_media_timemap(
     source_frames: i64,
     source_fps: f64,
@@ -64,25 +91,7 @@ pub fn build_media_timemap(
 
     // Freeze frame (0% speed): hold at frame 0 across 60,000s record span.
     if speed.abs() < 1e-6 {
-        let extent = 60_000.0_f64;
-        let hold_sec = 0.0_f64;
-        let mut kf = vec![0x80, 0x0A, 0x09, 0x11];
-        kf.extend_from_slice(&hold_sec.to_le_bytes());
-        kf.extend_from_slice(&[0x0A, 0x12, 0x09]);
-        kf.extend_from_slice(&extent.to_le_bytes());
-        kf.push(0x11);
-        kf.extend_from_slice(&hold_sec.to_le_bytes());
-
-        let entries = vec![
-            ("YMin".into(), KEYED_DOUBLE, (-1.0_f64).to_be_bytes().to_vec()),
-            ("YMax".into(), KEYED_DOUBLE, (-1.0_f64).to_be_bytes().to_vec()),
-            ("XMax".into(), KEYED_DOUBLE, extent.to_be_bytes().to_vec()),
-            ("UniqueId".into(), KEYED_STRING, encode_utf16be(&Uuid::new_v4().to_string())),
-            ("LastValidYOffset".into(), KEYED_DOUBLE, hold_sec.to_be_bytes().to_vec()),
-            ("KeyframesBA".into(), KEYED_BYTES, kf),
-            ("DbType".into(), KEYED_STRING, encode_utf16be("Sm2TimeMap")),
-        ];
-        return hex_encode(&encode_keyed_fields(&entries));
+        return build_freeze_timemap(0.0);
     }
 
     // Reverse constant speed (< 0): (x=0, y=end_seconds) -> (x=record_end, y=0).

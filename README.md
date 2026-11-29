@@ -2,9 +2,11 @@
 
 # Aagedal NLE Project Converter
 
-> **Alpha Release (`v0.1.0-alpha.1`)** — Core Premiere Pro ↔ DaVinci Resolve and Final Cut Pro conversions are actively tested against live NLE builds, but edge cases remain. **Always convert copies of production projects** and keep original project backups.
+> **Alpha Release (`v0.2.0-alpha.1`)** — Core Premiere Pro ↔ DaVinci Resolve and Final Cut Pro conversions are actively tested against live NLE builds, but edge cases remain. **Always convert copies of production projects** and keep original project backups.
 
-A free, open-source (**GPL-3.0-or-later**) desktop GUI and CLI built in **100% Rust** (**Rust + GPUI**) to convert NLE project files directly — 100% locally, without cloud dependencies or lossy intermediate XML round-trips.
+A free, open-source (**GPL-3.0-or-later**) desktop GUI and CLI built in **100% Rust** (**Rust + GPUI**) to convert NLE project files directly — 100% locally, without cloud dependencies.
+
+> **Important Expectation:** This tool is **not intended as a perfect, 1:1 project transfer**. Every NLE has its own proprietary effects, color pipelines, and timeline quirks that cannot translate identically. The goal is simply to transfer **significantly more of your project** (structure, bins, metadata, keyframes, grades, audio routing, effects review markers, etc.) than traditional XML intermediates can, so you have far less manual conform work to do in the target NLE.
 
 ## Supported Formats & Compatibility
 
@@ -29,7 +31,7 @@ A free, open-source (**GPL-3.0-or-later**) desktop GUI and CLI built in **100% R
 
 ## Known Alpha Limitations
 
-- **Variable speed ramps**: Multi-point `SpeedKeyframe` curves read from Premiere (`Time Remapping`), Resolve (`MediaTimemapBA`), FCPXML (`<timeMap>`), and FCP7 XML (`graphdict`), and write to Resolve, FCPXML, and FCP7 XML; live-verified native Premiere `TimeRemapping` keyframe curve writing is still in progress (falls back to constant speed with a detailed warning).
+- **Variable speed ramps & audio pitch**: Multi-point `SpeedKeyframe` curves, Horizontal/Vertical Flip, Audio Pan (static & keyframed), and Audio Pitch now read and write natively across Premiere Pro (`AE.ADBE Time Remapping`, `AE.ADBE Horizontal/Vertical Flip`, `AE.ADBE Panner`, `AE.ADBE PitchShifter`) and DaVinci Resolve (`MediaTimemapBA`, `EffectFiltersBA` Filters `4`/`144`/`134`); live Premiere Pro 2026 GUI import verification of generated `Time Remapping` and `Pitch Shifter` clips is still recommended (Premiere does not support audio-clip variable speed ramps, which fall back to average constant speed with a warning).
 - **Final Cut Pro**: Live Final Cut Pro import verification of generated `.fcpxml` files is still in progress.
 
 See [TODO.md](TODO.md) for the full roadmap and live-NLE test matrix.

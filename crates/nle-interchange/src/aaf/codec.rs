@@ -551,12 +551,32 @@ pub fn decode_indirect_rational(bytes: &[u8]) -> Option<Rational> {
     None
 }
 
+fn auid_matches(raw: &[u8], expected_le: &[u8; 16], le: bool) -> bool {
+    if raw.len() != 16 {
+        return false;
+    }
+    if le {
+        raw == expected_le
+    } else {
+        // Big-endian AUID swaps Data1 (u32), Data2 (u16), Data3 (u16); Data4[8] is byte-ordered.
+        raw[0] == expected_le[3]
+            && raw[1] == expected_le[2]
+            && raw[2] == expected_le[1]
+            && raw[3] == expected_le[0]
+            && raw[4] == expected_le[5]
+            && raw[5] == expected_le[4]
+            && raw[6] == expected_le[7]
+            && raw[7] == expected_le[6]
+            && raw[8..16] == expected_le[8..16]
+    }
+}
+
 pub fn decode_indirect_string(bytes: &[u8]) -> Option<String> {
     if bytes.len() < 17 {
         return None;
     }
     let le = bytes[0] != 0x42;
-    if bytes[1..17] == TYPEDEF_STRING {
+    if auid_matches(&bytes[1..17], &TYPEDEF_STRING, le) {
         return Some(decode_utf16(&bytes[17..], le));
     }
     None
@@ -569,13 +589,13 @@ pub fn decode_indirect_f64_or_rational(bytes: &[u8]) -> Option<f64> {
     let le = bytes[0] != 0x42;
     let type_auid = &bytes[1..17];
     let payload = &bytes[17..];
-    if type_auid == TYPEDEF_RATIONAL && payload.len() >= 8 {
+    if auid_matches(type_auid, &TYPEDEF_RATIONAL, le) && payload.len() >= 8 {
         let num = read_i32(payload, 0, le) as f64;
         let den = read_i32(payload, 4, le) as f64;
         if den.abs() > 1e-9 {
             return Some(num / den);
         }
-    } else if type_auid == TYPEDEF_INT32 && payload.len() >= 4 {
+    } else if auid_matches(type_auid, &TYPEDEF_INT32, le) && payload.len() >= 4 {
         return Some(read_i32(payload, 0, le) as f64);
     } else if payload.len() == 8 {
         let num = read_i32(payload, 0, le) as f64;

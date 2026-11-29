@@ -1,12 +1,32 @@
 use nle_core::Rational;
+use std::cmp::Ordering;
 use std::ops::{Add, Sub};
 
 /// Exact rational time in seconds (`num / den` seconds) used throughout FCPXML
 /// (e.g. `"0s"`, `"10s"`, `"1001/24000s"`, `"3600s"`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FcpTime {
     pub num: i128,
     pub den: i128,
+}
+
+impl Ord for FcpTime {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Invariant: denominators are positive after `FcpTime::new`.
+        match (self.num.checked_mul(other.den), other.num.checked_mul(self.den)) {
+            (Some(lhs), Some(rhs)) => lhs.cmp(&rhs),
+            _ => self
+                .as_f64()
+                .partial_cmp(&other.as_f64())
+                .unwrap_or(Ordering::Equal),
+        }
+    }
+}
+
+impl PartialOrd for FcpTime {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 impl FcpTime {
@@ -50,9 +70,12 @@ impl FcpTime {
             if frac_trimmed.is_empty() {
                 return Some(Self::new(if neg { -w } else { w }, 1));
             }
-            let scale = 10i128.checked_pow(frac_trimmed.len().min(12) as u32)?;
-            let frac_slice = &frac_trimmed[..frac_trimmed.len().min(12)];
-            let f: i128 = frac_slice.parse().ok()?;
+            let frac_digits: String = frac_trimmed.chars().take(12).collect();
+            if frac_digits.is_empty() || !frac_digits.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            let scale = 10i128.checked_pow(frac_digits.len() as u32)?;
+            let f: i128 = frac_digits.parse().ok()?;
             let total = w.checked_mul(scale)?.checked_add(f)?;
             return Some(Self::new(if neg { -total } else { total }, scale));
         }
@@ -285,6 +308,12 @@ mod tests {
         assert_eq!(fps25, Rational::FPS_25);
         assert_eq!(FcpTime::parse("3600s").unwrap().to_frames(fps25), 90_000);
         assert_eq!(FcpTime::from_frames(25, fps25).to_fcpxml_string(), "1s");
+
+        // Mathematical rational ordering (NOT lexicographical tuple ordering)
+        assert!(FcpTime::new(5, 2) < FcpTime::new(3, 1));
+        assert!(FcpTime::new(1, 50) < FcpTime::new(1, 2));
+        assert!(FcpTime::new(-1, 2) < FcpTime::ZERO);
+        assert_eq!(FcpTime::new(2, 4), FcpTime::new(1, 2));
     }
 
     #[test]

@@ -145,45 +145,33 @@ impl fmt::Display for Rational {
     }
 }
 
-/// Format an absolute frame count as SMPTE timecode (`HH:MM:SS:FF` or `HH;MM;SS;FF`).
+/// Format an absolute frame count as SMPTE timecode (`HH:MM:SS:FF` or drop-frame `HH;MM;SS;FF`).
 pub fn frames_to_timecode(total_frames: i64, fps: Rational) -> String {
     let total_frames = total_frames.max(0);
     let display_fps = fps.timebase().max(1);
     let is_ntsc = fps.is_ntsc();
-    let sep = if is_ntsc { ';' } else { ':' };
     let is_dropframe = is_ntsc && matches!(display_fps, 30 | 60);
+    let sep = if is_dropframe { ';' } else { ':' };
 
-    if is_dropframe {
+    let display_frames = if is_dropframe {
         let drop_frames = if display_fps == 60 { 4 } else { 2 };
         let frames_per_minute = display_fps * 60;
         let frames_per_10min = 10 * frames_per_minute - 9 * drop_frames;
 
-        let blocks_10 = total_frames / frames_per_10min;
-        let mut remaining = total_frames % frames_per_10min;
-        let mut total_minutes = blocks_10 * 10;
+        let d = total_frames / frames_per_10min;
+        let m = total_frames % frames_per_10min;
+        let extra = if m < drop_frames {
+            0
+        } else {
+            drop_frames * ((m - drop_frames) / (frames_per_minute - drop_frames))
+        };
+        total_frames + drop_frames * 9 * d + extra
+    } else {
+        total_frames
+    };
 
-        for _ in 0..9 {
-            let needed = frames_per_minute - drop_frames;
-            if remaining >= needed {
-                remaining -= needed;
-                total_minutes += 1;
-            } else {
-                break;
-            }
-        }
-        if remaining >= frames_per_minute && total_minutes % 10 == 9 {
-            remaining -= frames_per_minute;
-            total_minutes += 1;
-        }
-        let hours = total_minutes / 60;
-        let minutes = total_minutes % 60;
-        let seconds = remaining / display_fps;
-        let frames = remaining % display_fps;
-        return format!("{hours:02}{sep}{minutes:02}{sep}{seconds:02}{sep}{frames:02}");
-    }
-
-    let hours = total_frames / (3600 * display_fps);
-    let rem = total_frames % (3600 * display_fps);
+    let hours = display_frames / (3600 * display_fps);
+    let rem = display_frames % (3600 * display_fps);
     let minutes = rem / (60 * display_fps);
     let rem = rem % (60 * display_fps);
     let seconds = rem / display_fps;
@@ -257,6 +245,23 @@ mod tests {
         assert_eq!(timecode_to_frames("01:00:00:00", Rational::FPS_25), Some(90_000));
         assert_eq!(timecode_to_frames("00:01:02:13", Rational::FPS_25), Some(25 * 62 + 13));
         assert_eq!(timecode_to_frames("01:00:00:00", Rational::FPS_23_976), Some(86_400));
+        // 23.976 is NTSC fractional but NEVER drop-frame (must use ':' separator)
+        assert_eq!(frames_to_timecode(86_400, Rational::FPS_23_976), "01:00:00:00");
+        // Drop-frame 29.97 minute boundaries (00;00;59;28 -> 00;00;59;29 -> 00;01;00;02)
+        assert_eq!(frames_to_timecode(1798, Rational::FPS_29_97), "00;00;59;28");
+        assert_eq!(frames_to_timecode(1799, Rational::FPS_29_97), "00;00;59;29");
+        assert_eq!(frames_to_timecode(1800, Rational::FPS_29_97), "00;01;00;02");
+        assert_eq!(frames_to_timecode(17_981, Rational::FPS_29_97), "00;09;59;29");
+        assert_eq!(frames_to_timecode(17_982, Rational::FPS_29_97), "00;10;00;00");
+        for f in [0, 1798, 1799, 1800, 17_981, 17_982, 107_892] {
+            let tc = frames_to_timecode(f, Rational::FPS_29_97);
+            assert_eq!(timecode_to_frames(&tc, Rational::FPS_29_97), Some(f), "roundtrip 29.97 DF frame {f} -> {tc}");
+        }
+        // Drop-frame 59.94 minute boundary (skips 00..03 at minute 1, keeps 00 at minute 10)
+        assert_eq!(frames_to_timecode(3599, Rational::FPS_59_94), "00;00;59;59");
+        assert_eq!(frames_to_timecode(3600, Rational::FPS_59_94), "00;01;00;04");
+        assert_eq!(frames_to_timecode(35_964, Rational::FPS_59_94), "00;10;00;00");
+        assert_eq!(timecode_to_frames("00;01;00;04", Rational::FPS_59_94), Some(3600));
         // Drop-frame 29.97 round-trip at 1 hour (107,892 frames)
         let df_1h = frames_to_timecode(107_892, Rational::FPS_29_97);
         assert_eq!(df_1h, "01;00;00;00");

@@ -90,6 +90,9 @@ impl<'a> CfbFile<'a> {
                 break;
             };
             let count = (sector_size / 4).saturating_sub(1);
+            if sec.len() < (count + 1) * 4 {
+                break;
+            }
             for i in 0..count {
                 let sid = read_u32_le(sec, i * 4);
                 if sid != FREESECT && sid != ENDOFCHAIN {
@@ -104,12 +107,18 @@ impl<'a> CfbFile<'a> {
 
         // 2. Build FAT table
         let entries_per_sector = sector_size / 4;
-        let mut fat: Vec<u32> = Vec::with_capacity(fat_sectors.len() * entries_per_sector);
+        let mut fat: Vec<u32> = Vec::with_capacity(
+            fat_sectors
+                .len()
+                .saturating_mul(entries_per_sector)
+                .min(data.len() / 4),
+        );
         for &fsid in &fat_sectors {
             let Some(sec) = sector_slice(data, sector_size, fsid) else {
                 break;
             };
-            for i in 0..entries_per_sector {
+            let avail = sec.len() / 4;
+            for i in 0..entries_per_sector.min(avail) {
                 fat.push(read_u32_le(sec, i * 4));
             }
         }
@@ -302,7 +311,7 @@ fn read_fat_chain(
     start_sid: u32,
     expected_len: Option<usize>,
 ) -> NleResult<Vec<u8>> {
-    let mut out = Vec::with_capacity(expected_len.unwrap_or(sector_size));
+    let mut out = Vec::with_capacity(expected_len.unwrap_or(sector_size).min(data.len()));
     let mut sid = start_sid;
     let mut seen = HashSet::new();
     while sid < DIFSECT {
@@ -336,7 +345,7 @@ fn read_mini_chain(
     start_sid: u32,
     expected_len: usize,
 ) -> NleResult<Vec<u8>> {
-    let mut out = Vec::with_capacity(expected_len);
+    let mut out = Vec::with_capacity(expected_len.min(mini_stream.len()));
     let mut sid = start_sid;
     let mut seen = HashSet::new();
     while sid < DIFSECT && out.len() < expected_len {

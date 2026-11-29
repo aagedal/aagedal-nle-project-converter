@@ -772,6 +772,7 @@ impl<'a> AafBuildCtx<'a> {
                         is_intrinsic: false,
                         is_animated: false,
                         parameters: fx_params,
+                        masks: Vec::new(),
                     });
                 }
 

@@ -471,6 +471,11 @@ fn expand_container_clip(
                 shift_scalar_keyframes(&mut flat.motion.crop_right_keyframes, trim_sec, max_sec);
                 shift_scalar_keyframes(&mut flat.motion.crop_top_keyframes, trim_sec, max_sec);
                 shift_scalar_keyframes(&mut flat.motion.crop_bottom_keyframes, trim_sec, max_sec);
+                for fx in &mut composed_effects {
+                    for mask in &mut fx.masks {
+                        shift_mask_keyframes(&mut mask.keyframes, trim_sec, max_sec);
+                    }
+                }
             }
             flat.effects = composed_effects;
             flat.lumetri_effects = composed_lumetri;
@@ -558,6 +563,16 @@ fn shift_scalar_keyframes(kfs: &mut Vec<crate::ScalarKeyframe>, trim_head_sec: f
 }
 
 fn shift_point_keyframes(kfs: &mut Vec<crate::PointKeyframe>, trim_head_sec: f64, max_sec: f64) {
+    if kfs.is_empty() {
+        return;
+    }
+    for kf in kfs.iter_mut() {
+        kf.time_sec = (kf.time_sec - trim_head_sec).clamp(0.0, max_sec);
+    }
+    kfs.dedup_by(|a, b| (a.time_sec - b.time_sec).abs() < 1e-4);
+}
+
+fn shift_mask_keyframes(kfs: &mut Vec<crate::MaskKeyframe>, trim_head_sec: f64, max_sec: f64) {
     if kfs.is_empty() {
         return;
     }

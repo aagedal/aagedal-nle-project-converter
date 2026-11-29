@@ -684,7 +684,9 @@ pub fn apply_effect_decisions(
                                     summary.markers_injected += 1;
                                 }
                                 let attached_hint = match plugin_kind {
-                                    "plugin.premiere" | "plugin.fcp" => "attached natively",
+                                    "plugin.premiere" | "plugin.fcp" | "plugin.resolve.ofx" => {
+                                        "attached natively"
+                                    }
                                     _ => "matched locally",
                                 };
                                 summary.messages.push(ConversionMessage {
@@ -698,6 +700,12 @@ pub fn apply_effect_decisions(
                                     ),
                                 });
                             } else {
+                                if let Some(native_target_id) =
+                                    builtin_native_target_match_name(&target_effect_id)
+                                {
+                                    eff.match_name = native_target_id.to_string();
+                                    eff.enabled = true;
+                                }
                                 if inject_markers && add_review_marker {
                                     let comment = if param_preview.is_empty() {
                                         format!(
@@ -776,6 +784,52 @@ pub fn apply_effect_decisions(
                                 clip: Some(clip_name.clone()),
                                 message: format!("Skipped effect '{}' per user choice", eff.display_name),
                             });
+                        }
+                    }
+
+                    // Flag any cache-backed AI masks (Magic Mask / Object Mask / Magnetic / Auto Mask)
+                    // so the user knows to re-run AI tracking once in the target NLE.
+                    if eff.enabled && inject_markers {
+                        for mask in &eff.masks {
+                            if let nle_core::MaskGeometry::AiMask {
+                                ai_kind,
+                                prompts,
+                                subject_hint,
+                            } = &mask.geometry
+                            {
+                                let mut details = Vec::new();
+                                if let Some(hint) = subject_hint {
+                                    details.push(format!("Subject: {hint}"));
+                                }
+                                if !prompts.is_empty() {
+                                    let pts: Vec<String> = prompts
+                                        .iter()
+                                        .take(4)
+                                        .map(|p| {
+                                            format!("({:.2},{:.2})@{:.2}s", p.x, p.y, p.time_sec)
+                                        })
+                                        .collect();
+                                    details.push(format!("Prompts: {}", pts.join(", ")));
+                                }
+                                let detail_suffix = if details.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" | {}", details.join(" · "))
+                                };
+                                new_markers.push(Marker {
+                                    frame: clip_start,
+                                    duration_frames: clip_dur,
+                                    name: format!("AI Mask → {}", ai_kind.display_name()),
+                                    comment: format!(
+                                        "[{track_prefix} · {clip_name}] {} on '{}' requires re-tracking in target NLE (cached AI matte does not export){detail_suffix}",
+                                        ai_kind.display_name(),
+                                        eff.display_name
+                                    ),
+                                    color: "Orange".to_string(),
+                                    scope: MarkerScope::Sequence,
+                                });
+                                summary.markers_injected += 1;
+                            }
                         }
                     }
                 }
@@ -904,6 +958,22 @@ fn installed_plugin_to_target_option(
     }
 }
 
+fn builtin_native_target_match_name(target_effect_id: &str) -> Option<&'static str> {
+    match target_effect_id {
+        "resolve.ofx.gaussian_blur" => Some("com.blackmagicdesign.resolvefx.gaussianblur"),
+        "resolve.ofx.mosaic_blur" => Some("com.blackmagicdesign.resolvefx.mosaicblur"),
+        "premiere.gaussian_blur" => Some("AE.Impact_Blur_FX"),
+        "premiere.mosaic" => Some("AE.Impact_Mosaic_FX"),
+        "fcp.gaussian_blur" => {
+            Some(".../Effects.localized/Blur.localized/Gaussian.localized/Gaussian.moef")
+        }
+        "fcp.pixellate" => {
+            Some(".../Effects.localized/Stylize.localized/Pixellate.localized/Pixellate.moef")
+        }
+        _ => None,
+    }
+}
+
 fn extract_target_plugin_id(target_effect_id: &str) -> Option<(&str, &str)> {
     for prefix in [
         "plugin.premiere",
@@ -1029,6 +1099,7 @@ mod tests {
                             value: "50".into(),
                             is_animated: false,
                         }],
+                        masks: Vec::new(),
                     }],
                     markers: vec![],
                     ..Default::default()
@@ -1202,6 +1273,7 @@ mod tests {
                         is_intrinsic: false,
                         is_animated: false,
                         parameters: vec![],
+                        masks: Vec::new(),
                     }],
                     ..Default::default()
                 }],
@@ -1240,6 +1312,7 @@ mod tests {
                         is_intrinsic: false,
                         is_animated: false,
                         parameters: vec![],
+                        masks: Vec::new(),
                     }],
                     ..Default::default()
                 }],
@@ -1286,6 +1359,7 @@ mod tests {
                         is_intrinsic: false,
                         is_animated: false,
                         parameters: vec![],
+                        masks: Vec::new(),
                     }],
                     ..Default::default()
                 }],

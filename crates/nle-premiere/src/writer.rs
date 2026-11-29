@@ -2276,6 +2276,8 @@ impl<'a> PrprojBuilder<'a> {
             in_ticks,
             speed_factor,
             clip_dur_sec,
+            seq_w,
+            seq_h,
             if has_native_speed_ramp {
                 Some(&ramp_segments)
             } else {
@@ -2909,6 +2911,8 @@ impl<'a> PrprojBuilder<'a> {
         in_ticks: i64,
         speed_factor: f64,
         clip_dur_sec: f64,
+        seq_w: u32,
+        seq_h: u32,
         ramp_segments: Option<&[(f64, f64, f64)]>,
         report: &mut ConversionReport,
     ) -> u64 {
@@ -2990,15 +2994,15 @@ impl<'a> PrprojBuilder<'a> {
             comp_ids.push(self.emit_warp_stabilizer_component(next_comp_id));
             next_comp_id += 1;
         }
-        // Attach matched third-party Adobe/MediaCore video filter plugins (e.g. `AE.AGDL Multi-Layer Anonymizer`)
+        // Attach native censoring effects (Gaussian Blur / Mosaic) and matched third-party
+        // Adobe/MediaCore video filter plugins (e.g. `AE.AGDL Multi-Layer Anonymizer`), along with
+        // any attached `AE.ADBE AEMask2` shapes & tracking keyframes.
         for eff in &clip.effects {
             if !eff.enabled || eff.is_intrinsic || eff.media_kind != TrackKind::Video {
                 continue;
             }
-            if !eff.match_name.starts_with("AE.") {
-                continue;
-            }
             let lower = eff.match_name.to_ascii_lowercase();
+            let dlower = eff.display_name.to_ascii_lowercase();
             if lower.contains("adbe motion")
                 || lower.contains("adbe opacity")
                 || lower.contains("lumetri")
@@ -3009,10 +3013,58 @@ impl<'a> PrprojBuilder<'a> {
             {
                 continue;
             }
-            comp_ids.push(self.emit_generic_video_filter_component(
+
+            let is_blur = lower.contains("impact_blur_fx")
+                || lower.contains("resolvefx.gaussianblur")
+                || lower == "premiere.gaussian_blur"
+                || lower.ends_with("gaussian.moef")
+                || dlower == "gaussian blur"
+                || dlower == "gaussian";
+            let is_mosaic = lower.contains("impact_mosaic_fx")
+                || lower.contains("resolvefx.mosaicblur")
+                || lower == "premiere.mosaic"
+                || lower.ends_with("pixellate.moef")
+                || dlower == "mosaic"
+                || dlower == "mosaic blur"
+                || dlower == "pixellate";
+
+            if is_blur {
+                comp_ids.push(self.emit_impact_blur_component(
+                    eff,
+                    next_comp_id,
+                    in_ticks,
+                    speed_factor,
+                    seq_w.max(1) as f64,
+                    seq_h.max(1) as f64,
+                ));
+                next_comp_id += 1;
+                continue;
+            }
+            if is_mosaic {
+                comp_ids.push(self.emit_impact_mosaic_component(
+                    eff,
+                    next_comp_id,
+                    in_ticks,
+                    speed_factor,
+                    seq_w.max(1) as f64,
+                    seq_h.max(1) as f64,
+                ));
+                next_comp_id += 1;
+                continue;
+            }
+
+            if !eff.match_name.starts_with("AE.") {
+                continue;
+            }
+            comp_ids.push(self.emit_generic_video_filter_with_masks(
                 &eff.display_name,
                 &eff.match_name,
+                eff,
                 next_comp_id,
+                in_ticks,
+                speed_factor,
+                seq_w.max(1) as f64,
+                seq_h.max(1) as f64,
             ));
             next_comp_id += 1;
         }
@@ -3461,6 +3513,223 @@ impl<'a> PrprojBuilder<'a> {
              \t\t\t<ID>{comp_id_num}</ID>\n\
              \t\t\t<DisplayName>{}</DisplayName>\n\
              \t\t</Component>\n\
+             \t\t<VideoFilterType>2</VideoFilterType>\n\
+             \t\t<MatchName>{}</MatchName>\n\
+             \t</VideoFilterComponent>",
+            xml_escape(display_name),
+            xml_escape(match_name)
+        ));
+        cid
+    }
+
+    fn emit_mask_subcomponents(
+        &mut self,
+        masks: &[nle_core::MaskLayer],
+        in_ticks: i64,
+        speed_factor: f64,
+        frame_w: f64,
+        frame_h: f64,
+    ) -> String {
+        let mut sub_ids = Vec::new();
+        for (idx, mask) in masks.iter().enumerate() {
+            let mut alloc = || self.alloc_id();
+            if let Some(emitted) = crate::masks::build_aemask2_subcomponent(
+                mask,
+                &mut alloc,
+                (idx + 1) as u32,
+                in_ticks,
+                speed_factor,
+                frame_w,
+                frame_h,
+            ) {
+                for obj in emitted.xml_objects {
+                    self.push(obj);
+                }
+                sub_ids.push(emitted.subcomponent_id);
+            }
+        }
+        if sub_ids.is_empty() {
+            String::new()
+        } else {
+            let mut s = String::from("\t\t<SubComponents Version=\"1\">\n");
+            for (i, sid) in sub_ids.iter().enumerate() {
+                s.push_str(&format!(
+                    "\t\t\t<SubComponent Index=\"{i}\" ObjectRef=\"{sid}\" />\n"
+                ));
+            }
+            s.push_str("\t\t</SubComponents>\n");
+            s
+        }
+    }
+
+    fn emit_impact_blur_component(
+        &mut self,
+        eff: &nle_core::EffectInstance,
+        comp_id_num: u32,
+        in_ticks: i64,
+        speed_factor: f64,
+        frame_w: f64,
+        frame_h: f64,
+    ) -> u64 {
+        let amount = eff
+            .parameters
+            .iter()
+            .find_map(|p| {
+                let n = p.name.trim().to_ascii_lowercase();
+                let v: f64 = p.value.trim().parse().ok()?;
+                if n == "hstrength" {
+                    Some((v * 60.0).clamp(1.0, 100.0))
+                } else if n == "amount" || n == "blurriness" {
+                    Some(if v <= 1.0 { (v * 60.0).clamp(1.0, 100.0) } else { v.clamp(0.0, 200.0) })
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(20.0);
+
+        let p_amt = self.emit_float_param("Amount", 3, amount, 0.0, 1000.0, Some(100.0), None);
+        let p_thick = self.emit_float_param("Thickness", 4, amount, 0.0, 1000.0, Some(100.0), None);
+        let p_unif = self.emit_bool_param("Uniform Blur", 5, true);
+        let sub_xml = self.emit_mask_subcomponents(&eff.masks, in_ticks, speed_factor, frame_w, frame_h);
+
+        let cid = self.alloc_id();
+        self.push(format!(
+            "\t<VideoFilterComponent ObjectID=\"{cid}\" ClassID=\"d10da199-beea-4dd1-b941-ed3a78766d50\" Version=\"9\">\n\
+             \t\t<Component Version=\"7\">\n\
+             \t\t\t<Params Version=\"1\">\n\
+             \t\t\t\t<Param Index=\"0\" ObjectRef=\"{p_amt}\" />\n\
+             \t\t\t\t<Param Index=\"1\" ObjectRef=\"{p_thick}\" />\n\
+             \t\t\t\t<Param Index=\"2\" ObjectRef=\"{p_unif}\" />\n\
+             \t\t\t</Params>\n\
+             \t\t\t<ID>{comp_id_num}</ID>\n\
+             \t\t\t<DisplayName>Gaussian Blur</DisplayName>\n\
+             \t\t</Component>\n\
+             {sub_xml}\
+             \t\t<VideoFilterType>2</VideoFilterType>\n\
+             \t\t<MatchName>AE.Impact_Blur_FX</MatchName>\n\
+             \t</VideoFilterComponent>"
+        ));
+        cid
+    }
+
+    fn emit_impact_mosaic_component(
+        &mut self,
+        eff: &nle_core::EffectInstance,
+        comp_id_num: u32,
+        in_ticks: i64,
+        speed_factor: f64,
+        frame_w: f64,
+        frame_h: f64,
+    ) -> u64 {
+        let tiles = eff
+            .parameters
+            .iter()
+            .find_map(|p| {
+                let n = p.name.trim().to_ascii_lowercase();
+                if n == "num. tiles" || n == "pixelfrequency" || n == "scale" {
+                    p.value.trim().parse::<f64>().ok().map(|v| v.clamp(4.0, 200.0))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(48.0);
+
+        let p_tiles = self.emit_float_param("Num. Tiles", 4, tiles, 1.0, 1000.0, Some(200.0), None);
+        let p_height = self.emit_float_param("Tile Height", 16, 80.0, 1.0, 500.0, Some(200.0), None);
+        let p_round = self.emit_float_param("Tile Roundness", 15, 20.0, 0.0, 100.0, Some(100.0), None);
+        let sub_xml = self.emit_mask_subcomponents(&eff.masks, in_ticks, speed_factor, frame_w, frame_h);
+
+        let cid = self.alloc_id();
+        self.push(format!(
+            "\t<VideoFilterComponent ObjectID=\"{cid}\" ClassID=\"d10da199-beea-4dd1-b941-ed3a78766d50\" Version=\"9\">\n\
+             \t\t<Component Version=\"7\">\n\
+             \t\t\t<Params Version=\"1\">\n\
+             \t\t\t\t<Param Index=\"0\" ObjectRef=\"{p_tiles}\" />\n\
+             \t\t\t\t<Param Index=\"1\" ObjectRef=\"{p_height}\" />\n\
+             \t\t\t\t<Param Index=\"2\" ObjectRef=\"{p_round}\" />\n\
+             \t\t\t</Params>\n\
+             \t\t\t<ID>{comp_id_num}</ID>\n\
+             \t\t\t<DisplayName>Mosaic</DisplayName>\n\
+             \t\t</Component>\n\
+             {sub_xml}\
+             \t\t<VideoFilterType>2</VideoFilterType>\n\
+             \t\t<MatchName>AE.Impact_Mosaic_FX</MatchName>\n\
+             \t</VideoFilterComponent>"
+        ));
+        cid
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_generic_video_filter_with_masks(
+        &mut self,
+        display_name: &str,
+        match_name: &str,
+        eff: &nle_core::EffectInstance,
+        comp_id_num: u32,
+        in_ticks: i64,
+        speed_factor: f64,
+        frame_w: f64,
+        frame_h: f64,
+    ) -> u64 {
+        let mut param_ids = Vec::new();
+        // Translate cross-NLE Redact / Multi-Layer Anonymizer parameters when present
+        if match_name.to_ascii_lowercase().contains("anonymizer") {
+            let mut add_mapped = |name: &str, pid: u32, val: &str| {
+                if val.eq_ignore_ascii_case("true") {
+                    param_ids.push(self.emit_bool_param(name, pid, true));
+                } else if val.eq_ignore_ascii_case("false") {
+                    param_ids.push(self.emit_bool_param(name, pid, false));
+                } else if let Ok(f) = val.parse::<f64>() {
+                    param_ids.push(self.emit_float_param(name, pid, f, 0.0, 1000.0, None, None));
+                }
+            };
+            for p in &eff.parameters {
+                let n = p.name.trim().to_ascii_lowercase();
+                let v = p.value.trim();
+                match n.as_str() {
+                    "distortamount" | "distortion amount" => add_mapped("Distortion Amount", 1, v),
+                    "distortscale" | "distortion scale" => add_mapped("Distortion Scale", 2, v),
+                    "blurradius" | "blur radius" => add_mapped("Blur Radius", 3, v),
+                    "mosaicblocksize" | "mosaic block size" => add_mapped("Mosaic Block Size", 4, v),
+                    "randomseed" | "random seed" => add_mapped("Random Seed", 5, v),
+                    "temporaljitter" | "temporal jitter" => add_mapped("Temporal Jitter", 6, v),
+                    "blackout" => add_mapped("Blackout", 7, v),
+                    "bluraftermosaic" | "blur after mosaic" => add_mapped("Blur After Mosaic", 9, v),
+                    "desaturate" => add_mapped("Desaturate", 10, v),
+                    "cellnoise" | "cell noise" => add_mapped("Cell Noise", 13, v),
+                    "colournoise" | "colour noise" | "color noise" => add_mapped("Colour Noise", 14, v),
+                    "enabledistortion" | "enable distortion" => add_mapped("Enable Distortion", 15, v),
+                    "enableblur" | "enable blur" => add_mapped("Enable Blur", 16, v),
+                    "enablemosaic" | "enable mosaic" => add_mapped("Enable Mosaic", 17, v),
+                    "smoothjitter" | "smooth jitter" => add_mapped("Smooth Jitter", 18, v),
+                    "frostedglass" | "frosted glass" => add_mapped("Frosted Glass", 19, v),
+                    "frostamount" | "frost amount" => add_mapped("Frost Amount", 20, v),
+                    _ => {}
+                }
+            }
+        }
+
+        let params_xml = if param_ids.is_empty() {
+            "\t\t\t<Params Version=\"1\" />\n".to_string()
+        } else {
+            let mut s = String::from("\t\t\t<Params Version=\"1\">\n");
+            for (i, pid) in param_ids.iter().enumerate() {
+                s.push_str(&format!("\t\t\t\t<Param Index=\"{i}\" ObjectRef=\"{pid}\" />\n"));
+            }
+            s.push_str("\t\t\t</Params>\n");
+            s
+        };
+        let sub_xml = self.emit_mask_subcomponents(&eff.masks, in_ticks, speed_factor, frame_w, frame_h);
+
+        let cid = self.alloc_id();
+        self.push(format!(
+            "\t<VideoFilterComponent ObjectID=\"{cid}\" ClassID=\"d10da199-beea-4dd1-b941-ed3a78766d50\" Version=\"9\">\n\
+             \t\t<Component Version=\"7\">\n\
+             {params_xml}\
+             \t\t\t<ID>{comp_id_num}</ID>\n\
+             \t\t\t<DisplayName>{}</DisplayName>\n\
+             \t\t</Component>\n\
+             {sub_xml}\
              \t\t<VideoFilterType>2</VideoFilterType>\n\
              \t\t<MatchName>{}</MatchName>\n\
              \t</VideoFilterComponent>",

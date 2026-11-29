@@ -114,3 +114,32 @@ Implemented in `crates/nle-premiere/src/writer.rs` (`PremiereData Version="3"`, 
   - `Param[0]` (`Mute`): `<AudioComponentParam ClassID="32657501-3aa4-445f-a49b-d09ecb9fa1ae" Version="10">`.
   - `Param[1]` (`Level`, `<UnitsString>dB</UnitsString>`): `<AudioComponentParam ClassID="a714635e-a628-4b27-9d59-77eba47dbc1a" Version="10">` — stores normalized amplitude with **`0.0 dB = 10^(-15/20) ≈ 0.177827941`** and **`+15.0 dB = 1.0`** (`db = 20 * log10(v) + 15.0`, `v = 10^((db - 15.0) / 20.0)`), distinct from track `AudioFader` `Volume` params which carry `<UpperBound>5.6234130859375</UpperBound>` (`1.0 = 0 dB`). Static values use `<StartKeyframe>-91445760000000000,{v},0,0,0,0,0,0</StartKeyframe>` + `<CurrentValue>` + `<IsTimeVarying>false</IsTimeVarying>`; animated curves use `<CurrentValue>` + `<Keyframes>ticks,v,0,0,0,0,0,0;...</Keyframes>` with `<IsTimeVarying>` omitted.
   - Premiere Pro 2026 also embeds intrinsic Crop (`Crop Left`, `Crop Top`, `Crop Right`, `Crop Bottom`) directly in `AE.ADBE Motion` (`Params[7..10]`, `ParameterID` `8..11`), and uses `<MatchName>AE.AE_Impact_Dissolve</MatchName>` for its default Cross Dissolve.
+
+---
+
+## 6. Premiere Pro 2026 Masks (`AE.ADBE AEMask2`), Tracking, Object Mask & Impact Blur/Mosaic
+
+Verified directly against live **Adobe Premiere Pro 2026** exports (`MaskAndTrack_v1..v3.prproj`):
+
+- **Built-in Censoring Effects**:
+  - **Gaussian Blur**: `<MatchName>AE.Impact_Blur_FX</MatchName>` (`ParameterID=3` `Amount`, `4` `Thickness`, `5` `Uniform Blur`; legacy `AE.ADBE Gaussian Blur 2` `Blurriness` is also read).
+  - **Mosaic**: `<MatchName>AE.Impact_Mosaic_FX</MatchName>` (`ParameterID=4` `Num. Tiles`, `16` `Tile Height`, `15` `Tile Roundness`; legacy `AE.ADBE Mosaic` is also read).
+- **Mask Attachment (`<SubComponents>`)**:
+  - Masks attach under `<VideoFilterComponent><SubComponents Version="1"><SubComponent ObjectRef="..."/>` as `<VideoFilterComponent>` children with `<MatchName>AE.ADBE AEMask2</MatchName>`.
+  - **`ParameterID = 21` (`Blend Mode`, `0..=2`)**: `0` = **Add**, `1` = **Subtract**, `2` = **Intersect**.
+  - **`ParameterID = 17` (bool)**: **Inverted** (`true` / `false`). Note: `Intersect + Inverted` is mathematically equivalent to `Subtract`.
+  - **`ParameterID = 22` (`Type`, `0..=4`)**: `1` = **Ellipse**, `2` = **Rectangle / Quad**, `4` = **Object Mask (AI)**.
+  - **Transform & Style**: `Position` (`9`), `Anchor Point` (`10`), `Scale` (`11`), `Rotation` (`12`), `Feather` (`14`), `Opacity` (`15`), `Expansion` (`16`), `Scale Height` (`26`), `Scale Width` (`27`), `Uniform Scale` (`28`).
+- **`Path` Binary Format (`ArbVideoComponentParam`, `ParameterID = 7`)**:
+  - 21-byte header: `u32le version(2)`, `u32le num_paths(1)`, 5-byte tag (`56 79 00 00 00`), `u32le subpath_ver(2)`, `u32le num_vertices`.
+  - Per vertex (28 bytes): `u32le smooth_flag` (`1` = cubic Bezier, `0` = sharp corner) + 6 × `f32le` `(x, y, in_x, in_y, out_x, out_y)` in **normalized `[0..1]` frame coordinates (`+X` right, `+Y` down)**, using absolute tangent handle positions (ellipses use $\kappa = 4(\sqrt{2}-1)/3 \approx 0.55228475$).
+  - Trailing `u8 closed` (`1`).
+- **`Tracker` Binary Format (`ArbVideoComponentParam`, `ParameterID = 6`)**:
+  - Per tracked keyframe (`ticks,base64;...`): `104` bytes = `u32le version(1)` + 25 × `f32le`:
+    - `flts[0..9]`: **column-major** 3×3 world matrix `m1` mapping raw `Path` normalized `[0..1]` vertices directly to tracked screen `[0..1]` coordinates.
+    - `flts[9..18]`: **column-major** 3×3 tracker-delta matrix `m2` (without initial `Scale Width`/`Scale Height`, translation at `m2[6..8]` = tracked center).
+    - `flts[18..25]`: reference-frame `(pos_x, pos_y, anchor_x, anchor_y, scale_w, scale_h, rot)`.
+- **Object Mask (`Type = 4`)**:
+  - `Arb[23]` (`User Interactions`) and `Arb[24]` (`Tracker`) store FlatBuffers payloads containing user click prompt pixel coordinates `(x, y)` + timestamp and local matte cache UUIDs.
+- **`BinaryHash` Deduplication**:
+  - Premiere deduplicates identical `ArbVideoComponentParam` payloads by writing `<StartKeyframeValue Encoding="base64" BinaryHash="..."/>` with empty body on duplicated clips; readers must index decoded blobs by `BinaryHash`.

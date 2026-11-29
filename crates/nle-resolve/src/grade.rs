@@ -370,14 +370,35 @@ pub fn build_lumetri_grade_body(effects: &[LumetriData], width: u32, height: u32
 }
 
 /// Build DaVinci Resolve native DRX `Body` bytes (`0x80` + protobuf) combining optional
-/// Lumetri Color serial nodes (`f1`) and/or activated Inspector Stabilization (`f3`, corrector `10`).
+/// Lumetri Color serial nodes (`f1`), OpenFX / Power Window serial nodes, and/or activated
+/// Inspector Stabilization (`f3`, corrector `10`).
 pub fn build_grade_and_stabilization_body(
     effects: &[LumetriData],
     enable_stabilization: bool,
     width: u32,
     height: u32,
 ) -> Option<Vec<u8>> {
-    if effects.is_empty() && !enable_stabilization {
+    build_grade_and_effects_body(effects, &[], enable_stabilization, 0, 25.0, width, height)
+}
+
+/// Build DaVinci Resolve native DRX `Body` bytes (`0x80` + protobuf) combining Lumetri Color
+/// serial nodes, native OpenFX / Power Window serial nodes, and/or Inspector Stabilization.
+#[allow(clippy::too_many_arguments)]
+pub fn build_grade_and_effects_body(
+    effects: &[LumetriData],
+    clip_effects: &[nle_core::EffectInstance],
+    enable_stabilization: bool,
+    clip_in_frame: i64,
+    clip_fps: f64,
+    width: u32,
+    height: u32,
+) -> Option<Vec<u8>> {
+    let ofx_effects: Vec<&nle_core::EffectInstance> = clip_effects
+        .iter()
+        .filter(|e| crate::windows::resolve_native_ofx_target(e).is_some())
+        .collect();
+    let total_serial_nodes = effects.len() + ofx_effects.len();
+    if total_serial_nodes == 0 && !enable_stabilization {
         return None;
     }
     let w = width.max(1) as u64;
@@ -402,7 +423,7 @@ pub fn build_grade_and_stabilization_body(
         ]),
     );
 
-    let f1_bytes = if effects.is_empty() {
+    let f1_bytes = if total_serial_nodes == 0 {
         // Minimal grade graph header matching Resolve 21.2 when only Inspector Stabilization is active
         encode_protobuf(&[
             ProtoField::varint(2, 1),
@@ -411,9 +432,9 @@ pub fn build_grade_and_stabilization_body(
         ])
     } else {
         // Reserve marker IDs to avoid collisions
-        let mut ids: Vec<u64> = Vec::with_capacity(effects.len());
+        let mut ids: Vec<u64> = Vec::with_capacity(total_serial_nodes);
         let mut candidate = 2u64;
-        while ids.len() < effects.len() {
+        while ids.len() < total_serial_nodes {
             if !matches!(candidate, 8 | 17 | 24) {
                 ids.push(candidate);
             }
@@ -427,6 +448,22 @@ pub fn build_grade_and_stabilization_body(
         ];
         for (idx, (&nid, eff)) in ids.iter().zip(effects.iter()).enumerate() {
             fields.push(drx_node(nid, (idx + 1) as u64, effects.len(), eff, ts));
+        }
+        for (j, fx) in ofx_effects.iter().enumerate() {
+            let idx = effects.len() + j;
+            let nid = ids[idx];
+            if let Some(node_field) = crate::windows::build_ofx_and_window_drx_node(
+                nid,
+                (idx + 1) as u64,
+                fx,
+                clip_in_frame,
+                clip_fps,
+                width,
+                height,
+                ts,
+            ) {
+                fields.push(node_field);
+            }
         }
         for i in 0..ids.len().saturating_sub(1) {
             let edge_body = encode_protobuf(&[
@@ -532,6 +569,10 @@ pub fn build_grade_and_stabilization_body(
     body.push(0x80);
     body.extend_from_slice(&proto);
     Some(body)
+}
+
+pub(crate) fn unwrap_drx_body_pub(body_hex: &str) -> Option<Vec<u8>> {
+    unwrap_drx_body(body_hex)
 }
 
 fn unwrap_drx_body(body_hex: &str) -> Option<Vec<u8>> {

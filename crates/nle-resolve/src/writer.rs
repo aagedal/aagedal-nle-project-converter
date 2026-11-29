@@ -7,7 +7,7 @@ use crate::binary::{
     encode_flag_prefixed_hex, encode_keyed_fields, encode_protobuf, encode_utf16be, encode_utf16le,
     encode_wrapper_hex, hex_decode, hex_encode, replace_subslice, ProtoField, ProtoValue,
 };
-use crate::grade::{build_grade_and_stabilization_body, build_version_table_xml};
+use crate::grade::{build_grade_and_effects_body, build_version_table_xml};
 use crate::state::{
     append_lockable_blob, build_sequence_setup_blob, clip_item_lockable_blob_xml,
     configure_project_color_blob, media_metadata_lockable_blob_xml, patch_project_setup_defaults,
@@ -503,9 +503,12 @@ pub fn write_drp_file(
                                 .contains("subspacestabilizer")
                             || e.match_name.to_ascii_lowercase().contains("stabiliz"))
                 });
-                if let Some(body) = build_grade_and_stabilization_body(
+                if let Some(body) = build_grade_and_effects_body(
                     lumetri_slice,
+                    &clip.effects,
                     enable_stabilization,
+                    resolve_in_frame,
+                    seq_fps,
                     seq.width,
                     seq.height,
                 ) {

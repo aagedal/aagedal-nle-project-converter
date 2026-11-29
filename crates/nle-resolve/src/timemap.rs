@@ -1,11 +1,12 @@
 use crate::binary::{
-    decode_keyed_fields, decode_protobuf, encode_keyed_fields, encode_protobuf, encode_utf16be,
-    hex_decode, hex_encode, ProtoField, ProtoValue,
+    decode_flag_prefixed_bytes, decode_keyed_fields, decode_protobuf, encode_keyed_fields,
+    encode_protobuf, encode_utf16be, hex_decode, hex_encode, ProtoField, ProtoValue,
 };
-use nle_core::SpeedKeyframe;
+use nle_core::{clamped_speed_ease_handles, SpeedKeyframe};
 use uuid::Uuid;
 
 pub const STILL_SOURCE_IN: &str = "86400";
+const KEYED_INT32: u32 = 0x02;
 const KEYED_DOUBLE: u32 = 0x06;
 const KEYED_STRING: u32 = 0x0A;
 const KEYED_BYTES: u32 = 0x0C;
@@ -131,13 +132,15 @@ pub fn build_media_timemap(
     hex_encode(&encode_keyed_fields(&entries))
 }
 
-/// Encode a multi-point variable speed ramp (`SpeedKeyframe` list) into Resolve `MediaTimemapBA` hex.
+/// Encode a multi-point variable speed ramp (`SpeedKeyframe` list, with optional smooth corner
+/// ease handles) into Resolve `MediaTimemapBA` hex (`Mode = 2`, 48-byte `f3` Bezier handles).
 pub fn build_speed_ramp_timemap(keyframes: &[SpeedKeyframe]) -> Option<String> {
     if keyframes.len() < 2 {
         return None;
     }
+    let eases = clamped_speed_ease_handles(keyframes);
     let mut kf_fields: Vec<ProtoField> = Vec::with_capacity(keyframes.len());
-    for pt in keyframes {
+    for (idx, pt) in keyframes.iter().enumerate() {
         let mut sub = Vec::new();
         if pt.timeline_sec.is_finite() && pt.timeline_sec.abs() > 1e-12 {
             sub.push(ProtoField::f64_le(1, pt.timeline_sec));
@@ -145,6 +148,35 @@ pub fn build_speed_ramp_timemap(keyframes: &[SpeedKeyframe]) -> Option<String> {
         if pt.source_sec.is_finite() && pt.source_sec.abs() > 1e-12 {
             sub.push(ProtoField::f64_le(2, pt.source_sec));
         }
+        // Resolve Mode=2 Retime Curve stores 48 bytes = 6 little-endian f64s in field 3:
+        // (left_dx, left_dy, right_dx, right_dy, 0.0, 0.0).
+        let (ein, eout) = eases[idx];
+        let mut handles = [0.0_f64; 6];
+        if idx > 0 && idx + 1 < keyframes.len() && (ein > 1e-6 || eout > 1e-6) {
+            let prev = keyframes[idx - 1];
+            let next = keyframes[idx + 1];
+            let dt_in = pt.timeline_sec - prev.timeline_sec;
+            let dt_out = next.timeline_sec - pt.timeline_sec;
+            let s_in = if dt_in.abs() > 1e-9 {
+                (pt.source_sec - prev.source_sec) / dt_in
+            } else {
+                0.0
+            };
+            let s_out = if dt_out.abs() > 1e-9 {
+                (next.source_sec - pt.source_sec) / dt_out
+            } else {
+                0.0
+            };
+            handles[0] = -ein;
+            handles[1] = -ein * s_in;
+            handles[2] = eout;
+            handles[3] = eout * s_out;
+        }
+        let mut hbytes = Vec::with_capacity(48);
+        for h in handles {
+            hbytes.extend_from_slice(&h.to_le_bytes());
+        }
+        sub.push(ProtoField::bytes(3, hbytes));
         kf_fields.push(ProtoField::bytes(1, encode_protobuf(&sub)));
     }
     let mut kf = vec![0x80];
@@ -159,6 +191,7 @@ pub fn build_speed_ramp_timemap(keyframes: &[SpeedKeyframe]) -> Option<String> {
         ("YMax".into(), KEYED_DOUBLE, (-1.0_f64).to_be_bytes().to_vec()),
         ("XMax".into(), KEYED_DOUBLE, x_max.to_be_bytes().to_vec()),
         ("UniqueId".into(), KEYED_STRING, encode_utf16be(&Uuid::new_v4().to_string())),
+        ("Mode".into(), KEYED_INT32, 2i32.to_be_bytes().to_vec()),
         ("LastValidYOffset".into(), KEYED_DOUBLE, y_last.to_be_bytes().to_vec()),
         ("KeyframesBA".into(), KEYED_BYTES, kf),
         ("DbType".into(), KEYED_STRING, encode_utf16be("Sm2TimeMap")),
@@ -167,6 +200,8 @@ pub fn build_speed_ramp_timemap(keyframes: &[SpeedKeyframe]) -> Option<String> {
 }
 
 /// Decode Resolve's `MediaTimemapBA` hex into `(speed_percent, reversed, freeze_hold_sec, speed_keyframes)`.
+/// Supports both `0x80` uncompressed and `0x81` zstd-compressed `KeyframesBA` payloads, and
+/// decodes Resolve `Mode = 2` 48-byte Bezier ease handles (`f3`) into `ease_in_sec`/`ease_out_sec`.
 /// `speed_keyframes` is populated when the timemap contains more than 2 control points (a variable speed ramp).
 pub fn decode_media_timemap_full(
     hex: &str,
@@ -183,56 +218,60 @@ pub fn decode_media_timemap_full(
         .into_iter()
         .find(|(k, _, _)| k == "KeyframesBA")
         .map(|(_, _, v)| v)?;
-    // KeyframesBA begins with a 1-byte flags prefix (0x80) followed by repeated field 1 Keyframe messages.
-    let pb_slice = if kf_raw.first() == Some(&0x80) {
-        &kf_raw[1..]
-    } else {
-        &kf_raw[..]
+    // KeyframesBA begins with a 1-byte flags prefix: 0x80 (raw protobuf) or 0x81 (zstd-compressed protobuf).
+    let pb_owned = match kf_raw.first().copied() {
+        Some(0x80) | Some(0x81) => decode_flag_prefixed_bytes(&kf_raw).ok()?,
+        _ => kf_raw,
     };
-    let pb = decode_protobuf(pb_slice).ok()?;
-    let mut points: Vec<(f64, f64)> = Vec::new();
+    let pb = decode_protobuf(&pb_owned).ok()?;
+    let mut points: Vec<SpeedKeyframe> = Vec::new();
     for f in pb {
         if f.number == 1
-            && let ProtoValue::Bytes(bytes) = f.value {
-                let mut x = 0.0_f64;
-                let mut y = 0.0_f64;
-                if let Ok(sub) = decode_protobuf(&bytes) {
-                    for sf in sub {
-                        if let ProtoValue::Fixed64(arr) = sf.value {
-                            match sf.number {
-                                1 => x = f64::from_le_bytes(arr),
-                                2 => y = f64::from_le_bytes(arr),
-                                _ => {}
+            && let ProtoValue::Bytes(bytes) = f.value
+        {
+            let mut x = 0.0_f64;
+            let mut y = 0.0_f64;
+            let mut ease_in = 0.0_f64;
+            let mut ease_out = 0.0_f64;
+            if let Ok(sub) = decode_protobuf(&bytes) {
+                for sf in sub {
+                    match (sf.number, sf.value) {
+                        (1, ProtoValue::Fixed64(arr)) => x = f64::from_le_bytes(arr),
+                        (2, ProtoValue::Fixed64(arr)) => y = f64::from_le_bytes(arr),
+                        (3, ProtoValue::Bytes(hb)) if hb.len() >= 32 => {
+                            let lx = f64::from_le_bytes(hb[0..8].try_into().unwrap());
+                            let rx = f64::from_le_bytes(hb[16..24].try_into().unwrap());
+                            if lx.is_finite() && lx < -1e-6 {
+                                ease_in = -lx;
+                            }
+                            if rx.is_finite() && rx > 1e-6 {
+                                ease_out = rx;
                             }
                         }
+                        _ => {}
                     }
                 }
-                points.push((x, y));
             }
+            points.push(SpeedKeyframe::eased(x, y, ease_in, ease_out));
+        }
     }
     if points.len() < 2 {
         return None;
     }
-    let speed_keyframes = if points.len() > 2 {
-        points
-            .iter()
-            .map(|&(x, y)| SpeedKeyframe {
-                timeline_sec: x,
-                source_sec: y,
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let (x0, y0) = points[0];
-    let (x1, y1) = points[points.len() - 1];
-    let dx = x1 - x0;
+    let first = points[0];
+    let last = *points.last().unwrap();
+    let dx = last.timeline_sec - first.timeline_sec;
     if !dx.is_finite() || dx.abs() < 1e-9 {
         return None;
     }
-    let dy = y1 - y0;
+    let dy = last.source_sec - first.source_sec;
+    let speed_keyframes = if points.len() > 2 {
+        points
+    } else {
+        Vec::new()
+    };
     if dy.abs() < 1e-9 && speed_keyframes.is_empty() {
-        return Some((0.0, false, Some(y0.max(0.0)), Vec::new()));
+        return Some((0.0, false, Some(first.source_sec.max(0.0)), Vec::new()));
     }
     let speed = (dy / dx) * 100.0;
     if !speed.is_finite() {

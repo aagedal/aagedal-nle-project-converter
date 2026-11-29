@@ -4,10 +4,10 @@ use crate::lumetri::{
 };
 use flate2::read::GzDecoder;
 use nle_core::{
-    frames_to_timecode, linear_to_db, AlphaMode, AudioBus, BlendMode, Clip, ClipSourceKind,
-    ColorConfig, DataLevels, EffectCategory, EffectInstance, EffectParameter, LumetriData, Marker,
-    MarkerScope, MediaAsset, MediaKind, MotionTransform, NleError, NleFormat, NleResult,
-    PointKeyframe, Project, ProjectBin, ProjectReader, Rational, RetimeInterpolation,
+    frames_to_timecode, linear_to_db, slice_speed_curve, AlphaMode, AudioBus, BlendMode, Clip,
+    ClipSourceKind, ColorConfig, DataLevels, EffectCategory, EffectInstance, EffectParameter,
+    LumetriData, Marker, MarkerScope, MediaAsset, MediaKind, MotionTransform, NleError, NleFormat,
+    NleResult, PointKeyframe, Project, ProjectBin, ProjectReader, Rational, RetimeInterpolation,
     ScalarKeyframe, Sequence, SequenceKind, SpeedKeyframe, Track, TrackKind, Transition,
     ADOBE_TICKS_PER_SECOND, AUDIO_SILENCE_DB,
 };
@@ -1354,7 +1354,12 @@ fn parse_clip(
     let mut media_par: Option<f64> = None;
     let mut speed_percent = 100.0f64;
     let mut reversed = false;
+    let mut speed_keyframes: Vec<SpeedKeyframe> = Vec::new();
+    let mut has_native_time_remapping = false;
+    let mut raw_clip_in_ticks: Option<i64> = None;
+    let mut raw_clip_out_ticks: Option<i64> = None;
     let mut retime_interpolation = RetimeInterpolation::Default;
+    let mut maintain_audio_pitch: Option<bool> = None;
     let mut audio_channel = 1u32;
     let mut label_name: Option<String> = None;
     let mut label_preset_index: Option<u8> = None;
@@ -1492,11 +1497,28 @@ fn parse_clip(
                 );
                 if let Some(ip) = child_text(inner, "InPoint").and_then(|s| s.trim().parse::<i64>().ok()) {
                     source_in_ticks = Some(ip);
+                    raw_clip_in_ticks = Some(ip);
                     source_in_frame = source_fps.adobe_ticks_to_frames(ip);
                 }
                 if let Some(op) = child_text(inner, "OutPoint").and_then(|s| s.trim().parse::<i64>().ok()) {
                     source_out_ticks = Some(op);
+                    raw_clip_out_ticks = Some(op);
                     source_out_frame = source_fps.adobe_ticks_to_frames(op);
+                }
+                if let Some(mp) = child_text(inner, "MaintainAudioPitch")
+                    .or_else(|| child_text(clip_el, "MaintainAudioPitch"))
+                {
+                    if mp.trim().eq_ignore_ascii_case("true") {
+                        maintain_audio_pitch = Some(true);
+                    } else if mp.trim().eq_ignore_ascii_case("false") {
+                        maintain_audio_pitch = Some(false);
+                    }
+                } else if let Some(ats) = child_text(clip_el, "AudioTimeScalerSettings") {
+                    if ats.contains("\"mp\":true") || ats.contains("\"mp\": true") {
+                        maintain_audio_pitch = Some(true);
+                    } else if ats.contains("\"mp\":false") || ats.contains("\"mp\": false") {
+                        maintain_audio_pitch = Some(false);
+                    }
                 }
                 if let Some(ps) = child_text(inner, "PlaybackSpeed")
                     .or_else(|| child_text(clip_el, "PlaybackSpeed"))
@@ -1515,6 +1537,54 @@ fn parse_clip(
                     }
                 } else if speed_percent < 0.0 {
                     reversed = true;
+                }
+
+                // Native Premiere Pro Time Remapping lives directly on <Clip><TimeRemapping ObjectRef="..."/>
+                // and composes with static <PlaybackSpeed>, <PlayBackwards>, and remap-domain <InPoint>/<OutPoint>.
+                if let Some(tr_node) = inner
+                    .children()
+                    .find(|n| n.has_tag_name("TimeRemapping"))
+                    .and_then(|r| resolve_node(r, by_id, by_uid))
+                {
+                    let clip_dur_sec =
+                        ((end_frame - start_frame).max(1) as f64) / seq_fps.as_f64().max(1.0);
+                    let static_speed = if speed_percent.is_finite() && speed_percent.abs() > 1e-4 {
+                        speed_percent.abs() / 100.0
+                    } else {
+                        1.0
+                    };
+                    if let Some(composed) = parse_native_clip_time_remapping(
+                        tr_node,
+                        by_id,
+                        by_uid,
+                        raw_clip_in_ticks,
+                        raw_clip_out_ticks,
+                        source_in_frame,
+                        source_fps,
+                        clip_dur_sec,
+                        static_speed,
+                        reversed,
+                    ) {
+                        has_native_time_remapping = true;
+                        speed_percent = composed.speed_percent;
+                        reversed = composed.reversed;
+                        speed_keyframes = composed.speed_keyframes;
+                        let s_in_ticks =
+                            (composed.source_min_sec * ADOBE_TICKS_PER_SECOND as f64).round() as i64;
+                        let s_out_ticks =
+                            (composed.source_max_sec * ADOBE_TICKS_PER_SECOND as f64).round() as i64;
+                        source_in_ticks = Some(s_in_ticks.max(0));
+                        source_out_ticks = Some(s_out_ticks.max(s_in_ticks.max(0) + 1));
+                        source_in_frame = (composed.source_min_sec * source_fps.as_f64()).round() as i64;
+                        source_out_frame = ((composed.source_max_sec * source_fps.as_f64()).round() as i64)
+                            .max(source_in_frame + 1);
+                        if composed.media_dur_sec > 0.0 {
+                            let ub_frames = (composed.media_dur_sec * source_fps.as_f64()).round() as i64;
+                            if source_full_duration < ub_frames {
+                                source_full_duration = ub_frames;
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1611,7 +1681,6 @@ fn parse_clip(
     let mut pan = 0.0f64;
     let mut pan_keyframes: Vec<ScalarKeyframe> = Vec::new();
     let mut pitch_semitones = 0.0f64;
-    let mut speed_keyframes: Vec<SpeedKeyframe> = Vec::new();
     let mut lumetri_effects: Vec<LumetriData> = Vec::new();
     let mut effects: Vec<EffectInstance> = Vec::new();
 
@@ -1619,9 +1688,11 @@ fn parse_clip(
     let kf_ctx = PremiereKeyframeCtx {
         start_ticks: seq_fps.frames_to_adobe_ticks(start_frame.max(0)),
         end_ticks: seq_fps.frames_to_adobe_ticks(end_frame.max(start_frame + 1)),
-        in_ticks: source_in_ticks
+        in_ticks: raw_clip_in_ticks
+            .or(source_in_ticks)
             .unwrap_or_else(|| source_fps.frames_to_adobe_ticks(source_in_frame.max(0))),
-        out_ticks: source_out_ticks
+        out_ticks: raw_clip_out_ticks
+            .or(source_out_ticks)
             .unwrap_or_else(|| source_fps.frames_to_adobe_ticks(source_out_frame.max(source_in_frame + 1))),
         speed_factor: if speed_percent.is_finite() && speed_percent.abs() > 1e-3 {
             speed_percent.abs() / 100.0
@@ -1686,7 +1757,8 @@ fn parse_clip(
                     || lower.contains("timeremapping")
                     || display_name.eq_ignore_ascii_case("time remapping")
                 {
-                    if !is_bypassed
+                    if !has_native_time_remapping
+                        && !is_bypassed
                         && let Some((ramp_speed, ramp_rev, kfs)) = parse_time_remapping_component(
                             component,
                             by_id,
@@ -1982,6 +2054,7 @@ fn parse_clip(
         reversed,
         speed_keyframes,
         retime_interpolation,
+        maintain_audio_pitch,
         enabled,
         audio_channel,
         link_group_id: link_map.get(ti_obj_id).cloned(),
@@ -2680,7 +2753,178 @@ fn parse_motion_component(
     }
 }
 
-/// Parse Premiere Pro's `Time Remapping` (`AE.ADBE Time Remapping`) `Speed` keyframe curve into
+struct NativePremiereTimeRemap {
+    speed_percent: f64,
+    reversed: bool,
+    speed_keyframes: Vec<SpeedKeyframe>,
+    source_min_sec: f64,
+    source_max_sec: f64,
+    media_dur_sec: f64,
+}
+
+/// Parse Premiere Pro's native `<Clip><TimeRemapping ObjectRef="..."/>` (`<TimeRemapping>` ->
+/// `<TimeComponentParam><Keyframes>`) and compose it with `<Clip><InPoint>`, `<OutPoint>`,
+/// `<PlaybackSpeed>`, and `<PlayBackwards>`.
+///
+/// Premiere's `<TimeComponentParam><Keyframes>` stores `u_ticks,source_sec,ktype,0,0,0,0,0` where:
+/// - `u_ticks / 254_016_000_000` is the remap-domain time `u` (seconds) spanning `[0, U_max]`
+/// - `source_sec` is the source media timestamp (seconds) spanning `[0, UpperBound]`
+/// - `ktype == 6` is a sharp linear corner knot
+/// - `ktype == 7` followed by `ktype == 8` is a split speed-ramp ease transition `[u_a, u_b]`
+///   whose incoming/outgoing tangent lines intersect at the exact midpoint `u_mid = (u_a + u_b) / 2`
+///   with symmetric ease duration `half = (u_b - u_a) / 2`.
+///
+/// `<Clip><InPoint>` and `<OutPoint>` trim the curve in `u`-space, and static `<PlaybackSpeed>` /
+/// `<PlayBackwards>` step through `[InPoint, OutPoint]` forward (`u(t) = u_in + t * s`) or
+/// backward (`u(t) = u_out - t * s`).
+#[allow(clippy::too_many_arguments)]
+fn parse_native_clip_time_remapping(
+    tr_node: Node<'_, '_>,
+    by_id: &HashMap<&str, Node<'_, '_>>,
+    by_uid: &HashMap<&str, Node<'_, '_>>,
+    raw_in_ticks: Option<i64>,
+    raw_out_ticks: Option<i64>,
+    source_in_frame: i64,
+    source_fps: Rational,
+    clip_dur_sec: f64,
+    static_speed: f64,
+    static_reversed: bool,
+) -> Option<NativePremiereTimeRemap> {
+    let kf_param = tr_node
+        .children()
+        .find(|n| n.has_tag_name("Keyframes"))
+        .and_then(|r| resolve_node(r, by_id, by_uid))?;
+
+    let media_dur_sec = child_text(kf_param, "UpperBound")
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.0);
+
+    let raw_kfs = child_text(kf_param, "Keyframes")?;
+    let mut raw_pts: Vec<(f64, f64, i32)> = Vec::new();
+    for seg in raw_kfs.split(';') {
+        let trimmed = seg.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split(',');
+        let Some(t_str) = parts.next() else { continue };
+        let Some(v_str) = parts.next() else { continue };
+        let ktype = parts
+            .next()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .unwrap_or(6);
+        if let (Ok(u_ticks), Ok(src_sec)) = (t_str.trim().parse::<i64>(), v_str.trim().parse::<f64>())
+            && src_sec.is_finite()
+        {
+            let u_sec = (u_ticks as f64) / (ADOBE_TICKS_PER_SECOND as f64);
+            raw_pts.push((u_sec, src_sec, ktype));
+        }
+    }
+    if raw_pts.len() < 2 {
+        return None;
+    }
+    raw_pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    // Reconstruct canonical corner knots from sharp (type 6) and split-ease (type 7 -> 8) keyframes.
+    let mut knots: Vec<SpeedKeyframe> = Vec::with_capacity(raw_pts.len());
+    let mut i = 0usize;
+    while i < raw_pts.len() {
+        let (u_a, s_a, kt_a) = raw_pts[i];
+        if kt_a == 7 && i + 1 < raw_pts.len() && raw_pts[i + 1].2 == 8 {
+            let (u_b, _s_b, _) = raw_pts[i + 1];
+            let dt_ease = (u_b - u_a).max(0.0);
+            let half = 0.5 * dt_ease;
+            // Incoming segment slope before type-7 keyframe
+            let s_in = if i > 0 {
+                let (u_prev, s_prev, _) = raw_pts[i - 1];
+                let du = u_a - u_prev;
+                if du.abs() > 1e-6 {
+                    (s_a - s_prev) / du
+                } else {
+                    1.0
+                }
+            } else {
+                1.0
+            };
+            let u_mid = u_a + half;
+            let s_mid = s_a + s_in * half;
+            knots.push(SpeedKeyframe::eased(u_mid, s_mid, half, half));
+            i += 2;
+        } else {
+            knots.push(SpeedKeyframe::linear(u_a, s_a));
+            i += 1;
+        }
+    }
+    if knots.len() < 2 {
+        return None;
+    }
+
+    let ps = if static_speed.is_finite() && static_speed > 1e-5 {
+        static_speed
+    } else {
+        1.0
+    };
+    let u_in = raw_in_ticks
+        .map(|t| (t.max(0) as f64) / (ADOBE_TICKS_PER_SECOND as f64))
+        .unwrap_or_else(|| (source_in_frame.max(0) as f64) / source_fps.as_f64().max(1.0));
+    let u_span_from_clip = raw_out_ticks
+        .zip(raw_in_ticks)
+        .map(|(o, i_t)| ((o - i_t) as f64) / (ADOBE_TICKS_PER_SECOND as f64))
+        .filter(|d| d.is_finite() && *d > 1e-4);
+    let effective_u_dur = u_span_from_clip.unwrap_or(clip_dur_sec * ps);
+    if effective_u_dur <= 1e-6 {
+        return None;
+    }
+
+    let sliced = slice_speed_curve(&knots, u_in, effective_u_dur)?;
+    let time_scale = clip_dur_sec / effective_u_dur;
+
+    let (speed_percent, reversed, speed_keyframes) = if !static_reversed {
+        let avg_spd = sliced.speed_percent / time_scale;
+        let kfs: Vec<SpeedKeyframe> = sliced
+            .speed_keyframes
+            .into_iter()
+            .map(|k| {
+                SpeedKeyframe::eased(
+                    k.timeline_sec * time_scale,
+                    k.source_sec,
+                    k.ease_in_sec * time_scale,
+                    k.ease_out_sec * time_scale,
+                )
+            })
+            .collect();
+        (avg_spd, avg_spd < 0.0, kfs)
+    } else {
+        // Static PlayBackwards traverses u from u_out down to u_in as timeline tau goes 0 -> clip_dur_sec.
+        let avg_spd = -sliced.speed_percent / time_scale;
+        let kfs: Vec<SpeedKeyframe> = sliced
+            .speed_keyframes
+            .into_iter()
+            .rev()
+            .map(|k| {
+                SpeedKeyframe::eased(
+                    ((effective_u_dur - k.timeline_sec) * time_scale).clamp(0.0, clip_dur_sec),
+                    k.source_sec,
+                    k.ease_out_sec * time_scale,
+                    k.ease_in_sec * time_scale,
+                )
+            })
+            .collect();
+        (avg_spd, avg_spd < 0.0, kfs)
+    };
+
+    Some(NativePremiereTimeRemap {
+        speed_percent,
+        reversed,
+        speed_keyframes,
+        source_min_sec: sliced.source_min_sec,
+        source_max_sec: sliced.source_max_sec,
+        media_dur_sec,
+    })
+}
+
+/// Parse legacy/synthetic `AE.ADBE Time Remapping` component `Speed` keyframe curve into
 /// canonical `(average_speed_percent, reversed, speed_keyframes)` mapping clip-local timeline seconds
 /// to source media seconds.
 #[allow(clippy::too_many_arguments)]
@@ -2800,10 +3044,7 @@ fn parse_time_remapping_component(
             (source_in_frame.max(0) as f64) / src_fps_f
         };
         let mut curve: Vec<SpeedKeyframe> = Vec::with_capacity(speed_pts.len());
-        curve.push(SpeedKeyframe {
-            timeline_sec: speed_pts[0].0,
-            source_sec: cur_src_sec,
-        });
+        curve.push(SpeedKeyframe::linear(speed_pts[0].0, cur_src_sec));
 
         // Special case: a 2-keyframe smooth acceleration/deceleration ramp (s0 != s1) would
         // collapse to a single straight chord (constant average speed) without parabolic subdivision.
@@ -2816,10 +3057,7 @@ fn parse_time_remapping_component(
                 let u = (step as f64) / (steps as f64);
                 let seg_t = t0 + u * dt;
                 let seg_src = cur_src_sec + (u * dt) * (s0 + 0.5 * u * (s1 - s0)) / 100.0;
-                curve.push(SpeedKeyframe {
-                    timeline_sec: seg_t,
-                    source_sec: seg_src,
-                });
+                curve.push(SpeedKeyframe::linear(seg_t, seg_src));
             }
         } else {
             for win in speed_pts.windows(2) {
@@ -2833,10 +3071,7 @@ fn parse_time_remapping_component(
                 }
                 let avg_ratio = 0.5 * (s0 + s1) / 100.0;
                 cur_src_sec += dt * avg_ratio;
-                curve.push(SpeedKeyframe {
-                    timeline_sec: t1,
-                    source_sec: cur_src_sec,
-                });
+                curve.push(SpeedKeyframe::linear(t1, cur_src_sec));
             }
         }
 

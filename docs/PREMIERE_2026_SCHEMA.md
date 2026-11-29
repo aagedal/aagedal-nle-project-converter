@@ -48,12 +48,23 @@ Premiere represents a Multicam Source Sequence as a normal `<Sequence>` where ea
 
 ## 2. Respeed / Retiming & Time Interpolation
 
-- **Constant forward speed**: `<PlaybackSpeed>0.5</PlaybackSpeed>` (50%) or `<PlaybackSpeed>2</PlaybackSpeed>` (200%) inside `<Clip>`. Omitted at 100%.
-- **Reverse playback**: stored as `<PlayBackwards>true</PlayBackwards>` inside `<Clip>` — `<PlaybackSpeed>` stays positive (or omitted for `-100%`).
-- **Time Interpolation**: `<TimeInterpolationType>` directly under `<VideoClip>`:
-  - `0` = Frame Sampling
-  - `1` = Frame Blending
-  - `2` = Optical Flow
+Premiere Pro has **two distinct retiming mechanisms** on `<Clip>` that can be used independently or **combined on the same clip** (verified against live Premiere Pro 2026 `Retime_v1.prproj`):
+
+1. **Static whole-clip Speed/Duration (Video + Audio)**:
+   - `<Clip><PlaybackSpeed>`: ratio (`0.5` = 50%, `0.938` = 93.8%, `2` = 200%; `1` or omitted at 100%).
+   - `<Clip><PlayBackwards>true</PlayBackwards>`: reverses playback direction (`<PlaybackSpeed>` stays positive).
+   - `<Clip><MaintainAudioPitch>true</MaintainAudioPitch>` + `<AudioClip><AudioTimeScalerSettings>{"m":2,"mp":true,"p":0,"t":0,"v":1}</AudioTimeScalerSettings>`: audio pitch preservation toggle.
+   - `<VideoClip><TimeInterpolationType>`: `0` = Frame Sampling, `1` = Frame Blending, `2` = Optical Flow.
+
+2. **Keyframed Time Remapping (Video only)**:
+   - Stored as a direct child `<TimeRemapping ObjectRef="..."/>` inside `<VideoClip><Clip>` (not in `<Components>`), referencing:
+     - `<TimeRemapping ClassID="ace5148e-9c9b-40ed-9f82-64cb67308464" Version="2"><Keyframes ObjectRef="..."/></TimeRemapping>`
+     - `<TimeComponentParam ClassID="278ae1f9-ab7b-4dff-a53c-21029a399a9d" Version="9">` with `<Name>Speed</Name>`, `<LowerBound>0</LowerBound>`, `<UpperBound>{media_dur_sec}</UpperBound>`, `<ParameterID>-1</ParameterID>`, and `<Keyframes>u_ticks,source_sec,ktype,0,0,0,0,0;...</Keyframes>`.
+   - **Coordinate semantics**: `u_ticks / 254_016_000_000` is remap-domain time `u` (seconds) spanning `[0, U_max]`, and the value is **source media time in seconds** spanning `[0, UpperBound]`.
+   - **Keyframe interpolation types (`ktype`)**:
+     - `6` = sharp linear speed-change corner.
+     - `7` → `8` paired keyframes = smooth quadratic speed-ramp ease transition over `[u_a, u_b]` whose incoming/outgoing tangent lines intersect at the exact midpoint `u_mid = (u_a + u_b) / 2` with symmetric ease duration `half = (u_b - u_a) / 2`.
+   - **Composition with static Speed/Duration**: `<Clip><InPoint>` and `<OutPoint>` trim in remap-domain `u`-space (`OutPoint - InPoint = clip_dur * PlaybackSpeed`). Forward clips evaluate `src(τ) = R(u_in + τ * PlaybackSpeed)` and reversed clips (`<PlayBackwards>true</PlayBackwards>`) evaluate `src(τ) = R(u_out - τ * PlaybackSpeed)`.
 
 ---
 

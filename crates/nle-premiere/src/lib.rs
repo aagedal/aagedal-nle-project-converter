@@ -1366,18 +1366,9 @@ mod tests {
                             source_height: 1080,
                             speed_percent: 125.0,
                             speed_keyframes: vec![
-                                SpeedKeyframe {
-                                    timeline_sec: 0.0,
-                                    source_sec: 2.0,
-                                },
-                                SpeedKeyframe {
-                                    timeline_sec: 2.0,
-                                    source_sec: 3.0,
-                                },
-                                SpeedKeyframe {
-                                    timeline_sec: 4.0,
-                                    source_sec: 7.0,
-                                },
+                                SpeedKeyframe::linear(0.0, 2.0),
+                                SpeedKeyframe::linear(2.0, 3.0),
+                                SpeedKeyframe::linear(4.0, 7.0),
                             ],
                             motion: MotionTransform {
                                 flip_h: true,
@@ -1581,5 +1572,167 @@ mod tests {
         assert!((c2.speed_keyframes[2].source_sec - 2.0).abs() < 1e-4);
         assert!((c2.speed_keyframes[4].source_sec - 6.0).abs() < 1e-4);
         assert!((c2.speed_percent - 150.0).abs() < 1e-2);
+    }
+
+    #[test]
+    fn parses_and_roundtrips_native_clip_time_remapping_ease_and_combined_static_reverse() {
+        use nle_core::*;
+
+        // Mirrors Premiere Pro 2026 Retime_v1.prproj:
+        // - Clip 1: native <Clip><TimeRemapping> with type=7/8 split-ease transition (29% -> 100%)
+        // - Clip 2: BOTH static PlaybackSpeed=0.938 + PlayBackwards=true AND <TimeRemapping> (100% -> 71% -> 100%)
+        // - Audio clip: MaintainAudioPitch=true + AudioTimeScalerSettings
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<PremiereData Version="3">
+  <Sequence ObjectID="1" ObjectUID="seq-native-tr">
+    <Name>NativeRetime</Name>
+    <TrackGroups>
+      <TrackGroup><Second ObjectRef="2"/></TrackGroup>
+      <TrackGroup><Second ObjectRef="3"/></TrackGroup>
+    </TrackGroups>
+  </Sequence>
+  <VideoTrackGroup ObjectID="2">
+    <FrameRect>0,0,1920,1080</FrameRect>
+    <TrackGroup><FrameRate>5080320000</FrameRate><Tracks><Track ObjectRef="4"/></Tracks></TrackGroup>
+  </VideoTrackGroup>
+  <AudioTrackGroup ObjectID="3">
+    <TrackGroup><FrameRate>5080320000</FrameRate><Tracks><Track ObjectRef="5"/></Tracks></TrackGroup>
+  </AudioTrackGroup>
+  <VideoClipTrack ObjectID="4">
+    <ClipTrack><ClipItems><TrackItems>
+      <TrackItem ObjectRef="10"/>
+      <TrackItem ObjectRef="11"/>
+    </TrackItems></ClipItems></ClipTrack>
+  </VideoClipTrack>
+  <AudioClipTrack ObjectID="5">
+    <ClipTrack><ClipItems><TrackItems>
+      <TrackItem ObjectRef="12"/>
+    </TrackItems></ClipItems></ClipTrack>
+  </AudioClipTrack>
+  <VideoClipTrackItem ObjectID="10">
+    <ClipTrackItem>
+      <TrackItem><Start>0</Start><End>5126042880000</End></TrackItem>
+      <SubClip ObjectRef="20"/>
+    </ClipTrackItem>
+  </VideoClipTrackItem>
+  <VideoClipTrackItem ObjectID="11">
+    <ClipTrackItem>
+      <TrackItem><Start>6350400000000</Start><End>11293551360000</End></TrackItem>
+      <SubClip ObjectRef="21"/>
+    </ClipTrackItem>
+  </VideoClipTrackItem>
+  <AudioClipTrackItem ObjectID="12">
+    <ClipTrackItem>
+      <TrackItem><Start>6350400000000</Start><End>10607708160000</End></TrackItem>
+      <SubClip ObjectRef="22"/>
+    </ClipTrackItem>
+  </AudioClipTrackItem>
+  <SubClip ObjectID="20"><Name>EaseRamp.mov</Name><Clip ObjectRef="30"/></SubClip>
+  <SubClip ObjectID="21"><Name>CombinedRevRamp.mov</Name><Clip ObjectRef="31"/></SubClip>
+  <SubClip ObjectID="22"><Name>CombinedRevRamp.mov</Name><Clip ObjectRef="32"/></SubClip>
+  <VideoClip ObjectID="30">
+    <Clip>
+      <Source ObjectRef="40"/>
+      <TimeRemapping ObjectRef="50"/>
+      <PlaybackSpeed>1</PlaybackSpeed>
+      <InPoint>4155701760000</InPoint>
+      <OutPoint>9281744640000</OutPoint>
+    </Clip>
+    <TimeInterpolationType>2</TimeInterpolationType>
+  </VideoClip>
+  <VideoClip ObjectID="31">
+    <Clip>
+      <Source ObjectRef="40"/>
+      <TimeRemapping ObjectRef="51"/>
+      <PlaybackSpeed>0.938</PlaybackSpeed>
+      <PlayBackwards>true</PlayBackwards>
+      <InPoint>2062831269911</InPoint>
+      <OutPoint>6699507245589</OutPoint>
+    </Clip>
+    <TimeInterpolationType>1</TimeInterpolationType>
+  </VideoClip>
+  <AudioClip ObjectID="32">
+    <Clip>
+      <Source ObjectRef="41"/>
+      <MaintainAudioPitch>true</MaintainAudioPitch>
+      <PlaybackSpeed>0.938</PlaybackSpeed>
+      <PlayBackwards>true</PlayBackwards>
+      <InPoint>2062831269912</InPoint>
+      <OutPoint>6056186323991</OutPoint>
+    </Clip>
+    <AudioTimeScalerSettings>{"m":2,"mp":true,"p":0,"t":0,"v":1}</AudioTimeScalerSettings>
+  </AudioClip>
+  <TimeRemapping ObjectID="50"><Keyframes ObjectRef="60"/></TimeRemapping>
+  <TimeComponentParam ObjectID="60">
+    <Name>Speed</Name>
+    <IsTimeVarying>true</IsTimeVarying>
+    <LowerBound>0</LowerBound>
+    <UpperBound>30.896551401458964</UpperBound>
+    <Keyframes>0,0.0,6,0,0,0,0,0;4158938939903,16.372744,6,0,0,0,0,0;4953620112646,17.28,7,0,0,0,0,0;5151752592646,17.7831,8,0,0,0,0,0;11105062041565,30.896551401458964,6,0,0,0,0,0;</Keyframes>
+  </TimeComponentParam>
+  <TimeRemapping ObjectID="51"><Keyframes ObjectRef="61"/></TimeRemapping>
+  <TimeComponentParam ObjectID="61">
+    <Name>Speed</Name>
+    <IsTimeVarying>true</IsTimeVarying>
+    <LowerBound>0</LowerBound>
+    <UpperBound>30.896551401458964</UpperBound>
+    <Keyframes>0,0.0,6,0,0,0,0,0;3384185618420,13.3227262,6,0,0,0,0,0;5599062030814,19.5135262,6,0,0,0,0,0;8490532560387,30.896551401458964,6,0,0,0,0,0;</Keyframes>
+  </TimeComponentParam>
+  <VideoMediaSource ObjectID="40"><MediaSource><Media ObjectURef="m-nat"/></MediaSource></VideoMediaSource>
+  <AudioMediaSource ObjectID="41"><MediaSource><Media ObjectURef="m-nat"/></MediaSource></AudioMediaSource>
+  <Media ObjectUID="m-nat"><FilePath>/Media/FaceTrack_Sample.MOV</FilePath></Media>
+</PremiereData>"#;
+
+        let parsed = parse_prproj_xml(xml, "NativeRetime").expect("parse native time remapping");
+        let seq = &parsed.sequences[0];
+        let v0 = &seq.video_tracks[0].clips[0];
+        assert_eq!(v0.retime_interpolation, RetimeInterpolation::OpticalFlow);
+        assert!(!v0.reversed);
+        assert_eq!(v0.speed_keyframes.len(), 4);
+        // Split-ease pair [19.5012s, 20.2812s] -> midpoint knot at clip-local 3.5312s with ease_in = ease_out = 0.39s
+        assert!((v0.speed_keyframes[2].timeline_sec - 3.531213).abs() < 1e-3);
+        assert!((v0.speed_keyframes[2].ease_in_sec - 0.39).abs() < 1e-3);
+        assert!((v0.speed_keyframes[2].ease_out_sec - 0.39).abs() < 1e-3);
+
+        // Clip 2: combined PlaybackSpeed=0.938 + PlayBackwards=true + TimeRemapping (100%->71%->100%)
+        // -> reversed speed ramp (-93.8% -> -66.6% -> -93.8%) from 23.8457s down to 8.1209s.
+        let v1 = &seq.video_tracks[0].clips[1];
+        assert!(v1.reversed);
+        assert!(v1.speed_percent < -75.0 && v1.speed_percent > -85.0);
+        assert_eq!(v1.speed_keyframes.len(), 4);
+        assert!((v1.speed_keyframes[0].source_sec - 23.8457).abs() < 1e-3);
+        assert!((v1.speed_keyframes[3].source_sec - 8.1209).abs() < 1e-3);
+
+        let a0 = &seq.audio_tracks[0].clips[0];
+        assert_eq!(a0.maintain_audio_pitch, Some(true));
+        assert!(a0.reversed);
+        assert!((a0.speed_percent - (-93.8)).abs() < 0.05);
+
+        // Round-trip back through native .prproj writer and verify XML uses native <TimeRemapping>
+        let (out_xml, report) = build_prproj_xml(&parsed, &ConversionOptions::default())
+            .expect("build native prproj");
+        assert!(out_xml.contains("<TimeRemapping ObjectID="));
+        assert!(out_xml.contains("<TimeComponentParam ObjectID="));
+        assert!(out_xml.contains(",7,0,0,0,0,0;"));
+        assert!(out_xml.contains(",8,0,0,0,0,0;"));
+        assert!(out_xml.contains("<MaintainAudioPitch>true</MaintainAudioPitch>"));
+        assert!(!out_xml.contains("AE.ADBE Time Remapping"));
+        assert!(report.messages.iter().any(|m| m.code == "SPEED_RAMP_NATIVE"));
+
+        let reread = parse_prproj_xml(&out_xml, "NativeRetimeRT").expect("re-read native prproj");
+        let rv0 = &reread.sequences[0].video_tracks[0].clips[0];
+        assert_eq!(rv0.speed_keyframes.len(), 4);
+        assert!((rv0.speed_keyframes[2].ease_in_sec - 0.39).abs() < 1e-3);
+        assert!((rv0.speed_keyframes[2].ease_out_sec - 0.39).abs() < 1e-3);
+
+        let rv1 = &reread.sequences[0].video_tracks[0].clips[1];
+        assert!(rv1.reversed);
+        assert_eq!(rv1.speed_keyframes.len(), 4);
+        assert!((rv1.speed_keyframes[0].source_sec - 23.8457).abs() < 1e-3);
+        assert!((rv1.speed_keyframes[3].source_sec - 8.1209).abs() < 1e-3);
+        assert_eq!(
+            reread.sequences[0].audio_tracks[0].clips[0].maintain_audio_pitch,
+            Some(true)
+        );
     }
 }

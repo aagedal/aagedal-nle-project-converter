@@ -1695,18 +1695,9 @@ fn bidirectional_premiere_resolve_time_remapping_flip_pan_and_pitch() {
                         source_height: 1080,
                         speed_percent: 125.0,
                         speed_keyframes: vec![
-                            SpeedKeyframe {
-                                timeline_sec: 0.0,
-                                source_sec: 1.0,
-                            },
-                            SpeedKeyframe {
-                                timeline_sec: 2.0,
-                                source_sec: 2.0,
-                            },
-                            SpeedKeyframe {
-                                timeline_sec: 4.0,
-                                source_sec: 6.0,
-                            },
+                            SpeedKeyframe::linear(0.0, 1.0),
+                            SpeedKeyframe::linear(2.0, 2.0),
+                            SpeedKeyframe::linear(4.0, 6.0),
                         ],
                         motion: MotionTransform {
                             flip_h: true,

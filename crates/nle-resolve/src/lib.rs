@@ -890,9 +890,9 @@ mod tests {
                         speed_percent: 100.0,
                         reversed: false,
                         speed_keyframes: vec![
-                            SpeedKeyframe { timeline_sec: 0.0, source_sec: 0.0 },
-                            SpeedKeyframe { timeline_sec: 2.0, source_sec: 1.0 },
-                            SpeedKeyframe { timeline_sec: 4.0, source_sec: 5.0 },
+                            SpeedKeyframe::linear(0.0, 0.0),
+                            SpeedKeyframe::linear(2.0, 1.0),
+                            SpeedKeyframe::linear(4.0, 5.0),
                         ],
                         retime_interpolation: RetimeInterpolation::FrameBlending,
                         enabled: true,
@@ -1727,18 +1727,9 @@ mod tests {
                             source_height: 1080,
                             speed_percent: 125.0,
                             speed_keyframes: vec![
-                                SpeedKeyframe {
-                                    timeline_sec: 0.0,
-                                    source_sec: 2.0,
-                                },
-                                SpeedKeyframe {
-                                    timeline_sec: 2.0,
-                                    source_sec: 3.0,
-                                },
-                                SpeedKeyframe {
-                                    timeline_sec: 4.0,
-                                    source_sec: 7.0,
-                                },
+                                SpeedKeyframe::linear(0.0, 2.0),
+                                SpeedKeyframe::linear(2.0, 3.0),
+                                SpeedKeyframe::linear(4.0, 7.0),
                             ],
                             motion: MotionTransform {
                                 flip_v: true,
@@ -1853,5 +1844,56 @@ mod tests {
         assert!((a2.pitch_semitones - (-3.5)).abs() < 1e-3);
 
         let _ = std::fs::remove_file(&out_path);
+    }
+
+    #[test]
+    fn decodes_0x81_zstd_keyframes_ba_and_roundtrips_mode2_bezier_ease_handles() {
+        use nle_core::SpeedKeyframe;
+
+        // 1. Round-trip asymmetric Bezier ease handles through build_speed_ramp_timemap -> decode_media_timemap_full
+        let curve = vec![
+            SpeedKeyframe::linear(0.0, 0.0),
+            SpeedKeyframe::eased(8.0, 2.0, 2.0, 1.1),
+            SpeedKeyframe::eased(20.0, 8.0, 0.6, 1.2),
+            SpeedKeyframe::linear(26.0, 16.0),
+        ];
+        let hex = timemap::build_speed_ramp_timemap(&curve).expect("build eased ramp");
+        let (avg, rev, hold, decoded) =
+            timemap::decode_media_timemap_full(&hex).expect("decode eased ramp");
+        assert!(!rev);
+        assert!(hold.is_none());
+        assert!((avg - (16.0 / 26.0 * 100.0)).abs() < 1e-3);
+        assert_eq!(decoded.len(), 4);
+        assert!((decoded[1].ease_in_sec - 2.0).abs() < 1e-6);
+        assert!((decoded[1].ease_out_sec - 1.1).abs() < 1e-6);
+        assert!((decoded[2].ease_in_sec - 0.6).abs() < 1e-6);
+        assert!((decoded[2].ease_out_sec - 1.2).abs() < 1e-6);
+
+        // 2. Verify 0x81 zstd-compressed KeyframesBA (Resolve 21.2 multi-keyframe format) decodes cleanly.
+        // Build a valid zstd single-block raw frame wrapping the exact 0x80 protobuf payload from above.
+        let raw_map = binary::hex_decode(&hex).expect("hex");
+        let mut fields = binary::decode_keyed_fields(&raw_map).expect("keyed fields");
+        for (k, _, v) in &mut fields {
+            if k == "KeyframesBA" {
+                let pb = &v[1..];
+                let mut zstd_frame = vec![0x81, 0x28, 0xB5, 0x2F, 0xFD, 0x20, pb.len() as u8];
+                // Raw zstd block header: last_block=1 (bit 0), block_type=0 (raw, bits 1..2), size=pb.len()<<3
+                let hdr: u32 = 1 | ((pb.len() as u32) << 3);
+                zstd_frame.push((hdr & 0xFF) as u8);
+                zstd_frame.push(((hdr >> 8) & 0xFF) as u8);
+                zstd_frame.push(((hdr >> 16) & 0xFF) as u8);
+                zstd_frame.extend_from_slice(pb);
+                *v = zstd_frame;
+            }
+        }
+        let zstd_hex = binary::hex_encode(&binary::encode_keyed_fields(&fields));
+        let (avg_z, rev_z, hold_z, decoded_z) =
+            timemap::decode_media_timemap_full(&zstd_hex).expect("decode 0x81 zstd timemap");
+        assert!(!rev_z);
+        assert!(hold_z.is_none());
+        assert!((avg_z - avg).abs() < 1e-6);
+        assert_eq!(decoded_z.len(), 4);
+        assert!((decoded_z[1].ease_in_sec - 2.0).abs() < 1e-6);
+        assert!((decoded_z[1].ease_out_sec - 1.1).abs() < 1e-6);
     }
 }

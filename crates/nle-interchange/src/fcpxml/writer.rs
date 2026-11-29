@@ -1727,13 +1727,46 @@ fn write_timemap_element(
 
     if clip.speed_keyframes.len() > 2 {
         xml.push_str(&format!("{pad}<timeMap>\n"));
-        for pt in &clip.speed_keyframes {
+        let mut prev_t: Option<FcpTime> = None;
+        for (idx, pt) in clip.speed_keyframes.iter().enumerate() {
+            let is_endpoint = idx == 0 || idx + 1 == clip.speed_keyframes.len();
             let t_frames = (pt.timeline_sec * seq_fps.as_f64()).round() as i64;
+            let mut t_time = FcpTime::from_frames(t_frames.max(0), seq_fps);
+            if let Some(prev) = prev_t
+                && t_time <= prev
+            {
+                let fine = FcpTime::new((pt.timeline_sec.max(0.0) * 60_000.0).round() as i128, 60_000);
+                if fine > prev {
+                    t_time = fine;
+                } else if is_endpoint {
+                    t_time = prev + FcpTime::new(1, 60_000);
+                } else {
+                    continue;
+                }
+            }
+            prev_t = Some(t_time);
+
             let v_frames = (pt.source_sec * clip.source_fps.as_f64()).round() as i64;
-            let t_time = FcpTime::from_frames(t_frames.max(0), seq_fps);
             let v_time = asset_tc + FcpTime::from_frames(v_frames.max(0), clip.source_fps);
+            let has_ease = pt.ease_in_sec > 1e-4 || pt.ease_out_sec > 1e-4;
+            let interp = if has_ease { "smooth2" } else { "linear" };
+            let mut extra_attrs = String::new();
+            if pt.ease_in_sec > 1e-4 {
+                let in_t = FcpTime::from_frames(
+                    (pt.ease_in_sec * seq_fps.as_f64()).round().max(1.0) as i64,
+                    seq_fps,
+                );
+                extra_attrs.push_str(&format!(" inTime=\"{}\"", in_t.to_fcpxml_string()));
+            }
+            if pt.ease_out_sec > 1e-4 {
+                let out_t = FcpTime::from_frames(
+                    (pt.ease_out_sec * seq_fps.as_f64()).round().max(1.0) as i64,
+                    seq_fps,
+                );
+                extra_attrs.push_str(&format!(" outTime=\"{}\"", out_t.to_fcpxml_string()));
+            }
             xml.push_str(&format!(
-                "{pad}  <timept time=\"{}\" value=\"{}\" interp=\"smooth2\"/>\n",
+                "{pad}  <timept time=\"{}\" value=\"{}\" interp=\"{interp}\"{extra_attrs}/>\n",
                 t_time.to_fcpxml_string(),
                 v_time.to_fcpxml_string()
             ));

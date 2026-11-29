@@ -1,10 +1,10 @@
-use super::cfb::{write_cfb_v3, CfbStorageNode};
+use super::cfb::{CfbStorageNode, write_cfb_v3};
 use super::codec::*;
 use crate::fcpxml::time::path_to_file_url;
 use nle_core::{
-    flatten_nested_and_multicam_clips, Clip, ClipSourceKind, ConversionMessage, ConversionOptions,
-    ConversionReport, MediaKind, NleError, NleFormat, NleResult, Project,
-    ProjectWriter, Rational, Sequence, SequenceKind, Track, TrackKind, Transition,
+    Clip, ClipSourceKind, ConversionMessage, ConversionOptions, ConversionReport, MediaKind,
+    NleError, NleFormat, NleResult, Project, ProjectWriter, Rational, Sequence, SequenceKind,
+    Track, TrackKind, Transition, flatten_nested_and_multicam_clips,
 };
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -313,8 +313,10 @@ fn build_dictionary() -> CfbStorageNode {
         encode_strong_ref_set_index(PID_DEF_IDENTIFICATION, &dd_keys),
     );
     for (i, (auid, name)) in data_defs.iter().enumerate() {
-        let mut node =
-            CfbStorageNode::new(format!("DataDefinitions-2605{{{i:x}}}"), CLSID_DATA_DEFINITION);
+        let mut node = CfbStorageNode::new(
+            format!("DataDefinitions-2605{{{i:x}}}"),
+            CLSID_DATA_DEFINITION,
+        );
         let mut p = PropertyBuilder::default();
         p.add_data(PID_DEF_IDENTIFICATION, auid.to_vec());
         p.add_string(PID_DEF_NAME, name);
@@ -355,7 +357,10 @@ fn build_identification() -> CfbStorageNode {
     p.add_string(PID_IDENT_COMPANY_NAME, "Aagedal");
     p.add_string(PID_IDENT_PRODUCT_NAME, "Aagedal NLE Project Converter");
     p.add_string(PID_IDENT_VERSION_STR, env!("CARGO_PKG_VERSION"));
-    p.add_data(PID_IDENT_PRODUCT_ID, uuid::Uuid::new_v4().as_bytes().to_vec());
+    p.add_data(
+        PID_IDENT_PRODUCT_ID,
+        uuid::Uuid::new_v4().as_bytes().to_vec(),
+    );
     p.add_data(PID_IDENT_DATE, vec![0u8; 8]);
     p.add_data(
         PID_IDENT_GENERATION_AUID,
@@ -434,7 +439,10 @@ fn build_source_mob(a: &AssetMobEntry) -> CfbStorageNode {
         } else {
             48_000
         };
-        dp.add_rational(PID_SOUND_DESC_AUDIO_SAMPLING_RATE, Rational::new(sr as i64, 1));
+        dp.add_rational(
+            PID_SOUND_DESC_AUDIO_SAMPLING_RATE,
+            Rational::new(sr as i64, 1),
+        );
     }
     if !a.path.is_empty() {
         dp.add_strong_ref_vector(PID_DESC_LOCATOR, "Locator-2f01");
@@ -550,7 +558,12 @@ fn build_timecode_slot(
 
     let mut tc = CfbStorageNode::new("Segment-4803", smpte_class_clsid(CLASS_TIMECODE));
     let mut tp = PropertyBuilder::default();
-    tp.add_weak_ref_auid(PID_COMP_DATA_DEF, 0, PID_DEF_IDENTIFICATION, &DATADEF_TIMECODE);
+    tp.add_weak_ref_auid(
+        PID_COMP_DATA_DEF,
+        0,
+        PID_DEF_IDENTIFICATION,
+        &DATADEF_TIMECODE,
+    );
     tp.add_i64(PID_COMP_LENGTH, length.max(1));
     tp.add_i64(PID_TIMECODE_START, start_tc_frame.max(0));
     tp.add_u16(PID_TIMECODE_FPS, fps.timebase().max(1) as u16);
@@ -828,11 +841,7 @@ fn build_clip_component(
     }
 
     // Wrap retimed/reversed/freeze clip in a VideoSpeedControl OperationGroup
-    let signed_pct = if is_reversed {
-        -abs_speed
-    } else {
-        abs_speed
-    };
+    let signed_pct = if is_reversed { -abs_speed } else { abs_speed };
     let speed_rat = if abs_speed < 0.01 {
         Rational::ZERO
     } else {
@@ -906,7 +915,10 @@ fn build_transition_node(
         &OPDEF_AUDIO_DISSOLVE
     };
 
-    let mut og = CfbStorageNode::new("OperationGroup-1702", smpte_class_clsid(CLASS_OPERATION_GROUP));
+    let mut og = CfbStorageNode::new(
+        "OperationGroup-1702",
+        smpte_class_clsid(CLASS_OPERATION_GROUP),
+    );
     let mut ogp = PropertyBuilder::default();
     ogp.add_weak_ref_auid(PID_COMP_DATA_DEF, 0, PID_DEF_IDENTIFICATION, ddef);
     ogp.add_i64(PID_COMP_LENGTH, length);

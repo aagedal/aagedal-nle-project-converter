@@ -6,12 +6,14 @@ use crate::settings::{AppSettings, AppSettingsGlobal, DefaultEffectPolicy};
 use crate::theme::{self, PillTone};
 use gpui_kit::{
     component::{
+        ActiveTheme as _, Icon, IconName, IndexPath, Sizable as _,
         button::{Button, ButtonVariants as _},
+        h_flex,
         input::{Input, InputEvent, InputState},
         kbd::Kbd,
         select::{Select, SelectEvent, SelectItem, SelectState},
         switch::Switch,
-        ActiveTheme as _, Icon, IconName, IndexPath, Sizable as _, h_flex, v_flex,
+        v_flex,
     },
     prelude::FluentBuilder as _,
     *,
@@ -656,48 +658,48 @@ impl Render for SettingsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let settings = cx.global::<AppSettingsGlobal>().0.clone();
 
-        let sidebar_items = SettingsSection::ALL.iter().enumerate().map(
-            |(idx, &(section, title, _, ref icon))| {
-                let is_active = self.active_section == section;
-                h_flex()
-                    .id(("settings-nav", idx))
-                    .w_full()
-                    .items_center()
-                    .gap(px(10.))
-                    .px(px(12.))
-                    .py(px(9.))
-                    .rounded(px(9.))
-                    .cursor_pointer()
-                    .when(is_active, |el| {
-                        el.bg(theme::color_alpha(theme::ACCENT, 0.22))
-                            .border_1()
-                            .border_color(theme::color_alpha(theme::ACCENT, 0.48))
-                            .text_color(rgb(theme::TEXT))
-                    })
-                    .when(!is_active, |el| {
-                        el.border_1()
-                            .border_color(theme::color_alpha(0xffffff, 0.0))
-                            .text_color(rgb(theme::MUTED))
-                            .hover(|s| {
-                                s.bg(rgb(theme::SURFACE_2)).text_color(rgb(theme::TEXT))
-                            })
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_section(section, cx);
-                    }))
-                    .child(Icon::new(icon.clone()).small())
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(if is_active {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .child(title),
-                    )
-            },
-        );
+        let sidebar_items =
+            SettingsSection::ALL
+                .iter()
+                .enumerate()
+                .map(|(idx, &(section, title, _, ref icon))| {
+                    let is_active = self.active_section == section;
+                    h_flex()
+                        .id(("settings-nav", idx))
+                        .w_full()
+                        .items_center()
+                        .gap(px(10.))
+                        .px(px(12.))
+                        .py(px(9.))
+                        .rounded(px(9.))
+                        .cursor_pointer()
+                        .when(is_active, |el| {
+                            el.bg(theme::color_alpha(theme::ACCENT, 0.22))
+                                .border_1()
+                                .border_color(theme::color_alpha(theme::ACCENT, 0.48))
+                                .text_color(rgb(theme::TEXT))
+                        })
+                        .when(!is_active, |el| {
+                            el.border_1()
+                                .border_color(theme::color_alpha(0xffffff, 0.0))
+                                .text_color(rgb(theme::MUTED))
+                                .hover(|s| s.bg(rgb(theme::SURFACE_2)).text_color(rgb(theme::TEXT)))
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_section(section, cx);
+                        }))
+                        .child(Icon::new(icon.clone()).small())
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(if is_active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .child(title),
+                        )
+                });
 
         let sidebar = v_flex()
             .w(px(240.))

@@ -17,7 +17,9 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 pub fn hex_decode(s: &str) -> NleResult<Vec<u8>> {
     let trimmed = s.trim();
     if !trimmed.len().is_multiple_of(2) {
-        return Err(NleError::InvalidFormat("Odd-length hex string in Resolve blob".into()));
+        return Err(NleError::InvalidFormat(
+            "Odd-length hex string in Resolve blob".into(),
+        ));
     }
     let mut out = Vec::with_capacity(trimmed.len() / 2);
     let bytes = trimmed.as_bytes();
@@ -34,7 +36,10 @@ fn from_hex_digit(b: u8) -> NleResult<u8> {
         b'0'..=b'9' => Ok(b - b'0'),
         b'a'..=b'f' => Ok(b - b'a' + 10),
         b'A'..=b'F' => Ok(b - b'A' + 10),
-        _ => Err(NleError::InvalidFormat(format!("Invalid hex char: {}", b as char))),
+        _ => Err(NleError::InvalidFormat(format!(
+            "Invalid hex char: {}",
+            b as char
+        ))),
     }
 }
 
@@ -59,7 +64,9 @@ pub fn decode_utf16be(bytes: &[u8]) -> NleResult<String> {
         return Err(NleError::InvalidFormat("Odd-length UTF-16BE slice".into()));
     }
     let units: Vec<u16> = bytes
-        .as_chunks::<2>().0.iter()
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| u16::from_be_bytes([c[0], c[1]]))
         .collect();
     String::from_utf16(&units)
@@ -112,16 +119,28 @@ pub struct ProtoField {
 
 impl ProtoField {
     pub fn varint(number: u32, v: u64) -> Self {
-        Self { number, value: ProtoValue::Varint(v) }
+        Self {
+            number,
+            value: ProtoValue::Varint(v),
+        }
     }
     pub fn bytes(number: u32, b: Vec<u8>) -> Self {
-        Self { number, value: ProtoValue::Bytes(b) }
+        Self {
+            number,
+            value: ProtoValue::Bytes(b),
+        }
     }
     pub fn f64_le(number: u32, v: f64) -> Self {
-        Self { number, value: ProtoValue::Fixed64(v.to_le_bytes()) }
+        Self {
+            number,
+            value: ProtoValue::Fixed64(v.to_le_bytes()),
+        }
     }
     pub fn f32_le(number: u32, v: f32) -> Self {
-        Self { number, value: ProtoValue::Fixed32(v.to_le_bytes()) }
+        Self {
+            number,
+            value: ProtoValue::Fixed32(v.to_le_bytes()),
+        }
     }
 }
 
@@ -148,9 +167,12 @@ pub fn decode_protobuf(data: &[u8]) -> NleResult<Vec<ProtoField>> {
                 let raw_len = read_varint(data, &mut pos)?;
                 let len = usize::try_from(raw_len)
                     .map_err(|_| NleError::InvalidFormat("Oversized protobuf length".into()))?;
-                let end = pos.checked_add(len).filter(|&e| e <= data.len()).ok_or_else(|| {
-                    NleError::InvalidFormat("Truncated protobuf length-delimited field".into())
-                })?;
+                let end = pos
+                    .checked_add(len)
+                    .filter(|&e| e <= data.len())
+                    .ok_or_else(|| {
+                        NleError::InvalidFormat("Truncated protobuf length-delimited field".into())
+                    })?;
                 let bytes = data[pos..end].to_vec();
                 pos = end;
                 ProtoValue::Bytes(bytes)
@@ -165,7 +187,11 @@ pub fn decode_protobuf(data: &[u8]) -> NleResult<Vec<ProtoField>> {
                 pos = end;
                 ProtoValue::Fixed32(arr)
             }
-            _ => return Err(NleError::InvalidFormat(format!("Unsupported protobuf wire type {wire}"))),
+            _ => {
+                return Err(NleError::InvalidFormat(format!(
+                    "Unsupported protobuf wire type {wire}"
+                )));
+            }
         };
         fields.push(ProtoField { number, value });
     }
@@ -199,7 +225,9 @@ pub fn encode_protobuf(fields: &[ProtoField]) -> Vec<u8> {
 /// Supports both `0x80` (uncompressed protobuf) and `0x81` (Resolve 21.2 zstd-compressed protobuf).
 pub fn decode_wrapper_bytes(raw: &[u8]) -> NleResult<Vec<u8>> {
     if raw.len() < 9 {
-        return Err(NleError::InvalidFormat("Resolve blob envelope too short".into()));
+        return Err(NleError::InvalidFormat(
+            "Resolve blob envelope too short".into(),
+        ));
     }
     match raw[8] {
         0x80 => Ok(raw[9..].to_vec()),
@@ -238,7 +266,9 @@ pub fn encode_wrapper_hex(payload: &[u8]) -> String {
 /// used by `BtVideoInfo/Radiometry` and `Sm2TimeMap/KeyframesBA`.
 pub fn decode_flag_prefixed_bytes(raw: &[u8]) -> NleResult<Vec<u8>> {
     if raw.is_empty() {
-        return Err(NleError::InvalidFormat("Resolve flag-prefixed blob is empty".into()));
+        return Err(NleError::InvalidFormat(
+            "Resolve flag-prefixed blob is empty".into(),
+        ));
     }
     match raw[0] {
         0x80 => Ok(raw[1..].to_vec()),
@@ -279,11 +309,15 @@ pub type KeyedFields = BTreeMap<String, (u32, Vec<u8>)>;
 /// Decode Resolve's version-1 keyed-dict binary format (`[1: u32be][count: u32be] ...`).
 pub fn decode_keyed_fields(data: &[u8]) -> NleResult<Vec<(String, u32, Vec<u8>)>> {
     if data.len() < 8 {
-        return Err(NleError::InvalidFormat("Keyed fields blob too short".into()));
+        return Err(NleError::InvalidFormat(
+            "Keyed fields blob too short".into(),
+        ));
     }
     let version = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
     if version != 1 {
-        return Err(NleError::InvalidFormat(format!("Unsupported keyed fields version {version}")));
+        return Err(NleError::InvalidFormat(format!(
+            "Unsupported keyed fields version {version}"
+        )));
     }
     let count = u32::from_be_bytes([data[4], data[5], data[6], data[7]]) as usize;
     let mut offset = 8usize;
@@ -300,7 +334,9 @@ pub fn decode_keyed_fields(data: &[u8]) -> NleResult<Vec<(String, u32, Vec<u8>)>
             .and_then(|e| e.checked_add(5))
             .filter(|&e| e <= data.len());
         if !key_len.is_multiple_of(2) || key_end.is_none() {
-            return Err(NleError::InvalidFormat("Invalid keyed field key bounds".into()));
+            return Err(NleError::InvalidFormat(
+                "Invalid keyed field key bounds".into(),
+            ));
         }
         let key = decode_utf16be(&data[offset..offset + key_len])?;
         offset += key_len;
@@ -308,7 +344,9 @@ pub fn decode_keyed_fields(data: &[u8]) -> NleResult<Vec<(String, u32, Vec<u8>)>
         let is_null = data[offset + 4];
         offset += 5;
         if is_null != 0 {
-            return Err(NleError::InvalidFormat("Unsupported null keyed field".into()));
+            return Err(NleError::InvalidFormat(
+                "Unsupported null keyed field".into(),
+            ));
         }
         let val_len = match kind {
             1 => 1usize,
@@ -325,7 +363,11 @@ pub fn decode_keyed_fields(data: &[u8]) -> NleResult<Vec<(String, u32, Vec<u8>)>
                 offset = vl_end;
                 l
             }
-            _ => return Err(NleError::InvalidFormat(format!("Unsupported keyed field type {kind}"))),
+            _ => {
+                return Err(NleError::InvalidFormat(format!(
+                    "Unsupported keyed field type {kind}"
+                )));
+            }
         };
         let val_end = offset
             .checked_add(val_len)

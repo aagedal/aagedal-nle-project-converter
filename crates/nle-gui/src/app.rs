@@ -1,9 +1,10 @@
 use crate::about::open_about_window;
 use crate::actions::{
-    ApplyRecommendedEffects, CloseProject, CloseWindow, ConvertProject, CopyConversionLog,
-    DeselectAllSequences, DismissOverlay, LoadDemoProject, LoadEffectPreset, MinimizeWindow,
-    OpenProject, OpenProjectFolder, OpenSettings, OpenShortcuts, RevealOutput, SaveEffectPreset,
-    SelectAllSequences, ZoomWindow, CONVERT_KEYSTROKE, OPEN_PROJECT_KEYSTROKE, SETTINGS_KEYSTROKE,
+    ApplyRecommendedEffects, CONVERT_KEYSTROKE, CloseProject, CloseWindow, ConvertProject,
+    CopyConversionLog, DeselectAllSequences, DismissOverlay, LoadDemoProject, LoadEffectPreset,
+    MinimizeWindow, OPEN_PROJECT_KEYSTROKE, OpenProject, OpenProjectFolder, OpenSettings,
+    OpenShortcuts, RevealOutput, SETTINGS_KEYSTROKE, SaveEffectPreset, SelectAllSequences,
+    ZoomWindow,
 };
 use crate::assets;
 use crate::backend::{self, LoadedProject, SUPPORTED_TARGETS};
@@ -12,14 +13,15 @@ use crate::settings_view::{SettingsSection, SettingsView, SettingsViewEvent};
 use crate::theme::{self, PillTone};
 use gpui_kit::{
     component::{
+        ActiveTheme as _, Disableable as _, IconName, IndexPath, Selectable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
+        h_flex,
         input::{Input, InputState},
         kbd::Kbd,
         scroll::ScrollableElement as _,
         select::{Select, SelectEvent, SelectItem, SelectState},
-        ActiveTheme as _, Disableable as _, IconName, IndexPath, Selectable as _, Sizable as _,
-        h_flex, v_flex,
+        v_flex,
     },
     prelude::FluentBuilder as _,
     *,
@@ -28,8 +30,8 @@ use nle_core::{
     ConversionOptions, ConversionReport, NleFormat, PathRelinkRule, SequenceKind, Severity,
 };
 use nle_effects::{
-    analyze_project_effects, CrossNlePluginSummary, DetectedEffectGroup, EffectMappingPreset,
-    InstalledPluginRegistry, MappingAction, MappingFidelity, UserEffectDecisions,
+    CrossNlePluginSummary, DetectedEffectGroup, EffectMappingPreset, InstalledPluginRegistry,
+    MappingAction, MappingFidelity, UserEffectDecisions, analyze_project_effects,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -107,7 +109,9 @@ fn format_conversion_log(rep: &ConversionReport) -> String {
 }
 
 fn shortcut_hint_badge(keystroke: &'static str) -> Option<Kbd> {
-    Keystroke::parse(keystroke).ok().map(|s| Kbd::new(s).outline())
+    Keystroke::parse(keystroke)
+        .ok()
+        .map(|s| Kbd::new(s).outline())
 }
 
 fn target_items() -> Vec<TargetFormatItem> {
@@ -748,10 +752,7 @@ impl ConverterApp {
 
         for fx in &loaded.effect_plan.effects {
             let items = effect_action_items(fx);
-            let current = self
-                .decisions
-                .get(&fx.key)
-                .unwrap_or(&fx.default_action);
+            let current = self.decisions.get(&fx.key).unwrap_or(&fx.default_action);
             let selected_row = items
                 .iter()
                 .position(|item| &item.action == current)
@@ -1009,7 +1010,11 @@ impl ConverterApp {
         let safe_stem = safe_stem.trim();
         let default_name = format!(
             "{}.{}",
-            if safe_stem.is_empty() { "Converted_Project" } else { safe_stem },
+            if safe_stem.is_empty() {
+                "Converted_Project"
+            } else {
+                safe_stem
+            },
             ext
         );
         let filter_name = target_format.display_name();
@@ -1294,10 +1299,9 @@ impl ConverterApp {
                                     .child("Aagedal NLE Project Converter"),
                             )
                             .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(theme::MUTED))
-                                    .child("Direct Native Project Conversion · Rust + GPUI · GPL-3.0"),
+                                div().text_xs().text_color(rgb(theme::MUTED)).child(
+                                    "Direct Native Project Conversion · Rust + GPUI · GPL-3.0",
+                                ),
                             ),
                     ),
             )
@@ -1366,10 +1370,9 @@ impl ConverterApp {
                                     })),
                             )
                             .when(show_hints && !in_settings, |el| {
-                                el.when_some(
-                                    shortcut_hint_badge(SETTINGS_KEYSTROKE),
-                                    |el, kbd| el.child(kbd),
-                                )
+                                el.when_some(shortcut_hint_badge(SETTINGS_KEYSTROKE), |el, kbd| {
+                                    el.child(kbd)
+                                })
                             }),
                     )
                     .child(
@@ -1453,7 +1456,11 @@ impl ConverterApp {
             .as_deref()
             .filter(|plugins| !plugins.is_empty())
             .map(|cross_plugins| {
-                let names: Vec<&str> = cross_plugins.iter().take(3).map(|p| p.name.as_str()).collect();
+                let names: Vec<&str> = cross_plugins
+                    .iter()
+                    .take(3)
+                    .map(|p| p.name.as_str())
+                    .collect();
                 let suffix = if cross_plugins.len() > 3 {
                     format!(" +{} more", cross_plugins.len() - 3)
                 } else {
@@ -1563,7 +1570,12 @@ impl ConverterApp {
             )
     }
 
-    fn stat_box(&self, value: impl Into<SharedString>, label: &'static str, mono: &SharedString) -> Div {
+    fn stat_box(
+        &self,
+        value: impl Into<SharedString>,
+        label: &'static str,
+        mono: &SharedString,
+    ) -> Div {
         v_flex()
             .flex_1()
             .min_w(px(96.))
@@ -1656,15 +1668,12 @@ impl ConverterApp {
                                         cx.reveal_path(Path::new(&out_path_reveal));
                                     }),
                             )
-                            .child(
-                                Button::new("report-hide")
-                                    .small()
-                                    .label("Hide")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.report = None;
-                                        cx.notify();
-                                    })),
-                            ),
+                            .child(Button::new("report-hide").small().label("Hide").on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.report = None;
+                                    cx.notify();
+                                }),
+                            )),
                     ),
             )
             .child(
@@ -1672,8 +1681,16 @@ impl ConverterApp {
                     .flex_wrap()
                     .gap(px(8.))
                     .child(self.stat_box(rep.sequences_converted.to_string(), "Sequences", &mono))
-                    .child(self.stat_box(rep.video_clips_converted.to_string(), "Video Clips", &mono))
-                    .child(self.stat_box(rep.audio_clips_converted.to_string(), "Audio Clips", &mono))
+                    .child(self.stat_box(
+                        rep.video_clips_converted.to_string(),
+                        "Video Clips",
+                        &mono,
+                    ))
+                    .child(self.stat_box(
+                        rep.audio_clips_converted.to_string(),
+                        "Audio Clips",
+                        &mono,
+                    ))
                     .child(self.stat_box(rep.bins_created.to_string(), "Bins", &mono))
                     .child(self.stat_box(
                         rep.grades_attached.to_string(),
@@ -1824,10 +1841,9 @@ impl ConverterApp {
                                     })),
                             )
                             .when(self.current_settings(cx).show_shortcut_hints, |el| {
-                                el.when_some(
-                                    shortcut_hint_badge(CONVERT_KEYSTROKE),
-                                    |el, kbd| el.child(kbd),
-                                )
+                                el.when_some(shortcut_hint_badge(CONVERT_KEYSTROKE), |el, kbd| {
+                                    el.child(kbd)
+                                })
                             }),
                     ),
             );
@@ -2112,7 +2128,9 @@ impl ConverterApp {
             .child(
                 Checkbox::new("opt-lumetri")
                     .checked(self.include_lumetri)
-                    .label("Translate color grades (Lumetri Basic + Color Wheels ↔ Resolve Primaries)")
+                    .label(
+                        "Translate color grades (Lumetri Basic + Color Wheels ↔ Resolve Primaries)",
+                    )
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
                         this.include_lumetri = *checked;
                         cx.notify();
@@ -2331,7 +2349,9 @@ impl ConverterApp {
                 .text_center()
                 .text_sm()
                 .text_color(rgb(theme::MUTED))
-                .child("No non-default or app-exclusive effects detected in the selected sequences.")
+                .child(
+                    "No non-default or app-exclusive effects detected in the selected sequences.",
+                )
                 .into_any_element()
         } else if filtered_effects.is_empty() {
             div()
@@ -2355,11 +2375,9 @@ impl ConverterApp {
                     MappingFidelity::Unmapped => {
                         (rgb(theme::RED), PillTone::Red, "Unmapped / Plugin")
                     }
-                    MappingFidelity::NativeAutomatic => (
-                        rgb(theme::GREEN),
-                        PillTone::Green,
-                        "Native Auto-Convert",
-                    ),
+                    MappingFidelity::NativeAutomatic => {
+                        (rgb(theme::GREEN), PillTone::Green, "Native Auto-Convert")
+                    }
                 };
 
                 let match_line = if fx.has_keyframes {
@@ -2464,7 +2482,11 @@ impl ConverterApp {
                     )
             });
 
-            v_flex().w_full().gap(px(10.)).children(cards).into_any_element()
+            v_flex()
+                .w_full()
+                .gap(px(10.))
+                .children(cards)
+                .into_any_element()
         };
 
         let installed_plugin_banner = self
@@ -2791,11 +2813,13 @@ impl Render for ConverterApp {
                     this.trigger_deselect_all_sequences(window, cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &ApplyRecommendedEffects, window, cx| {
-                if this.active_page == ActivePage::Converter {
-                    this.trigger_apply_recommended_effects(window, cx);
-                }
-            }))
+            .on_action(
+                cx.listener(|this, _: &ApplyRecommendedEffects, window, cx| {
+                    if this.active_page == ActivePage::Converter {
+                        this.trigger_apply_recommended_effects(window, cx);
+                    }
+                }),
+            )
             .on_action(cx.listener(|this, _: &RevealOutput, _, cx| {
                 if this.active_page == ActivePage::Converter {
                     this.trigger_reveal_output(cx);

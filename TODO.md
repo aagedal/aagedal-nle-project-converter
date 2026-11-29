@@ -1,6 +1,14 @@
 # TODO & Roadmap
 
-Follow-up items and live-NLE test coverage tracked from real-world project testing (Premiere Pro 2026, DaVinci Resolve Studio 21.2, and Final Cut Pro).
+Open live-NLE verification items and completed milestones tracked from real-world project testing (Premiere Pro 2026, DaVinci Resolve Studio 21.2, and Final Cut Pro 11).
+
+For the full feature-by-feature compatibility table across all formats, see [docs/SUPPORTED_FEATURES.md](docs/SUPPORTED_FEATURES.md).
+
+## Open Verification & Follow-Ups
+
+- [ ] **Final Cut Pro `.fcpxml` live import verification**: Live-verify `.prproj → .fcpxml` and `.drp → .fcpxml` imports (including connected lanes, `<timeMap>`, `<ref-clip>`/`<mc-clip>`, and `<filter-video-mask>`) inside Final Cut Pro 11.
+- [ ] **Premiere Pro 2026 live import verification for generated `Time Remapping` & `Pitch Shifter`**: Confirm GUI import & playback of generated keyframed video speed ramps (`<TimeRemapping>`) and `AE.ADBE PitchShifter` audio clips in live Premiere Pro 2026.
+- [ ] **AAF live import verification**: Live-verify generated `.aaf` files in Avid Media Composer, Pro Tools, and DaVinci Resolve.
 
 ## Conversion Priority Order
 

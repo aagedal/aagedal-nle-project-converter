@@ -3,7 +3,7 @@ name = "nle-premiere"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Direct Adobe Premiere Pro (.prproj) gzipped XML object-graph parser"
+description = "Direct Adobe Premiere Pro (.prproj) gzipped XML object-graph reader and native writer"
 
 [dependencies]
 nle-core.workspace = true

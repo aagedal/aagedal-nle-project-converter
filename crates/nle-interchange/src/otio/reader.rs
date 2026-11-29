@@ -1,9 +1,9 @@
 use crate::fcpxml::time::file_url_to_path;
 use nle_core::{
-    frames_to_timecode, AlphaMode, BlendMode, Clip, ClipSourceKind, ColorConfig, DataLevels,
-    EffectCategory, EffectInstance, EffectParameter, Marker, MarkerScope, MediaAsset, MediaKind,
-    MotionTransform, NleError, NleFormat, NleResult, Project, ProjectReader, Rational,
-    RetimeInterpolation, Sequence, SequenceKind, Track, TrackKind, Transition,
+    AlphaMode, BlendMode, Clip, ClipSourceKind, ColorConfig, DataLevels, EffectCategory,
+    EffectInstance, EffectParameter, Marker, MarkerScope, MediaAsset, MediaKind, MotionTransform,
+    NleError, NleFormat, NleResult, Project, ProjectReader, Rational, RetimeInterpolation,
+    Sequence, SequenceKind, Track, TrackKind, Transition, frames_to_timecode,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -115,10 +115,7 @@ fn read_otioz_content(path: &Path) -> NleResult<String> {
     }
 
     let idx = target_idx.ok_or_else(|| {
-        NleError::InvalidFormat(format!(
-            "No content.otio found inside '{}'",
-            path.display()
-        ))
+        NleError::InvalidFormat(format!("No content.otio found inside '{}'", path.display()))
     })?;
     let mut entry = archive
         .by_index(idx)
@@ -273,9 +270,7 @@ impl<'a> OtioParseCtx<'a> {
             .unwrap_or(fallback_name)
             .to_string();
 
-        let global_start = node
-            .get("global_start_time")
-            .and_then(OtioTime::from_json);
+        let global_start = node.get("global_start_time").and_then(OtioTime::from_json);
         let seq_fps = global_start
             .filter(|t| t.rate > 0.0)
             .map(|t| Rational::from_fps_approx(t.rate))
@@ -429,10 +424,7 @@ impl<'a> OtioParseCtx<'a> {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(&default_name)
             .to_string();
-        let enabled = node
-            .get("enabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
+        let enabled = node.get("enabled").and_then(Value::as_bool).unwrap_or(true);
         let audio_channels = if kind == TrackKind::Audio {
             node.pointer("/metadata/aagedal_nle_converter/audio_channels")
                 .and_then(Value::as_u64)
@@ -488,8 +480,7 @@ impl<'a> OtioParseCtx<'a> {
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
                                 .trim();
-                            let (tr_name, effect_id) =
-                                map_otio_transition(raw_name, tr_type, kind);
+                            let (tr_name, effect_id) = map_otio_transition(raw_name, tr_type, kind);
                             transitions.push(Transition {
                                 name: tr_name,
                                 effect_id,
@@ -508,7 +499,8 @@ impl<'a> OtioParseCtx<'a> {
                         }
                     }
                     Some("Stack") | Some("Timeline") => {
-                        let nested_fallback = format!("Compound_{}", self.extra_sequences.len() + 1);
+                        let nested_fallback =
+                            format!("Compound_{}", self.extra_sequences.len() + 1);
                         let nested_seq = if schema_base(child) == Some("Timeline") {
                             self.parse_timeline(child, SequenceKind::CompoundClip, &nested_fallback)
                         } else {
@@ -561,7 +553,10 @@ impl<'a> OtioParseCtx<'a> {
                             speed_keyframes: Vec::new(),
                             retime_interpolation: RetimeInterpolation::Default,
                             maintain_audio_pitch: None,
-                            enabled: child.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+                            enabled: child
+                                .get("enabled")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(true),
                             audio_channel: if kind == TrackKind::Audio { 1 } else { 0 },
                             link_group_id: None,
                             label_name: None,
@@ -624,7 +619,8 @@ impl<'a> OtioParseCtx<'a> {
         seq_h: u32,
     ) -> Option<(Clip, i64)> {
         let media_ref = active_media_reference(node);
-        let ref_info = parse_media_reference(media_ref, track_kind, self.base_dir, seq_fps, seq_w, seq_h);
+        let ref_info =
+            parse_media_reference(media_ref, track_kind, self.base_dir, seq_fps, seq_w, seq_h);
 
         let name = node
             .get("name")
@@ -1000,8 +996,16 @@ fn parse_media_reference(
         name: String::new(),
         path: String::new(),
         media_kind: default_kind,
-        width: if track_kind == TrackKind::Video { seq_w } else { 0 },
-        height: if track_kind == TrackKind::Video { seq_h } else { 0 },
+        width: if track_kind == TrackKind::Video {
+            seq_w
+        } else {
+            0
+        },
+        height: if track_kind == TrackKind::Video {
+            seq_h
+        } else {
+            0
+        },
         source_fps: seq_fps,
         has_explicit_fps: false,
         source_tc_frame: 0,
@@ -1060,10 +1064,7 @@ fn parse_media_reference(
                 .get("name_suffix")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let start_frame = mref
-                .get("start_frame")
-                .and_then(Value::as_i64)
-                .unwrap_or(0);
+            let start_frame = mref.get("start_frame").and_then(Value::as_i64).unwrap_or(0);
             let pad = mref
                 .get("frame_zero_padding")
                 .and_then(Value::as_u64)
@@ -1103,8 +1104,7 @@ fn resolve_possibly_relative_path(path: &str, base_dir: Option<&Path>) -> String
         return String::new();
     }
     let bytes = p.as_bytes();
-    let is_windows_abs =
-        bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    let is_windows_abs = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
     if p.starts_with('/') || p.starts_with("\\\\") || is_windows_abs {
         return p.to_string();
     }
@@ -1162,13 +1162,15 @@ fn infer_resolution_from_timeline(timeline: &Value) -> (u32, u32) {
     }
 
     // Scan tracks for first clip with available_image_bounds
-    if let Some(tracks) = timeline.pointer("/tracks/children").and_then(Value::as_array) {
+    if let Some(tracks) = timeline
+        .pointer("/tracks/children")
+        .and_then(Value::as_array)
+    {
         for tr in tracks {
             if let Some(items) = tr.get("children").and_then(Value::as_array) {
                 for item in items {
                     if let Some(mref) = active_media_reference(item)
-                        && let Some(dims) =
-                            parse_image_bounds(mref.get("available_image_bounds"))
+                        && let Some(dims) = parse_image_bounds(mref.get("available_image_bounds"))
                     {
                         return dims;
                     }
@@ -1241,11 +1243,7 @@ fn parse_marker(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let color = normalize_otio_color(
-        node.get("color")
-            .and_then(Value::as_str)
-            .unwrap_or("BLUE"),
-    );
+    let color = normalize_otio_color(node.get("color").and_then(Value::as_str).unwrap_or("BLUE"));
 
     Some(Marker {
         frame,
@@ -1350,21 +1348,24 @@ fn parse_clip_metadata(node: &Value) -> OtioClipMeta {
                 motion.has_keyframes = true;
             }
             if let Some(arr) = m.get("scale_keyframes")
-                && let Ok(kfs) = serde_json::from_value::<Vec<nle_core::ScalarKeyframe>>(arr.clone())
+                && let Ok(kfs) =
+                    serde_json::from_value::<Vec<nle_core::ScalarKeyframe>>(arr.clone())
                 && kfs.len() > 1
             {
                 motion.scale_keyframes = kfs;
                 motion.has_keyframes = true;
             }
             if let Some(arr) = m.get("scale_y_keyframes")
-                && let Ok(kfs) = serde_json::from_value::<Vec<nle_core::ScalarKeyframe>>(arr.clone())
+                && let Ok(kfs) =
+                    serde_json::from_value::<Vec<nle_core::ScalarKeyframe>>(arr.clone())
                 && kfs.len() > 1
             {
                 motion.scale_y_keyframes = kfs;
                 motion.has_keyframes = true;
             }
             if let Some(arr) = m.get("rotation_keyframes")
-                && let Ok(kfs) = serde_json::from_value::<Vec<nle_core::ScalarKeyframe>>(arr.clone())
+                && let Ok(kfs) =
+                    serde_json::from_value::<Vec<nle_core::ScalarKeyframe>>(arr.clone())
                 && kfs.len() > 1
             {
                 motion.rotation_keyframes = kfs;
@@ -1378,28 +1379,32 @@ fn parse_clip_metadata(node: &Value) -> OtioClipMeta {
                 motion.has_keyframes = true;
             }
             if let Some(arr) = m.get("crop_left_keyframes")
-                && let Ok(kfs) = serde_json::from_value::<Vec<nle_core::ScalarKeyframe>>(arr.clone())
+                && let Ok(kfs) =
+                    serde_json::from_value::<Vec<nle_core::ScalarKeyframe>>(arr.clone())
                 && kfs.len() > 1
             {
                 motion.crop_left_keyframes = kfs;
                 motion.has_keyframes = true;
             }
             if let Some(arr) = m.get("crop_right_keyframes")
-                && let Ok(kfs) = serde_json::from_value::<Vec<nle_core::ScalarKeyframe>>(arr.clone())
+                && let Ok(kfs) =
+                    serde_json::from_value::<Vec<nle_core::ScalarKeyframe>>(arr.clone())
                 && kfs.len() > 1
             {
                 motion.crop_right_keyframes = kfs;
                 motion.has_keyframes = true;
             }
             if let Some(arr) = m.get("crop_top_keyframes")
-                && let Ok(kfs) = serde_json::from_value::<Vec<nle_core::ScalarKeyframe>>(arr.clone())
+                && let Ok(kfs) =
+                    serde_json::from_value::<Vec<nle_core::ScalarKeyframe>>(arr.clone())
                 && kfs.len() > 1
             {
                 motion.crop_top_keyframes = kfs;
                 motion.has_keyframes = true;
             }
             if let Some(arr) = m.get("crop_bottom_keyframes")
-                && let Ok(kfs) = serde_json::from_value::<Vec<nle_core::ScalarKeyframe>>(arr.clone())
+                && let Ok(kfs) =
+                    serde_json::from_value::<Vec<nle_core::ScalarKeyframe>>(arr.clone())
                 && kfs.len() > 1
             {
                 motion.crop_bottom_keyframes = kfs;
@@ -1537,7 +1542,11 @@ fn guess_effect_category(match_name: &str, display_name: &str, kind: TrackKind) 
         EffectCategory::Keying
     } else if s.contains("stabiliz") {
         EffectCategory::Stabilization
-    } else if s.contains("color") || s.contains("lumetri") || s.contains("grade") || s.contains("lut") {
+    } else if s.contains("color")
+        || s.contains("lumetri")
+        || s.contains("grade")
+        || s.contains("lut")
+    {
         EffectCategory::Color
     } else if s.contains("transform") || s.contains("crop") || s.contains("motion") {
         EffectCategory::Transform

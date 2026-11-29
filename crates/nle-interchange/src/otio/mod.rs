@@ -1,8 +1,8 @@
 pub mod reader;
 pub mod writer;
 
-pub use reader::{parse_otio_str, read_otio_file, OtioReader};
-pub use writer::{write_otio_file, OtioWriter};
+pub use reader::{OtioReader, parse_otio_str, read_otio_file};
+pub use writer::{OtioWriter, write_otio_file};
 
 #[cfg(test)]
 mod tests {
@@ -111,10 +111,16 @@ mod tests {
         assert_eq!(read_back.sequences.len(), 2);
         assert_eq!(read_back.sequences[0].name, "Edit_Main");
         assert_eq!(read_back.sequences[0].frame_rate, Rational::FPS_25);
-        assert_eq!(read_back.sequences[0].video_tracks[0].clips[0].media_path, "/Media/A001.mov");
+        assert_eq!(
+            read_back.sequences[0].video_tracks[0].clips[0].media_path,
+            "/Media/A001.mov"
+        );
         assert_eq!(read_back.sequences[1].name, "Edit_Alt");
         assert_eq!(read_back.sequences[1].frame_rate, Rational::FPS_24);
-        assert_eq!(read_back.sequences[1].video_tracks[0].clips[0].media_path, "/Media/B001.mov");
+        assert_eq!(
+            read_back.sequences[1].video_tracks[0].clips[0].media_path,
+            "/Media/B001.mov"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -613,7 +619,10 @@ mod tests {
             .find(|s| s.id == nested_clip.media_id)
             .expect("nested compound sequence");
         assert_eq!(compound_seq.kind, SequenceKind::CompoundClip);
-        assert_eq!(compound_seq.video_tracks[0].clips[0].media_path, "/Media/Inner.mov");
+        assert_eq!(
+            compound_seq.video_tracks[0].clips[0].media_path,
+            "/Media/Inner.mov"
+        );
 
         // Also test .otioz zip bundle
         let otioz_path = dir.join("ResolveExport.otioz");
@@ -680,18 +689,23 @@ mod tests {
             metadata: BTreeMap::new(),
         });
         let gap_out = dir.join("gap_fade.otio");
-        write_otio_file(&gap_proj, &gap_out, &ConversionOptions::default()).expect("write gap otio");
+        write_otio_file(&gap_proj, &gap_out, &ConversionOptions::default())
+            .expect("write gap otio");
         let gap_val: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&gap_out).unwrap()).unwrap();
-        let children = gap_val["tracks"]["children"][0]["children"].as_array().unwrap();
+        let children = gap_val["tracks"]["children"][0]["children"]
+            .as_array()
+            .unwrap();
         assert_eq!(children[0]["OTIO_SCHEMA"], "Gap.1");
         assert_eq!(children[1]["OTIO_SCHEMA"], "Transition.1");
         assert_eq!(children[2]["OTIO_SCHEMA"], "Clip.2");
         assert_eq!(children[2]["active_media_reference_key"], "DEFAULT_MEDIA");
-        assert!(children[2]["media_references"]["DEFAULT_MEDIA"]["target_url"]
-            .as_str()
-            .unwrap()
-            .ends_with("/Media/AfterGap.mov"));
+        assert!(
+            children[2]["media_references"]["DEFAULT_MEDIA"]["target_url"]
+                .as_str()
+                .unwrap()
+                .ends_with("/Media/AfterGap.mov")
+        );
         assert!(children[2].get("media_reference").is_none());
 
         let _ = fs::remove_dir_all(&dir);

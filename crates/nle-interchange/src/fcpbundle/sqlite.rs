@@ -184,7 +184,8 @@ impl SqliteDb {
             0x0d => {
                 let ptrs_start = hdr_off + 8;
                 let max_local = self.usable_size.saturating_sub(35);
-                let min_local = ((self.usable_size.saturating_sub(12)) * 32 / 255).saturating_sub(23);
+                let min_local =
+                    ((self.usable_size.saturating_sub(12)) * 32 / 255).saturating_sub(23);
 
                 for i in 0..cell_count {
                     let p_off = ptrs_start + i * 2;
@@ -196,7 +197,8 @@ impl SqliteDb {
                         continue;
                     }
                     let (payload_len_u64, n1) = read_varint(&page[cell_off..]);
-                    let Some(after_n1) = cell_off.checked_add(n1).filter(|&p| p <= page.len()) else {
+                    let Some(after_n1) = cell_off.checked_add(n1).filter(|&p| p <= page.len())
+                    else {
                         continue;
                     };
                     let (rowid_u64, n2) = read_varint(&page[after_n1..]);
@@ -204,7 +206,8 @@ impl SqliteDb {
                         continue;
                     };
                     let rowid = rowid_u64 as i64;
-                    let Some(payload_start) = after_n1.checked_add(n2).filter(|&p| p <= page.len()) else {
+                    let Some(payload_start) = after_n1.checked_add(n2).filter(|&p| p <= page.len())
+                    else {
                         continue;
                     };
 
@@ -238,7 +241,8 @@ impl SqliteDb {
                                 }
                                 let next_ovf =
                                     u32::from_be_bytes([opage[0], opage[1], opage[2], opage[3]]);
-                                let chunk_max = self.usable_size.saturating_sub(4).min(opage.len() - 4);
+                                let chunk_max =
+                                    self.usable_size.saturating_sub(4).min(opage.len() - 4);
                                 let take = (payload_len - buf.len()).min(chunk_max);
                                 buf.extend_from_slice(&opage[4..4 + take]);
                                 ovf = next_ovf;

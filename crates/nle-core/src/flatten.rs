@@ -1,6 +1,4 @@
-use crate::model::{
-    Clip, ClipSourceKind, Project, Sequence, SequenceKind, Track, TrackKind,
-};
+use crate::model::{Clip, ClipSourceKind, Project, Sequence, SequenceKind, Track, TrackKind};
 use crate::report::{ConversionMessage, Severity};
 use crate::time::Rational;
 use std::collections::{HashMap, HashSet};
@@ -97,8 +95,10 @@ pub fn flatten_nested_and_multicam_clips(project: &mut Project) -> FlattenSummar
         }
         let before = project.sequences.len();
         project.sequences.retain(|s| {
-            !(matches!(s.kind, SequenceKind::CompoundClip | SequenceKind::MulticamClip)
-                && flattened_target_ids.contains(&s.id)
+            !(matches!(
+                s.kind,
+                SequenceKind::CompoundClip | SequenceKind::MulticamClip
+            ) && flattened_target_ids.contains(&s.id)
                 && !still_referenced.contains(&s.id))
         });
         summary.helper_sequences_removed = before.saturating_sub(project.sequences.len());
@@ -252,13 +252,18 @@ fn expand_container_clip(
     next_id: &mut usize,
 ) -> Result<Vec<(usize, Clip, u32)>, String> {
     if depth >= MAX_FLATTEN_DEPTH {
-        return Err(format!("exceeded maximum nesting depth ({MAX_FLATTEN_DEPTH})"));
+        return Err(format!(
+            "exceeded maximum nesting depth ({MAX_FLATTEN_DEPTH})"
+        ));
     }
     if outer.media_id.is_empty() {
         return Err("missing target sequence reference".into());
     }
     let Some(target_seq) = seq_snapshot.get(&outer.media_id) else {
-        return Err(format!("referenced sequence '{}' not found", outer.media_id));
+        return Err(format!(
+            "referenced sequence '{}' not found",
+            outer.media_id
+        ));
     };
     if !visited.insert(target_seq.id.clone()) {
         return Err(format!("cyclic sequence reference '{}'", target_seq.name));
@@ -278,15 +283,14 @@ fn expand_container_clip(
     // Select which inner tracks to expand:
     // - Multicam: only the active angle track.
     // - Compound / Nested: all inner tracks of this kind.
-    let selected_tracks: Vec<(usize, &Track)> =
-        if outer.source_kind == ClipSourceKind::MulticamClip
-            || target_seq.kind == SequenceKind::MulticamClip
-        {
-            let angle_idx = resolve_multicam_angle_index(outer.active_angle.as_deref(), inner_tracks);
-            vec![(0, &inner_tracks[angle_idx])]
-        } else {
-            inner_tracks.iter().enumerate().collect()
-        };
+    let selected_tracks: Vec<(usize, &Track)> = if outer.source_kind == ClipSourceKind::MulticamClip
+        || target_seq.kind == SequenceKind::MulticamClip
+    {
+        let angle_idx = resolve_multicam_angle_index(outer.active_angle.as_deref(), inner_tracks);
+        vec![(0, &inner_tracks[angle_idx])]
+    } else {
+        inner_tracks.iter().enumerate().collect()
+    };
 
     let parent_fps_f = parent_fps.as_f64().max(1.0);
     let inner_fps_f = target_seq.frame_rate.as_f64().max(1.0);
@@ -340,8 +344,10 @@ fn expand_container_clip(
             let (parent_clip_start, parent_clip_end) = if is_freeze {
                 (outer.start_frame, outer.end_frame)
             } else if outer.reversed {
-                let rel_from_end_start = (win_end_inner - overlap_end) / (outer_abs_speed * fps_ratio);
-                let rel_from_end_end = (win_end_inner - overlap_start) / (outer_abs_speed * fps_ratio);
+                let rel_from_end_start =
+                    (win_end_inner - overlap_end) / (outer_abs_speed * fps_ratio);
+                let rel_from_end_end =
+                    (win_end_inner - overlap_start) / (outer_abs_speed * fps_ratio);
                 (
                     outer.start_frame + rel_from_end_start.round() as i64,
                     outer.start_frame + rel_from_end_end.round() as i64,
@@ -364,21 +370,25 @@ fn expand_container_clip(
             // Trim inner clip's source_in / source_out for the sliced portion.
             let trim_head_inner = (overlap_start - ic_start).max(0.0);
             let trim_tail_inner = (ic_end - overlap_end).max(0.0);
-            let inner_speed_abs = if inner.speed_percent.is_finite() && inner.speed_percent.abs() > 1e-4 {
-                inner.speed_percent.abs() / 100.0
-            } else {
-                1.0
-            };
+            let inner_speed_abs =
+                if inner.speed_percent.is_finite() && inner.speed_percent.abs() > 1e-4 {
+                    inner.speed_percent.abs() / 100.0
+                } else {
+                    1.0
+                };
             let src_fps_ratio = inner.source_fps.as_f64().max(1.0) / inner_fps_f;
 
             let (new_src_in, new_src_out) = if inner.reversed {
-                let trim_src_from_out = (trim_head_inner * inner_speed_abs * src_fps_ratio).round() as i64;
-                let trim_src_from_in = (trim_tail_inner * inner_speed_abs * src_fps_ratio).round() as i64;
+                let trim_src_from_out =
+                    (trim_head_inner * inner_speed_abs * src_fps_ratio).round() as i64;
+                let trim_src_from_in =
+                    (trim_tail_inner * inner_speed_abs * src_fps_ratio).round() as i64;
                 let s_in = (inner.source_in_frame + trim_src_from_in).max(0);
                 let s_out = (inner.source_out_frame - trim_src_from_out).max(s_in + 1);
                 (s_in, s_out)
             } else {
-                let trim_src_head = (trim_head_inner * inner_speed_abs * src_fps_ratio).round() as i64;
+                let trim_src_head =
+                    (trim_head_inner * inner_speed_abs * src_fps_ratio).round() as i64;
                 let span_src = ((overlap_end - overlap_start) * inner_speed_abs * src_fps_ratio)
                     .round()
                     .max(1.0) as i64;
@@ -398,8 +408,8 @@ fn expand_container_clip(
                 composed_speed_mag
             };
 
-            let composed_opacity = ((inner.opacity / 100.0) * (outer.opacity / 100.0) * 100.0)
-                .clamp(0.0, 100.0);
+            let composed_opacity =
+                ((inner.opacity / 100.0) * (outer.opacity / 100.0) * 100.0).clamp(0.0, 100.0);
 
             // Preserve inner motion if non-identity (composing outer flip flags via XOR),
             // otherwise inherit outer motion.
@@ -441,9 +451,11 @@ fn expand_container_clip(
             flat.reversed = composed_reversed;
             flat.enabled = outer.enabled && inner.enabled;
             flat.opacity = composed_opacity;
-            flat.volume_db = (inner.volume_db + outer.volume_db).clamp(crate::AUDIO_SILENCE_DB, 24.0);
+            flat.volume_db =
+                (inner.volume_db + outer.volume_db).clamp(crate::AUDIO_SILENCE_DB, 24.0);
             flat.pan = (inner.pan + outer.pan).clamp(-100.0, 100.0);
-            flat.pitch_semitones = (inner.pitch_semitones + outer.pitch_semitones).clamp(-24.0, 24.0);
+            flat.pitch_semitones =
+                (inner.pitch_semitones + outer.pitch_semitones).clamp(-24.0, 24.0);
             if trim_head_inner > 0.5 {
                 let trim_sec = trim_head_inner / inner_fps_f;
                 let max_sec = ((clipped_end - clipped_start).max(1) as f64) / parent_fps_f;
@@ -453,7 +465,8 @@ fn expand_container_clip(
                 flat.fade_in_frames = (flat.fade_in_frames - trim_head_inner.round() as i64).max(0);
             }
             if trim_tail_inner > 0.5 {
-                flat.fade_out_frames = (flat.fade_out_frames - trim_tail_inner.round() as i64).max(0);
+                flat.fade_out_frames =
+                    (flat.fade_out_frames - trim_tail_inner.round() as i64).max(0);
             }
             if flat.blend_mode.is_normal() && !outer.blend_mode.is_normal() {
                 flat.blend_mode = outer.blend_mode;
@@ -677,13 +690,29 @@ mod tests {
                     1,
                     "Camera 1",
                     TrackKind::Video,
-                    vec![make_media_clip("cam1", "CamA.mov", "/media/CamA.mov", 0, 200, 10, 210)],
+                    vec![make_media_clip(
+                        "cam1",
+                        "CamA.mov",
+                        "/media/CamA.mov",
+                        0,
+                        200,
+                        10,
+                        210,
+                    )],
                 ),
                 make_track(
                     2,
                     "Camera 2",
                     TrackKind::Video,
-                    vec![make_media_clip("cam2", "CamB.mov", "/media/CamB.mov", 0, 200, 50, 250)],
+                    vec![make_media_clip(
+                        "cam2",
+                        "CamB.mov",
+                        "/media/CamB.mov",
+                        0,
+                        200,
+                        50,
+                        250,
+                    )],
                 ),
             ],
             audio_tracks: Vec::new(),
@@ -736,12 +765,18 @@ mod tests {
         assert_eq!(clips[0].source_kind, ClipSourceKind::Media);
         assert_eq!(clips[0].media_path, "/media/CamA.mov");
         assert_eq!((clips[0].start_frame, clips[0].end_frame), (0, 75));
-        assert_eq!((clips[0].source_in_frame, clips[0].source_out_frame), (10, 85));
+        assert_eq!(
+            (clips[0].source_in_frame, clips[0].source_out_frame),
+            (10, 85)
+        );
 
         assert_eq!(clips[1].source_kind, ClipSourceKind::Media);
         assert_eq!(clips[1].media_path, "/media/CamB.mov");
         assert_eq!((clips[1].start_frame, clips[1].end_frame), (75, 150));
-        assert_eq!((clips[1].source_in_frame, clips[1].source_out_frame), (125, 200));
+        assert_eq!(
+            (clips[1].source_in_frame, clips[1].source_out_frame),
+            (125, 200)
+        );
     }
 
     #[test]
@@ -762,13 +797,29 @@ mod tests {
                     1,
                     "V1",
                     TrackKind::Video,
-                    vec![make_media_clip("bg", "BG.mov", "/media/BG.mov", 0, 100, 0, 100)],
+                    vec![make_media_clip(
+                        "bg",
+                        "BG.mov",
+                        "/media/BG.mov",
+                        0,
+                        100,
+                        0,
+                        100,
+                    )],
                 ),
                 make_track(
                     2,
                     "V2",
                     TrackKind::Video,
-                    vec![make_media_clip("fg", "Logo.png", "/media/Logo.png", 20, 80, 0, 60)],
+                    vec![make_media_clip(
+                        "fg",
+                        "Logo.png",
+                        "/media/Logo.png",
+                        20,
+                        80,
+                        0,
+                        60,
+                    )],
                 ),
             ],
             audio_tracks: Vec::new(),

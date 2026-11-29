@@ -19,10 +19,7 @@ impl DefaultEffectPolicy {
             Self::Recommended,
             "Recommended (Auto-Convert + Suggested Equivalents)",
         ),
-        (
-            Self::MarkerOnly,
-            "Drop Effects + Place Review Markers",
-        ),
+        (Self::MarkerOnly, "Drop Effects + Place Review Markers"),
         (Self::SkipAll, "Skip All Non-Native Effects"),
     ];
 }

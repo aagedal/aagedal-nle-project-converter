@@ -1,6 +1,6 @@
 use crate::catalog::{
-    builtin_effect_catalog, find_catalog_rule_for_source_and_kind, MappingFidelity,
-    TargetEffectOption,
+    MappingFidelity, TargetEffectOption, builtin_effect_catalog,
+    find_catalog_rule_for_source_and_kind,
 };
 use crate::plugins::{InstalledPlugin, InstalledPluginRegistry};
 use nle_core::{
@@ -287,17 +287,16 @@ pub fn analyze_project_effects_with_plugins(
                     }
                 };
 
-                let effective_fidelity = if rule.fidelity == MappingFidelity::NativeAutomatic
-                    && !native_supported
-                {
-                    if targets.is_empty() {
-                        MappingFidelity::Unmapped
+                let effective_fidelity =
+                    if rule.fidelity == MappingFidelity::NativeAutomatic && !native_supported {
+                        if targets.is_empty() {
+                            MappingFidelity::Unmapped
+                        } else {
+                            MappingFidelity::AskUserSuggested
+                        }
                     } else {
-                        MappingFidelity::AskUserSuggested
-                    }
-                } else {
-                    rule.fidelity
-                };
+                        rule.fidelity
+                    };
 
                 (
                     effective_fidelity,
@@ -436,25 +435,39 @@ fn format_lumetri_summary(grades: &[nle_core::LumetriData]) -> String {
         return String::new();
     };
     let mut parts = Vec::new();
-    if let Some(v) = g.exposure && v.abs() > 1e-4 {
+    if let Some(v) = g.exposure
+        && v.abs() > 1e-4
+    {
         parts.push(format!("Exp={v:+.2}"));
     }
-    if let Some(v) = g.contrast && v.abs() > 1e-4 {
+    if let Some(v) = g.contrast
+        && v.abs() > 1e-4
+    {
         parts.push(format!("Contrast={v:+.1}"));
     }
-    if let Some(v) = g.saturation && (v - 100.0).abs() > 1e-4 {
+    if let Some(v) = g.saturation
+        && (v - 100.0).abs() > 1e-4
+    {
         parts.push(format!("Sat={v:.1}%"));
     }
-    if let Some(v) = g.temperature && v.abs() > 1e-4 {
+    if let Some(v) = g.temperature
+        && v.abs() > 1e-4
+    {
         parts.push(format!("Temp={v:+.1}"));
     }
-    if let Some(v) = g.tint && v.abs() > 1e-4 {
+    if let Some(v) = g.tint
+        && v.abs() > 1e-4
+    {
         parts.push(format!("Tint={v:+.1}"));
     }
-    if let Some(v) = g.highlights && v.abs() > 1e-4 {
+    if let Some(v) = g.highlights
+        && v.abs() > 1e-4
+    {
         parts.push(format!("Highlights={v:+.1}"));
     }
-    if let Some(v) = g.shadows && v.abs() > 1e-4 {
+    if let Some(v) = g.shadows
+        && v.abs() > 1e-4
+    {
         parts.push(format!("Shadows={v:+.1}"));
     }
     if parts.is_empty() {
@@ -490,10 +503,16 @@ pub fn apply_effect_decisions(
 
     let lumetri_action = resolved.get("ae.adbe lumetri").cloned();
     let motion_action = resolved.get("ae.adbe motion").cloned();
-    if matches!(lumetri_action, Some(MappingAction::Skip | MappingAction::PlaceMarkerOnly)) {
+    if matches!(
+        lumetri_action,
+        Some(MappingAction::Skip | MappingAction::PlaceMarkerOnly)
+    ) {
         summary.disable_lumetri_native = true;
     }
-    if matches!(motion_action, Some(MappingAction::Skip | MappingAction::PlaceMarkerOnly)) {
+    if matches!(
+        motion_action,
+        Some(MappingAction::Skip | MappingAction::PlaceMarkerOnly)
+    ) {
         summary.disable_motion_native = true;
     }
 
@@ -502,7 +521,11 @@ pub fn apply_effect_decisions(
             continue;
         }
         let mut new_markers: Vec<Marker> = Vec::new();
-        for track in seq.video_tracks.iter_mut().chain(seq.audio_tracks.iter_mut()) {
+        for track in seq
+            .video_tracks
+            .iter_mut()
+            .chain(seq.audio_tracks.iter_mut())
+        {
             let track_prefix = if track.kind == TrackKind::Video {
                 format!("V{}", track.index)
             } else {
@@ -516,7 +539,8 @@ pub fn apply_effect_decisions(
                 // Honor user decision on Motion transform (skip / marker-only / mapped equivalent)
                 if !clip.motion.is_identity() {
                     if summary.disable_motion_native {
-                        if inject_markers && matches!(motion_action, Some(MappingAction::PlaceMarkerOnly))
+                        if inject_markers
+                            && matches!(motion_action, Some(MappingAction::PlaceMarkerOnly))
                         {
                             let m = &clip.motion;
                             new_markers.push(Marker {
@@ -611,7 +635,11 @@ pub fn apply_effect_decisions(
                             clip: Some(clip_name.clone()),
                             message: format!(
                                 "Lumetri Color → {target_display_name} (review marker {})",
-                                if inject_markers && add_review_marker { "placed" } else { "disabled" }
+                                if inject_markers && add_review_marker {
+                                    "placed"
+                                } else {
+                                    "disabled"
+                                }
                             ),
                         });
                     }
@@ -654,8 +682,7 @@ pub fn apply_effect_decisions(
                             target_display_name,
                             add_review_marker,
                         } => {
-                            let resolved_plugin =
-                                extract_target_plugin_id(&target_effect_id);
+                            let resolved_plugin = extract_target_plugin_id(&target_effect_id);
                             if let Some((plugin_kind, native_id)) = resolved_plugin {
                                 // Rewrite effect match_name to the matched target plugin's native ID
                                 // so Premiere / FCPXML writers attach it directly onto the clip!
@@ -665,12 +692,19 @@ pub fn apply_effect_decisions(
                                     let comment = if param_preview.is_empty() {
                                         format!(
                                             "[{track_prefix} · {}] Matched installed third-party plugin '{}' → {} ({})",
-                                            clip_name, eff.display_name, target_display_name, native_id
+                                            clip_name,
+                                            eff.display_name,
+                                            target_display_name,
+                                            native_id
                                         )
                                     } else {
                                         format!(
                                             "[{track_prefix} · {}] Matched installed third-party plugin '{}' → {} ({}) | Source params: {}",
-                                            clip_name, eff.display_name, target_display_name, native_id, param_preview
+                                            clip_name,
+                                            eff.display_name,
+                                            target_display_name,
+                                            native_id,
+                                            param_preview
                                         )
                                     };
                                     new_markers.push(Marker {
@@ -715,7 +749,10 @@ pub fn apply_effect_decisions(
                                     } else {
                                         format!(
                                             "[{track_prefix} · {}] Mapped '{}' → {} | Source params: {}",
-                                            clip_name, eff.display_name, target_display_name, param_preview
+                                            clip_name,
+                                            eff.display_name,
+                                            target_display_name,
+                                            param_preview
                                         )
                                     };
                                     new_markers.push(Marker {
@@ -737,7 +774,11 @@ pub fn apply_effect_decisions(
                                         "{} → {} (review marker {})",
                                         eff.display_name,
                                         target_display_name,
-                                        if inject_markers && add_review_marker { "placed" } else { "disabled" }
+                                        if inject_markers && add_review_marker {
+                                            "placed"
+                                        } else {
+                                            "disabled"
+                                        }
                                     ),
                                 });
                             }
@@ -782,7 +823,10 @@ pub fn apply_effect_decisions(
                                 code: "FX_SKIPPED".into(),
                                 sequence: Some(seq.name.clone()),
                                 clip: Some(clip_name.clone()),
-                                message: format!("Skipped effect '{}' per user choice", eff.display_name),
+                                message: format!(
+                                    "Skipped effect '{}' per user choice",
+                                    eff.display_name
+                                ),
                             });
                         }
                     }
@@ -882,7 +926,11 @@ pub fn apply_effect_decisions(
                                 "Transition '{}' → {} (review marker {})",
                                 tr.name,
                                 target_display_name,
-                                if inject_markers && add_review_marker { "placed" } else { "disabled" }
+                                if inject_markers && add_review_marker {
+                                    "placed"
+                                } else {
+                                    "disabled"
+                                }
                             ),
                         });
                         true
@@ -984,9 +1032,10 @@ fn extract_target_plugin_id(target_effect_id: &str) -> Option<(&str, &str)> {
         "plugin.other",
     ] {
         if let Some(rest) = target_effect_id.strip_prefix(&format!("{prefix}:"))
-            && !rest.is_empty() {
-                return Some((prefix, rest));
-            }
+            && !rest.is_empty()
+        {
+            return Some((prefix, rest));
+        }
     }
     None
 }
@@ -1118,10 +1167,15 @@ mod tests {
         assert_eq!(plan.needs_user_review_count, 1);
         assert_eq!(plan.effects[0].display_name, "Warp Stabilizer");
 
-        let summary = apply_effect_decisions(&mut project, &plan, &UserEffectDecisions::default(), true);
+        let summary =
+            apply_effect_decisions(&mut project, &plan, &UserEffectDecisions::default(), true);
         assert_eq!(summary.markers_injected, 1);
         assert_eq!(project.sequences[0].markers.len(), 1);
-        assert!(project.sequences[0].markers[0].name.contains("Stabilization"));
+        assert!(
+            project.sequences[0].markers[0]
+                .name
+                .contains("Stabilization")
+        );
     }
 
     #[test]
@@ -1222,13 +1276,18 @@ mod tests {
         let plan = analyze_project_effects(&project, &[], NleFormat::DaVinciResolve);
         let summary = apply_effect_decisions(&mut project, &plan, &parsed_from_preset, true);
         assert!(summary.disable_motion_native);
-        assert!(project.sequences[0].video_tracks[0].clips[0].motion.is_identity());
+        assert!(
+            project.sequences[0].video_tracks[0].clips[0]
+                .motion
+                .is_identity()
+        );
         assert_eq!(summary.markers_injected, 1);
         assert!(project.sequences[0].markers[0].name.contains("Motion"));
     }
 
     #[test]
-    fn scopes_effect_decisions_to_selected_sequences_removes_skipped_transitions_and_tightens_catalog() {
+    fn scopes_effect_decisions_to_selected_sequences_removes_skipped_transitions_and_tightens_catalog()
+     {
         let mut project = Project::default();
         project.sequences.push(Sequence {
             id: "seq-selected".into(),
@@ -1412,9 +1471,11 @@ mod tests {
         assert!(project.sequences[0].video_tracks[0].transitions.is_empty());
 
         // Lumetri -> FCP Color Wheels MapToEquivalent must inject a review marker with actual values
-        assert!(project.sequences[0]
-            .markers
-            .iter()
-            .any(|m| m.comment.contains("Exp=+0.75") && m.comment.contains("Contrast=+12.0")));
+        assert!(
+            project.sequences[0]
+                .markers
+                .iter()
+                .any(|m| m.comment.contains("Exp=+0.75") && m.comment.contains("Contrast=+12.0"))
+        );
     }
 }

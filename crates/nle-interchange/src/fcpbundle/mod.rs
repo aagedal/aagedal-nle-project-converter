@@ -2,14 +2,14 @@ pub mod bplist;
 pub mod sqlite;
 
 use crate::fcpxml::time::FcpTime;
-use bplist::{parse_bplist_nskeyed, PlistValue};
+use bplist::{PlistValue, parse_bplist_nskeyed};
 use nle_core::{
-    eval_speed_curve, frames_to_timecode, slice_speed_curve, AiMaskKind, AlphaMode, BlendMode,
-    Clip, ClipSourceKind, ColorConfig, DataLevels, EffectCategory, EffectInstance, EffectParameter,
-    Marker, MarkerScope, MaskBlendMode, MaskGeometry, MaskKeyframe, MaskLayer, MediaAsset,
-    MediaKind, MotionTransform, NleError, NleFormat, NleResult, Project, ProjectBin, ProjectReader,
-    Rational, RetimeInterpolation, Sequence, SequenceKind, SpeedKeyframe, Track, TrackKind,
-    Transition,
+    AiMaskKind, AlphaMode, BlendMode, Clip, ClipSourceKind, ColorConfig, DataLevels,
+    EffectCategory, EffectInstance, EffectParameter, Marker, MarkerScope, MaskBlendMode,
+    MaskGeometry, MaskKeyframe, MaskLayer, MediaAsset, MediaKind, MotionTransform, NleError,
+    NleFormat, NleResult, Project, ProjectBin, ProjectReader, Rational, RetimeInterpolation,
+    Sequence, SequenceKind, SpeedKeyframe, Track, TrackKind, Transition, eval_speed_curve,
+    frames_to_timecode, slice_speed_curve,
 };
 use roxmltree::{Document, ParsingOptions};
 use sqlite::{SqlValue, SqliteDb};
@@ -87,7 +87,8 @@ pub fn read_fcpbundle_file(path: &Path) -> NleResult<Project> {
             .to_string();
 
         let event_db_path = event_dir.join("CurrentVersion.fcpevent");
-        let (event_assets, event_containers) = read_event_assets_and_containers(&event_db_path, event_dir)?;
+        let (event_assets, event_containers) =
+            read_event_assets_and_containers(&event_db_path, event_dir)?;
         let mut bin_media_paths = Vec::new();
         for a in event_assets {
             if !a.path.is_empty() && !bin_media_paths.contains(&a.path) {
@@ -427,40 +428,43 @@ impl EventGraph {
         };
         for &cid in direct {
             if let Some(node) = self.nodes.get(&cid)
-                && node.zname == relation_name {
-                    let raw_children = self.children.get(&cid).cloned().unwrap_or_default();
-                    // If this NSArray carries an explicit `$order` UUID array, sort children by it!
-                    if let Some(order_ids) = node
-                        .plist
-                        .as_ref()
-                        .and_then(|p| p.get("$order"))
-                        .and_then(PlistValue::as_array)
-                    {
-                        let mut by_ident: HashMap<&str, i64> = HashMap::new();
-                        for &item_pk in &raw_children {
-                            if let Some(item) = self.nodes.get(&item_pk)
-                                && !item.zident.is_empty() {
-                                    by_ident.insert(item.zident.as_str(), item_pk);
-                                }
+                && node.zname == relation_name
+            {
+                let raw_children = self.children.get(&cid).cloned().unwrap_or_default();
+                // If this NSArray carries an explicit `$order` UUID array, sort children by it!
+                if let Some(order_ids) = node
+                    .plist
+                    .as_ref()
+                    .and_then(|p| p.get("$order"))
+                    .and_then(PlistValue::as_array)
+                {
+                    let mut by_ident: HashMap<&str, i64> = HashMap::new();
+                    for &item_pk in &raw_children {
+                        if let Some(item) = self.nodes.get(&item_pk)
+                            && !item.zident.is_empty()
+                        {
+                            by_ident.insert(item.zident.as_str(), item_pk);
                         }
-                        let mut ordered = Vec::with_capacity(raw_children.len());
-                        let mut used = HashSet::new();
-                        for oid in order_ids {
-                            if let Some(s) = oid.as_str()
-                                && let Some(&pk) = by_ident.get(s)
-                                    && used.insert(pk) {
-                                        ordered.push(pk);
-                                    }
-                        }
-                        for pk in raw_children {
-                            if used.insert(pk) {
-                                ordered.push(pk);
-                            }
-                        }
-                        return ordered;
                     }
-                    return raw_children;
+                    let mut ordered = Vec::with_capacity(raw_children.len());
+                    let mut used = HashSet::new();
+                    for oid in order_ids {
+                        if let Some(s) = oid.as_str()
+                            && let Some(&pk) = by_ident.get(s)
+                            && used.insert(pk)
+                        {
+                            ordered.push(pk);
+                        }
+                    }
+                    for pk in raw_children {
+                        if used.insert(pk) {
+                            ordered.push(pk);
+                        }
+                    }
+                    return ordered;
                 }
+                return raw_children;
+            }
         }
         Vec::new()
     }
@@ -486,10 +490,7 @@ fn read_event_assets_and_containers(
         let Some(md5) = pl.get("md5Seed").and_then(PlistValue::as_str) else {
             continue;
         };
-        let rep_type = pl
-            .get("repType")
-            .and_then(PlistValue::as_str)
-            .unwrap_or("");
+        let rep_type = pl.get("repType").and_then(PlistValue::as_str).unwrap_or("");
         let is_original = rep_type == "originalMediaRep" || rep_type.is_empty();
 
         if let Some(rel) = pl
@@ -510,13 +511,14 @@ fn read_event_assets_and_containers(
     for node in graph.nodes.values() {
         if node.ztype == "FFAnchoredCollection"
             && let Some(pl) = &node.plist
-                && let (Some(name), Some(vp)) = (
-                    pl.get("displayName").and_then(PlistValue::as_str),
-                    pl.get("videoProps"),
-                )
-                    && let Some(parsed) = parse_video_props(vp) {
-                        props_by_name.insert(name.to_string(), parsed);
-                    }
+            && let (Some(name), Some(vp)) = (
+                pl.get("displayName").and_then(PlistValue::as_str),
+                pl.get("videoProps"),
+            )
+            && let Some(parsed) = parse_video_props(vp)
+        {
+            props_by_name.insert(name.to_string(), parsed);
+        }
     }
 
     let mut out = Vec::new();
@@ -614,7 +616,16 @@ fn read_event_assets_and_containers(
             .map(|ext| {
                 matches!(
                     ext.to_ascii_lowercase().as_str(),
-                    "png" | "jpg" | "jpeg" | "tif" | "tiff" | "psd" | "bmp" | "webp" | "heic" | "exr"
+                    "png"
+                        | "jpg"
+                        | "jpeg"
+                        | "tif"
+                        | "tiff"
+                        | "psd"
+                        | "bmp"
+                        | "webp"
+                        | "heic"
+                        | "exr"
                 )
             })
             .unwrap_or(false);
@@ -750,7 +761,12 @@ fn extract_graph_container_defs(
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_string());
 
-            for rel in ["anchoredCollection", "rootCollection", "sequence", "containedItems"] {
+            for rel in [
+                "anchoredCollection",
+                "rootCollection",
+                "sequence",
+                "containedItems",
+            ] {
                 for cpk in graph.named_child_items(node.pk, rel) {
                     parent_seq_keys.entry(cpk).or_default().extend(keys.clone());
                     if let Some(ref pn) = pname {
@@ -803,8 +819,10 @@ fn extract_graph_container_defs(
                 angle_pks.push(cpk);
             }
         }
-        let is_mc_node = matches!(node.ztype.as_str(), "FFMulticamMedia" | "FFAnchoredMulticam")
-            || !angle_pks.is_empty()
+        let is_mc_node = matches!(
+            node.ztype.as_str(),
+            "FFMulticamMedia" | "FFAnchoredMulticam"
+        ) || !angle_pks.is_empty()
             || node
                 .plist
                 .as_ref()
@@ -885,8 +903,10 @@ fn extract_graph_container_defs(
                 .unwrap_or_else(|| format!("Camera {}", idx + 1));
 
             for aid_opt in [
-                apl.and_then(|p| p.get("angleID")).and_then(PlistValue::as_str),
-                apl.and_then(|p| p.get("mediaIdentifier")).and_then(PlistValue::as_str),
+                apl.and_then(|p| p.get("angleID"))
+                    .and_then(PlistValue::as_str),
+                apl.and_then(|p| p.get("mediaIdentifier"))
+                    .and_then(PlistValue::as_str),
                 (!anode.zident.is_empty()).then_some(anode.zident.as_str()),
             ] {
                 if let Some(aid) = aid_opt.filter(|s| !s.is_empty()) {
@@ -1283,7 +1303,9 @@ fn walk_bundle_spine_items(
             // Transitions overlap the edit point at `cursor`; do not advance the spine cursor.
             if item_dur.num > 0 {
                 let dur_frames = item_dur.to_frames(builder.seq_fps).max(1);
-                let cut_frame = (cursor - builder.tc_start).to_frames(builder.seq_fps).max(0);
+                let cut_frame = (cursor - builder.tc_start)
+                    .to_frames(builder.seq_fps)
+                    .max(0);
                 let half = dur_frames / 2;
                 let tr_start = (cut_frame - half).max(0);
                 let tr_name = item
@@ -1505,7 +1527,7 @@ fn parse_bundle_item(
                             .as_ref()
                             .and_then(|p| p.get("mediaIdentifier").or_else(|| p.get("uid")))
                             .and_then(PlistValue::as_str)
-                            && primary_asset_id.is_none()
+                        && primary_asset_id.is_none()
                     {
                         primary_asset_id = Some(mid.to_string());
                     }
@@ -1594,7 +1616,8 @@ fn parse_bundle_item(
                         .get("disabled")
                         .and_then(PlistValue::as_bool)
                         .unwrap_or(false);
-                    let retiming = extract_bundle_retiming(graph, pk, pl, clipped_start, clipped_dur);
+                    let retiming =
+                        extract_bundle_retiming(graph, pk, pl, clipped_start, clipped_dur);
 
                     // FCP's "Add Freeze Frame" wraps a single media clip in an inline compound clip
                     // with `isFreezeFrame = true` and a 0%-speed FFRetimingVideoEffect holding at
@@ -1621,7 +1644,8 @@ fn parse_bundle_item(
                         let frozen_src_sec = if !inner_clip.speed_keyframes.is_empty() {
                             eval_speed_curve(&inner_clip.speed_keyframes, hold_in_inner_sec)
                         } else {
-                            let inner_start_sec = (inner_clip.source_in_frame.max(0) as f64) / inner_fps_f;
+                            let inner_start_sec =
+                                (inner_clip.source_in_frame.max(0) as f64) / inner_fps_f;
                             let spd = if inner_clip.speed_percent.is_finite() {
                                 inner_clip.speed_percent / 100.0
                             } else {
@@ -1709,8 +1733,13 @@ fn parse_bundle_item(
                     comp_seq.duration_frames = comp_seq.computed_duration_frames();
                     inline_compounds.push(comp_seq);
 
-                    let (src_in_frame, src_out_frame) =
-                        resolve_bundle_source_frames(clipped_start, clipped_dur, FcpTime::ZERO, vp_fps, &retiming);
+                    let (src_in_frame, src_out_frame) = resolve_bundle_source_frames(
+                        clipped_start,
+                        clipped_dur,
+                        FcpTime::ZERO,
+                        vp_fps,
+                        &retiming,
+                    );
                     let link_group_id = if has_inner_audio {
                         let lg = format!("fcpb-link-{}", *next_id);
                         *next_id += 1;
@@ -1897,11 +1926,8 @@ fn parse_bundle_item(
                     &retiming,
                 );
                 let emit_video = has_video_comp || !target_seq.video_tracks.is_empty();
-                let emit_audio = has_audio_comp
-                    || target_seq
-                        .audio_tracks
-                        .iter()
-                        .any(|t| !t.clips.is_empty());
+                let emit_audio =
+                    has_audio_comp || target_seq.audio_tracks.iter().any(|t| !t.clips.is_empty());
                 let link_group_id = if emit_video && emit_audio {
                     let lg = format!("fcpb-link-{}", *next_id);
                     *next_id += 1;
@@ -2138,7 +2164,11 @@ fn parse_bundle_item(
                         name: clip_name,
                         media_id,
                         media_path,
-                        media_kind: if emit_video { media_kind } else { MediaKind::Audio },
+                        media_kind: if emit_video {
+                            media_kind
+                        } else {
+                            MediaKind::Audio
+                        },
                         source_kind: ClipSourceKind::Media,
                         active_angle: None,
                         start_frame,
@@ -2296,8 +2326,7 @@ fn emit_bundle_multicam_clip(
         .get("disabled")
         .and_then(PlistValue::as_bool)
         .unwrap_or(false);
-    let retiming =
-        extract_bundle_retiming(graph, owner_pk, owner_pl, clipped_start, clipped_dur);
+    let retiming = extract_bundle_retiming(graph, owner_pk, owner_pl, clipped_start, clipped_dur);
     let (src_in_frame, src_out_frame) =
         resolve_bundle_source_frames(clipped_start, clipped_dur, mc_tc_base, mc_fps, &retiming);
     let mut clip_markers = Vec::new();
@@ -2514,8 +2543,7 @@ fn walk_bundle_anchored_items(
             .and_then(PlistValue::as_str)
             .and_then(parse_fcp_range)
         {
-            parent_timeline_offset
-                + (parent_anchor - parent_clipped_start)
+            parent_timeline_offset + (parent_anchor - parent_clipped_start)
                 - (child_anchor - child_clipped_start)
         } else {
             parent_timeline_offset
@@ -2852,7 +2880,11 @@ fn extract_bundle_retiming(
                 && !sliced.reversed
                 && (sliced.speed_percent - 100.0).abs() < 0.05;
             return BundleRetiming {
-                speed_percent: if is_identity { 100.0 } else { sliced.speed_percent },
+                speed_percent: if is_identity {
+                    100.0
+                } else {
+                    sliced.speed_percent
+                },
                 reversed: if is_identity { false } else { sliced.reversed },
                 speed_keyframes: sliced.speed_keyframes,
                 retime_interpolation: retime_interp,
@@ -2871,7 +2903,11 @@ fn extract_bundle_retiming(
         && rate.is_finite()
         && (rate - 1.0).abs() > 1e-4
     {
-        let pct = if rate.abs() <= 20.0 { rate * 100.0 } else { rate };
+        let pct = if rate.abs() <= 20.0 {
+            rate * 100.0
+        } else {
+            rate
+        };
         return BundleRetiming {
             speed_percent: pct.abs(),
             reversed: pct < 0.0,
@@ -2938,7 +2974,11 @@ fn extract_bundle_retiming(
             && rate.is_finite()
             && (rate - 1.0).abs() > 1e-4
         {
-            let pct = if rate.abs() <= 20.0 { rate * 100.0 } else { rate };
+            let pct = if rate.abs() <= 20.0 {
+                rate * 100.0
+            } else {
+                rate
+            };
             return BundleRetiming {
                 speed_percent: pct.abs(),
                 reversed: pct < 0.0,
@@ -2992,7 +3032,9 @@ fn parse_ozml_rational_time_sec(s: &str) -> Option<f64> {
     }
 }
 
-fn parse_ozml_curve_value_and_kfs(param: roxmltree::Node<'_, '_>) -> (Option<f64>, Vec<(f64, f64)>) {
+fn parse_ozml_curve_value_and_kfs(
+    param: roxmltree::Node<'_, '_>,
+) -> (Option<f64>, Vec<(f64, f64)>) {
     let Some(curve) = param
         .children()
         .find(|n| n.is_element() && n.has_tag_name("curve"))
@@ -3110,7 +3152,10 @@ fn parse_fcp_shape_mask_ozml(
                 continue;
             }
             let pname = param.attribute("name").unwrap_or("");
-            let parent_name = param.parent().and_then(|p| p.attribute("name")).unwrap_or("");
+            let parent_name = param
+                .parent()
+                .and_then(|p| p.attribute("name"))
+                .unwrap_or("");
             let grand_name = param
                 .parent()
                 .and_then(|p| p.parent())
@@ -3356,7 +3401,11 @@ fn parse_bundle_mask_node(
         .filter(|s| !s.is_empty())
         .unwrap_or("Mask")
         .to_string();
-    let blend_mode = match pl.get("blendMode").and_then(PlistValue::as_i64).unwrap_or(0) {
+    let blend_mode = match pl
+        .get("blendMode")
+        .and_then(PlistValue::as_i64)
+        .unwrap_or(0)
+    {
         1 => MaskBlendMode::Subtract,
         2 => MaskBlendMode::Intersect,
         _ => MaskBlendMode::Add,
@@ -3397,7 +3446,13 @@ fn parse_bundle_mask_node(
 
             let feather = (feather_px / input_w.max(1.0)).clamp(0.0, 0.5);
             let (cx, cy, rx, ry, rot_deg) = if let Some(k0) = keyframes.first() {
-                (k0.center_x, k0.center_y, k0.radius_x, k0.radius_y, k0.rotation_deg)
+                (
+                    k0.center_x,
+                    k0.center_y,
+                    k0.radius_x,
+                    k0.radius_y,
+                    k0.rotation_deg,
+                )
             } else {
                 (
                     0.5 + pos_x / input_w,
@@ -3525,8 +3580,7 @@ fn extract_bundle_effects(
     let mut volume_db = 0.0_f64;
     let mut effects = Vec::new();
     let mut visited = HashSet::new();
-    let trackers =
-        collect_bundle_trackers(graph, stack_pks, seq_width, seq_height, clip_start_sec);
+    let trackers = collect_bundle_trackers(graph, stack_pks, seq_width, seq_height, clip_start_sec);
 
     for &spk in stack_pks {
         let mut fx_pks = graph.named_child_items(spk, "intrinsicEffects");
@@ -3788,9 +3842,10 @@ fn parse_ozml_transform(
     if let Some(sx) = scale_x {
         motion.scale = sx * 100.0;
         if let Some(sy) = scale_y
-            && (sx - sy).abs() > 1e-4 {
-                motion.scale_y = Some(sy * 100.0);
-            }
+            && (sx - sy).abs() > 1e-4
+        {
+            motion.scale_y = Some(sy * 100.0);
+        }
     }
 }
 
@@ -4002,11 +4057,7 @@ fn parse_nsrect_size(s: &str) -> Option<(u32, u32)> {
     let (w_s, h_s) = rest[..close].split_once(',')?;
     let w = w_s.trim().parse::<f64>().ok()?.round() as u32;
     let h = h_s.trim().parse::<f64>().ok()?.round() as u32;
-    if w > 0 && h > 0 {
-        Some((w, h))
-    } else {
-        None
-    }
+    if w > 0 && h > 0 { Some((w, h)) } else { None }
 }
 
 fn parse_video_format_name(name: &str) -> Option<(u32, u32, Rational, Option<String>)> {
@@ -4408,7 +4459,13 @@ mod tests {
             }
         }
 
-        fn add_node(&mut self, ztype: &str, zname: &str, zident: &str, plist: Option<PlistValue>) -> i64 {
+        fn add_node(
+            &mut self,
+            ztype: &str,
+            zname: &str,
+            zident: &str,
+            plist: Option<PlistValue>,
+        ) -> i64 {
             let pk = self.next_pk;
             self.next_pk += 1;
             let md_pk = if let Some(pl) = plist {
@@ -4447,7 +4504,13 @@ mod tests {
             pk
         }
 
-        fn add_relation(&mut self, parent_pk: i64, rel_name: &str, child_pks: &[i64], order_idents: Option<&[&str]>) {
+        fn add_relation(
+            &mut self,
+            parent_pk: i64,
+            rel_name: &str,
+            child_pks: &[i64],
+            order_idents: Option<&[&str]>,
+        ) {
             let pl = order_idents.map(|ids| {
                 let mut m = BTreeMap::new();
                 m.insert(
@@ -4469,8 +4532,10 @@ mod tests {
 
         fn add_edge(&mut self, parent_pk: i64, child_pk: i64) {
             let rowid = (self.edges.len() + 1) as i64;
-            self.edges
-                .push((rowid, vec![SqlValue::Int(parent_pk), SqlValue::Int(child_pk)]));
+            self.edges.push((
+                rowid,
+                vec![SqlValue::Int(parent_pk), SqlValue::Int(child_pk)],
+            ));
         }
 
         fn write_to(&self, path: &Path) {
@@ -4502,7 +4567,9 @@ mod tests {
                         SqlValue::Text("Z_3CHILDCOLLECTIONS".into()),
                         SqlValue::Text("Z_3CHILDCOLLECTIONS".into()),
                         SqlValue::Int(4),
-                        SqlValue::Text("CREATE TABLE Z_3CHILDCOLLECTIONS (P INTEGER, C INTEGER)".into()),
+                        SqlValue::Text(
+                            "CREATE TABLE Z_3CHILDCOLLECTIONS (P INTEGER, C INTEGER)".into(),
+                        ),
                     ],
                 ),
             ];
@@ -4560,7 +4627,10 @@ mod tests {
             Some(pdict(vec![
                 ("md5Seed", PlistValue::String("asset-a".into())),
                 ("repType", PlistValue::String("originalMediaRep".into())),
-                ("projectRelativePath", PlistValue::String("Original Media/CamA.mov".into())),
+                (
+                    "projectRelativePath",
+                    PlistValue::String("Original Media/CamA.mov".into()),
+                ),
             ])),
         );
         ev.add_node(
@@ -4570,7 +4640,10 @@ mod tests {
             Some(pdict(vec![
                 ("md5Seed", PlistValue::String("asset-b".into())),
                 ("repType", PlistValue::String("originalMediaRep".into())),
-                ("projectRelativePath", PlistValue::String("Original Media/CamB.mov".into())),
+                (
+                    "projectRelativePath",
+                    PlistValue::String("Original Media/CamB.mov".into()),
+                ),
             ])),
         );
         ev.add_node(
@@ -4583,7 +4656,10 @@ mod tests {
                 ("mediaRange", PlistValue::String("{(0/1),(250/25)}".into())),
                 ("hasAudio", PlistValue::Bool(true)),
                 ("audioSampleRate", PlistValue::Float(48000.0)),
-                ("videoFormatName", PlistValue::String("FFVideoFormat1080p25".into())),
+                (
+                    "videoFormatName",
+                    PlistValue::String("FFVideoFormat1080p25".into()),
+                ),
                 ("reel", PlistValue::String("A001".into())),
                 ("scene", PlistValue::String("12".into())),
             ])),
@@ -4598,7 +4674,10 @@ mod tests {
                 ("mediaRange", PlistValue::String("{(0/1),(250/25)}".into())),
                 ("hasAudio", PlistValue::Bool(true)),
                 ("audioSampleRate", PlistValue::Float(48000.0)),
-                ("videoFormatName", PlistValue::String("FFVideoFormat1080p25".into())),
+                (
+                    "videoFormatName",
+                    PlistValue::String("FFVideoFormat1080p25".into()),
+                ),
             ])),
         );
 
@@ -4607,13 +4686,19 @@ mod tests {
             "FFAssetRef",
             "",
             "cc-ref-a",
-            Some(pdict(vec![("mediaIdentifier", PlistValue::String("asset-a".into()))])),
+            Some(pdict(vec![(
+                "mediaIdentifier",
+                PlistValue::String("asset-a".into()),
+            )])),
         );
         let cc_comp_v = ev.add_node(
             "FFAnchoredMediaComponent",
             "",
             "cc-v1",
-            Some(pdict(vec![("providerSourceKey", PlistValue::String("v1".into()))])),
+            Some(pdict(vec![(
+                "providerSourceKey",
+                PlistValue::String("v1".into()),
+            )])),
         );
         ev.add_relation(cc_comp_v, "media", &[cc_ref_a], None);
         let cc_inner_clip = ev.add_node(
@@ -4632,7 +4717,10 @@ mod tests {
             "compound-uid-1",
             Some(pdict(vec![
                 ("displayName", PlistValue::String("Intro_Compound".into())),
-                ("mediaIdentifier", PlistValue::String("compound-uid-1".into())),
+                (
+                    "mediaIdentifier",
+                    PlistValue::String("compound-uid-1".into()),
+                ),
                 ("isCompoundClip", PlistValue::Bool(true)),
                 ("videoProps", video_props_1080p25()),
             ])),
@@ -4644,13 +4732,19 @@ mod tests {
             "FFAssetRef",
             "",
             "mc-ref-a",
-            Some(pdict(vec![("mediaIdentifier", PlistValue::String("asset-a".into()))])),
+            Some(pdict(vec![(
+                "mediaIdentifier",
+                PlistValue::String("asset-a".into()),
+            )])),
         );
         let mc_cv_a = ev.add_node(
             "FFAnchoredMediaComponent",
             "",
             "mc-va",
-            Some(pdict(vec![("providerSourceKey", PlistValue::String("v1".into()))])),
+            Some(pdict(vec![(
+                "providerSourceKey",
+                PlistValue::String("v1".into()),
+            )])),
         );
         ev.add_relation(mc_cv_a, "media", &[mc_ref_a], None);
         let mc_clip_a = ev.add_node(
@@ -4659,7 +4753,10 @@ mod tests {
             "mc-ca",
             Some(pdict(vec![
                 ("displayName", PlistValue::String("CamA.mov".into())),
-                ("clippedRange", PlistValue::String("{(0/1),(200/25)}".into())),
+                (
+                    "clippedRange",
+                    PlistValue::String("{(0/1),(200/25)}".into()),
+                ),
             ])),
         );
         ev.add_relation(mc_clip_a, "containedItems", &[mc_cv_a], None);
@@ -4678,13 +4775,19 @@ mod tests {
             "FFAssetRef",
             "",
             "mc-ref-b",
-            Some(pdict(vec![("mediaIdentifier", PlistValue::String("asset-b".into()))])),
+            Some(pdict(vec![(
+                "mediaIdentifier",
+                PlistValue::String("asset-b".into()),
+            )])),
         );
         let mc_cv_b = ev.add_node(
             "FFAnchoredMediaComponent",
             "",
             "mc-vb",
-            Some(pdict(vec![("providerSourceKey", PlistValue::String("v1".into()))])),
+            Some(pdict(vec![(
+                "providerSourceKey",
+                PlistValue::String("v1".into()),
+            )])),
         );
         ev.add_relation(mc_cv_b, "media", &[mc_ref_b], None);
         let mc_clip_b = ev.add_node(
@@ -4693,7 +4796,10 @@ mod tests {
             "mc-cb",
             Some(pdict(vec![
                 ("displayName", PlistValue::String("CamB.mov".into())),
-                ("clippedRange", PlistValue::String("{(0/1),(200/25)}".into())),
+                (
+                    "clippedRange",
+                    PlistValue::String("{(0/1),(200/25)}".into()),
+                ),
             ])),
         );
         ev.add_relation(mc_clip_b, "containedItems", &[mc_cv_b], None);
@@ -4718,7 +4824,12 @@ mod tests {
                 ("videoProps", video_props_1080p25()),
             ])),
         );
-        ev.add_relation(mc_root, "angles", &[angle_a, angle_b], Some(&["ang-a", "ang-b"]));
+        ev.add_relation(
+            mc_root,
+            "angles",
+            &[angle_a, angle_b],
+            Some(&["ang-a", "ang-b"]),
+        );
 
         ev.write_to(&event_dir.join("CurrentVersion.fcpevent"));
 
@@ -4734,13 +4845,19 @@ mod tests {
             "FFSequenceRef",
             "",
             "sp1-ref",
-            Some(pdict(vec![("mediaIdentifier", PlistValue::String("compound-uid-1".into()))])),
+            Some(pdict(vec![(
+                "mediaIdentifier",
+                PlistValue::String("compound-uid-1".into()),
+            )])),
         );
         let sp1_mc = pr.add_node(
             "FFAnchoredMediaComponent",
             "",
             "sp1-v1",
-            Some(pdict(vec![("providerSourceKey", PlistValue::String("v1".into()))])),
+            Some(pdict(vec![(
+                "providerSourceKey",
+                PlistValue::String("v1".into()),
+            )])),
         );
         pr.add_relation(sp1_mc, "media", &[sp1_ref], None);
         let ozml_crop = br#"<ozml><parameter name="Left"><curve value="17.7778"/></parameter><parameter name="Top"><curve value="5.0"/></parameter></ozml>"#.to_vec();
@@ -4780,13 +4897,19 @@ mod tests {
             "FFAssetRef",
             "",
             "mc1-ref",
-            Some(pdict(vec![("mediaIdentifier", PlistValue::String("mc-uid-1".into()))])),
+            Some(pdict(vec![(
+                "mediaIdentifier",
+                PlistValue::String("mc-uid-1".into()),
+            )])),
         );
         let mc1_comp = pr.add_node(
             "FFAnchoredMulticamComponent",
             "",
             "mc1-comp",
-            Some(pdict(vec![("activeVideoAngle", PlistValue::String("ang-a".into()))])),
+            Some(pdict(vec![(
+                "activeVideoAngle",
+                PlistValue::String("ang-a".into()),
+            )])),
         );
         pr.add_relation(mc1_comp, "media", &[mc1_ref], None);
         let sp2 = pr.add_node(
@@ -4805,13 +4928,19 @@ mod tests {
             "FFAssetRef",
             "",
             "mc2-ref",
-            Some(pdict(vec![("mediaIdentifier", PlistValue::String("mc-uid-1".into()))])),
+            Some(pdict(vec![(
+                "mediaIdentifier",
+                PlistValue::String("mc-uid-1".into()),
+            )])),
         );
         let mc2_comp = pr.add_node(
             "FFAnchoredMulticamComponent",
             "",
             "mc2-comp",
-            Some(pdict(vec![("activeVideoAngle", PlistValue::String("ang-b".into()))])),
+            Some(pdict(vec![(
+                "activeVideoAngle",
+                PlistValue::String("ang-b".into()),
+            )])),
         );
         pr.add_relation(mc2_comp, "media", &[mc2_ref], None);
 
@@ -4820,13 +4949,19 @@ mod tests {
             "FFAssetRef",
             "",
             "sec-ref",
-            Some(pdict(vec![("mediaIdentifier", PlistValue::String("asset-b".into()))])),
+            Some(pdict(vec![(
+                "mediaIdentifier",
+                PlistValue::String("asset-b".into()),
+            )])),
         );
         let sec_mc = pr.add_node(
             "FFAnchoredMediaComponent",
             "",
             "sec-v1",
-            Some(pdict(vec![("providerSourceKey", PlistValue::String("v1".into()))])),
+            Some(pdict(vec![(
+                "providerSourceKey",
+                PlistValue::String("v1".into()),
+            )])),
         );
         pr.add_relation(sec_mc, "media", &[sec_ref], None);
         let sec_clip = pr.add_node(
@@ -4834,7 +4969,10 @@ mod tests {
             "Broll_In_Storyline",
             "sec-clip-1",
             Some(pdict(vec![
-                ("displayName", PlistValue::String("Broll_In_Storyline".into())),
+                (
+                    "displayName",
+                    PlistValue::String("Broll_In_Storyline".into()),
+                ),
                 ("clippedRange", PlistValue::String("{(0/1),(25/25)}".into())),
             ])),
         );
@@ -4857,7 +4995,10 @@ mod tests {
             "sp-item-3",
             Some(pdict(vec![
                 ("displayName", PlistValue::String("Interview_MC".into())),
-                ("clippedRange", PlistValue::String("{(50/25),(50/25)}".into())),
+                (
+                    "clippedRange",
+                    PlistValue::String("{(50/25),(50/25)}".into()),
+                ),
             ])),
         );
         pr.add_relation(sp3, "containedItems", &[mc2_comp], None);
@@ -4868,7 +5009,10 @@ mod tests {
             "FFAnchoredSequence",
             "Main_Cut",
             "main-seq-uid",
-            Some(pdict(vec![("displayName", PlistValue::String("Main_Cut".into()))])),
+            Some(pdict(vec![(
+                "displayName",
+                PlistValue::String("Main_Cut".into()),
+            )])),
         );
         let root_col = pr.add_node(
             "FFAnchoredCollection",
@@ -4894,11 +5038,17 @@ mod tests {
         assert_eq!(project.name, "StudioEdit");
         assert_eq!(project.media_assets.len(), 2);
         assert_eq!(
-            project.media_assets[0].metadata.get("Tape Name").map(String::as_str),
+            project.media_assets[0]
+                .metadata
+                .get("Tape Name")
+                .map(String::as_str),
             Some("A001")
         );
         assert_eq!(
-            project.media_assets[0].metadata.get("Scene").map(String::as_str),
+            project.media_assets[0]
+                .metadata
+                .get("Scene")
+                .map(String::as_str),
             Some("12")
         );
 
@@ -4957,8 +5107,9 @@ mod tests {
 
         // Verify full export to FCPXML & OTIO (auto-flattening compound + multicam!)
         let fcpxml_out = dir.join("from_bundle.fcpxml");
-        let fcp_rep = crate::fcpxml::write_fcpxml_file(&project, &fcpxml_out, &ConversionOptions::default())
-            .expect("export .fcpbundle -> .fcpxml");
+        let fcp_rep =
+            crate::fcpxml::write_fcpxml_file(&project, &fcpxml_out, &ConversionOptions::default())
+                .expect("export .fcpbundle -> .fcpxml");
         assert_eq!(fcp_rep.sequences_converted, 1);
         let fcp_text = fs::read_to_string(&fcpxml_out).unwrap();
         assert!(fcp_text.contains("<ref-clip"));

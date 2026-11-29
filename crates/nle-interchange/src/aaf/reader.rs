@@ -2,10 +2,10 @@ use super::cfb::{CfbFile, CfbObjType};
 use super::codec::*;
 use crate::fcpxml::time::file_url_to_path;
 use nle_core::{
-    frames_to_timecode, AlphaMode, BlendMode, Clip, ClipSourceKind, ColorConfig, DataLevels,
-    EffectCategory, EffectInstance, EffectParameter, Marker, MarkerScope, MediaAsset, MediaKind,
-    MotionTransform, NleError, NleFormat, NleResult, Project, ProjectReader, Rational,
-    RetimeInterpolation, Sequence, SequenceKind, Track, TrackKind, Transition,
+    AlphaMode, BlendMode, Clip, ClipSourceKind, ColorConfig, DataLevels, EffectCategory,
+    EffectInstance, EffectParameter, Marker, MarkerScope, MediaAsset, MediaKind, MotionTransform,
+    NleError, NleFormat, NleResult, Project, ProjectReader, Rational, RetimeInterpolation,
+    Sequence, SequenceKind, Track, TrackKind, Transition, frames_to_timecode,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -58,8 +58,10 @@ pub fn parse_aaf_bytes(bytes: &[u8], default_name: &str) -> NleResult<Project> {
     {
         for dd_id in resolve_strong_ref_collection(&cfb, dict_id, &dict_props, PID_DICT_DATA_DEFS) {
             if let Ok(p) = read_obj_properties(&cfb, dd_id)
-                && let (Some(auid), Some(name)) =
-                    (p.get_auid(PID_DEF_IDENTIFICATION), p.get_string(PID_DEF_NAME))
+                && let (Some(auid), Some(name)) = (
+                    p.get_auid(PID_DEF_IDENTIFICATION),
+                    p.get_string(PID_DEF_NAME),
+                )
             {
                 data_def_names.insert(auid, name);
             }
@@ -68,8 +70,10 @@ pub fn parse_aaf_bytes(bytes: &[u8], default_name: &str) -> NleResult<Project> {
             resolve_strong_ref_collection(&cfb, dict_id, &dict_props, PID_DICT_OPERATION_DEFS)
         {
             if let Ok(p) = read_obj_properties(&cfb, od_id)
-                && let (Some(auid), Some(name)) =
-                    (p.get_auid(PID_DEF_IDENTIFICATION), p.get_string(PID_DEF_NAME))
+                && let (Some(auid), Some(name)) = (
+                    p.get_auid(PID_DEF_IDENTIFICATION),
+                    p.get_string(PID_DEF_NAME),
+                )
             {
                 op_def_names.insert(auid, name);
             }
@@ -491,7 +495,8 @@ impl<'a> AafBuildCtx<'a> {
                     if c_code == CLASS_TRANSITION {
                         if let Ok(tp) = read_obj_properties(self.cfb, comp_sid) {
                             let raw_len = tp.get_i64(PID_COMP_LENGTH).unwrap_or(0);
-                            let raw_cut = tp.get_i64(PID_TRANSITION_CUT_POINT).unwrap_or(raw_len / 2);
+                            let raw_cut =
+                                tp.get_i64(PID_TRANSITION_CUT_POINT).unwrap_or(raw_len / 2);
                             let len = convert_frames(raw_len, slot_rate, seq_fps).max(1);
                             let cut = convert_frames(raw_cut, slot_rate, seq_fps).clamp(0, len);
                             // In AAF Sequence timing, Transition reduces total duration by `len`:
@@ -505,8 +510,13 @@ impl<'a> AafBuildCtx<'a> {
                             } else {
                                 "center"
                             };
-                            let (tr_name, tr_id) =
-                                resolve_transition_name(self.cfb, comp_sid, &tp, self.op_def_names, track_kind);
+                            let (tr_name, tr_id) = resolve_transition_name(
+                                self.cfb,
+                                comp_sid,
+                                &tp,
+                                self.op_def_names,
+                                track_kind,
+                            );
                             transitions.push(Transition {
                                 name: tr_name,
                                 effect_id: tr_id,
@@ -545,7 +555,8 @@ impl<'a> AafBuildCtx<'a> {
                     // If immediately after a transition, trim incoming clip head by (len - cut) so it meets cut_pos cleanly
                     if prev_was_transition_len > 0 && clips.len() > before_len {
                         let incoming = &mut clips[before_len];
-                        let trim = prev_was_transition_len.min((incoming.duration_frames() - 1).max(0));
+                        let trim =
+                            prev_was_transition_len.min((incoming.duration_frames() - 1).max(0));
                         incoming.end_frame -= trim;
                         incoming.source_in_frame += trim;
                         *cursor = incoming.end_frame;
@@ -607,8 +618,16 @@ impl<'a> AafBuildCtx<'a> {
                         source_in_ticks: None,
                         source_out_ticks: None,
                         source_fps: seq_fps,
-                        source_width: if track_kind == TrackKind::Video { 1920 } else { 0 },
-                        source_height: if track_kind == TrackKind::Video { 1080 } else { 0 },
+                        source_width: if track_kind == TrackKind::Video {
+                            1920
+                        } else {
+                            0
+                        },
+                        source_height: if track_kind == TrackKind::Video {
+                            1080
+                        } else {
+                            0
+                        },
                         speed_percent,
                         reversed,
                         speed_keyframes: Vec::new(),
@@ -641,13 +660,25 @@ impl<'a> AafBuildCtx<'a> {
                         } else {
                             MediaKind::Video
                         },
-                        width: if track_kind == TrackKind::Video { 1920 } else { 0 },
-                        height: if track_kind == TrackKind::Video { 1080 } else { 0 },
+                        width: if track_kind == TrackKind::Video {
+                            1920
+                        } else {
+                            0
+                        },
+                        height: if track_kind == TrackKind::Video {
+                            1080
+                        } else {
+                            0
+                        },
                         fps: slot_rate,
                         duration_frames: raw_len,
                         source_tc_frame: 0,
                         audio_channels: if track_kind == TrackKind::Audio { 2 } else { 0 },
-                        audio_sample_rate: if track_kind == TrackKind::Audio { 48_000 } else { 0 },
+                        audio_sample_rate: if track_kind == TrackKind::Audio {
+                            48_000
+                        } else {
+                            0
+                        },
                         tape_name: None,
                         source_in_offset: 0,
                     });
@@ -725,8 +756,12 @@ impl<'a> AafBuildCtx<'a> {
                     || op_name.to_ascii_lowercase().contains("motion control")
                     || op_name.to_ascii_lowercase().contains("timewarp");
 
-                let param_sids =
-                    resolve_strong_ref_collection(self.cfb, seg_sid, &props, PID_OP_GROUP_PARAMETERS);
+                let param_sids = resolve_strong_ref_collection(
+                    self.cfb,
+                    seg_sid,
+                    &props,
+                    PID_OP_GROUP_PARAMETERS,
+                );
                 let mut fx_params = Vec::new();
                 for psid in param_sids {
                     if let Ok(pp) = read_obj_properties(self.cfb, psid) {
@@ -811,8 +846,12 @@ impl<'a> AafBuildCtx<'a> {
                 }
             }
             CLASS_NESTED_SCOPE => {
-                let slots =
-                    resolve_strong_ref_collection(self.cfb, seg_sid, &props, PID_NESTED_SCOPE_SLOTS);
+                let slots = resolve_strong_ref_collection(
+                    self.cfb,
+                    seg_sid,
+                    &props,
+                    PID_NESTED_SCOPE_SLOTS,
+                );
                 if let Some(&first) = slots.first() {
                     self.walk_segment(
                         first,
@@ -940,7 +979,8 @@ impl<'a> AafBuildCtx<'a> {
             let Some(slot) = matching_slot else {
                 break;
             };
-            if slot.edit_rate.num > 0 && slot.edit_rate.den > 0 && slot.edit_rate.as_f64() <= 240.0 {
+            if slot.edit_rate.num > 0 && slot.edit_rate.den > 0 && slot.edit_rate.as_f64() <= 240.0
+            {
                 fps = slot.edit_rate;
             }
             let Some(seg_sid) = slot.segment_storage_id else {
@@ -1293,7 +1333,10 @@ fn collect_descriptor_into(cfb: &CfbFile<'_>, desc_sid: usize, out: &mut ParsedD
         out.has_audio = true;
     }
 
-    if let Some(w) = props.get_u32(PID_IMAGE_DESC_STORED_WIDTH).filter(|&w| w > 0) {
+    if let Some(w) = props
+        .get_u32(PID_IMAGE_DESC_STORED_WIDTH)
+        .filter(|&w| w > 0)
+    {
         out.width = w;
         out.has_video = true;
     }
@@ -1325,7 +1368,9 @@ fn collect_descriptor_into(cfb: &CfbFile<'_>, desc_sid: usize, out: &mut ParsedD
 
     for loc_sid in resolve_strong_ref_collection(cfb, desc_sid, &props, PID_DESC_LOCATOR) {
         if let Ok(lp) = read_obj_properties(cfb, loc_sid)
-            && let Some(url) = lp.get_string(PID_NET_LOCATOR_URL).filter(|s| !s.trim().is_empty())
+            && let Some(url) = lp
+                .get_string(PID_NET_LOCATOR_URL)
+                .filter(|s| !s.trim().is_empty())
         {
             out.urls.push(url);
         }

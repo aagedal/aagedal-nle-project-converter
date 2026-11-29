@@ -1,7 +1,7 @@
 use nle_core::{
-    flatten_nested_and_multicam_clips, frames_to_timecode, Clip, ClipSourceKind, ConversionMessage,
-    ConversionOptions, ConversionReport, MediaAsset, NleError, NleFormat, NleResult, Project,
-    ProjectWriter, Rational, Sequence, SequenceKind, Severity, Transition,
+    Clip, ClipSourceKind, ConversionMessage, ConversionOptions, ConversionReport, MediaAsset,
+    NleError, NleFormat, NleResult, Project, ProjectWriter, Rational, Sequence, SequenceKind,
+    Severity, Transition, flatten_nested_and_multicam_clips, frames_to_timecode,
 };
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -34,10 +34,11 @@ pub fn write_edl_file(
     options: &ConversionOptions,
 ) -> NleResult<ConversionReport> {
     let has_nested = project.sequences.iter().any(|s| {
-        s.video_tracks
-            .iter()
-            .chain(s.audio_tracks.iter())
-            .any(|t| t.clips.iter().any(|c| c.source_kind != ClipSourceKind::Media))
+        s.video_tracks.iter().chain(s.audio_tracks.iter()).any(|t| {
+            t.clips
+                .iter()
+                .any(|c| c.source_kind != ClipSourceKind::Media)
+        })
     });
     let mut messages: Vec<ConversionMessage> = Vec::new();
     let project_cow: Cow<'_, Project> = if options.flatten_nested_and_multicam || has_nested {
@@ -243,7 +244,14 @@ pub fn write_edl_file(
                 frames_to_timecode(rec_offset + rec_out, fps),
             ));
 
-            emit_m2_and_comments(&mut out, clip, &reel, src_fps, src_in, options.include_clip_colors);
+            emit_m2_and_comments(
+                &mut out,
+                clip,
+                &reel,
+                src_fps,
+                src_in,
+                options.include_clip_colors,
+            );
 
             // Attach sequence markers falling inside this clip's record span using * LOC: with exact TC
             if options.include_markers {
@@ -318,7 +326,14 @@ pub fn write_edl_file(
                 frames_to_timecode(rec_offset + clip.start_frame, fps),
                 frames_to_timecode(rec_offset + clip.end_frame, fps),
             ));
-            emit_m2_and_comments(&mut out, clip, &reel, src_fps, src_in, options.include_clip_colors);
+            emit_m2_and_comments(
+                &mut out,
+                clip,
+                &reel,
+                src_fps,
+                src_in,
+                options.include_clip_colors,
+            );
             out.push('\n');
             event_num += 1;
             total_a += 1;
@@ -424,9 +439,7 @@ fn emit_m2_and_comments(
     if !clip.media_path.is_empty() && clip.media_path != clip.name {
         out.push_str(&format!("* SOURCE FILE: {}\n", clip.media_path));
     }
-    if include_clip_colors
-        && let Some(lbl) = clip.label_name.as_deref().filter(|s| !s.is_empty())
-    {
+    if include_clip_colors && let Some(lbl) = clip.label_name.as_deref().filter(|s| !s.is_empty()) {
         out.push_str(&format!("* RESOLVE COLOR: {lbl}\n"));
     }
 }

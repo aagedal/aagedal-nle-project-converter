@@ -1,9 +1,9 @@
 use crate::fcpxml::time::{path_to_file_url, xml_escape};
 use nle_core::{
-    db_to_linear, flatten_nested_and_multicam_clips, BlendMode, Clip, ClipSourceKind,
-    ConversionMessage, ConversionOptions, ConversionReport, MediaAsset, NleError, NleFormat,
-    NleResult, Project, ProjectBin, ProjectWriter, Rational, RetimeInterpolation, Sequence,
-    SequenceKind, Transition,
+    BlendMode, Clip, ClipSourceKind, ConversionMessage, ConversionOptions, ConversionReport,
+    MediaAsset, NleError, NleFormat, NleResult, Project, ProjectBin, ProjectWriter, Rational,
+    RetimeInterpolation, Sequence, SequenceKind, Transition, db_to_linear,
+    flatten_nested_and_multicam_clips,
 };
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -36,10 +36,11 @@ pub fn write_fcp7_xml_file(
     options: &ConversionOptions,
 ) -> NleResult<ConversionReport> {
     let has_nested = project.sequences.iter().any(|s| {
-        s.video_tracks
-            .iter()
-            .chain(s.audio_tracks.iter())
-            .any(|t| t.clips.iter().any(|c| c.source_kind != ClipSourceKind::Media))
+        s.video_tracks.iter().chain(s.audio_tracks.iter()).any(|t| {
+            t.clips
+                .iter()
+                .any(|c| c.source_kind != ClipSourceKind::Media)
+        })
     });
     let mut messages: Vec<ConversionMessage> = Vec::new();
     let project_cow: Cow<'_, Project> = if options.flatten_nested_and_multicam || has_nested {
@@ -136,10 +137,7 @@ pub fn write_fcp7_xml_file(
             let mut children_by_parent: HashMap<Option<&str>, Vec<&ProjectBin>> = HashMap::new();
             let bin_ids: HashSet<&str> = project.bins.iter().map(|b| b.id.as_str()).collect();
             for bin in &project.bins {
-                let parent_key = bin
-                    .parent_id
-                    .as_deref()
-                    .filter(|pid| bin_ids.contains(pid));
+                let parent_key = bin.parent_id.as_deref().filter(|pid| bin_ids.contains(pid));
                 children_by_parent.entry(parent_key).or_default().push(bin);
             }
             if let Some(roots) = children_by_parent.get(&None) {
@@ -330,10 +328,12 @@ fn render_sequence_xml(
             let cid = format!("clipitem-{}", *id_counter);
             *id_counter += 1;
             if let Some(lg) = clip.link_group_id.as_deref().filter(|s| !s.is_empty()) {
-                link_groups
-                    .entry(lg.to_string())
-                    .or_default()
-                    .push((cid.clone(), "video", ti + 1, ci + 1));
+                link_groups.entry(lg.to_string()).or_default().push((
+                    cid.clone(),
+                    "video",
+                    ti + 1,
+                    ci + 1,
+                ));
             }
             ids.push(cid);
         }
@@ -345,10 +345,12 @@ fn render_sequence_xml(
             let cid = format!("clipitem-{}", *id_counter);
             *id_counter += 1;
             if let Some(lg) = clip.link_group_id.as_deref().filter(|s| !s.is_empty()) {
-                link_groups
-                    .entry(lg.to_string())
-                    .or_default()
-                    .push((cid.clone(), "audio", ti + 1, ci + 1));
+                link_groups.entry(lg.to_string()).or_default().push((
+                    cid.clone(),
+                    "audio",
+                    ti + 1,
+                    ci + 1,
+                ));
             }
             ids.push(cid);
         }
@@ -356,7 +358,11 @@ fn render_sequence_xml(
     }
 
     let tb = seq.frame_rate.timebase();
-    let ntsc = if seq.frame_rate.is_ntsc() { "TRUE" } else { "FALSE" };
+    let ntsc = if seq.frame_rate.is_ntsc() {
+        "TRUE"
+    } else {
+        "FALSE"
+    };
     let dur = seq.computed_duration_frames();
 
     xml.push_str(&format!("{indent}<sequence id=\"{seq_xml_id}\">\n"));
@@ -394,7 +400,10 @@ fn render_sequence_xml(
             let mut has_head_tr = false;
             let mut has_tail_tr = false;
             for (tri, tr) in track_transitions.iter().enumerate() {
-                if !emitted_tr[tri] && tr.start_frame <= clip.start_frame && tr.end_frame >= clip.start_frame {
+                if !emitted_tr[tri]
+                    && tr.start_frame <= clip.start_frame
+                    && tr.end_frame >= clip.start_frame
+                {
                     xml.push_str(&render_transition_item(tr, tb, ntsc, false));
                     emitted_tr[tri] = true;
                     has_head_tr = true;
@@ -497,7 +506,10 @@ fn render_sequence_xml(
             let mut has_head_tr = false;
             let mut has_tail_tr = false;
             for (tri, tr) in track_transitions.iter().enumerate() {
-                if !emitted_tr[tri] && tr.start_frame <= clip.start_frame && tr.end_frame >= clip.start_frame {
+                if !emitted_tr[tri]
+                    && tr.start_frame <= clip.start_frame
+                    && tr.end_frame >= clip.start_frame
+                {
                     xml.push_str(&render_transition_item(tr, tb, ntsc, true));
                     emitted_tr[tri] = true;
                     has_head_tr = true;
@@ -906,7 +918,12 @@ fn render_speed_filter(clip: &Clip, is_audio: bool) -> String {
     )
 }
 
-fn render_transition_item(tr: &nle_core::Transition, tb: i64, ntsc: &str, is_audio: bool) -> String {
+fn render_transition_item(
+    tr: &nle_core::Transition,
+    tb: i64,
+    ntsc: &str,
+    is_audio: bool,
+) -> String {
     let dur = tr.end_frame - tr.start_frame;
     if dur <= 0 {
         return String::new();
@@ -930,7 +947,11 @@ fn render_transition_item(tr: &nle_core::Transition, tb: i64, ntsc: &str, is_aud
         "          <transitionitem><start>{}</start><end>{}</end><alignment>{align}</alignment><rate><timebase>{tb}</timebase><ntsc>{ntsc}</ntsc></rate><effect><name>{}</name><effectid>{eff_id}</effectid><effectcategory>{eff_cat}</effectcategory><effecttype>transition</effecttype><mediatype>{media_type}</mediatype></effect></transitionitem>\n",
         tr.start_frame.max(0),
         tr.end_frame.max(tr.start_frame + 1),
-        esc(if tr.name.is_empty() { eff_name } else { &tr.name }),
+        esc(if tr.name.is_empty() {
+            eff_name
+        } else {
+            &tr.name
+        }),
     )
 }
 
@@ -970,14 +991,20 @@ fn render_file_ref(
 
     let file_tb = asset.map(|a| a.frame_rate.timebase()).unwrap_or(tb);
     let file_ntsc = asset
-        .map(|a| if a.frame_rate.is_ntsc() { "TRUE" } else { "FALSE" })
+        .map(|a| {
+            if a.frame_rate.is_ntsc() {
+                "TRUE"
+            } else {
+                "FALSE"
+            }
+        })
         .unwrap_or(ntsc);
     let file_dur = asset
         .map(|a| a.duration_frames.max(duration))
         .unwrap_or(duration)
         .max(1);
 
-        let tc_xml = asset
+    let tc_xml = asset
         .filter(|a| a.source_tc_frame > 0)
         .map(|a| {
             let tc_str = nle_core::frames_to_timecode(a.source_tc_frame, a.frame_rate);

@@ -1,6 +1,6 @@
 use crate::binary::{
-    decode_keyed_fields, decode_protobuf, decode_wrapper_bytes, encode_protobuf, encode_utf16be,
-    hex_decode, hex_encode, read_varint, write_varint, ProtoField, ProtoValue,
+    ProtoField, ProtoValue, decode_keyed_fields, decode_protobuf, decode_wrapper_bytes,
+    encode_protobuf, encode_utf16be, hex_decode, hex_encode, read_varint, write_varint,
 };
 use nle_core::{ColorConfig, Marker, MarkerScope, NleError, NleResult};
 use regex::Regex;
@@ -98,7 +98,10 @@ fn marker_color_from_bits(bits: u64) -> String {
 
 /// Decode Resolve `Sm2SequenceLockableBlob` / `Sm2TiItemLockableBlob` `FieldsBlob` hex
 /// (supporting both `0x80` raw and `0x81` zstd) into `(markers, clip_color_enum)`.
-pub fn decode_lockable_blob(fields_blob_hex: &str, scope: MarkerScope) -> (Vec<Marker>, Option<u32>) {
+pub fn decode_lockable_blob(
+    fields_blob_hex: &str,
+    scope: MarkerScope,
+) -> (Vec<Marker>, Option<u32>) {
     let Ok(raw) = hex_decode(fields_blob_hex) else {
         return (Vec::new(), None);
     };
@@ -165,9 +168,10 @@ fn decode_marker_entry(entry_bytes: &[u8], scope: MarkerScope) -> Option<Marker>
                 if let Ok(kfields) = decode_protobuf(&key_bytes) {
                     for kf in kfields {
                         if kf.number == 1
-                            && let ProtoValue::Varint(v) = kf.value {
-                                frame = Some((v / 2) as i64);
-                            }
+                            && let ProtoValue::Varint(v) = kf.value
+                        {
+                            frame = Some((v / 2) as i64);
+                        }
                     }
                 }
             }
@@ -183,10 +187,12 @@ fn decode_marker_entry(entry_bytes: &[u8], scope: MarkerScope) -> Option<Marker>
     }
     // 8-byte header [ver: u32be][len: u32be] followed by protobuf field 1 marker body
     let body_msg = decode_protobuf(&wrapped[8..]).ok()?;
-    let body_bytes = body_msg.into_iter().find_map(|f| match (f.number, f.value) {
-        (1, ProtoValue::Bytes(b)) => Some(b),
-        _ => None,
-    })?;
+    let body_bytes = body_msg
+        .into_iter()
+        .find_map(|f| match (f.number, f.value) {
+            (1, ProtoValue::Bytes(b)) => Some(b),
+            _ => None,
+        })?;
     let body_fields = decode_protobuf(&body_bytes).ok()?;
 
     let mut color = "Blue".to_string();
@@ -251,10 +257,7 @@ fn encode_markers_proto_field(markers: &[Marker]) -> Vec<u8> {
                 }
                 existing.duration_frames = existing.duration_frames.max(m.duration_frames);
             })
-            .or_insert_with(|| Marker {
-                frame,
-                ..m.clone()
-            });
+            .or_insert_with(|| Marker { frame, ..m.clone() });
     }
 
     let mut entries = Vec::new();
@@ -439,7 +442,9 @@ pub fn media_metadata_lockable_blob_xml(
                 .or_insert_with(|| v.clone());
         } else {
             // Preserve unmapped file metadata fields in ThirdPartyMetadata so nothing is lost.
-            extra_third_party.entry(k.clone()).or_insert_with(|| v.clone());
+            extra_third_party
+                .entry(k.clone())
+                .or_insert_with(|| v.clone());
         }
     }
 
@@ -555,9 +560,10 @@ pub fn decode_media_metadata_blob(
                         }
                         if let (Some(id), Some(v)) = (eid, val)
                             && !v.is_empty()
-                                && let Some(name) = resolve_meta_enum_to_name(id) {
-                                    std_meta.insert(name.to_string(), v);
-                                }
+                            && let Some(name) = resolve_meta_enum_to_name(id)
+                        {
+                            std_meta.insert(name.to_string(), v);
+                        }
                     }
                 }
                 (4, ProtoValue::Bytes(entry_bytes)) => {
@@ -574,15 +580,16 @@ pub fn decode_media_metadata_blob(
                             }
                         }
                         if let (Some(key), Some(val)) = (k, v)
-                            && !key.is_empty() {
-                                if key == "Column.Intrinsic.TapeName" {
-                                    if !val.is_empty() {
-                                        std_meta.entry("Tape Name".to_string()).or_insert(val);
-                                    }
-                                } else {
-                                    custom_meta.insert(key, val);
+                            && !key.is_empty()
+                        {
+                            if key == "Column.Intrinsic.TapeName" {
+                                if !val.is_empty() {
+                                    std_meta.entry("Tape Name".to_string()).or_insert(val);
                                 }
+                            } else {
+                                custom_meta.insert(key, val);
                             }
+                        }
                     }
                 }
                 _ => {}
@@ -595,7 +602,9 @@ pub fn decode_media_metadata_blob(
 
 pub fn append_lockable_blob(project_xml: &str, blob_xml: &str) -> NleResult<String> {
     let Some(pos) = project_xml.find("</LocableBlobSet>") else {
-        return Err(NleError::InvalidFormat("project.xml missing </LocableBlobSet>".into()));
+        return Err(NleError::InvalidFormat(
+            "project.xml missing </LocableBlobSet>".into(),
+        ));
     };
     let mut out = String::with_capacity(project_xml.len() + blob_xml.len());
     out.push_str(&project_xml[..pos]);
@@ -643,7 +652,8 @@ pub fn configure_project_color_blob(
         )
         .map_err(|e| NleError::InvalidFormat(e.to_string()))?;
 
-        let re = Regex::new(r"(?s)(<SM_Config\b.*?<FieldsBlob>)[0-9a-fA-F]*(</FieldsBlob>)").unwrap();
+        let re =
+            Regex::new(r"(?s)(<SM_Config\b.*?<FieldsBlob>)[0-9a-fA-F]*(</FieldsBlob>)").unwrap();
         let hex = hex_encode(&blob);
         let updated = re.replace(&project_xml, format!("${{1}}{hex}${{2}}"));
         members.insert("project.xml".into(), updated.into_owned().into_bytes());
@@ -691,7 +701,8 @@ pub fn patch_project_setup_defaults(
     if fields.len() < prefix_len + 13 || &fields[8..prefix_len] != first_field.as_slice() {
         return Ok(project_xml.to_string());
     }
-    let wrapped_len = u32::from_be_bytes(fields[prefix_len..prefix_len + 4].try_into().unwrap()) as usize;
+    let wrapped_len =
+        u32::from_be_bytes(fields[prefix_len..prefix_len + 4].try_into().unwrap()) as usize;
     let value_end = prefix_len + 4 + wrapped_len;
     if wrapped_len < 9 || value_end > fields.len() || fields[prefix_len + 4 + 8] != 0x80 {
         return Ok(project_xml.to_string());
@@ -812,11 +823,13 @@ fn patch_proto_varints(data: &[u8], updates: &BTreeMap<u32, u64>) -> NleResult<V
             return Err(NleError::InvalidFormat("Truncated SetupBA field".into()));
         }
         if let Some(&new_val) = updates.get(&number)
-            && wire == 0 && seen.insert(number) {
-                out.extend_from_slice(&data[start..val_start]);
-                write_varint(new_val, &mut out);
-                continue;
-            }
+            && wire == 0
+            && seen.insert(number)
+        {
+            out.extend_from_slice(&data[start..val_start]);
+            write_varint(new_val, &mut out);
+            continue;
+        }
         out.extend_from_slice(&data[start..pos]);
     }
     for (&number, &new_val) in updates {

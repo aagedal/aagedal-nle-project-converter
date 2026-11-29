@@ -1,8 +1,8 @@
-use super::time::{path_to_file_url, xml_escape, FcpTime};
+use super::time::{FcpTime, path_to_file_url, xml_escape};
 use nle_core::{
-    flatten_nested_and_multicam_clips, Clip, ClipSourceKind, ConversionMessage, ConversionOptions,
-    ConversionReport, Marker, MediaAsset, MediaKind, NleError, NleFormat, NleResult, Project,
-    ProjectWriter, Rational, Sequence, SequenceKind, Transition,
+    Clip, ClipSourceKind, ConversionMessage, ConversionOptions, ConversionReport, Marker,
+    MediaAsset, MediaKind, NleError, NleFormat, NleResult, Project, ProjectWriter, Rational,
+    Sequence, SequenceKind, Transition, flatten_nested_and_multicam_clips,
 };
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -102,9 +102,10 @@ pub fn write_fcpxml_file(
             }
         }
         if let Some(a1) = seq.audio_tracks.first()
-            && !a1.transitions.is_empty() {
-                res.ensure_audio_transition_effect();
-            }
+            && !a1.transitions.is_empty()
+        {
+            res.ensure_audio_transition_effect();
+        }
     }
     if options.include_unused_media {
         for asset in &project.media_assets {
@@ -178,10 +179,7 @@ pub fn write_fcpxml_file(
         .unwrap_or(&project.name);
 
     xml.push_str("  <library>\n");
-    xml.push_str(&format!(
-        "    <event name=\"{}\">\n",
-        xml_escape(proj_name)
-    ));
+    xml.push_str(&format!("    <event name=\"{}\">\n", xml_escape(proj_name)));
 
     let mut stats = WriteStats::default();
     let timeline_seqs: Vec<&Sequence> = selected
@@ -210,9 +208,10 @@ pub fn write_fcpxml_file(
     xml.push_str("</fcpxml>\n");
 
     if let Some(parent) = output_path.parent()
-        && !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
     fs::write(output_path, xml)?;
 
     Ok(ConversionReport {
@@ -428,7 +427,8 @@ impl<'a> ResourceRegistry<'a> {
             let rid = self.ensure_asset_from_media_asset(ma);
             if let Some(existing) = self.assets.get_mut(&key) {
                 let needed_dur = clip.source_out_frame.max(clip.duration_frames()).max(1);
-                if existing.media_kind != MediaKind::Image && needed_dur > existing.duration_frames {
+                if existing.media_kind != MediaKind::Image && needed_dur > existing.duration_frames
+                {
                     existing.duration_frames = needed_dur;
                 }
             }
@@ -436,8 +436,8 @@ impl<'a> ResourceRegistry<'a> {
         }
 
         let is_video = clip.media_kind != MediaKind::Audio || self.used_as_video.contains(&key);
-        let is_audio =
-            clip.media_kind != MediaKind::Image && (clip.media_kind == MediaKind::Audio || self.used_as_audio.contains(&key));
+        let is_audio = clip.media_kind != MediaKind::Image
+            && (clip.media_kind == MediaKind::Audio || self.used_as_audio.contains(&key));
         let format_id = if is_video {
             Some(self.ensure_format(clip.source_width, clip.source_height, clip.source_fps))
         } else {
@@ -479,7 +479,11 @@ impl<'a> ResourceRegistry<'a> {
             return existing.res_id.clone();
         }
         let has_video = ma.media_kind != MediaKind::Audio
-            && (ma.width > 0 || ma.height > 0 || self.used_as_video.contains(&key) || ma.media_kind == MediaKind::Video || ma.media_kind == MediaKind::Image);
+            && (ma.width > 0
+                || ma.height > 0
+                || self.used_as_video.contains(&key)
+                || ma.media_kind == MediaKind::Video
+                || ma.media_kind == MediaKind::Image);
         let has_audio = ma.media_kind != MediaKind::Image
             && (ma.media_kind == MediaKind::Audio
                 || ma.audio_channels > 0
@@ -537,7 +541,10 @@ impl<'a> ResourceRegistry<'a> {
         let (canonical_name, uid) = if lower.contains("dip") || lower.contains("fade") {
             (tr.name.clone(), FCP_FADE_TO_COLOR_UID.to_string())
         } else {
-            ("Cross Dissolve".to_string(), FCP_CROSS_DISSOLVE_UID.to_string())
+            (
+                "Cross Dissolve".to_string(),
+                FCP_CROSS_DISSOLVE_UID.to_string(),
+            )
         };
         let key = format!("{canonical_name}|{uid}");
         if let Some(e) = self.effects.get(&key) {
@@ -900,8 +907,8 @@ fn write_sequence_element(
                     if embedded_audio_ids.contains(&(at_idx, ac_idx)) {
                         continue;
                     }
-                    let same_link = vclip.link_group_id.is_some()
-                        && vclip.link_group_id == aclip.link_group_id;
+                    let same_link =
+                        vclip.link_group_id.is_some() && vclip.link_group_id == aclip.link_group_id;
                     let same_media = vclip.source_kind == aclip.source_kind
                         && ((vclip.source_kind == ClipSourceKind::Media
                             && asset_key(&vclip.media_path, &vclip.name)
@@ -1044,8 +1051,10 @@ fn write_sequence_element(
                     if emitted_a_tr.contains(&a_idx) {
                         return None;
                     }
-                    let a_head = s_idx == 0 && atr.start_frame <= cut_frame && atr.alignment == "start";
-                    let a_cut = s_idx > 0 && atr.start_frame <= cut_frame && atr.end_frame >= cut_frame;
+                    let a_head =
+                        s_idx == 0 && atr.start_frame <= cut_frame && atr.alignment == "start";
+                    let a_cut =
+                        s_idx > 0 && atr.start_frame <= cut_frame && atr.end_frame >= cut_frame;
                     if (matches_head && a_head) || (matches_cut && a_cut) {
                         Some((a_idx, atr))
                     } else {
@@ -1096,7 +1105,10 @@ fn write_sequence_element(
         let slot_offset = tc_start + FcpTime::from_frames(slot.start_frame, seq.frame_rate);
         match &slot.kind {
             SpineSlotKind::Gap => {
-                let dur = FcpTime::from_frames((slot.end_frame - slot.start_frame).max(1), seq.frame_rate);
+                let dur = FcpTime::from_frames(
+                    (slot.end_frame - slot.start_frame).max(1),
+                    seq.frame_rate,
+                );
                 if slot.connected.is_empty() && slot.markers.is_empty() {
                     xml.push_str(&format!(
                         "{pad}    <gap name=\"Gap\" offset=\"{}\" start=\"0s\" duration=\"{}\"/>\n",
@@ -1111,7 +1123,10 @@ fn write_sequence_element(
                     ));
                     for conn in &slot.connected {
                         let rel_off = slot.local_start
-                            + FcpTime::from_frames(conn.clip.start_frame - slot.start_frame, seq.frame_rate);
+                            + FcpTime::from_frames(
+                                conn.clip.start_frame - slot.start_frame,
+                                seq.frame_rate,
+                            );
                         write_clip_element(
                             conn.clip,
                             rel_off,
@@ -1266,13 +1281,18 @@ fn write_clip_element(
             let Some(reg) = res.lookup_asset_for_clip(clip) else {
                 return;
             };
-            let mute_av_audio = !is_audio_only && !has_embedded_audio && reg.has_video && reg.has_audio;
+            let mute_av_audio =
+                !is_audio_only && !has_embedded_audio && reg.has_video && reg.has_audio;
             ("asset-clip", reg.res_id.as_str(), None, mute_av_audio)
         }
     };
 
     let src_enable_attr = if tag == "asset-clip" && is_audio_only {
-        if res.lookup_asset_for_clip(clip).map(|a| a.has_video).unwrap_or(false) {
+        if res
+            .lookup_asset_for_clip(clip)
+            .map(|a| a.has_video)
+            .unwrap_or(false)
+        {
             " srcEnable=\"audio\""
         } else {
             ""
@@ -1303,8 +1323,9 @@ fn write_clip_element(
     };
 
     // 1. Retiming (<timeMap>)
-    let is_retimed =
-        (clip.speed_percent - 100.0).abs() > 0.05 || clip.reversed || clip.speed_keyframes.len() > 2;
+    let is_retimed = (clip.speed_percent - 100.0).abs() > 0.05
+        || clip.reversed
+        || clip.speed_keyframes.len() > 2;
     if is_retimed {
         write_timemap_element(clip, local_start, dur, seq.frame_rate, res, &cpad, xml);
     }
@@ -1425,7 +1446,9 @@ fn write_clip_element(
                             t.to_fcpxml_string()
                         ));
                     }
-                    xml.push_str(&format!("{cpad}    </keyframeAnimation>\n{cpad}  </param>\n"));
+                    xml.push_str(&format!(
+                        "{cpad}    </keyframeAnimation>\n{cpad}  </param>\n"
+                    ));
                 }
                 if m.scale_keyframes.len() > 1 {
                     xml.push_str(&format!(
@@ -1444,7 +1467,9 @@ fn write_clip_element(
                             t.to_fcpxml_string()
                         ));
                     }
-                    xml.push_str(&format!("{cpad}    </keyframeAnimation>\n{cpad}  </param>\n"));
+                    xml.push_str(&format!(
+                        "{cpad}    </keyframeAnimation>\n{cpad}  </param>\n"
+                    ));
                 }
                 if m.rotation_keyframes.len() > 1 {
                     xml.push_str(&format!(
@@ -1458,7 +1483,9 @@ fn write_clip_element(
                             -kf.value
                         ));
                     }
-                    xml.push_str(&format!("{cpad}    </keyframeAnimation>\n{cpad}  </param>\n"));
+                    xml.push_str(&format!(
+                        "{cpad}    </keyframeAnimation>\n{cpad}  </param>\n"
+                    ));
                 }
                 if m.anchor_keyframes.len() > 1 {
                     xml.push_str(&format!(
@@ -1473,7 +1500,9 @@ fn write_clip_element(
                             t.to_fcpxml_string()
                         ));
                     }
-                    xml.push_str(&format!("{cpad}    </keyframeAnimation>\n{cpad}  </param>\n"));
+                    xml.push_str(&format!(
+                        "{cpad}    </keyframeAnimation>\n{cpad}  </param>\n"
+                    ));
                 }
                 xml.push_str(&format!("{cpad}</adjust-transform>\n"));
             }
@@ -1720,8 +1749,7 @@ fn write_timemap_element(
     let src_in = asset_tc + FcpTime::from_frames(clip.source_in_frame.max(0), clip.source_fps);
     let src_out = asset_tc
         + FcpTime::from_frames(
-            clip.source_out_frame
-                .max(clip.source_in_frame + 1),
+            clip.source_out_frame.max(clip.source_in_frame + 1),
             clip.source_fps,
         );
 
@@ -1735,7 +1763,10 @@ fn write_timemap_element(
             if let Some(prev) = prev_t
                 && t_time <= prev
             {
-                let fine = FcpTime::new((pt.timeline_sec.max(0.0) * 60_000.0).round() as i128, 60_000);
+                let fine = FcpTime::new(
+                    (pt.timeline_sec.max(0.0) * 60_000.0).round() as i128,
+                    60_000,
+                );
                 if fine > prev {
                     t_time = fine;
                 } else if is_endpoint {
@@ -1783,9 +1814,10 @@ fn write_timemap_element(
         (src_out, src_in)
     } else {
         // Forward speed change (convert timeline duration seconds to source frames at clip.source_fps)
-        let span_src_frames = (dur.as_f64() * (clip.speed_percent / 100.0) * clip.source_fps.as_f64())
-            .round()
-            .max(1.0) as i64;
+        let span_src_frames =
+            (dur.as_f64() * (clip.speed_percent / 100.0) * clip.source_fps.as_f64())
+                .round()
+                .max(1.0) as i64;
         let end_v = local_start + FcpTime::from_frames(span_src_frames, clip.source_fps);
         (local_start, end_v)
     };
@@ -1824,19 +1856,19 @@ fn write_transition_element(
         dur.to_fcpxml_string()
     ));
     if let Some(vtr) = video_tr
-        && let Some((fx_rid, fx_name)) = res.transition_effect_id(vtr) {
-            xml.push_str(&format!(
-                "{pad}  <filter-video ref=\"{fx_rid}\" name=\"{}\"/>\n",
-                xml_escape(fx_name)
-            ));
-        }
-    if include_audio
-        && let Some((fx_rid, fx_name)) = res.audio_transition_effect_id() {
-            xml.push_str(&format!(
-                "{pad}  <filter-audio ref=\"{fx_rid}\" name=\"{}\"/>\n",
-                xml_escape(fx_name)
-            ));
-        }
+        && let Some((fx_rid, fx_name)) = res.transition_effect_id(vtr)
+    {
+        xml.push_str(&format!(
+            "{pad}  <filter-video ref=\"{fx_rid}\" name=\"{}\"/>\n",
+            xml_escape(fx_name)
+        ));
+    }
+    if include_audio && let Some((fx_rid, fx_name)) = res.audio_transition_effect_id() {
+        xml.push_str(&format!(
+            "{pad}  <filter-audio ref=\"{fx_rid}\" name=\"{}\"/>\n",
+            xml_escape(fx_name)
+        ));
+    }
     xml.push_str(&format!("{pad}</transition>\n"));
 }
 
@@ -1911,7 +1943,9 @@ fn write_filter_video_element(
         .collect();
 
     let emit_inner_filter = |inner_pad: &str, out: &mut String| {
-        let lower_uid = extract_fcp_filter_uid(eff).unwrap_or("").to_ascii_lowercase();
+        let lower_uid = extract_fcp_filter_uid(eff)
+            .unwrap_or("")
+            .to_ascii_lowercase();
         let amount_param = if lower_uid.ends_with("gaussian.moef") {
             eff.parameters.iter().find_map(|p| {
                 let n = p.name.trim().to_ascii_lowercase();
@@ -1919,7 +1953,11 @@ fn write_filter_video_element(
                 if n == "hstrength" {
                     Some(v.clamp(0.0, 1.0))
                 } else if n == "amount" || n == "blurriness" {
-                    Some(if v <= 1.0 { v.clamp(0.0, 1.0) } else { (v / 60.0).clamp(0.05, 1.0) })
+                    Some(if v <= 1.0 {
+                        v.clamp(0.0, 1.0)
+                    } else {
+                        (v / 60.0).clamp(0.05, 1.0)
+                    })
                 } else {
                     None
                 }
@@ -1992,7 +2030,9 @@ fn write_filter_video_element(
             ));
         }
         if inverted {
-            xml.push_str(&format!("{ppad}<param name=\"Invert Mask\" value=\"1\"/>\n"));
+            xml.push_str(&format!(
+                "{ppad}<param name=\"Invert Mask\" value=\"1\"/>\n"
+            ));
         }
         if mask.keyframes.len() > 1 {
             xml.push_str(&format!(
@@ -2000,7 +2040,11 @@ fn write_filter_video_element(
                  {ppad}  <keyframeAnimation>\n"
             ));
             for kf in &mask.keyframes {
-                let kt = local_start + FcpTime::from_frames((kf.time_sec.max(0.0) * seq_fps.as_f64().max(1.0)).round() as i64, seq_fps);
+                let kt = local_start
+                    + FcpTime::from_frames(
+                        (kf.time_sec.max(0.0) * seq_fps.as_f64().max(1.0)).round() as i64,
+                        seq_fps,
+                    );
                 let kx = (kf.center_x - 0.5) * w;
                 let ky = (0.5 - kf.center_y) * h;
                 xml.push_str(&format!(
@@ -2018,7 +2062,11 @@ fn write_filter_video_element(
                  {ppad}  <keyframeAnimation>\n"
             ));
             for kf in &mask.keyframes {
-                let kt = local_start + FcpTime::from_frames((kf.time_sec.max(0.0) * seq_fps.as_f64().max(1.0)).round() as i64, seq_fps);
+                let kt = local_start
+                    + FcpTime::from_frames(
+                        (kf.time_sec.max(0.0) * seq_fps.as_f64().max(1.0)).round() as i64,
+                        seq_fps,
+                    );
                 let sx = if rx > 1e-6 { kf.radius_x / rx } else { 1.0 };
                 let sy = if ry > 1e-6 { kf.radius_y / ry } else { 1.0 };
                 xml.push_str(&format!(
@@ -2036,7 +2084,11 @@ fn write_filter_video_element(
                  {ppad}  <keyframeAnimation>\n"
             ));
             for kf in &mask.keyframes {
-                let kt = local_start + FcpTime::from_frames((kf.time_sec.max(0.0) * seq_fps.as_f64().max(1.0)).round() as i64, seq_fps);
+                let kt = local_start
+                    + FcpTime::from_frames(
+                        (kf.time_sec.max(0.0) * seq_fps.as_f64().max(1.0)).round() as i64,
+                        seq_fps,
+                    );
                 let kr = -kf.rotation_deg;
                 xml.push_str(&format!(
                     "{ppad}    <keyframe time=\"{}\" value=\"{kr:.2}\"/>\n",
@@ -2076,16 +2128,17 @@ fn extract_fcp_filter_uid(eff: &nle_core::EffectInstance) -> Option<&str> {
         return Some(m);
     }
     if let Some(rest) = m.strip_prefix("fcp.")
-        && let Some((_, uid)) = rest.split_once(':') {
-            let u = uid.trim();
-            if u.starts_with("FxPlug:")
-                || u.starts_with("~/Effects.localized/")
-                || u.starts_with(".../Effects.localized/")
-                || u.ends_with(".moef")
-            {
-                return Some(u);
-            }
+        && let Some((_, uid)) = rest.split_once(':')
+    {
+        let u = uid.trim();
+        if u.starts_with("FxPlug:")
+            || u.starts_with("~/Effects.localized/")
+            || u.starts_with(".../Effects.localized/")
+            || u.ends_with(".moef")
+        {
+            return Some(u);
         }
+    }
     let lower = m.to_ascii_lowercase();
     let dlower = eff.display_name.to_ascii_lowercase();
     if lower.contains("impact_blur_fx")
@@ -2150,7 +2203,8 @@ fn fcpxml_format_name(width: u32, height: u32, fps: Rational) -> Option<String> 
 
 /// Order `<media>` resource sequences dependencies-first (cycle-safe DFS postorder).
 fn topo_order_sequences<'a>(seqs: &[&'a Sequence]) -> Vec<&'a Sequence> {
-    let by_id: HashMap<&str, &'a Sequence> = seqs.iter().copied().map(|s| (s.id.as_str(), s)).collect();
+    let by_id: HashMap<&str, &'a Sequence> =
+        seqs.iter().copied().map(|s| (s.id.as_str(), s)).collect();
     let mut visited: HashSet<&str> = HashSet::new();
     let mut visiting: HashSet<&str> = HashSet::new();
     let mut ordered: Vec<&'a Sequence> = Vec::with_capacity(seqs.len());

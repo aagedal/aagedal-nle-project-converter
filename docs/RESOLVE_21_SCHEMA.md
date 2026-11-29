@@ -64,9 +64,12 @@ f1 (length-delimited message):
 `MediaTimemapBA` has two representations:
 
 1. **Identity (100% forward)**: compact binary starting with byte `0x02`, followed by 1 (audio) or 5 (video) big-endian `f64` duration/extent values.
-2. **Retimed (`Sm2TimeMap`)**: version-1 keyed-dict (`decode_keyed_fields`) containing `YMin`, `YMax`, `XMax`, `UniqueId`, optional `LastValidYOffset`, `KeyframesBA`, and `DbType = "Sm2TimeMap"`.
+2. **Retimed (`Sm2TimeMap`)**: version-1 keyed-dict (`decode_keyed_fields`) containing `YMin`, `YMax`, `XMax`, `UniqueId`, optional `Mode` (`0x02` `i32` = `2` for variable Retime Curves), optional `LastValidYOffset`, `KeyframesBA`, and `DbType = "Sm2TimeMap"`.
 
-`KeyframesBA` starts with a 1-byte flags prefix `0x80` followed by repeated protobuf field `1` (`Keyframe`) messages where sub-field `1` (`fixed64`, `f64le`) is record-time `x` (seconds, omitted when `0.0`) and sub-field `2` (`fixed64`, `f64le`) is source-time `y` (seconds, omitted when `0.0`):
+`KeyframesBA` starts with a 1-byte flags prefix — `0x80` (raw uncompressed protobuf) or **`0x81` (zstd-compressed protobuf, used by Resolve 21.2 for multi-keyframe speed ramps)** — followed by repeated protobuf field `1` (`Keyframe`) messages:
+- `f1` (`fixed64`, `f64le`): record-domain time `x` in seconds (omitted when `0.0`).
+- `f2` (`fixed64`, `f64le`): source media time `y` in seconds (omitted when `0.0`).
+- `f3` (`bytes`, 48 bytes = 6 × `f64le`): optional `Mode = 2` smooth corner-rounding Bezier ease handles `(left_dx, left_dy, right_dx, right_dy, 0.0, 0.0)` where `left_dx <= 0` (`left_dy = left_dx * slope_in`) and `right_dx >= 0` (`right_dy = right_dx * slope_out`), all zeros for sharp linear corners.
 
 | Mode | Keyframe 0 `(x0, y0)` | Keyframe 1 `(x1, y1)` | Wire pattern (`KeyframesBA`) |
 |---|---|---|---|
@@ -74,6 +77,7 @@ f1 (length-delimited message):
 | **Reverse constant (`-100%`)** | `(0, end_sec)` | `(end_sec / \|speed\|, 0)` | `80 0a 09 11 <y0> 0a 09 09 <x1>` |
 | **Freeze frame (`0%`)** | `(0, hold_sec)` | `(60000.0, hold_sec)` | `80 0a 09 11 <y> 0a 12 09 <60000.0> 11 <y>` |
 | **Still image hold** | `(0, 0)` | `(60000.0, 0)` | `80 0a 00 0a 09 09 <60000.0>` |
+| **Variable speed ramp (`Mode = 2`)** | `(0, 0)` | repeated `(x_i, y_i, f3[48])` | `80` or `81 <zstd>` + repeated `f1 { f1: x, f2: y, f3: 6×f64le }` |
 
 Implemented for both encoding and decoding in `crates/nle-resolve/src/timemap.rs`.
 

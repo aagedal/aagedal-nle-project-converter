@@ -867,6 +867,7 @@ impl Fcp7ParseCtx {
             reversed,
             speed_keyframes,
             retime_interpolation,
+            maintain_audio_pitch: None,
             enabled,
             audio_channel,
             link_group_id: None,
@@ -1289,10 +1290,7 @@ fn parse_timeremap_filter(
                     if let (Some(when), Some(v)) =
                         (child_f64(kf, "when"), child_f64(kf, "value"))
                     {
-                        speed_keyframes.push(SpeedKeyframe {
-                            timeline_sec: when / fps_f,
-                            source_sec: v / fps_f,
-                        });
+                        speed_keyframes.push(SpeedKeyframe::linear(when / fps_f, v / fps_f));
                     }
                 }
             }

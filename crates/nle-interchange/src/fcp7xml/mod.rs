@@ -59,18 +59,9 @@ mod tests {
                     reversed: false,
                     speed_keyframes: if with_ramp {
                         vec![
-                            SpeedKeyframe {
-                                timeline_sec: 0.0,
-                                source_sec: 0.0,
-                            },
-                            SpeedKeyframe {
-                                timeline_sec: 2.0,
-                                source_sec: 1.0,
-                            },
-                            SpeedKeyframe {
-                                timeline_sec: 4.0,
-                                source_sec: 5.0,
-                            },
+                            SpeedKeyframe::linear(0.0, 0.0),
+                            SpeedKeyframe::linear(2.0, 1.0),
+                            SpeedKeyframe::linear(4.0, 5.0),
                         ]
                     } else {
                         vec![]

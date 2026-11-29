@@ -10,11 +10,11 @@ use crate::state::{
 };
 use crate::timemap::decode_media_timemap_full;
 use nle_core::{
-    frames_to_timecode, AlphaMode, BlendMode, Clip, ClipSourceKind, ColorConfig, DataLevels,
-    EffectCategory, EffectInstance, Marker, MarkerScope, MediaAsset, MediaKind, MotionTransform,
-    NleError, NleFormat, NleResult, PointKeyframe, Project, ProjectBin, ProjectReader, Rational,
-    RetimeInterpolation, ScalarKeyframe, Sequence, SequenceKind, SpeedKeyframe, Track, TrackKind,
-    Transition,
+    frames_to_timecode, slice_speed_curve, AlphaMode, BlendMode, Clip, ClipSourceKind, ColorConfig,
+    DataLevels, EffectCategory, EffectInstance, Marker, MarkerScope, MediaAsset, MediaKind,
+    MotionTransform, NleError, NleFormat, NleResult, PointKeyframe, Project, ProjectBin,
+    ProjectReader, Rational, RetimeInterpolation, ScalarKeyframe, Sequence, SequenceKind, Track,
+    TrackKind, Transition,
 };
 use roxmltree::{Document, Node};
 use std::collections::{BTreeMap, HashMap};
@@ -562,9 +562,12 @@ fn parse_resolve_tracks(
                 let dur = child_text(cnode, "Duration")
                     .and_then(|s| s.trim().parse::<i64>().ok())
                     .unwrap_or(0);
-                let in_frame = child_text(cnode, "In")
-                    .and_then(|s| s.split('|').next().and_then(|n| n.trim().parse::<i64>().ok()))
-                    .unwrap_or(0);
+                let in_raw = child_text(cnode, "In");
+                let in_frame_f64 = in_raw
+                    .as_deref()
+                    .and_then(parse_resolve_in_frames_f64)
+                    .unwrap_or(0.0);
+                let in_frame = in_frame_f64.floor() as i64;
                 let clip_fps = child_text(cnode, "MediaFrameRate")
                     .and_then(|h| decode_resolve_fps(&h))
                     .unwrap_or(seq_fps);
@@ -587,27 +590,44 @@ fn parse_resolve_tracks(
                     None => (ClipSourceKind::Media, media_id.clone()),
                 };
 
-                let (mut speed_percent, mut reversed, freeze_hold_sec, mut speed_keyframes) =
+                let (mut speed_percent, mut reversed, mut freeze_hold_sec, mut speed_keyframes) =
                     child_text(cnode, "MediaTimemapBA")
                         .and_then(|h| decode_media_timemap_full(&h))
                         .unwrap_or((100.0, false, None, Vec::new()));
+                let mut sliced_source_range: Option<(f64, f64)> = None;
                 if speed_keyframes.len() > 2 && dur > 0 {
-                    let clip_in_sec = (in_frame.max(0) as f64) / seq_fps.as_f64().max(1.0);
+                    let clip_in_sec = in_frame_f64.max(0.0) / seq_fps.as_f64().max(1.0);
                     let clip_dur_sec = (dur as f64) / seq_fps.as_f64().max(1.0);
-                    if let Some((trimmed_kfs, trimmed_avg)) =
-                        trim_speed_curve_to_clip(&speed_keyframes, clip_in_sec, clip_dur_sec)
+                    if let Some(sliced) =
+                        slice_speed_curve(&speed_keyframes, clip_in_sec, clip_dur_sec)
                     {
-                        speed_keyframes = trimmed_kfs;
-                        speed_percent = trimmed_avg;
-                        reversed = trimmed_avg < 0.0;
+                        speed_keyframes = sliced.speed_keyframes;
+                        speed_percent = sliced.speed_percent;
+                        reversed = sliced.reversed;
+                        if sliced.freeze_hold_sec.is_some() {
+                            freeze_hold_sec = sliced.freeze_hold_sec;
+                        }
+                        sliced_source_range = Some((sliced.source_min_sec, sliced.source_max_sec));
                     }
                 }
-                let effective_in_frame = if let Some(hold_sec) = freeze_hold_sec {
-                    (hold_sec * clip_fps.as_f64()).round() as i64
+                let (effective_in_frame, effective_out_frame) = if let Some(hold_sec) = freeze_hold_sec {
+                    let h = (hold_sec * clip_fps.as_f64()).round() as i64;
+                    (h, h + dur.max(1))
+                } else if let Some((s_min, s_max)) = sliced_source_range {
+                    let s_in = (s_min.max(0.0) * clip_fps.as_f64()).round() as i64;
+                    let s_out = ((s_max.max(s_min) * clip_fps.as_f64()).round() as i64)
+                        .max(s_in + 1);
+                    (s_in, s_out)
                 } else if let Some(first_kf) = speed_keyframes.first() {
-                    (first_kf.source_sec.max(0.0) * clip_fps.as_f64()).round() as i64
+                    let s_in = (first_kf.source_sec.max(0.0) * clip_fps.as_f64()).round() as i64;
+                    let s_max = speed_keyframes
+                        .iter()
+                        .map(|k| k.source_sec)
+                        .fold(first_kf.source_sec, f64::max);
+                    let s_out = ((s_max.max(0.0) * clip_fps.as_f64()).round() as i64).max(s_in + 1);
+                    (s_in, s_out)
                 } else {
-                    in_frame
+                    (in_frame, in_frame + dur)
                 };
 
                 let (active_angle, link_group_id) = child_text(cnode, "FieldsBlob")
@@ -749,7 +769,7 @@ fn parse_resolve_tracks(
                     start_frame: start,
                     end_frame: start + dur,
                     source_in_frame: effective_in_frame,
-                    source_out_frame: effective_in_frame + dur,
+                    source_out_frame: effective_out_frame,
                     source_in_ticks: None,
                     source_out_ticks: None,
                     source_fps: clip_fps,
@@ -759,6 +779,7 @@ fn parse_resolve_tracks(
                     reversed,
                     speed_keyframes,
                     retime_interpolation: fx.retime_interpolation,
+                    maintain_audio_pitch: None,
                     enabled: clip_enabled,
                     audio_channel,
                     link_group_id,
@@ -1230,71 +1251,24 @@ fn decode_resolve_f10_point(raw: &[u8]) -> Vec<(i64, f64, f64)> {
     out
 }
 
-/// Trim a Resolve `MediaTimemapBA` record-domain speed curve to the clip's visible
-/// `[clip_in_sec, clip_in_sec + clip_dur_sec]` window, shifting `timeline_sec` to be 0-based
-/// clip-local. Returns `(trimmed_keyframes, avg_speed_percent)` when the curve still contains
-/// interior speed breakpoints (or leaves a single-segment slice empty if trimmed past the ramp).
-fn trim_speed_curve_to_clip(
-    pts: &[SpeedKeyframe],
-    clip_in_sec: f64,
-    clip_dur_sec: f64,
-) -> Option<(Vec<SpeedKeyframe>, f64)> {
-    if pts.len() < 2 || clip_dur_sec <= 1e-6 {
-        return None;
-    }
-    let eval_at = |t: f64| -> f64 {
-        if t <= pts[0].timeline_sec {
-            return pts[0].source_sec;
-        }
-        let last = pts[pts.len() - 1];
-        if t >= last.timeline_sec {
-            return last.source_sec;
-        }
-        for w in pts.windows(2) {
-            let (t0, y0) = (w[0].timeline_sec, w[0].source_sec);
-            let (t1, y1) = (w[1].timeline_sec, w[1].source_sec);
-            if t >= t0 && t <= t1 {
-                if (t1 - t0).abs() < 1e-9 {
-                    return y1;
-                }
-                let a = (t - t0) / (t1 - t0);
-                return y0 + (y1 - y0) * a;
+/// Parse Resolve's `<In>` field (`whole` or `whole|<f64_le_hex>`) preserving sub-frame precision.
+fn parse_resolve_in_frames_f64(raw: &str) -> Option<f64> {
+    let mut parts = raw.trim().split('|');
+    let whole = parts.next()?.trim().parse::<i64>().ok()? as f64;
+    let frac = parts
+        .next()
+        .and_then(|hex| hex_decode(hex.trim()).ok())
+        .and_then(|bytes| {
+            let arr: [u8; 8] = bytes.try_into().ok()?;
+            let v = f64::from_le_bytes(arr);
+            if v.is_finite() && (0.0..=1.0).contains(&v) {
+                Some(v)
+            } else {
+                None
             }
-        }
-        last.source_sec
-    };
-
-    let t_start = clip_in_sec.max(0.0);
-    let t_end = t_start + clip_dur_sec;
-    // Only trim if the curve actually extends beyond the clip window or starts before `t_start`.
-    let first_t = pts[0].timeline_sec;
-    let last_t = pts[pts.len() - 1].timeline_sec;
-    if (first_t - t_start).abs() < 1e-4 && (last_t - t_end).abs() < 1e-4 {
-        return None;
-    }
-    if t_start > last_t - 1e-4 || t_end < first_t + 1e-4 {
-        return None;
-    }
-
-    let mut out = vec![SpeedKeyframe {
-        timeline_sec: 0.0,
-        source_sec: eval_at(t_start),
-    }];
-    for pt in pts {
-        if pt.timeline_sec > t_start + 1e-4 && pt.timeline_sec < t_end - 1e-4 {
-            out.push(SpeedKeyframe {
-                timeline_sec: pt.timeline_sec - t_start,
-                source_sec: pt.source_sec,
-            });
-        }
-    }
-    out.push(SpeedKeyframe {
-        timeline_sec: clip_dur_sec,
-        source_sec: eval_at(t_end),
-    });
-    let avg_speed = ((out.last().unwrap().source_sec - out[0].source_sec) / clip_dur_sec) * 100.0;
-    let kfs = if out.len() > 2 { out } else { Vec::new() };
-    Some((kfs, avg_speed))
+        })
+        .unwrap_or(0.0);
+    Some(whole + frac)
 }
 
 fn eval_scalar_curve_at(pts: &[(i64, f64)], frame: i64) -> f64 {

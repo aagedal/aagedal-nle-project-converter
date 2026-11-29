@@ -1042,6 +1042,7 @@ impl ParseContext {
                 reversed,
                 speed_keyframes: speed_keyframes.clone(),
                 retime_interpolation: RetimeInterpolation::Default,
+                maintain_audio_pitch: None,
                 enabled,
                 audio_channel: 0,
                 link_group_id: link_group_id.clone(),
@@ -1092,6 +1093,7 @@ impl ParseContext {
                 reversed,
                 speed_keyframes: speed_keyframes.clone(),
                 retime_interpolation: RetimeInterpolation::Default,
+                maintain_audio_pitch: None,
                 enabled,
                 audio_channel: 1,
                 link_group_id,
@@ -1446,6 +1448,7 @@ impl ParseContext {
             reversed,
             speed_keyframes: speed_keyframes.clone(),
             retime_interpolation: RetimeInterpolation::Default,
+            maintain_audio_pitch: None,
             enabled,
             audio_channel: if is_video { 0 } else { 1 },
             link_group_id: link_group_id.clone(),
@@ -1596,6 +1599,7 @@ impl ParseContext {
             reversed,
             speed_keyframes: speed_keyframes.clone(),
             retime_interpolation: RetimeInterpolation::Default,
+            maintain_audio_pitch: None,
             enabled,
             audio_channel: 0,
             link_group_id: link_group_id.clone(),
@@ -1640,6 +1644,7 @@ impl ParseContext {
                 reversed,
                 speed_keyframes: speed_keyframes.clone(),
                 retime_interpolation: RetimeInterpolation::Default,
+                maintain_audio_pitch: None,
                 enabled,
                 audio_channel: 1,
                 link_group_id,
@@ -1800,6 +1805,7 @@ impl ParseContext {
             reversed,
             speed_keyframes: speed_keyframes.clone(),
             retime_interpolation: RetimeInterpolation::Default,
+            maintain_audio_pitch: None,
             enabled,
             audio_channel: 0,
             link_group_id: link_group_id.clone(),
@@ -1844,6 +1850,7 @@ impl ParseContext {
                 reversed,
                 speed_keyframes: speed_keyframes.clone(),
                 retime_interpolation: RetimeInterpolation::Default,
+                maintain_audio_pitch: None,
                 enabled,
                 audio_channel: 1,
                 link_group_id,
@@ -2851,13 +2858,23 @@ fn parse_retiming_and_source_range(
         return (100.0, false, default_in, default_out, Vec::new());
     };
 
-    let pts: Vec<(FcpTime, FcpTime)> = tmap
+    let pts: Vec<(FcpTime, FcpTime, f64, f64)> = tmap
         .children()
         .filter(|n| n.is_element() && n.has_tag_name("timept"))
         .filter_map(|p| {
             let t = p.attribute("time").and_then(FcpTime::parse)?;
             let v = p.attribute("value").and_then(FcpTime::parse)?;
-            Some((t, v))
+            let in_ease = p
+                .attribute("inTime")
+                .and_then(FcpTime::parse)
+                .map(|ft| ft.as_f64().max(0.0))
+                .unwrap_or(0.0);
+            let out_ease = p
+                .attribute("outTime")
+                .and_then(FcpTime::parse)
+                .map(|ft| ft.as_f64().max(0.0))
+                .unwrap_or(0.0);
+            Some((t, v, in_ease, out_ease))
         })
         .collect();
 
@@ -2868,17 +2885,21 @@ fn parse_retiming_and_source_range(
     let speed_keyframes = if pts.len() > 2 {
         let t0 = pts[0].0;
         pts.iter()
-            .map(|&(t, v)| SpeedKeyframe {
-                timeline_sec: (t - t0).as_f64().max(0.0),
-                source_sec: (v - asset_start).as_f64().max(0.0),
+            .map(|&(t, v, ein, eout)| {
+                SpeedKeyframe::eased(
+                    (t - t0).as_f64().max(0.0),
+                    (v - asset_start).as_f64().max(0.0),
+                    ein,
+                    eout,
+                )
             })
             .collect()
     } else {
         Vec::new()
     };
 
-    let (t0, v0) = pts[0];
-    let (t1, v1) = *pts.last().unwrap();
+    let (t0, v0, _, _) = pts[0];
+    let (t1, v1, _, _) = *pts.last().unwrap();
     let dt = (t1 - t0).as_f64();
     let dv = (v1 - v0).as_f64();
 

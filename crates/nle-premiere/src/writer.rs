@@ -1,11 +1,11 @@
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use nle_core::{
-    flatten_nested_and_multicam_clips, AlphaMode, BlendMode, Clip, ClipSourceKind, ConversionMessage,
-    ConversionOptions, ConversionReport, DataLevels, LumetriData, Marker, MediaAsset, MediaKind,
-    MotionTransform, NleError, NleFormat, NleResult, PointKeyframe, Project, ProjectWriter,
-    Rational, RetimeInterpolation, ScalarKeyframe, Sequence, SequenceKind, Severity, SpeedKeyframe,
-    Track, TrackKind, Transition, ADOBE_TICKS_PER_SECOND, AUDIO_SILENCE_DB,
+    clamped_speed_ease_handles, flatten_nested_and_multicam_clips, AlphaMode, BlendMode, Clip,
+    ClipSourceKind, ConversionMessage, ConversionOptions, ConversionReport, DataLevels, LumetriData,
+    Marker, MediaAsset, MediaKind, MotionTransform, NleError, NleFormat, NleResult, PointKeyframe,
+    Project, ProjectWriter, Rational, RetimeInterpolation, ScalarKeyframe, Sequence, SequenceKind,
+    Severity, SpeedKeyframe, Track, TrackKind, Transition, ADOBE_TICKS_PER_SECOND, AUDIO_SILENCE_DB,
 };
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -2175,30 +2175,32 @@ impl<'a> PrprojBuilder<'a> {
         let end_ticks = fps.frames_to_adobe_ticks(clip.end_frame.max(clip.start_frame + 1));
         let clip_dur_sec =
             ((clip.end_frame - clip.start_frame).max(1) as f64) / fps.as_f64().max(1.0);
-        let ramp_segments = extract_speed_ramp_segments(&clip.speed_keyframes, clip_dur_sec);
-        let has_native_speed_ramp = ramp_segments.len() >= 2;
+        let native_tr =
+            self.emit_native_time_remapping(&clip.speed_keyframes, clip_dur_sec, asset_dur_ticks);
 
-        let (in_ticks, out_ticks, speed_xml, reverse_xml) = if has_native_speed_ramp {
-            let first_src = clip.speed_keyframes[0].source_sec.max(0.0);
-            let max_src = clip
-                .speed_keyframes
-                .iter()
-                .map(|kf| kf.source_sec.max(0.0))
-                .fold(first_src, f64::max);
-            let in_t = clip
-                .source_in_ticks
-                .unwrap_or_else(|| (first_src * ADOBE_TICKS_PER_SECOND as f64).round() as i64);
-            let out_t = clip
-                .source_out_ticks
-                .filter(|&o| o > in_t)
-                .unwrap_or_else(|| {
-                    ((max_src * ADOBE_TICKS_PER_SECOND as f64).round() as i64).max(in_t + 1)
-                });
-            // Time Remapping owns playback speed & direction on <VideoClip>, so omit <PlaybackSpeed> / <PlayBackwards>.
-            (in_t, out_t, String::new(), String::new())
-        } else {
-            self.compute_clip_source_timing(clip, fps, end_ticks - start_ticks, asset_dur_ticks)
-        };
+        let (in_ticks, out_ticks, speed_xml, reverse_xml, time_remap_xml) =
+            if let Some(ref tr) = native_tr {
+                let rev_xml = if tr.reversed {
+                    "\t\t\t<PlayBackwards>true</PlayBackwards>\n".to_string()
+                } else {
+                    String::new()
+                };
+                (
+                    tr.in_ticks,
+                    tr.out_ticks,
+                    "\t\t\t<PlaybackSpeed>1</PlaybackSpeed>\n".to_string(),
+                    rev_xml,
+                    format!("\t\t\t<TimeRemapping ObjectRef=\"{}\" />\n", tr.tr_id),
+                )
+            } else {
+                let (i, o, s, r) = self.compute_clip_source_timing(
+                    clip,
+                    fps,
+                    end_ticks - start_ticks,
+                    asset_dur_ticks,
+                );
+                (i, o, s, r, String::new())
+            };
 
         // Clip markers (if present and enabled)
         let markers_id = if self.options.include_markers && !clip.markers.is_empty() {
@@ -2222,18 +2224,28 @@ impl<'a> PrprojBuilder<'a> {
             RetimeInterpolation::OpticalFlow => "\t\t<TimeInterpolationType>2</TimeInterpolationType>\n",
             RetimeInterpolation::Default => "",
         };
-        if has_native_speed_ramp {
+        if let Some(ref tr) = native_tr {
             report.messages.push(ConversionMessage {
                 severity: Severity::Info,
                 code: "SPEED_RAMP_NATIVE".into(),
                 sequence: Some(seq.name.clone()),
                 clip: Some(clip.name.clone()),
                 message: format!(
-                    "Encoded variable speed ramp ({} keyframes, {} speed segment(s)) natively as Premiere Time Remapping (AE.ADBE Time Remapping).",
+                    "Encoded variable speed ramp ({} keyframes, {} segment(s){}) natively as Premiere <TimeRemapping>.",
                     clip.speed_keyframes.len(),
-                    ramp_segments.len()
+                    tr.segment_count,
+                    if tr.reversed { ", reversed" } else { "" }
                 ),
             });
+            if tr.has_mixed_direction {
+                report.messages.push(ConversionMessage {
+                    severity: Severity::Warning,
+                    code: "SPEED_RAMP_MIXED_DIRECTION".into(),
+                    sequence: Some(seq.name.clone()),
+                    clip: Some(clip.name.clone()),
+                    message: "Speed ramp mixes forward and reverse segments; Premiere Pro <TimeRemapping> may clamp reverse segments inside a forward clip.".into(),
+                });
+            }
         }
 
         let vc_id = self.alloc_id();
@@ -2243,6 +2255,7 @@ impl<'a> PrprojBuilder<'a> {
              {label_xml}\
              \t\t\t<MarkerOwner Version=\"1\"><Markers ObjectRef=\"{markers_id}\" /></MarkerOwner>\n\
              \t\t\t<Source ObjectRef=\"{source_id}\" />\n\
+             {time_remap_xml}\
              \t\t\t<ClipID>{}</ClipID>\n\
              {speed_xml}\
              {reverse_xml}\
@@ -2266,7 +2279,9 @@ impl<'a> PrprojBuilder<'a> {
             xml_escape(&clip.name)
         ));
 
-        let speed_factor = if clip.speed_percent.is_finite() && clip.speed_percent.abs() > 1e-3 {
+        let speed_factor = if native_tr.is_some() {
+            1.0
+        } else if clip.speed_percent.is_finite() && clip.speed_percent.abs() > 1e-3 {
             clip.speed_percent.abs() / 100.0
         } else {
             1.0
@@ -2278,11 +2293,6 @@ impl<'a> PrprojBuilder<'a> {
             clip_dur_sec,
             seq_w,
             seq_h,
-            if has_native_speed_ramp {
-                Some(&ramp_segments)
-            } else {
-                None
-            },
             report,
         );
 
@@ -2408,6 +2418,17 @@ impl<'a> PrprojBuilder<'a> {
             String::new()
         };
 
+        let maintain_pitch_xml = if clip.maintain_audio_pitch == Some(true) {
+            "\t\t\t<MaintainAudioPitch>true</MaintainAudioPitch>\n"
+        } else {
+            ""
+        };
+        let audio_scaler_xml = match clip.maintain_audio_pitch {
+            Some(true) => "\t\t<AudioTimeScalerSettings>{\"m\":2,\"mp\":true,\"p\":0,\"t\":0,\"v\":1}</AudioTimeScalerSettings>\n",
+            Some(false) => "\t\t<AudioTimeScalerSettings>{\"m\":2,\"mp\":false,\"p\":0,\"t\":0,\"v\":1}</AudioTimeScalerSettings>\n",
+            None => "",
+        };
+
         let ac_id = self.alloc_id();
         self.push(format!(
             "\t<AudioClip ObjectID=\"{ac_id}\" ClassID=\"b8830d03-de02-41ee-84ec-fe566dc70cd9\" Version=\"8\">\n\
@@ -2416,6 +2437,7 @@ impl<'a> PrprojBuilder<'a> {
              \t\t\t<MarkerOwner Version=\"1\"><Markers ObjectRef=\"{markers_id}\" /></MarkerOwner>\n\
              \t\t\t<Source ObjectRef=\"{source_id}\" />\n\
              \t\t\t<ClipID>{}</ClipID>\n\
+             {maintain_pitch_xml}\
              {speed_xml}\
              {reverse_xml}\
              {multicam_xml}\
@@ -2426,6 +2448,7 @@ impl<'a> PrprojBuilder<'a> {
              {sec_xml}\
              \t\t</SecondaryContents>\n\
              \t\t<AudioChannelLayout>{audio_layout}</AudioChannelLayout>\n\
+             {audio_scaler_xml}\
              \t</AudioClip>",
             Uuid::new_v4()
         ));
@@ -2578,7 +2601,10 @@ impl<'a> PrprojBuilder<'a> {
             }
 
         let source_span = ((timeline_dur_ticks as f64) * speed_factor).round().max(1.0) as i64;
-        let in_rate = if self.source_format == NleFormat::DaVinciResolve && !is_freeze {
+        let resolve_record_domain_in = self.source_format == NleFormat::DaVinciResolve
+            && !is_freeze
+            && clip.speed_keyframes.is_empty();
+        let in_rate = if resolve_record_domain_in {
             seq_fps
         } else if clip.source_fps.num > 0 && clip.source_fps.den > 0 {
             clip.source_fps
@@ -2587,10 +2613,10 @@ impl<'a> PrprojBuilder<'a> {
         };
         let raw_in_ticks = in_rate.frames_to_adobe_ticks(clip.source_in_frame.max(0));
 
-        // Resolve stores <In> in record-domain frames for retimed clips and from-end for reversed clips.
-        // Freeze frames already decoded their exact source hold frame in `source_in_frame`.
-        let (in_ticks, out_ticks) = if self.source_format == NleFormat::DaVinciResolve && !is_freeze
-        {
+        // Resolve stores <In> in record-domain frames for constant-speed retimed clips and from-end
+        // for reversed clips. Freeze frames and sliced speed-ramp curves already decoded their exact
+        // source media frame in `source_in_frame`.
+        let (in_ticks, out_ticks) = if resolve_record_domain_in {
             let scaled_in = ((raw_in_ticks as f64) * speed_factor).round() as i64;
             if is_reversed && asset_dur_ticks > 0 {
                 let out_t = (asset_dur_ticks - scaled_in).max(source_span);
@@ -2913,7 +2939,6 @@ impl<'a> PrprojBuilder<'a> {
         clip_dur_sec: f64,
         seq_w: u32,
         seq_h: u32,
-        ramp_segments: Option<&[(f64, f64, f64)]>,
         report: &mut ConversionReport,
     ) -> u64 {
         let mut comp_ids: Vec<u64> = Vec::new();
@@ -2953,12 +2978,6 @@ impl<'a> PrprojBuilder<'a> {
             ));
         }
         let mut next_comp_id = 3u32;
-        if let Some(segs) = ramp_segments
-            && segs.len() >= 2
-        {
-            comp_ids.push(self.emit_time_remapping_component(segs, next_comp_id));
-            next_comp_id += 1;
-        }
         if clip.motion.flip_h {
             comp_ids.push(self.emit_generic_video_filter_component(
                 "Horizontal Flip",
@@ -3434,61 +3453,201 @@ impl<'a> PrprojBuilder<'a> {
         cid
     }
 
-    fn emit_time_remapping_component(
+    /// Emit native Premiere Pro `<TimeRemapping>` + `<TimeComponentParam>` objects referenced from
+    /// `<VideoClip><Clip><TimeRemapping ObjectRef="..."/>` (verified against Premiere Pro 2026
+    /// `Retime_v1.prproj`).
+    ///
+    /// Sharp knots emit `ktype=6`; eased knots emit symmetric `ktype=7` (ramp start) and `ktype=8`
+    /// (ramp end) pairs whose tangent lines intersect at the exact knot midpoint. Purely reversed
+    /// speed ramps are reversed into monotonically non-decreasing `u`-space with `reversed = true`
+    /// (`<PlayBackwards>true</PlayBackwards>`), matching Premiere's native representation.
+    fn emit_native_time_remapping(
         &mut self,
-        segments: &[(f64, f64, f64)],
-        comp_id_num: u32,
-    ) -> u64 {
-        let mut kfs_str = String::new();
-        let mut prev_tick: i64 = -1;
-        let first_speed = segments[0].2;
+        keyframes: &[SpeedKeyframe],
+        clip_dur_sec: f64,
+        asset_dur_ticks: i64,
+    ) -> Option<EmittedTimeRemapping> {
+        if keyframes.len() <= 2 {
+            return None;
+        }
+        let t_origin = keyframes[0].timeline_sec;
+        let raw_span = (keyframes.last().unwrap().timeline_sec - t_origin).max(0.0);
+        let span = if raw_span > 1e-4 {
+            raw_span
+        } else {
+            clip_dur_sec.max(1e-3)
+        };
+        let scale = if raw_span > 1e-4 {
+            clip_dur_sec.max(1e-3) / raw_span
+        } else {
+            1.0
+        };
 
-        for &(t0, t1, spd) in segments {
-            let mut tick0 = (t0.max(0.0) * ADOBE_TICKS_PER_SECOND as f64).round() as i64;
-            if tick0 <= prev_tick {
-                // Step transition: start next segment 1 tick after previous segment's end keyframe.
-                tick0 = prev_tick + 1;
-            }
-            kfs_str.push_str(&format!("{tick0},{spd:.6},0,0,0,0,0,0;"));
-            prev_tick = tick0;
-            let mut tick1 = (t1.max(t0) * ADOBE_TICKS_PER_SECOND as f64).round() as i64;
-            if tick1 <= prev_tick {
-                tick1 = prev_tick + 1;
-            }
-            kfs_str.push_str(&format!("{tick1},{spd:.6},0,0,0,0,0,0;"));
-            prev_tick = tick1;
+        let norm: Vec<SpeedKeyframe> = keyframes
+            .iter()
+            .map(|k| {
+                SpeedKeyframe::eased(
+                    ((k.timeline_sec - t_origin) * scale).clamp(0.0, clip_dur_sec.max(1e-3)),
+                    k.source_sec.max(0.0),
+                    k.ease_in_sec * scale,
+                    k.ease_out_sec * scale,
+                )
+            })
+            .collect();
+        let _ = span;
+        let clip_span = clip_dur_sec.max(1e-3);
+
+        // Check directionality: purely reversed curves use <PlayBackwards>true</PlayBackwards>
+        // with a monotonically increasing TimeRemapping curve.
+        let all_non_inc = norm
+            .windows(2)
+            .all(|w| w[1].source_sec <= w[0].source_sec + 1e-5)
+            && norm.last().unwrap().source_sec < norm[0].source_sec - 1e-5;
+        let all_non_dec = norm
+            .windows(2)
+            .all(|w| w[1].source_sec >= w[0].source_sec - 1e-5);
+        let has_mixed_direction = !all_non_inc && !all_non_dec;
+
+        let (work_kfs, reversed): (Vec<SpeedKeyframe>, bool) = if all_non_inc {
+            let rev: Vec<SpeedKeyframe> = norm
+                .into_iter()
+                .rev()
+                .map(|k| {
+                    SpeedKeyframe::eased(
+                        (clip_span - k.timeline_sec).clamp(0.0, clip_span),
+                        k.source_sec,
+                        k.ease_out_sec,
+                        k.ease_in_sec,
+                    )
+                })
+                .collect();
+            (rev, true)
+        } else {
+            (norm, false)
+        };
+
+        // Ensure there are at least 2 distinct speed segments or eased knots.
+        let seg_count = work_kfs.len().saturating_sub(1);
+        if seg_count < 2 {
+            return None;
         }
 
-        let speed_param_id = self.alloc_id();
+        let first_src = work_kfs[0].source_sec.max(0.0);
+        let last_src = work_kfs.last().unwrap().source_sec.max(0.0);
+        let max_src = work_kfs
+            .iter()
+            .map(|k| k.source_sec.max(0.0))
+            .fold(first_src, f64::max);
+        let asset_dur_sec = (asset_dur_ticks.max(0) as f64) / (ADOBE_TICKS_PER_SECOND as f64);
+        let media_dur = asset_dur_sec.max(max_src).max(0.04);
+
+        // Prepend a 100% head handle [0, first_src] so Premiere's remap-domain u starts at 0.
+        let u_offset = if first_src > 1e-4 { first_src } else { 0.0 };
+        let in_ticks = (u_offset * ADOBE_TICKS_PER_SECOND as f64).round() as i64;
+        let out_ticks = ((u_offset + clip_span) * ADOBE_TICKS_PER_SECOND as f64)
+            .round()
+            .max((in_ticks + 1) as f64) as i64;
+
+        // Premiere's type 7/8 ease pairs are symmetric around the interior knot.
+        let raw_eases = clamped_speed_ease_handles(&work_kfs);
+        let n = work_kfs.len();
+        let mut sym_ease = vec![0.0_f64; n];
+        for i in 1..(n - 1) {
+            let (ein, eout) = raw_eases[i];
+            if ein > 1e-4 || eout > 1e-4 {
+                let e = if ein > 1e-4 && eout > 1e-4 {
+                    0.5 * (ein + eout)
+                } else {
+                    ein.max(eout)
+                };
+                let dt_prev = (work_kfs[i].timeline_sec - work_kfs[i - 1].timeline_sec).max(0.0);
+                let dt_next = (work_kfs[i + 1].timeline_sec - work_kfs[i].timeline_sec).max(0.0);
+                sym_ease[i] = e.min(dt_prev * 0.49).min(dt_next * 0.49);
+            }
+        }
+        // Guarantee adjacent symmetric ease pairs never overlap.
+        for i in 0..(n - 1) {
+            let dt = (work_kfs[i + 1].timeline_sec - work_kfs[i].timeline_sec).max(0.0);
+            let sum = sym_ease[i] + sym_ease[i + 1];
+            if sum > dt * 0.98 && sum > 1e-9 {
+                let s = (dt * 0.98) / sum;
+                sym_ease[i] *= s;
+                sym_ease[i + 1] *= s;
+            }
+        }
+
+        let mut pr_pts: Vec<(f64, f64, i32)> = Vec::with_capacity(n * 2 + 2);
+        if u_offset > 1e-4 {
+            pr_pts.push((0.0, 0.0, 6));
+        }
+        pr_pts.push((u_offset, first_src.clamp(0.0, media_dur), 6));
+        for i in 1..(n - 1) {
+            let u_i = u_offset + work_kfs[i].timeline_sec;
+            let s_i = work_kfs[i].source_sec.clamp(0.0, media_dur);
+            let e = sym_ease[i];
+            if e > 1e-4 {
+                let dt_in = (work_kfs[i].timeline_sec - work_kfs[i - 1].timeline_sec).max(1e-6);
+                let dt_out = (work_kfs[i + 1].timeline_sec - work_kfs[i].timeline_sec).max(1e-6);
+                let s_in = (work_kfs[i].source_sec - work_kfs[i - 1].source_sec) / dt_in;
+                let s_out = (work_kfs[i + 1].source_sec - work_kfs[i].source_sec) / dt_out;
+                pr_pts.push((u_i - e, (s_i - e * s_in).clamp(0.0, media_dur), 7));
+                pr_pts.push((u_i + e, (s_i + e * s_out).clamp(0.0, media_dur), 8));
+            } else {
+                pr_pts.push((u_i, s_i, 6));
+            }
+        }
+        pr_pts.push((u_offset + clip_span, last_src.clamp(0.0, media_dur), 6));
+        if media_dur - last_src > 1e-4 {
+            pr_pts.push((u_offset + clip_span + (media_dur - last_src), media_dur, 6));
+        }
+
+        let mut kfs_str = String::new();
+        let mut prev_tick: i64 = -1;
+        for (u_sec, src_sec, ktype) in pr_pts {
+            let mut ticks = (u_sec.max(0.0) * ADOBE_TICKS_PER_SECOND as f64).round() as i64;
+            if ticks <= prev_tick {
+                ticks = prev_tick + 1;
+            }
+            prev_tick = ticks;
+            kfs_str.push_str(&format!("{ticks},{src_sec:.12},{ktype},0,0,0,0,0;"));
+        }
+
+        let param_id = self.alloc_id();
         self.push(format!(
-            "\t<VideoComponentParam ObjectID=\"{speed_param_id}\" ClassID=\"fe47129e-6c94-4fc0-95d5-c056a517aaf3\" Version=\"10\">\n\
+            "\t<TimeComponentParam ObjectID=\"{param_id}\" ClassID=\"278ae1f9-ab7b-4dff-a53c-21029a399a9d\" Version=\"9\">\n\
              \t\t<Name>Speed</Name>\n\
-             \t\t<ParameterID>1</ParameterID>\n\
-             \t\t<UnitsString>%</UnitsString>\n\
+             \t\t<DiscontinuousInterpolate>false</DiscontinuousInterpolate>\n\
              \t\t<IsTimeVarying>true</IsTimeVarying>\n\
-             \t\t<StartKeyframe>{START_KF_SENTINEL},{first_speed:.6},0,0,0,0,0,0</StartKeyframe>\n\
+             \t\t<IsLocked>false</IsLocked>\n\
+             \t\t<LowerBound>0</LowerBound>\n\
+             \t\t<UpperBound>{media_dur:.12}</UpperBound>\n\
+             \t\t<StartKeyframe>{START_KF_SENTINEL},0.000000000000000000000000,0,0,0,0,0,0</StartKeyframe>\n\
              \t\t<Keyframes>{kfs_str}</Keyframes>\n\
-             \t\t<LowerBound>-10000</LowerBound>\n\
-             \t\t<UpperBound>10000</UpperBound>\n\
-             \t</VideoComponentParam>"
+             \t\t<CurrentValue>{first_src:.12}</CurrentValue>\n\
+             \t\t<Node Version=\"1\">\n\
+             \t\t\t<Properties Version=\"1\">\n\
+             \t\t\t\t<ECP.Slider.Expanded>true</ECP.Slider.Expanded>\n\
+             \t\t\t</Properties>\n\
+             \t\t</Node>\n\
+             \t\t<ParameterID>-1</ParameterID>\n\
+             \t</TimeComponentParam>"
         ));
 
-        let cid = self.alloc_id();
+        let tr_id = self.alloc_id();
         self.push(format!(
-            "\t<VideoFilterComponent ObjectID=\"{cid}\" ClassID=\"d10da199-beea-4dd1-b941-ed3a78766d50\" Version=\"9\">\n\
-             \t\t<Component Version=\"7\">\n\
-             \t\t\t<Params Version=\"1\">\n\
-             \t\t\t\t<Param Index=\"0\" ObjectRef=\"{speed_param_id}\" />\n\
-             \t\t\t</Params>\n\
-             \t\t\t<ID>{comp_id_num}</ID>\n\
-             \t\t\t<DisplayName>Time Remapping</DisplayName>\n\
-             \t\t\t<Intrinsic>true</Intrinsic>\n\
-             \t\t</Component>\n\
-             \t\t<VideoFilterType>2</VideoFilterType>\n\
-             \t\t<MatchName>AE.ADBE Time Remapping</MatchName>\n\
-             \t</VideoFilterComponent>"
+            "\t<TimeRemapping ObjectID=\"{tr_id}\" ClassID=\"ace5148e-9c9b-40ed-9f82-64cb67308464\" Version=\"2\">\n\
+             \t\t<Keyframes ObjectRef=\"{param_id}\" />\n\
+             \t</TimeRemapping>"
         ));
-        cid
+
+        Some(EmittedTimeRemapping {
+            tr_id,
+            in_ticks,
+            out_ticks,
+            reversed,
+            segment_count: seg_count,
+            has_mixed_direction,
+        })
     }
 
     fn emit_warp_stabilizer_component(&mut self, comp_id_num: u32) -> u64 {
@@ -4305,48 +4464,13 @@ fn canonical_meta_to_premiere_column_tag(key: &str) -> Option<&'static str> {
     }
 }
 
-/// Convert a canonical `SpeedKeyframe` curve (`timeline_sec -> source_sec`) into merged
-/// piecewise-constant `(t0_local_sec, t1_local_sec, speed_percent)` segments for Premiere's
-/// `AE.ADBE Time Remapping` `Speed` parameter. Returns empty when there are fewer than 2
-/// distinct speed segments.
-fn extract_speed_ramp_segments(
-    keyframes: &[SpeedKeyframe],
-    clip_dur_sec: f64,
-) -> Vec<(f64, f64, f64)> {
-    if keyframes.len() <= 2 {
-        return Vec::new();
-    }
-    let t_origin = keyframes[0].timeline_sec;
-    let max_t = clip_dur_sec.max(1e-3);
-    let mut segs: Vec<(f64, f64, f64)> = Vec::new();
-    for win in keyframes.windows(2) {
-        let dt = win[1].timeline_sec - win[0].timeline_sec;
-        if !dt.is_finite() || dt <= 1e-6 {
-            continue;
-        }
-        let dsrc = win[1].source_sec - win[0].source_sec;
-        if !dsrc.is_finite() {
-            continue;
-        }
-        let spd = ((dsrc / dt) * 100.0).clamp(-10_000.0, 10_000.0);
-        let t0 = (win[0].timeline_sec - t_origin).clamp(0.0, max_t);
-        let t1 = (win[1].timeline_sec - t_origin).clamp(t0, max_t);
-        if t1 - t0 <= 1e-6 {
-            continue;
-        }
-        if let Some(last) = segs.last_mut()
-            && (last.2 - spd).abs() < 0.05
-            && (t0 - last.1).abs() < 1e-4
-        {
-            last.1 = t1;
-        } else {
-            segs.push((t0, t1, spd));
-        }
-    }
-    if segs.len() < 2 {
-        return Vec::new();
-    }
-    segs
+struct EmittedTimeRemapping {
+    tr_id: u64,
+    in_ticks: i64,
+    out_ticks: i64,
+    reversed: bool,
+    segment_count: usize,
+    has_mixed_direction: bool,
 }
 
 /// Convert canonical dB into Premiere Pro clip `AudioComponentParam` (`Level`) normalized amplitude.

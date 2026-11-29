@@ -5,16 +5,16 @@ pub mod fcpbundle;
 pub mod fcpxml;
 pub mod otio;
 
-pub use aaf::{parse_aaf_bytes, read_aaf_file, write_aaf_file, AafReader, AafWriter};
-pub use edl::{parse_edl_str, read_edl_file, write_edl_file, EdlReader, EdlWriter};
+pub use aaf::{AafReader, AafWriter, parse_aaf_bytes, read_aaf_file, write_aaf_file};
+pub use edl::{EdlReader, EdlWriter, parse_edl_str, read_edl_file, write_edl_file};
 pub use fcp7xml::{
-    parse_fcp7_xml_str, read_fcp7_xml_file, write_fcp7_xml_file, Fcp7XmlReader, Fcp7XmlWriter,
+    Fcp7XmlReader, Fcp7XmlWriter, parse_fcp7_xml_str, read_fcp7_xml_file, write_fcp7_xml_file,
 };
-pub use fcpbundle::{read_fcpbundle_file, FcpBundleReader};
+pub use fcpbundle::{FcpBundleReader, read_fcpbundle_file};
 pub use fcpxml::{
-    parse_fcpxml_str, read_fcpxml_file, write_fcpxml_file, FcpXmlReader, FcpXmlWriter,
+    FcpXmlReader, FcpXmlWriter, parse_fcpxml_str, read_fcpxml_file, write_fcpxml_file,
 };
-pub use otio::{parse_otio_str, read_otio_file, write_otio_file, OtioReader, OtioWriter};
+pub use otio::{OtioReader, OtioWriter, parse_otio_str, read_otio_file, write_otio_file};
 
 /// Read an `.xml` interchange file, auto-detecting FCP7 XMEML (`<xmeml>`) vs. Final Cut Pro XML (`<fcpxml>`).
 pub fn read_xml_interchange_file(path: &std::path::Path) -> nle_core::NleResult<nle_core::Project> {
@@ -187,7 +187,9 @@ mod tests {
         assert_eq!(rep.markers_written, 2);
         let text = std::fs::read_to_string(&otio_with).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
-        let children = parsed["tracks"]["children"][0]["children"].as_array().unwrap();
+        let children = parsed["tracks"]["children"][0]["children"]
+            .as_array()
+            .unwrap();
         assert!(children.iter().any(|c| c["OTIO_SCHEMA"] == "Transition.1"));
         assert!(text.contains("LinearTimeWarp.1"));
         assert!(text.contains("FreezeFrame.1"));

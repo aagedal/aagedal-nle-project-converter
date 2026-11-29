@@ -1,11 +1,12 @@
-use flate2::write::GzEncoder;
 use flate2::Compression;
+use flate2::write::GzEncoder;
 use nle_core::{
-    clamped_speed_ease_handles, flatten_nested_and_multicam_clips, AlphaMode, BlendMode, Clip,
-    ClipSourceKind, ConversionMessage, ConversionOptions, ConversionReport, DataLevels, LumetriData,
-    Marker, MediaAsset, MediaKind, MotionTransform, NleError, NleFormat, NleResult, PointKeyframe,
-    Project, ProjectWriter, Rational, RetimeInterpolation, ScalarKeyframe, Sequence, SequenceKind,
-    Severity, SpeedKeyframe, Track, TrackKind, Transition, ADOBE_TICKS_PER_SECOND, AUDIO_SILENCE_DB,
+    ADOBE_TICKS_PER_SECOND, AUDIO_SILENCE_DB, AlphaMode, BlendMode, Clip, ClipSourceKind,
+    ConversionMessage, ConversionOptions, ConversionReport, DataLevels, LumetriData, Marker,
+    MediaAsset, MediaKind, MotionTransform, NleError, NleFormat, NleResult, PointKeyframe, Project,
+    ProjectWriter, Rational, RetimeInterpolation, ScalarKeyframe, Sequence, SequenceKind, Severity,
+    SpeedKeyframe, Track, TrackKind, Transition, clamped_speed_ease_handles,
+    flatten_nested_and_multicam_clips,
 };
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -60,9 +61,10 @@ pub fn write_prproj_file(
     report.output_path = output_path.to_string_lossy().into_owned();
 
     if let Some(parent) = output_path.parent()
-        && !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
 
     let file = File::create(output_path)?;
     let mut encoder = GzEncoder::new(file, Compression::default());
@@ -276,9 +278,10 @@ impl<'a> PrprojBuilder<'a> {
             .filter_map(|s| self.seq_handles.get(&s.id).map(|h| h.seq_uid.clone()))
             .collect();
         if open_seq_uids.is_empty()
-            && let Some(first) = sequences.first().and_then(|s| self.seq_handles.get(&s.id)) {
-                open_seq_uids.push(first.seq_uid.clone());
-            }
+            && let Some(first) = sequences.first().and_then(|s| self.seq_handles.get(&s.id))
+        {
+            open_seq_uids.push(first.seq_uid.clone());
+        }
 
         // Build merged custom metadata schema (declared project schema + any asset/bin custom keys)
         let mut custom_schema = project.custom_metadata_schema.clone();
@@ -333,7 +336,8 @@ impl<'a> PrprojBuilder<'a> {
                             used_ids.insert(clip.media_id.as_str());
                         }
                         if !clip.media_path.is_empty() {
-                            used_paths.insert(clip.media_path.replace('\\', "/").to_ascii_lowercase());
+                            used_paths
+                                .insert(clip.media_path.replace('\\', "/").to_ascii_lowercase());
                         }
                     }
                 }
@@ -702,7 +706,11 @@ impl<'a> PrprojBuilder<'a> {
         let start_tc_ticks = fps.frames_to_adobe_ticks(asset.source_tc_frame.max(0));
         let is_video = asset.media_kind != MediaKind::Audio;
         let is_stereo = asset.audio_channels != 1;
-        let audio_layout = if is_stereo { LAYOUT_STEREO } else { LAYOUT_MONO };
+        let audio_layout = if is_stereo {
+            LAYOUT_STEREO
+        } else {
+            LAYOUT_MONO
+        };
         let audio_channel_type = if is_stereo { 1 } else { 0 };
         let sample_rate = asset.audio_sample_rate.max(8_000) as i64;
         let sample_ticks = ADOBE_TICKS_PER_SECOND / sample_rate;
@@ -842,7 +850,10 @@ impl<'a> PrprojBuilder<'a> {
         let log_rate = if is_video { frame_ticks } else { sample_ticks };
         let mut extra_log = String::new();
         if let Some(desc) = asset.metadata.get("Description").filter(|s| !s.is_empty()) {
-            extra_log.push_str(&format!("\t\t<Description>{}</Description>\n", xml_escape(desc)));
+            extra_log.push_str(&format!(
+                "\t\t<Description>{}</Description>\n",
+                xml_escape(desc)
+            ));
         }
         if let Some(tape) = asset.metadata.get("Tape Name").filter(|s| !s.is_empty()) {
             extra_log.push_str(&format!("\t\t<TapeName>{}</TapeName>\n", xml_escape(tape)));
@@ -936,7 +947,9 @@ impl<'a> PrprojBuilder<'a> {
         }
         mc_xml.push_str("\t\t<Clips Version=\"1\">\n");
         for (idx, cid) in master_clips.iter().enumerate() {
-            mc_xml.push_str(&format!("\t\t\t<Clip Index=\"{idx}\" ObjectRef=\"{cid}\" />\n"));
+            mc_xml.push_str(&format!(
+                "\t\t\t<Clip Index=\"{idx}\" ObjectRef=\"{cid}\" />\n"
+            ));
         }
         mc_xml.push_str("\t\t</Clips>\n");
         if let Some(cg_id) = master_channel_groups_id {
@@ -1093,16 +1106,7 @@ impl<'a> PrprojBuilder<'a> {
 
         let mut vtrack_uids = Vec::with_capacity(vtracks.len());
         for (idx, track) in vtracks.iter().enumerate() {
-            let uid = self.emit_video_track(
-                track,
-                idx,
-                seq,
-                fps,
-                w,
-                h,
-                &mut link_groups,
-                report,
-            );
+            let uid = self.emit_video_track(track, idx, seq, fps, w, h, &mut link_groups, report);
             vtrack_uids.push(uid);
         }
 
@@ -1159,7 +1163,10 @@ impl<'a> PrprojBuilder<'a> {
                 .as_deref()
                 .filter(|bid| submix_track_num_by_bus_id.contains_key(*bid))
             {
-                submix_sources.entry(bid).or_default().push((true, uid.clone()));
+                submix_sources
+                    .entry(bid)
+                    .or_default()
+                    .push((true, uid.clone()));
             } else {
                 master_sources.push((true, uid.clone()));
             }
@@ -1169,12 +1176,13 @@ impl<'a> PrprojBuilder<'a> {
         // Wire submix-to-submix or submix-to-master routing into their parent Inlet Sources
         for bus in &submix_buses {
             let child_obj = submix_obj_id_by_bus_id[bus.id.as_str()].to_string();
-            if let Some(pid) = bus
-                .parent_bus_id
-                .as_deref()
-                .filter(|pid| *pid != bus.id.as_str() && submix_track_num_by_bus_id.contains_key(*pid))
-            {
-                submix_sources.entry(pid).or_default().push((false, child_obj));
+            if let Some(pid) = bus.parent_bus_id.as_deref().filter(|pid| {
+                *pid != bus.id.as_str() && submix_track_num_by_bus_id.contains_key(*pid)
+            }) {
+                submix_sources
+                    .entry(pid)
+                    .or_default()
+                    .push((false, child_obj));
             } else {
                 master_sources.push((false, child_obj));
             }
@@ -1190,7 +1198,9 @@ impl<'a> PrprojBuilder<'a> {
         ));
         let mut vtg_tracks_xml = String::new();
         for (i, uid) in vtrack_uids.iter().enumerate() {
-            vtg_tracks_xml.push_str(&format!("\t\t\t\t<Track Index=\"{i}\" ObjectURef=\"{uid}\" />\n"));
+            vtg_tracks_xml.push_str(&format!(
+                "\t\t\t\t<Track Index=\"{i}\" ObjectURef=\"{uid}\" />\n"
+            ));
         }
         self.push(format!(
             "\t<VideoTrackGroup ObjectID=\"{vtg_id}\" ClassID=\"9e9abf7a-0918-49c2-91ae-991b5dde77bb\" Version=\"13\">\n\
@@ -1216,9 +1226,9 @@ impl<'a> PrprojBuilder<'a> {
         ));
 
         // AudioTrackGroup + AudioMixTrack (Master + optional SubMixTracks)
-        let main_bus_name = main_bus
-            .map(|b| b.name.as_str())
-            .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("master") && !n.eq_ignore_ascii_case("bus 1"));
+        let main_bus_name = main_bus.map(|b| b.name.as_str()).filter(|n| {
+            !n.is_empty() && !n.eq_ignore_ascii_case("master") && !n.eq_ignore_ascii_case("bus 1")
+        });
         let master_obj_id = self.alloc_id();
         self.emit_audio_mix_track(
             master_obj_id,
@@ -1264,7 +1274,9 @@ impl<'a> PrprojBuilder<'a> {
         let atg_id = self.alloc_id();
         let mut atg_tracks_xml = String::new();
         for (i, uid) in atrack_uids.iter().enumerate() {
-            atg_tracks_xml.push_str(&format!("\t\t\t\t<Track Index=\"{i}\" ObjectURef=\"{uid}\" />\n"));
+            atg_tracks_xml.push_str(&format!(
+                "\t\t\t\t<Track Index=\"{i}\" ObjectURef=\"{uid}\" />\n"
+            ));
         }
         self.push(format!(
             "\t<AudioTrackGroup ObjectID=\"{atg_id}\" ClassID=\"9b9238b9-53a8-4cc3-b03f-b36246d052e6\" Version=\"6\">\n\
@@ -1314,7 +1326,9 @@ impl<'a> PrprojBuilder<'a> {
             let lid = self.alloc_id();
             let mut items_xml = String::new();
             for (i, tid) in item_ids.iter().enumerate() {
-                items_xml.push_str(&format!("\t\t\t\t<TrackItem Index=\"{i}\" ObjectRef=\"{tid}\" />\n"));
+                items_xml.push_str(&format!(
+                    "\t\t\t\t<TrackItem Index=\"{i}\" ObjectRef=\"{tid}\" />\n"
+                ));
             }
             self.push(format!(
                 "\t<Link ObjectID=\"{lid}\" ClassID=\"149d4ea5-a7d4-4b34-9bb7-16d783904bf2\" Version=\"1\">\n\
@@ -1332,9 +1346,13 @@ impl<'a> PrprojBuilder<'a> {
         if !link_ids.is_empty() {
             links_section.push_str("\t\t<PersistentGroupContainer Version=\"1\">\n\t\t\t<LinkContainer Version=\"1\">\n\t\t\t\t<Links Version=\"1\">\n");
             for (i, lid) in link_ids.iter().enumerate() {
-                links_section.push_str(&format!("\t\t\t\t\t<Link Index=\"{i}\" ObjectRef=\"{lid}\" />\n"));
+                links_section.push_str(&format!(
+                    "\t\t\t\t\t<Link Index=\"{i}\" ObjectRef=\"{lid}\" />\n"
+                ));
             }
-            links_section.push_str("\t\t\t\t</Links>\n\t\t\t</LinkContainer>\n\t\t</PersistentGroupContainer>\n");
+            links_section.push_str(
+                "\t\t\t\t</Links>\n\t\t\t</LinkContainer>\n\t\t</PersistentGroupContainer>\n",
+            );
         }
 
         let mut extra_props = String::new();
@@ -1547,16 +1565,21 @@ impl<'a> PrprojBuilder<'a> {
 
         let mut clips_xml = String::new();
         for (i, id) in item_ids.iter().enumerate() {
-            clips_xml.push_str(&format!("\t\t\t\t\t<TrackItem Index=\"{i}\" ObjectRef=\"{id}\" />\n"));
+            clips_xml.push_str(&format!(
+                "\t\t\t\t\t<TrackItem Index=\"{i}\" ObjectRef=\"{id}\" />\n"
+            ));
         }
         let mut trans_xml = String::new();
         for (i, id) in trans_ids.iter().enumerate() {
-            trans_xml.push_str(&format!("\t\t\t\t\t<TrackItem Index=\"{i}\" ObjectRef=\"{id}\" />\n"));
+            trans_xml.push_str(&format!(
+                "\t\t\t\t\t<TrackItem Index=\"{i}\" ObjectRef=\"{id}\" />\n"
+            ));
         }
 
         let mut props_xml = "\t\t\t\t\t\t<TL.SQTrackExpanded>0</TL.SQTrackExpanded>\n\
              \t\t\t\t\t\t<TL.SQTrackExpandedHeight>41</TL.SQTrackExpandedHeight>\n\
-             \t\t\t\t\t\t<TL.SQTrackShy>0</TL.SQTrackShy>\n".to_string();
+             \t\t\t\t\t\t<TL.SQTrackShy>0</TL.SQTrackShy>\n"
+            .to_string();
         if track_idx == 0 {
             props_xml.push_str("\t\t\t\t\t\t<MZ.TrackTargeted>1</MZ.TrackTargeted>\n");
         }
@@ -1654,18 +1677,23 @@ impl<'a> PrprojBuilder<'a> {
 
         let mut clips_xml = String::new();
         for (i, id) in item_ids.iter().enumerate() {
-            clips_xml.push_str(&format!("\t\t\t\t\t<TrackItem Index=\"{i}\" ObjectRef=\"{id}\" />\n"));
+            clips_xml.push_str(&format!(
+                "\t\t\t\t\t<TrackItem Index=\"{i}\" ObjectRef=\"{id}\" />\n"
+            ));
         }
         let mut trans_xml = String::new();
         for (i, id) in trans_ids.iter().enumerate() {
-            trans_xml.push_str(&format!("\t\t\t\t\t<TrackItem Index=\"{i}\" ObjectRef=\"{id}\" />\n"));
+            trans_xml.push_str(&format!(
+                "\t\t\t\t\t<TrackItem Index=\"{i}\" ObjectRef=\"{id}\" />\n"
+            ));
         }
 
         let mut props_xml = "\t\t\t\t\t\t<TL.SQTrackExpanded>0</TL.SQTrackExpanded>\n\
              \t\t\t\t\t\t<TL.SQTrackExpandedHeight>41</TL.SQTrackExpandedHeight>\n\
              \t\t\t\t\t\t<TL.SQTrackAudioKeyframeStyle>0</TL.SQTrackAudioKeyframeStyle>\n\
              \t\t\t\t\t\t<TL.SQTrackShy>0</TL.SQTrackShy>\n\
-             \t\t\t\t\t\t<CM.KeyframeMode>true</CM.KeyframeMode>\n".to_string();
+             \t\t\t\t\t\t<CM.KeyframeMode>true</CM.KeyframeMode>\n"
+            .to_string();
         if track_idx == 0 {
             props_xml.push_str("\t\t\t\t\t\t<MZ.TrackTargeted>1</MZ.TrackTargeted>\n");
         }
@@ -1768,9 +1796,13 @@ impl<'a> PrprojBuilder<'a> {
         let mut sources_xml = String::new();
         for (i, (is_uref, id)) in sources.iter().enumerate() {
             if *is_uref {
-                sources_xml.push_str(&format!("\t\t\t<Source Index=\"{i}\" ObjectURef=\"{id}\" />\n"));
+                sources_xml.push_str(&format!(
+                    "\t\t\t<Source Index=\"{i}\" ObjectURef=\"{id}\" />\n"
+                ));
             } else {
-                sources_xml.push_str(&format!("\t\t\t<Source Index=\"{i}\" ObjectRef=\"{id}\" />\n"));
+                sources_xml.push_str(&format!(
+                    "\t\t\t<Source Index=\"{i}\" ObjectRef=\"{id}\" />\n"
+                ));
             }
         }
         self.push(format!(
@@ -1973,9 +2005,9 @@ impl<'a> PrprojBuilder<'a> {
                 }
             }
             if clip.fade_out_frames > 0 {
-                let has_tail = all_transitions.iter().any(|t| {
-                    t.end_frame >= clip.end_frame - 1 && t.start_frame < clip.end_frame
-                });
+                let has_tail = all_transitions
+                    .iter()
+                    .any(|t| t.end_frame >= clip.end_frame - 1 && t.start_frame < clip.end_frame);
                 if !has_tail {
                     let dur = clip.fade_out_frames.min(clip_dur);
                     let (name, eff_id) = if kind == TrackKind::Audio {
@@ -2213,15 +2245,23 @@ impl<'a> PrprojBuilder<'a> {
         let label_xml = self.clip_label_xml(clip, seq_is_container(clip.source_kind));
         let multicam_xml = if clip.source_kind == ClipSourceKind::MulticamClip {
             let idx = mc_selected_idx.unwrap_or(0);
-            format!("\t\t\t<SelectedTrackIndex>{idx}</SelectedTrackIndex>\n\t\t\t<IsMulticam>true</IsMulticam>\n")
+            format!(
+                "\t\t\t<SelectedTrackIndex>{idx}</SelectedTrackIndex>\n\t\t\t<IsMulticam>true</IsMulticam>\n"
+            )
         } else {
             String::new()
         };
 
         let time_interp_xml = match clip.retime_interpolation {
-            RetimeInterpolation::FrameSampling => "\t\t<TimeInterpolationType>0</TimeInterpolationType>\n",
-            RetimeInterpolation::FrameBlending => "\t\t<TimeInterpolationType>1</TimeInterpolationType>\n",
-            RetimeInterpolation::OpticalFlow => "\t\t<TimeInterpolationType>2</TimeInterpolationType>\n",
+            RetimeInterpolation::FrameSampling => {
+                "\t\t<TimeInterpolationType>0</TimeInterpolationType>\n"
+            }
+            RetimeInterpolation::FrameBlending => {
+                "\t\t<TimeInterpolationType>1</TimeInterpolationType>\n"
+            }
+            RetimeInterpolation::OpticalFlow => {
+                "\t\t<TimeInterpolationType>2</TimeInterpolationType>\n"
+            }
             RetimeInterpolation::Default => "",
         };
         if let Some(ref tr) = native_tr {
@@ -2313,8 +2353,16 @@ impl<'a> PrprojBuilder<'a> {
         let tail_el = tail_tr
             .map(|id| format!("\t\t\t<TailTransition ObjectRef=\"{id}\" />\n"))
             .unwrap_or_default();
-        let cw = if clip.source_width > 0 { clip.source_width } else { seq_w };
-        let ch = if clip.source_height > 0 { clip.source_height } else { seq_h };
+        let cw = if clip.source_width > 0 {
+            clip.source_width
+        } else {
+            seq_w
+        };
+        let ch = if clip.source_height > 0 {
+            clip.source_height
+        } else {
+            seq_h
+        };
         let par_str = self
             .media_by_id
             .get(&clip.media_id)
@@ -2401,7 +2449,11 @@ impl<'a> PrprojBuilder<'a> {
         } else {
             1
         };
-        let audio_layout = if ch_count >= 2 { LAYOUT_STEREO } else { LAYOUT_MONO };
+        let audio_layout = if ch_count >= 2 {
+            LAYOUT_STEREO
+        } else {
+            LAYOUT_MONO
+        };
         let sec_ids = self.emit_secondary_contents(source_id, ch_count, start_ch);
         let mut sec_xml = String::new();
         for (i, sid) in sec_ids.iter().enumerate() {
@@ -2413,7 +2465,9 @@ impl<'a> PrprojBuilder<'a> {
         let label_xml = self.clip_label_xml(clip, seq_is_container(clip.source_kind));
         let multicam_xml = if clip.source_kind == ClipSourceKind::MulticamClip {
             let idx = mc_selected_idx.unwrap_or(0);
-            format!("\t\t\t<SelectedTrackIndex>{idx}</SelectedTrackIndex>\n\t\t\t<IsMulticam>true</IsMulticam>\n")
+            format!(
+                "\t\t\t<SelectedTrackIndex>{idx}</SelectedTrackIndex>\n\t\t\t<IsMulticam>true</IsMulticam>\n"
+            )
         } else {
             String::new()
         };
@@ -2424,8 +2478,12 @@ impl<'a> PrprojBuilder<'a> {
             ""
         };
         let audio_scaler_xml = match clip.maintain_audio_pitch {
-            Some(true) => "\t\t<AudioTimeScalerSettings>{\"m\":2,\"mp\":true,\"p\":0,\"t\":0,\"v\":1}</AudioTimeScalerSettings>\n",
-            Some(false) => "\t\t<AudioTimeScalerSettings>{\"m\":2,\"mp\":false,\"p\":0,\"t\":0,\"v\":1}</AudioTimeScalerSettings>\n",
+            Some(true) => {
+                "\t\t<AudioTimeScalerSettings>{\"m\":2,\"mp\":true,\"p\":0,\"t\":0,\"v\":1}</AudioTimeScalerSettings>\n"
+            }
+            Some(false) => {
+                "\t\t<AudioTimeScalerSettings>{\"m\":2,\"mp\":false,\"p\":0,\"t\":0,\"v\":1}</AudioTimeScalerSettings>\n"
+            }
             None => "",
         };
 
@@ -2529,23 +2587,24 @@ impl<'a> PrprojBuilder<'a> {
         kind: TrackKind,
     ) -> Option<(u64, String, u64, i64, Option<u32>)> {
         if clip.source_kind != ClipSourceKind::Media
-            && let Some(sh) = self.seq_handles.get(&clip.media_id).cloned() {
-                let src_id = if kind == TrackKind::Video {
-                    sh.video_source_id
-                } else {
-                    sh.audio_source_id
-                };
-                let angle_idx = if clip.source_kind == ClipSourceKind::MulticamClip {
-                    Some(resolve_multicam_angle_index(
-                        clip.active_angle.as_deref(),
-                        &sh.track_names,
-                    ))
-                } else {
-                    None
-                };
-                let empty_markers = self.emit_markers(&[], Rational::FPS_25);
-                return Some((src_id, sh.master_clip_uid, empty_markers, 0, angle_idx));
-            }
+            && let Some(sh) = self.seq_handles.get(&clip.media_id).cloned()
+        {
+            let src_id = if kind == TrackKind::Video {
+                sh.video_source_id
+            } else {
+                sh.audio_source_id
+            };
+            let angle_idx = if clip.source_kind == ClipSourceKind::MulticamClip {
+                Some(resolve_multicam_angle_index(
+                    clip.active_angle.as_deref(),
+                    &sh.track_names,
+                ))
+            } else {
+                None
+            };
+            let empty_markers = self.emit_markers(&[], Rational::FPS_25);
+            return Some((src_id, sh.master_clip_uid, empty_markers, 0, angle_idx));
+        }
 
         let handle = self
             .media_by_id
@@ -2596,11 +2655,14 @@ impl<'a> PrprojBuilder<'a> {
         };
 
         if let (Some(in_t), Some(out_t)) = (clip.source_in_ticks, clip.source_out_ticks)
-            && out_t > in_t {
-                return (in_t, out_t, speed_xml, reverse_xml);
-            }
+            && out_t > in_t
+        {
+            return (in_t, out_t, speed_xml, reverse_xml);
+        }
 
-        let source_span = ((timeline_dur_ticks as f64) * speed_factor).round().max(1.0) as i64;
+        let source_span = ((timeline_dur_ticks as f64) * speed_factor)
+            .round()
+            .max(1.0) as i64;
         let resolve_record_domain_in = self.source_format == NleFormat::DaVinciResolve
             && !is_freeze
             && clip.speed_keyframes.is_empty();
@@ -2905,7 +2967,9 @@ impl<'a> PrprojBuilder<'a> {
 
         let mut comps_xml = String::new();
         for (i, cid) in audio_comp_ids.iter().enumerate() {
-            comps_xml.push_str(&format!("\t\t\t\t<Component Index=\"{i}\" ObjectRef=\"{cid}\" />\n"));
+            comps_xml.push_str(&format!(
+                "\t\t\t\t<Component Index=\"{i}\" ObjectRef=\"{cid}\" />\n"
+            ));
         }
 
         let chain_id = self.alloc_id();
@@ -3093,7 +3157,9 @@ impl<'a> PrprojBuilder<'a> {
         if !comp_ids.is_empty() {
             comp_xml.push_str("\t\t\t<Components Version=\"1\">\n");
             for (i, cid) in comp_ids.iter().enumerate() {
-                comp_xml.push_str(&format!("\t\t\t\t<Component Index=\"{i}\" ObjectRef=\"{cid}\" />\n"));
+                comp_xml.push_str(&format!(
+                    "\t\t\t\t<Component Index=\"{i}\" ObjectRef=\"{cid}\" />\n"
+                ));
             }
             comp_xml.push_str("\t\t\t</Components>\n");
         }
@@ -3153,11 +3219,7 @@ impl<'a> PrprojBuilder<'a> {
         } else {
             &[]
         };
-        let scale_w_kfs: &[ScalarKeyframe] = if !uniform {
-            &m.scale_keyframes
-        } else {
-            &[]
-        };
+        let scale_w_kfs: &[ScalarKeyframe] = if !uniform { &m.scale_keyframes } else { &[] };
 
         let p_pos = self.emit_point_param_kf(
             "Position",
@@ -3278,7 +3340,9 @@ impl<'a> PrprojBuilder<'a> {
         ];
         let mut params_xml = String::new();
         for (i, pid) in params.iter().enumerate() {
-            params_xml.push_str(&format!("\t\t\t\t<Param Index=\"{i}\" ObjectRef=\"{pid}\" />\n"));
+            params_xml.push_str(&format!(
+                "\t\t\t\t<Param Index=\"{i}\" ObjectRef=\"{pid}\" />\n"
+            ));
         }
 
         let cid = self.alloc_id();
@@ -3361,12 +3425,13 @@ impl<'a> PrprojBuilder<'a> {
         let mut tint = lum.tint.unwrap_or(0.0);
         let mut exp = lum.exposure.unwrap_or(0.0);
         if let Some([or, og, ob]) = lum.offset_rgb
-            && [or, og, ob].iter().all(|v| v.is_finite()) {
-                let oy = 0.2126 * or + 0.7152 * og + 0.0722 * ob;
-                exp = (exp + oy * 1.2).clamp(-5.0, 5.0);
-                temp = (temp + (or - ob) * 120.0).clamp(-100.0, 100.0);
-                tint = (tint + ((or + ob) * 0.5 - og) * 120.0).clamp(-100.0, 100.0);
-            }
+            && [or, og, ob].iter().all(|v| v.is_finite())
+        {
+            let oy = 0.2126 * or + 0.7152 * og + 0.0722 * ob;
+            exp = (exp + oy * 1.2).clamp(-5.0, 5.0);
+            temp = (temp + (or - ob) * 120.0).clamp(-100.0, 100.0);
+            tint = (tint + ((or + ob) * 0.5 - og) * 120.0).clamp(-100.0, 100.0);
+        }
         let has_basic = lum.temperature.is_some()
             || temp.abs() > 1e-6
             || lum.tint.is_some()
@@ -3433,7 +3498,9 @@ impl<'a> PrprojBuilder<'a> {
 
         let mut params_xml = String::new();
         for (i, pid) in params.iter().enumerate() {
-            params_xml.push_str(&format!("\t\t\t\t<Param Index=\"{i}\" ObjectRef=\"{pid}\" />\n"));
+            params_xml.push_str(&format!(
+                "\t\t\t\t<Param Index=\"{i}\" ObjectRef=\"{pid}\" />\n"
+            ));
         }
         let cid = self.alloc_id();
         self.push(format!(
@@ -3739,7 +3806,11 @@ impl<'a> PrprojBuilder<'a> {
                 if n == "hstrength" {
                     Some((v * 60.0).clamp(1.0, 100.0))
                 } else if n == "amount" || n == "blurriness" {
-                    Some(if v <= 1.0 { (v * 60.0).clamp(1.0, 100.0) } else { v.clamp(0.0, 200.0) })
+                    Some(if v <= 1.0 {
+                        (v * 60.0).clamp(1.0, 100.0)
+                    } else {
+                        v.clamp(0.0, 200.0)
+                    })
                 } else {
                     None
                 }
@@ -3749,7 +3820,8 @@ impl<'a> PrprojBuilder<'a> {
         let p_amt = self.emit_float_param("Amount", 3, amount, 0.0, 1000.0, Some(100.0), None);
         let p_thick = self.emit_float_param("Thickness", 4, amount, 0.0, 1000.0, Some(100.0), None);
         let p_unif = self.emit_bool_param("Uniform Blur", 5, true);
-        let sub_xml = self.emit_mask_subcomponents(&eff.masks, in_ticks, speed_factor, frame_w, frame_h);
+        let sub_xml =
+            self.emit_mask_subcomponents(&eff.masks, in_ticks, speed_factor, frame_w, frame_h);
 
         let cid = self.alloc_id();
         self.push(format!(
@@ -3786,7 +3858,11 @@ impl<'a> PrprojBuilder<'a> {
             .find_map(|p| {
                 let n = p.name.trim().to_ascii_lowercase();
                 if n == "num. tiles" || n == "pixelfrequency" || n == "scale" {
-                    p.value.trim().parse::<f64>().ok().map(|v| v.clamp(4.0, 200.0))
+                    p.value
+                        .trim()
+                        .parse::<f64>()
+                        .ok()
+                        .map(|v| v.clamp(4.0, 200.0))
                 } else {
                     None
                 }
@@ -3794,9 +3870,12 @@ impl<'a> PrprojBuilder<'a> {
             .unwrap_or(48.0);
 
         let p_tiles = self.emit_float_param("Num. Tiles", 4, tiles, 1.0, 1000.0, Some(200.0), None);
-        let p_height = self.emit_float_param("Tile Height", 16, 80.0, 1.0, 500.0, Some(200.0), None);
-        let p_round = self.emit_float_param("Tile Roundness", 15, 20.0, 0.0, 100.0, Some(100.0), None);
-        let sub_xml = self.emit_mask_subcomponents(&eff.masks, in_ticks, speed_factor, frame_w, frame_h);
+        let p_height =
+            self.emit_float_param("Tile Height", 16, 80.0, 1.0, 500.0, Some(200.0), None);
+        let p_round =
+            self.emit_float_param("Tile Roundness", 15, 20.0, 0.0, 100.0, Some(100.0), None);
+        let sub_xml =
+            self.emit_mask_subcomponents(&eff.masks, in_ticks, speed_factor, frame_w, frame_h);
 
         let cid = self.alloc_id();
         self.push(format!(
@@ -3849,15 +3928,23 @@ impl<'a> PrprojBuilder<'a> {
                     "distortamount" | "distortion amount" => add_mapped("Distortion Amount", 1, v),
                     "distortscale" | "distortion scale" => add_mapped("Distortion Scale", 2, v),
                     "blurradius" | "blur radius" => add_mapped("Blur Radius", 3, v),
-                    "mosaicblocksize" | "mosaic block size" => add_mapped("Mosaic Block Size", 4, v),
+                    "mosaicblocksize" | "mosaic block size" => {
+                        add_mapped("Mosaic Block Size", 4, v)
+                    }
                     "randomseed" | "random seed" => add_mapped("Random Seed", 5, v),
                     "temporaljitter" | "temporal jitter" => add_mapped("Temporal Jitter", 6, v),
                     "blackout" => add_mapped("Blackout", 7, v),
-                    "bluraftermosaic" | "blur after mosaic" => add_mapped("Blur After Mosaic", 9, v),
+                    "bluraftermosaic" | "blur after mosaic" => {
+                        add_mapped("Blur After Mosaic", 9, v)
+                    }
                     "desaturate" => add_mapped("Desaturate", 10, v),
                     "cellnoise" | "cell noise" => add_mapped("Cell Noise", 13, v),
-                    "colournoise" | "colour noise" | "color noise" => add_mapped("Colour Noise", 14, v),
-                    "enabledistortion" | "enable distortion" => add_mapped("Enable Distortion", 15, v),
+                    "colournoise" | "colour noise" | "color noise" => {
+                        add_mapped("Colour Noise", 14, v)
+                    }
+                    "enabledistortion" | "enable distortion" => {
+                        add_mapped("Enable Distortion", 15, v)
+                    }
                     "enableblur" | "enable blur" => add_mapped("Enable Blur", 16, v),
                     "enablemosaic" | "enable mosaic" => add_mapped("Enable Mosaic", 17, v),
                     "smoothjitter" | "smooth jitter" => add_mapped("Smooth Jitter", 18, v),
@@ -3873,12 +3960,15 @@ impl<'a> PrprojBuilder<'a> {
         } else {
             let mut s = String::from("\t\t\t<Params Version=\"1\">\n");
             for (i, pid) in param_ids.iter().enumerate() {
-                s.push_str(&format!("\t\t\t\t<Param Index=\"{i}\" ObjectRef=\"{pid}\" />\n"));
+                s.push_str(&format!(
+                    "\t\t\t\t<Param Index=\"{i}\" ObjectRef=\"{pid}\" />\n"
+                ));
             }
             s.push_str("\t\t\t</Params>\n");
             s
         };
-        let sub_xml = self.emit_mask_subcomponents(&eff.masks, in_ticks, speed_factor, frame_w, frame_h);
+        let sub_xml =
+            self.emit_mask_subcomponents(&eff.masks, in_ticks, speed_factor, frame_w, frame_h);
 
         let cid = self.alloc_id();
         self.push(format!(
@@ -3934,7 +4024,10 @@ impl<'a> PrprojBuilder<'a> {
                         * speed_factor.max(1e-4)
                         * ADOBE_TICKS_PER_SECOND as f64)
                         .round() as i64;
-                s.push_str(&format!("{t},{:.6}:{:.6},0,0,0,0,0,0,5,4,0,0,0,0;", kf.x, kf.y));
+                s.push_str(&format!(
+                    "{t},{:.6}:{:.6},0,0,0,0,0,0,5,4,0,0,0,0;",
+                    kf.x, kf.y
+                ));
             }
             (
                 "\t\t<IsTimeVarying>true</IsTimeVarying>\n".to_string(),
@@ -4113,7 +4206,10 @@ impl<'a> PrprojBuilder<'a> {
             };
             let color_argb = marker_color_to_premiere_argb(&m.color);
             let mut inner = serde_json::Map::new();
-            inner.insert("mComment".into(), serde_json::Value::String(m.comment.clone()));
+            inner.insert(
+                "mComment".into(),
+                serde_json::Value::String(m.comment.clone()),
+            );
             if dur_ticks > 0 {
                 inner.insert(
                     "mDuration".into(),
@@ -4129,7 +4225,10 @@ impl<'a> PrprojBuilder<'a> {
                     }]),
                 );
             }
-            inner.insert("mMarkerID".into(), serde_json::Value::String(marker_uid.clone()));
+            inner.insert(
+                "mMarkerID".into(),
+                serde_json::Value::String(marker_uid.clone()),
+            );
             inner.insert("mName".into(), serde_json::Value::String(m.name.clone()));
             inner.insert(
                 "mStartTime".into(),
@@ -4193,7 +4292,10 @@ impl<'a> PrprojBuilder<'a> {
             let mut child_bins: HashMap<String, Vec<String>> = HashMap::new();
             for bin in &project.bins {
                 let buid = bin_uid_by_id[&bin.id].clone();
-                if let Some(pid) = bin.parent_id.as_ref().filter(|p| bin_uid_by_id.contains_key(*p))
+                if let Some(pid) = bin
+                    .parent_id
+                    .as_ref()
+                    .filter(|p| bin_uid_by_id.contains_key(*p))
                 {
                     child_bins.entry(pid.clone()).or_default().push(buid);
                 } else {
@@ -4209,15 +4311,17 @@ impl<'a> PrprojBuilder<'a> {
                 }
                 for path in &bin.media_paths {
                     if let Some(mh) = self.media_by_path.get(path)
-                        && placed_cpis.insert(mh.clip_project_item_uid.clone()) {
-                            items.push(mh.clip_project_item_uid.clone());
-                        }
+                        && placed_cpis.insert(mh.clip_project_item_uid.clone())
+                    {
+                        items.push(mh.clip_project_item_uid.clone());
+                    }
                 }
                 for sid in &bin.sequence_ids {
                     if let Some(sh) = self.seq_handles.get(sid)
-                        && placed_cpis.insert(sh.clip_project_item_uid.clone()) {
-                            items.push(sh.clip_project_item_uid.clone());
-                        }
+                        && placed_cpis.insert(sh.clip_project_item_uid.clone())
+                    {
+                        items.push(sh.clip_project_item_uid.clone());
+                    }
                 }
                 self.emit_bin_item(&buid, &bin.name, &items, &bin.custom_metadata);
                 report.bins_created += 1;
@@ -4227,9 +4331,10 @@ impl<'a> PrprojBuilder<'a> {
         // Place any remaining unbinned sequences and media items directly in Root Bin
         for seq in sequences {
             if let Some(sh) = self.seq_handles.get(&seq.id)
-                && placed_cpis.insert(sh.clip_project_item_uid.clone()) {
-                    root_items.push(sh.clip_project_item_uid.clone());
-                }
+                && placed_cpis.insert(sh.clip_project_item_uid.clone())
+            {
+                root_items.push(sh.clip_project_item_uid.clone());
+            }
         }
         let mut media_cpis: Vec<String> = self
             .media_by_id
@@ -4247,7 +4352,9 @@ impl<'a> PrprojBuilder<'a> {
 
         let mut items_xml = String::new();
         for (i, uid) in root_items.iter().enumerate() {
-            items_xml.push_str(&format!("\t\t\t\t<Item Index=\"{i}\" ObjectURef=\"{uid}\" />\n"));
+            items_xml.push_str(&format!(
+                "\t\t\t\t<Item Index=\"{i}\" ObjectURef=\"{uid}\" />\n"
+            ));
         }
         self.push(format!(
             "\t<RootProjectItem ObjectUID=\"{root_bin_uid}\" ClassID=\"1c307a89-9318-47d7-a583-bf2553736543\" Version=\"1\">\n\
@@ -4386,7 +4493,8 @@ fn map_video_transition<'a>(name: &'a str, effect_id: &'a str) -> (&'a str, &'a 
         ("Non-Additive Dissolve", "AE.ADBE Non-Additive Dissolve")
     } else if lower.contains("additive") {
         ("Additive Dissolve", "AE.ADBE Additive Dissolve")
-    } else if lower.contains("morph cut") || lower.contains("smooth cut") || lower.contains("flow") {
+    } else if lower.contains("morph cut") || lower.contains("smooth cut") || lower.contains("flow")
+    {
         ("Morph Cut", "AE.ADBE Morph Cut")
     } else if lower.contains("film dissolve") {
         ("Film Dissolve", "AE.ADBE Film Dissolve")
@@ -4510,6 +4618,3 @@ fn xml_escape(input: &str) -> String {
     }
     out
 }
-
-#[allow(dead_code)]
-fn _unused_msg_check(_: ConversionMessage, _: Severity) {}

@@ -5,8 +5,8 @@ pub mod reader;
 pub mod writer;
 
 pub use fixture::{sample_prproj_xml, write_sample_prproj};
-pub use reader::{parse_prproj_xml, read_prproj_file, PremiereReader};
-pub use writer::{build_prproj_xml, write_prproj_file, PremiereWriter};
+pub use reader::{PremiereReader, parse_prproj_xml, read_prproj_file};
+pub use writer::{PremiereWriter, build_prproj_xml, write_prproj_file};
 
 #[cfg(test)]
 mod tests {
@@ -18,7 +18,10 @@ mod tests {
         let xml = sample_prproj_xml();
         let project = parse_prproj_xml(&xml, "Studio Demo").expect("parse sample prproj");
         assert_eq!(project.name, "Studio Demo");
-        assert_eq!(project.color_config.working_space.as_deref(), Some("Rec. 709"));
+        assert_eq!(
+            project.color_config.working_space.as_deref(),
+            Some("Rec. 709")
+        );
         assert_eq!(project.bins.len(), 2);
         assert_eq!(project.sequences.len(), 1);
 
@@ -141,13 +144,19 @@ mod tests {
         let vclip = &seq.video_tracks[0].clips[0];
         assert_eq!(vclip.media_path, "/Volumes/Media/CameraA.mp4");
         assert_eq!(seq.video_tracks[0].transitions.len(), 1);
-        assert_eq!(seq.video_tracks[0].transitions[0].effect_id, "AE.Impact_Whip");
+        assert_eq!(
+            seq.video_tracks[0].transitions[0].effect_id,
+            "AE.Impact_Whip"
+        );
 
         // Audio clip channel index (0-based 1 -> 1-based 2), Essential Sound, and omitted Start=0 transition
         let aclip = &seq.audio_tracks[0].clips[0];
         assert_eq!(aclip.audio_channel, 2);
         assert_eq!(aclip.effects.len(), 1);
-        assert_eq!(aclip.effects[0].match_name, "Premiere.EssentialSound.dialog");
+        assert_eq!(
+            aclip.effects[0].match_name,
+            "Premiere.EssentialSound.dialog"
+        );
         assert_eq!(seq.audio_tracks[0].transitions.len(), 1);
         assert_eq!(seq.audio_tracks[0].transitions[0].start_frame, 0);
         assert_eq!(seq.audio_tracks[0].transitions[0].end_frame, 7);
@@ -268,10 +277,18 @@ mod tests {
         assert_eq!(project.media_assets.len(), 1);
         assert_eq!(project.media_assets[0].frame_rate, Rational::FPS_25);
 
-        let mc_seq = project.sequences.iter().find(|s| s.id == "mc-src-uid").unwrap();
+        let mc_seq = project
+            .sequences
+            .iter()
+            .find(|s| s.id == "mc-src-uid")
+            .unwrap();
         assert_eq!(mc_seq.kind, SequenceKind::MulticamClip);
 
-        let main = project.sequences.iter().find(|s| s.id == "main-seq-uid").unwrap();
+        let main = project
+            .sequences
+            .iter()
+            .find(|s| s.id == "main-seq-uid")
+            .unwrap();
         let clips = &main.video_tracks[0].clips;
         assert_eq!(clips.len(), 3);
 
@@ -309,7 +326,10 @@ mod tests {
                     parent_id: None,
                     media_paths: vec!["/Media/ÖgonKrålærepø.mov".into()],
                     sequence_ids: vec![],
-                    custom_metadata: BTreeMap::from([("External.Folder.Id".into(), "folder-01".into())]),
+                    custom_metadata: BTreeMap::from([(
+                        "External.Folder.Id".into(),
+                        "folder-01".into(),
+                    )]),
                 },
                 ProjectBin {
                     id: "bin-seqs".into(),
@@ -346,8 +366,14 @@ mod tests {
                     ("Tape Name".into(), "CARD_A01".into()),
                 ]),
                 custom_metadata: BTreeMap::from([
-                    ("External.Item.Id".into(), "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".into()),
-                    ("External.Artifact".into(), r#"{"type":"Segment","id":"seg-1"}"#.into()),
+                    (
+                        "External.Item.Id".into(),
+                        "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".into(),
+                    ),
+                    (
+                        "External.Artifact".into(),
+                        r#"{"type":"Segment","id":"seg-1"}"#.into(),
+                    ),
                 ]),
             }],
             sequences: vec![
@@ -362,55 +388,53 @@ mod tests {
                     start_tc_frame: 0,
                     mark_in: None,
                     mark_out: None,
-                    video_tracks: vec![
-                        Track {
-                            index: 1,
-                            kind: TrackKind::Video,
-                            name: "Camera 1".into(),
+                    video_tracks: vec![Track {
+                        index: 1,
+                        kind: TrackKind::Video,
+                        name: "Camera 1".into(),
+                        enabled: true,
+                        locked: false,
+                        muted: false,
+                        solo: false,
+                        audio_channels: 0,
+                        output_bus_id: None,
+                        clips: vec![Clip {
+                            id: "ang1".into(),
+                            name: "ÖgonKrålærepø.mov".into(),
+                            media_id: "m1".into(),
+                            media_path: "/Media/ÖgonKrålærepø.mov".into(),
+                            media_kind: MediaKind::Video,
+                            source_kind: ClipSourceKind::Media,
+                            active_angle: None,
+                            start_frame: 0,
+                            end_frame: 200,
+                            source_in_frame: 0,
+                            source_out_frame: 200,
+                            source_in_ticks: None,
+                            source_out_ticks: None,
+                            source_fps: Rational::FPS_25,
+                            source_width: 3840,
+                            source_height: 2160,
+                            speed_percent: 100.0,
+                            reversed: false,
+                            speed_keyframes: vec![],
+                            retime_interpolation: RetimeInterpolation::Default,
                             enabled: true,
-                            locked: false,
-                            muted: false,
-                            solo: false,
-                            audio_channels: 0,
-                            output_bus_id: None,
-                            clips: vec![Clip {
-                                id: "ang1".into(),
-                                name: "ÖgonKrålærepø.mov".into(),
-                                media_id: "m1".into(),
-                                media_path: "/Media/ÖgonKrålærepø.mov".into(),
-                                media_kind: MediaKind::Video,
-                                source_kind: ClipSourceKind::Media,
-                                active_angle: None,
-                                start_frame: 0,
-                                end_frame: 200,
-                                source_in_frame: 0,
-                                source_out_frame: 200,
-                                source_in_ticks: None,
-                                source_out_ticks: None,
-                                source_fps: Rational::FPS_25,
-                                source_width: 3840,
-                                source_height: 2160,
-                                speed_percent: 100.0,
-                                reversed: false,
-                                speed_keyframes: vec![],
-                                retime_interpolation: RetimeInterpolation::Default,
-                                enabled: true,
-                                audio_channel: 1,
-                                link_group_id: None,
-                                label_name: None,
-                                label_preset_index: None,
-                                motion: MotionTransform::default(),
-                                opacity: 100.0,
-                                blend_mode: BlendMode::Normal,
-                                lumetri_effects: vec![],
-                                effects: vec![],
-                                markers: vec![],
-                                ..Default::default()
-                            }],
-                            transitions: vec![],
+                            audio_channel: 1,
+                            link_group_id: None,
+                            label_name: None,
+                            label_preset_index: None,
+                            motion: MotionTransform::default(),
+                            opacity: 100.0,
+                            blend_mode: BlendMode::Normal,
+                            lumetri_effects: vec![],
+                            effects: vec![],
                             markers: vec![],
-                        },
-                    ],
+                            ..Default::default()
+                        }],
+                        transitions: vec![],
+                        markers: vec![],
+                    }],
                     audio_tracks: vec![],
                     audio_buses: vec![],
                     markers: vec![],
@@ -646,11 +670,17 @@ mod tests {
         assert_eq!(reread.media_assets.len(), 1);
         assert_eq!(reread.media_assets[0].path, "/Media/ÖgonKrålærepø.mov");
         assert_eq!(
-            reread.media_assets[0].metadata.get("Description").map(String::as_str),
+            reread.media_assets[0]
+                .metadata
+                .get("Description")
+                .map(String::as_str),
             Some("Field interview")
         );
         assert_eq!(
-            reread.media_assets[0].metadata.get("Tape Name").map(String::as_str),
+            reread.media_assets[0]
+                .metadata
+                .get("Tape Name")
+                .map(String::as_str),
             Some("CARD_A01")
         );
         assert_eq!(
@@ -668,11 +698,18 @@ mod tests {
             Some(r#"{"type":"Segment","id":"seg-1"}"#)
         );
         assert_eq!(
-            reread.custom_metadata_schema.get("External.Item.Id").map(String::as_str),
+            reread
+                .custom_metadata_schema
+                .get("External.Item.Id")
+                .map(String::as_str),
             Some("External Item ID")
         );
 
-        let mc_seq = reread.sequences.iter().find(|s| s.name == "MC_3Cam").unwrap();
+        let mc_seq = reread
+            .sequences
+            .iter()
+            .find(|s| s.name == "MC_3Cam")
+            .unwrap();
         assert_eq!(mc_seq.kind, SequenceKind::MulticamClip);
 
         let main = reread
@@ -696,9 +733,15 @@ mod tests {
         assert_eq!(main.markers[0].comment, "Check dissolve & multicam");
         assert_eq!(main.markers[0].color, "Purple");
         assert_eq!(main.video_tracks[0].transitions.len(), 1);
-        assert_eq!(main.video_tracks[0].transitions[0].effect_id, "AE.ADBE Cross Dissolve");
+        assert_eq!(
+            main.video_tracks[0].transitions[0].effect_id,
+            "AE.ADBE Cross Dissolve"
+        );
         assert_eq!(main.audio_tracks[0].transitions.len(), 1);
-        assert_eq!(main.audio_tracks[0].transitions[0].effect_id, "Constant Power");
+        assert_eq!(
+            main.audio_tracks[0].transitions[0].effect_id,
+            "Constant Power"
+        );
         assert!(main.audio_tracks[0].locked);
 
         let v0 = &main.video_tracks[0].clips[0];
@@ -976,8 +1019,15 @@ mod tests {
         .expect("build prproj");
         let reread = parse_prproj_xml(&xml, "NonUniformScale").expect("reread prproj");
         let clip = &reread.sequences[0].video_tracks[0].clips[0];
-        assert!((clip.motion.scale - 80.0).abs() < 1e-4, "expected width scale 80, got {}", clip.motion.scale);
-        assert_eq!(clip.motion.scale_y.map(|v| (v - 135.0).abs() < 1e-4), Some(true));
+        assert!(
+            (clip.motion.scale - 80.0).abs() < 1e-4,
+            "expected width scale 80, got {}",
+            clip.motion.scale
+        );
+        assert_eq!(
+            clip.motion.scale_y.map(|v| (v - 135.0).abs() < 1e-4),
+            Some(true)
+        );
 
         // 2. Parse Premiere AE.ADBE Time Remapping variable speed ramp keyframes
         // 4s clip at 25fps: 0s=50%, 2s=50% (1s source), 4s=250% (+3s source => 4s total source => 100% avg)
@@ -1023,7 +1073,10 @@ mod tests {
 
         let parsed = parse_prproj_xml(tr_xml, "SpeedRampTest").expect("parse time remapping");
         let rclip = &parsed.sequences[0].video_tracks[0].clips[0];
-        assert!(rclip.effects.is_empty(), "Time Remapping should not leak into unmapped effects");
+        assert!(
+            rclip.effects.is_empty(),
+            "Time Remapping should not leak into unmapped effects"
+        );
         assert_eq!(rclip.speed_keyframes.len(), 3);
         assert!((rclip.speed_keyframes[0].timeline_sec - 0.0).abs() < 1e-6);
         assert!((rclip.speed_keyframes[1].timeline_sec - 2.0).abs() < 1e-6);
@@ -1106,29 +1159,70 @@ mod tests {
                             anchor_y: -0.05,
                             has_keyframes: true,
                             position_keyframes: vec![
-                                PointKeyframe { time_sec: 0.0, x: -0.1, y: 0.05 },
-                                PointKeyframe { time_sec: 2.0, x: 0.15, y: -0.05 },
-                                PointKeyframe { time_sec: 4.0, x: 0.0, y: 0.0 },
+                                PointKeyframe {
+                                    time_sec: 0.0,
+                                    x: -0.1,
+                                    y: 0.05,
+                                },
+                                PointKeyframe {
+                                    time_sec: 2.0,
+                                    x: 0.15,
+                                    y: -0.05,
+                                },
+                                PointKeyframe {
+                                    time_sec: 4.0,
+                                    x: 0.0,
+                                    y: 0.0,
+                                },
                             ],
                             scale_keyframes: vec![
-                                ScalarKeyframe { time_sec: 0.0, value: 100.0 },
-                                ScalarKeyframe { time_sec: 4.0, value: 130.0 },
+                                ScalarKeyframe {
+                                    time_sec: 0.0,
+                                    value: 100.0,
+                                },
+                                ScalarKeyframe {
+                                    time_sec: 4.0,
+                                    value: 130.0,
+                                },
                             ],
                             rotation_keyframes: vec![
-                                ScalarKeyframe { time_sec: 0.0, value: 0.0 },
-                                ScalarKeyframe { time_sec: 4.0, value: 12.5 },
+                                ScalarKeyframe {
+                                    time_sec: 0.0,
+                                    value: 0.0,
+                                },
+                                ScalarKeyframe {
+                                    time_sec: 4.0,
+                                    value: 12.5,
+                                },
                             ],
                             anchor_keyframes: vec![
-                                PointKeyframe { time_sec: 0.0, x: 0.05, y: -0.05 },
-                                PointKeyframe { time_sec: 4.0, x: 0.10, y: 0.0 },
+                                PointKeyframe {
+                                    time_sec: 0.0,
+                                    x: 0.05,
+                                    y: -0.05,
+                                },
+                                PointKeyframe {
+                                    time_sec: 4.0,
+                                    x: 0.10,
+                                    y: 0.0,
+                                },
                             ],
                             ..Default::default()
                         },
                         opacity: 0.0,
                         opacity_keyframes: vec![
-                            ScalarKeyframe { time_sec: 0.0, value: 0.0 },
-                            ScalarKeyframe { time_sec: 1.0, value: 100.0 },
-                            ScalarKeyframe { time_sec: 4.0, value: 50.0 },
+                            ScalarKeyframe {
+                                time_sec: 0.0,
+                                value: 0.0,
+                            },
+                            ScalarKeyframe {
+                                time_sec: 1.0,
+                                value: 100.0,
+                            },
+                            ScalarKeyframe {
+                                time_sec: 4.0,
+                                value: 50.0,
+                            },
                         ],
                         fade_in_frames: 12,
                         fade_out_frames: 15,
@@ -1162,9 +1256,18 @@ mod tests {
                             audio_channel: 1,
                             volume_db: -12.0,
                             volume_keyframes: vec![
-                                ScalarKeyframe { time_sec: 0.0, value: -12.0 },
-                                ScalarKeyframe { time_sec: 2.0, value: 3.5 },
-                                ScalarKeyframe { time_sec: 4.0, value: -6.0 },
+                                ScalarKeyframe {
+                                    time_sec: 0.0,
+                                    value: -12.0,
+                                },
+                                ScalarKeyframe {
+                                    time_sec: 2.0,
+                                    value: 3.5,
+                                },
+                                ScalarKeyframe {
+                                    time_sec: 4.0,
+                                    value: -6.0,
+                                },
                             ],
                             fade_in_frames: 10,
                             fade_out_frames: 20,
@@ -1205,7 +1308,10 @@ mod tests {
         )
         .expect("build prproj");
         assert!(
-            !report.messages.iter().any(|m| m.code == "CLIP_VOLUME_NOT_WRITTEN"),
+            !report
+                .messages
+                .iter()
+                .any(|m| m.code == "CLIP_VOLUME_NOT_WRITTEN"),
             "clip audio volume should now be written natively without warning"
         );
 
@@ -1226,7 +1332,10 @@ mod tests {
         assert!((vclip.opacity_keyframes[0].value - 0.0).abs() < 1e-3);
         assert!((vclip.opacity_keyframes[1].value - 100.0).abs() < 1e-3);
         assert!((vclip.opacity_keyframes[2].value - 50.0).abs() < 1e-3);
-        assert!(vclip.effects.is_empty(), "standard Opacity keyframes should not be flagged as unmapped");
+        assert!(
+            vclip.effects.is_empty(),
+            "standard Opacity keyframes should not be flagged as unmapped"
+        );
 
         // Native audio clip volume (both animated and static) round-trips cleanly
         let aclip1 = &vseq.audio_tracks[0].clips[0];
@@ -1478,7 +1587,10 @@ mod tests {
         )
         .expect("build prproj");
         assert!(
-            report.messages.iter().any(|m| m.code == "SPEED_RAMP_NATIVE" && m.severity == Severity::Info),
+            report
+                .messages
+                .iter()
+                .any(|m| m.code == "SPEED_RAMP_NATIVE" && m.severity == Severity::Info),
             "expected native Time Remapping info message"
         );
         assert!(
@@ -1490,7 +1602,10 @@ mod tests {
         let seq = &reread.sequences[0];
 
         let v1 = &seq.video_tracks[0].clips[0];
-        assert!(v1.effects.is_empty(), "Flip/Time Remapping must not leak into unmapped effects");
+        assert!(
+            v1.effects.is_empty(),
+            "Flip/Time Remapping must not leak into unmapped effects"
+        );
         assert!(v1.motion.flip_h);
         assert!(!v1.motion.flip_v);
         assert_eq!(v1.speed_keyframes.len(), 3);
@@ -1508,7 +1623,10 @@ mod tests {
         assert!(v2.effects.is_empty());
 
         let a1 = &seq.audio_tracks[0].clips[0];
-        assert!(a1.effects.is_empty(), "Panner/PitchShifter must not leak into unmapped effects");
+        assert!(
+            a1.effects.is_empty(),
+            "Panner/PitchShifter must not leak into unmapped effects"
+        );
         assert!((a1.volume_db - (-4.0)).abs() < 0.05);
         assert!((a1.pan - (-35.0)).abs() < 1e-3);
         assert!(a1.pan_keyframes.is_empty());
@@ -1709,15 +1827,20 @@ mod tests {
         assert!((a0.speed_percent - (-93.8)).abs() < 0.05);
 
         // Round-trip back through native .prproj writer and verify XML uses native <TimeRemapping>
-        let (out_xml, report) = build_prproj_xml(&parsed, &ConversionOptions::default())
-            .expect("build native prproj");
+        let (out_xml, report) =
+            build_prproj_xml(&parsed, &ConversionOptions::default()).expect("build native prproj");
         assert!(out_xml.contains("<TimeRemapping ObjectID="));
         assert!(out_xml.contains("<TimeComponentParam ObjectID="));
         assert!(out_xml.contains(",7,0,0,0,0,0;"));
         assert!(out_xml.contains(",8,0,0,0,0,0;"));
         assert!(out_xml.contains("<MaintainAudioPitch>true</MaintainAudioPitch>"));
         assert!(!out_xml.contains("AE.ADBE Time Remapping"));
-        assert!(report.messages.iter().any(|m| m.code == "SPEED_RAMP_NATIVE"));
+        assert!(
+            report
+                .messages
+                .iter()
+                .any(|m| m.code == "SPEED_RAMP_NATIVE")
+        );
 
         let reread = parse_prproj_xml(&out_xml, "NativeRetimeRT").expect("re-read native prproj");
         let rv0 = &reread.sequences[0].video_tracks[0].clips[0];

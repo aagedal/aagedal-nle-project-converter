@@ -1,20 +1,20 @@
-use crate::audio::{decode_fairlight_mixer, decode_virtual_audio_track, FairlightMixerData};
+use crate::audio::{FairlightMixerData, decode_fairlight_mixer, decode_virtual_audio_track};
 use crate::binary::{
-    decode_flag_prefixed_hex, decode_keyed_fields, decode_protobuf, decode_utf16be,
-    decode_wrapper_hex, hex_decode, ProtoValue,
+    ProtoValue, decode_flag_prefixed_hex, decode_keyed_fields, decode_protobuf, decode_utf16be,
+    decode_wrapper_hex, hex_decode,
 };
 use crate::grade::{has_resolve_stabilization, parse_resolve_grade_nodes};
-use crate::windows::parse_resolve_ofx_and_windows;
 use crate::state::{
     decode_lockable_blob, decode_media_metadata_blob, resolve_color_to_premiere_label,
 };
 use crate::timemap::decode_media_timemap_full;
+use crate::windows::parse_resolve_ofx_and_windows;
 use nle_core::{
-    frames_to_timecode, slice_speed_curve, AlphaMode, BlendMode, Clip, ClipSourceKind, ColorConfig,
-    DataLevels, EffectCategory, EffectInstance, Marker, MarkerScope, MediaAsset, MediaKind,
-    MotionTransform, NleError, NleFormat, NleResult, PointKeyframe, Project, ProjectBin,
-    ProjectReader, Rational, RetimeInterpolation, ScalarKeyframe, Sequence, SequenceKind, Track,
-    TrackKind, Transition,
+    AlphaMode, BlendMode, Clip, ClipSourceKind, ColorConfig, DataLevels, EffectCategory,
+    EffectInstance, Marker, MarkerScope, MediaAsset, MediaKind, MotionTransform, NleError,
+    NleFormat, NleResult, PointKeyframe, Project, ProjectBin, ProjectReader, Rational,
+    RetimeInterpolation, ScalarKeyframe, Sequence, SequenceKind, Track, TrackKind, Transition,
+    frames_to_timecode, slice_speed_curve,
 };
 use roxmltree::{Document, Node};
 use std::collections::{BTreeMap, HashMap};
@@ -77,9 +77,10 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
             for node in doc.root_element().descendants().filter(|n| n.is_element()) {
                 match node.tag_name().name() {
                     "Sm2SequenceLockableBlob" => {
-                        if let (Some(owner), Some(hex)) =
-                            (child_text(node, "BlobOwner"), child_text(node, "FieldsBlob"))
-                        {
+                        if let (Some(owner), Some(hex)) = (
+                            child_text(node, "BlobOwner"),
+                            child_text(node, "FieldsBlob"),
+                        ) {
                             let (markers, _) = decode_lockable_blob(&hex, MarkerScope::Sequence);
                             if !markers.is_empty() {
                                 seq_markers_by_id.entry(owner).or_default().extend(markers);
@@ -87,9 +88,10 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
                         }
                     }
                     "Sm2TiItemLockableBlob" => {
-                        if let (Some(owner), Some(hex)) =
-                            (child_text(node, "BlobOwner"), child_text(node, "FieldsBlob"))
-                        {
+                        if let (Some(owner), Some(hex)) = (
+                            child_text(node, "BlobOwner"),
+                            child_text(node, "FieldsBlob"),
+                        ) {
                             let (markers, color) = decode_lockable_blob(&hex, MarkerScope::Clip);
                             if !markers.is_empty() {
                                 clip_markers_by_id
@@ -103,9 +105,10 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
                         }
                     }
                     "BtMetadataLockableBlob" => {
-                        if let (Some(owner), Some(hex)) =
-                            (child_text(node, "BlobOwner"), child_text(node, "FieldsBlob"))
-                        {
+                        if let (Some(owner), Some(hex)) = (
+                            child_text(node, "BlobOwner"),
+                            child_text(node, "FieldsBlob"),
+                        ) {
                             let (std_m, custom_m) = decode_media_metadata_blob(&hex);
                             if !std_m.is_empty() || !custom_m.is_empty() {
                                 let entry = media_meta_by_info_id.entry(owner).or_default();
@@ -178,7 +181,8 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
                     };
                     let tl_name =
                         child_text(node, "Name").unwrap_or_else(|| default_name.to_string());
-                    if let Some(seq_el) = node.descendants().find(|n| n.has_tag_name("Sm2Sequence")) {
+                    if let Some(seq_el) = node.descendants().find(|n| n.has_tag_name("Sm2Sequence"))
+                    {
                         let seq_id = seq_el.attribute("DbId").unwrap_or("").to_string();
                         let fps = child_text(seq_el, "FrameRate")
                             .and_then(|h| decode_resolve_fps(&h))
@@ -258,10 +262,11 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
                             video_codec = decode_bt_clip_codec(&clip_hex);
                         }
                         if let Some(geo_hex) = child_text(bvi, "Geometry")
-                            && let Some((w, h)) = decode_bt_geometry(&geo_hex) {
-                                width = w;
-                                height = h;
-                            }
+                            && let Some((w, h)) = decode_bt_geometry(&geo_hex)
+                        {
+                            width = w;
+                            height = h;
+                        }
                         if let Some(time_hex) = child_text(bvi, "Time") {
                             let (sf, nf, fr) = decode_bt_time(&time_hex);
                             if let Some(s) = sf {
@@ -306,10 +311,11 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
                         .filter(|n| n.has_tag_name("BtVideoInfo") || n.has_tag_name("BtAudioInfo"))
                     {
                         if let Some(info_id) = info_node.attribute("DbId")
-                            && let Some((sm, cm)) = media_meta_by_info_id.get(info_id) {
-                                item_std_meta.extend(sm.clone());
-                                item_custom_meta.extend(cm.clone());
-                            }
+                            && let Some((sm, cm)) = media_meta_by_info_id.get(info_id)
+                        {
+                            item_std_meta.extend(sm.clone());
+                            item_custom_meta.extend(cm.clone());
+                        }
                     }
 
                     if !db_id.is_empty() {
@@ -344,7 +350,10 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
             }
         }
 
-        if member_name != "MediaPool/Master/MpFolder.xml" && !bin_id.is_empty() && !bin_name.is_empty() {
+        if member_name != "MediaPool/Master/MpFolder.xml"
+            && !bin_id.is_empty()
+            && !bin_name.is_empty()
+        {
             bins.push(ProjectBin {
                 id: bin_id,
                 name: bin_name,
@@ -492,7 +501,11 @@ fn parse_resolve_tracks(
         return Vec::new();
     };
     let mut tracks = Vec::new();
-    for (idx, elem) in vec_el.children().filter(|n| n.has_tag_name("Element")).enumerate() {
+    for (idx, elem) in vec_el
+        .children()
+        .filter(|n| n.has_tag_name("Element"))
+        .enumerate()
+    {
         let Some(track_el) = elem.children().find(|n| n.has_tag_name("Sm2TiTrack")) else {
             continue;
         };
@@ -520,7 +533,10 @@ fn parse_resolve_tracks(
         let mut transitions = Vec::new();
         if let Some(items_el) = track_el.children().find(|n| n.has_tag_name("Items")) {
             for item_el in items_el.children().filter(|n| n.has_tag_name("Element")) {
-                if let Some(tnode) = item_el.children().find(|n| n.has_tag_name("Sm2TiTransition")) {
+                if let Some(tnode) = item_el
+                    .children()
+                    .find(|n| n.has_tag_name("Sm2TiTransition"))
+                {
                     let raw_start = child_text(tnode, "Start")
                         .and_then(|s| s.trim().parse::<i64>().ok())
                         .unwrap_or(0);
@@ -610,13 +626,15 @@ fn parse_resolve_tracks(
                         sliced_source_range = Some((sliced.source_min_sec, sliced.source_max_sec));
                     }
                 }
-                let (effective_in_frame, effective_out_frame) = if let Some(hold_sec) = freeze_hold_sec {
+                let (effective_in_frame, effective_out_frame) = if let Some(hold_sec) =
+                    freeze_hold_sec
+                {
                     let h = (hold_sec * clip_fps.as_f64()).round() as i64;
                     (h, h + dur.max(1))
                 } else if let Some((s_min, s_max)) = sliced_source_range {
                     let s_in = (s_min.max(0.0) * clip_fps.as_f64()).round() as i64;
-                    let s_out = ((s_max.max(s_min) * clip_fps.as_f64()).round() as i64)
-                        .max(s_in + 1);
+                    let s_out =
+                        ((s_max.max(s_min) * clip_fps.as_f64()).round() as i64).max(s_in + 1);
                     (s_in, s_out)
                 } else if let Some(first_kf) = speed_keyframes.first() {
                     let s_in = (first_kf.source_sec.max(0.0) * clip_fps.as_f64()).round() as i64;
@@ -643,8 +661,7 @@ fn parse_resolve_tracks(
                 let mut clip_w = width;
                 let mut clip_h = height;
                 if let Some(asset) = media_assets.get_mut(&media_id) {
-                    if !media_path.is_empty()
-                        && (asset.path.is_empty() || asset.path == asset.name)
+                    if !media_path.is_empty() && (asset.path.is_empty() || asset.path == asset.name)
                     {
                         asset.path = media_path.clone();
                     }
@@ -693,61 +710,62 @@ fn parse_resolve_tracks(
                 let mut clip_effects = Vec::new();
                 let mut lumetri_effects = Vec::new();
                 if kind == TrackKind::Video
-                    && let Some(vt) = cnode.children().find(|n| n.has_tag_name("pLmVerTable")) {
-                        let active_id = vt
-                            .descendants()
-                            .find(|n| n.has_tag_name("pActive"))
-                            .and_then(|n| n.text())
-                            .map(|s| s.trim().to_string());
-                        let versions: Vec<_> = vt
-                            .descendants()
-                            .filter(|n| n.tag_name().name().ends_with("LmVersion"))
-                            .collect();
-                        let active_body = active_id
-                            .as_deref()
-                            .and_then(|aid| {
-                                versions
-                                    .iter()
-                                    .find(|v| v.attribute("DbId") == Some(aid))
-                                    .and_then(|v| {
-                                        v.children()
-                                            .find(|c| c.has_tag_name("Body"))
-                                            .and_then(|b| b.text())
-                                    })
-                            })
-                            .or_else(|| {
-                                vt.descendants()
-                                    .filter(|n| n.has_tag_name("Body"))
-                                    .filter_map(|b| b.text())
-                                    .next()
-                            });
+                    && let Some(vt) = cnode.children().find(|n| n.has_tag_name("pLmVerTable"))
+                {
+                    let active_id = vt
+                        .descendants()
+                        .find(|n| n.has_tag_name("pActive"))
+                        .and_then(|n| n.text())
+                        .map(|s| s.trim().to_string());
+                    let versions: Vec<_> = vt
+                        .descendants()
+                        .filter(|n| n.tag_name().name().ends_with("LmVersion"))
+                        .collect();
+                    let active_body = active_id
+                        .as_deref()
+                        .and_then(|aid| {
+                            versions
+                                .iter()
+                                .find(|v| v.attribute("DbId") == Some(aid))
+                                .and_then(|v| {
+                                    v.children()
+                                        .find(|c| c.has_tag_name("Body"))
+                                        .and_then(|b| b.text())
+                                })
+                        })
+                        .or_else(|| {
+                            vt.descendants()
+                                .filter(|n| n.has_tag_name("Body"))
+                                .filter_map(|b| b.text())
+                                .next()
+                        });
 
-                        if let Some(body) = active_body {
-                            lumetri_effects = parse_resolve_grade_nodes(body);
-                            let ofx_and_windows = parse_resolve_ofx_and_windows(
-                                body,
-                                effective_in_frame,
-                                clip_fps.as_f64(),
-                                width,
-                                height,
-                            );
-                            clip_effects.extend(ofx_and_windows);
-                            if has_resolve_stabilization(body) {
-                                clip_effects.push(EffectInstance {
-                                    id: "resolve-stab".to_string(),
-                                    match_name: "resolve.inspector.stabilization".to_string(),
-                                    display_name: "Stabilization".to_string(),
-                                    category: EffectCategory::Stabilization,
-                                    media_kind: TrackKind::Video,
-                                    enabled: true,
-                                    is_intrinsic: false,
-                                    is_animated: false,
-                                    parameters: Vec::new(),
-                                    masks: Vec::new(),
-                                });
-                            }
+                    if let Some(body) = active_body {
+                        lumetri_effects = parse_resolve_grade_nodes(body);
+                        let ofx_and_windows = parse_resolve_ofx_and_windows(
+                            body,
+                            effective_in_frame,
+                            clip_fps.as_f64(),
+                            width,
+                            height,
+                        );
+                        clip_effects.extend(ofx_and_windows);
+                        if has_resolve_stabilization(body) {
+                            clip_effects.push(EffectInstance {
+                                id: "resolve-stab".to_string(),
+                                match_name: "resolve.inspector.stabilization".to_string(),
+                                display_name: "Stabilization".to_string(),
+                                category: EffectCategory::Stabilization,
+                                media_kind: TrackKind::Video,
+                                enabled: true,
+                                is_intrinsic: false,
+                                is_animated: false,
+                                parameters: Vec::new(),
+                                masks: Vec::new(),
+                            });
                         }
                     }
+                }
 
                 let clip_flags: u32 = child_text(cnode, "Flags")
                     .and_then(|s| s.trim().parse().ok())
@@ -836,9 +854,7 @@ fn parse_resolve_tracks(
         }
 
         let audio_channels = if kind == TrackKind::Audio {
-            match child_text(track_el, "SubType")
-                .and_then(|s| s.trim().parse::<u32>().ok())
-            {
+            match child_text(track_el, "SubType").and_then(|s| s.trim().parse::<u32>().ok()) {
                 Some(1) => 1,
                 Some(0) => 2,
                 _ => 2,
@@ -912,11 +928,7 @@ fn decode_resolve_resolution(hex: &str) -> Option<(u32, u32)> {
     }
     let w = u64::from_be_bytes(bytes[0..8].try_into().ok()?) as u32;
     let h = u64::from_be_bytes(bytes[8..16].try_into().ok()?) as u32;
-    if w > 0 && h > 0 {
-        Some((w, h))
-    } else {
-        None
-    }
+    if w > 0 && h > 0 { Some((w, h)) } else { None }
 }
 
 fn decode_resolve_media_extents(hex: &str) -> Option<(f64, f64)> {
@@ -983,12 +995,13 @@ fn decode_bt_clip_codec(hex: &str) -> Option<String> {
     let fields = decode_protobuf(&raw).ok()?;
     for f in fields {
         if f.number == 5
-            && let ProtoValue::Bytes(b) = f.value {
-                let s = String::from_utf8_lossy(&b).trim().to_string();
-                if !s.is_empty() {
-                    return Some(s);
-                }
+            && let ProtoValue::Bytes(b) = f.value
+        {
+            let s = String::from_utf8_lossy(&b).trim().to_string();
+            if !s.is_empty() {
+                return Some(s);
             }
+        }
     }
     None
 }
@@ -1112,40 +1125,43 @@ fn decode_clip_fields_blob(hex: &str, self_db_id: &str) -> (Option<String>, Opti
     for f in outer {
         if f.number == 1
             && let ProtoValue::Bytes(f1_bytes) = f.value
-                && let Ok(inner) = decode_protobuf(&f1_bytes) {
-                    for sf in inner {
-                        match (sf.number, sf.value) {
-                            (1, ProtoValue::Bytes(f11_bytes)) => {
-                                if let Ok(sub) = decode_protobuf(&f11_bytes) {
-                                    for ssf in sub {
-                                        if ssf.number == 1
-                                            && let ProtoValue::Bytes(dict_bytes) = ssf.value
-                                                && let Ok(entries) = decode_keyed_fields(&dict_bytes) {
-                                                    for (_, kind, val) in entries {
-                                                        if kind == 10
-                                                            && let Ok(id) = decode_utf16be(&val) {
-                                                                let id = id.trim().to_string();
-                                                                if !id.is_empty() {
-                                                                    linked_ids.push(id);
-                                                                }
-                                                            }
-                                                    }
-                                                }
+            && let Ok(inner) = decode_protobuf(&f1_bytes)
+        {
+            for sf in inner {
+                match (sf.number, sf.value) {
+                    (1, ProtoValue::Bytes(f11_bytes)) => {
+                        if let Ok(sub) = decode_protobuf(&f11_bytes) {
+                            for ssf in sub {
+                                if ssf.number == 1
+                                    && let ProtoValue::Bytes(dict_bytes) = ssf.value
+                                    && let Ok(entries) = decode_keyed_fields(&dict_bytes)
+                                {
+                                    for (_, kind, val) in entries {
+                                        if kind == 10
+                                            && let Ok(id) = decode_utf16be(&val)
+                                        {
+                                            let id = id.trim().to_string();
+                                            if !id.is_empty() {
+                                                linked_ids.push(id);
+                                            }
+                                        }
                                     }
                                 }
                             }
-                            (3, ProtoValue::Bytes(angle_bytes)) => {
-                                if let Ok(s) = String::from_utf8(angle_bytes) {
-                                    let trimmed = s.trim();
-                                    if !trimmed.is_empty() {
-                                        active_angle = Some(trimmed.to_string());
-                                    }
-                                }
-                            }
-                            _ => {}
                         }
                     }
+                    (3, ProtoValue::Bytes(angle_bytes)) => {
+                        if let Ok(s) = String::from_utf8(angle_bytes) {
+                            let trimmed = s.trim();
+                            if !trimmed.is_empty() {
+                                active_angle = Some(trimmed.to_string());
+                            }
+                        }
+                    }
+                    _ => {}
                 }
+            }
+        }
     }
 
     let link_group_id = if !linked_ids.is_empty() {
@@ -1154,7 +1170,9 @@ fn decode_clip_fields_blob(hex: &str, self_db_id: &str) -> (Option<String>, Opti
         }
         linked_ids.sort();
         linked_ids.dedup();
-        linked_ids.first().map(|min_id| format!("resolve-link-{min_id}"))
+        linked_ids
+            .first()
+            .map(|min_id| format!("resolve-link-{min_id}"))
     } else {
         None
     };
@@ -1482,10 +1500,12 @@ fn decode_effect_filters(
         let Ok(filter_fields) = decode_protobuf(&filter_bytes) else {
             continue;
         };
-        let filter_id = filter_fields.iter().find_map(|ff| match (ff.number, &ff.value) {
-            (1, ProtoValue::Varint(v)) => Some(*v),
-            _ => None,
-        });
+        let filter_id = filter_fields
+            .iter()
+            .find_map(|ff| match (ff.number, &ff.value) {
+                (1, ProtoValue::Varint(v)) => Some(*v),
+                _ => None,
+            });
         let Some(filter_id) = filter_id else {
             continue;
         };
@@ -1834,7 +1854,9 @@ fn decode_effect_filters(
                 || sy_trimmed
                     .iter()
                     .zip(out.motion.scale_keyframes.iter())
-                    .any(|(a, b)| (a.value - b.value).abs() > 1e-2 || (a.time_sec - b.time_sec).abs() > 1e-3));
+                    .any(|(a, b)| {
+                        (a.value - b.value).abs() > 1e-2 || (a.time_sec - b.time_sec).abs() > 1e-3
+                    }));
         if non_uniform {
             out.motion.scale_y = Some(sy_trimmed[0].value);
             out.motion.scale_y_keyframes = sy_trimmed;

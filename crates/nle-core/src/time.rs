@@ -14,13 +14,22 @@ pub struct Rational {
 
 impl Rational {
     pub const ZERO: Self = Self { num: 0, den: 1 };
-    pub const FPS_23_976: Self = Self { num: 24000, den: 1001 };
+    pub const FPS_23_976: Self = Self {
+        num: 24000,
+        den: 1001,
+    };
     pub const FPS_24: Self = Self { num: 24, den: 1 };
     pub const FPS_25: Self = Self { num: 25, den: 1 };
-    pub const FPS_29_97: Self = Self { num: 30000, den: 1001 };
+    pub const FPS_29_97: Self = Self {
+        num: 30000,
+        den: 1001,
+    };
     pub const FPS_30: Self = Self { num: 30, den: 1 };
     pub const FPS_50: Self = Self { num: 50, den: 1 };
-    pub const FPS_59_94: Self = Self { num: 60000, den: 1001 };
+    pub const FPS_59_94: Self = Self {
+        num: 60000,
+        den: 1001,
+    };
     pub const FPS_60: Self = Self { num: 60, den: 1 };
 
     pub fn new(num: i64, den: i64) -> Self {
@@ -30,7 +39,10 @@ impl Rational {
             return Self::ZERO;
         }
         let g = gcd(n.unsigned_abs(), d.unsigned_abs()) as i64;
-        Self { num: n / g, den: d / g }
+        Self {
+            num: n / g,
+            den: d / g,
+        }
     }
 
     pub fn as_f64(self) -> f64 {
@@ -48,7 +60,10 @@ impl Rational {
             Rational::FPS_25,
             Rational::FPS_29_97,
             Rational::FPS_30,
-            Rational { num: 48000, den: 1001 },
+            Rational {
+                num: 48000,
+                den: 1001,
+            },
             Rational { num: 48, den: 1 },
             Rational::FPS_50,
             Rational::FPS_59_94,
@@ -227,8 +242,14 @@ mod tests {
     fn adobe_ticks_roundtrip_ntsc_and_pal() {
         let fps25 = Rational::from_adobe_frame_ticks(10_160_640_000);
         assert_eq!(fps25, Rational::FPS_25);
-        assert_eq!(fps25.adobe_ticks_to_frames(ADOBE_TICKS_PER_SECOND * 10), 250);
-        assert_eq!(fps25.frames_to_adobe_ticks(250), ADOBE_TICKS_PER_SECOND * 10);
+        assert_eq!(
+            fps25.adobe_ticks_to_frames(ADOBE_TICKS_PER_SECOND * 10),
+            250
+        );
+        assert_eq!(
+            fps25.frames_to_adobe_ticks(250),
+            ADOBE_TICKS_PER_SECOND * 10
+        );
 
         let fps23976 = Rational::from_adobe_frame_ticks(10_594_584_000);
         assert_eq!(fps23976, Rational::FPS_23_976);
@@ -239,33 +260,67 @@ mod tests {
     #[test]
     fn timecode_formatting() {
         assert_eq!(frames_to_timecode(90_000, Rational::FPS_25), "01:00:00:00");
-        assert_eq!(frames_to_timecode(25 * 62 + 13, Rational::FPS_25), "00:01:02:13");
+        assert_eq!(
+            frames_to_timecode(25 * 62 + 13, Rational::FPS_25),
+            "00:01:02:13"
+        );
         assert_eq!(frames_to_timecode(0, Rational::FPS_29_97), "00;00;00;00");
 
-        assert_eq!(timecode_to_frames("01:00:00:00", Rational::FPS_25), Some(90_000));
-        assert_eq!(timecode_to_frames("00:01:02:13", Rational::FPS_25), Some(25 * 62 + 13));
-        assert_eq!(timecode_to_frames("01:00:00:00", Rational::FPS_23_976), Some(86_400));
+        assert_eq!(
+            timecode_to_frames("01:00:00:00", Rational::FPS_25),
+            Some(90_000)
+        );
+        assert_eq!(
+            timecode_to_frames("00:01:02:13", Rational::FPS_25),
+            Some(25 * 62 + 13)
+        );
+        assert_eq!(
+            timecode_to_frames("01:00:00:00", Rational::FPS_23_976),
+            Some(86_400)
+        );
         // 23.976 is NTSC fractional but NEVER drop-frame (must use ':' separator)
-        assert_eq!(frames_to_timecode(86_400, Rational::FPS_23_976), "01:00:00:00");
+        assert_eq!(
+            frames_to_timecode(86_400, Rational::FPS_23_976),
+            "01:00:00:00"
+        );
         // Drop-frame 29.97 minute boundaries (00;00;59;28 -> 00;00;59;29 -> 00;01;00;02)
         assert_eq!(frames_to_timecode(1798, Rational::FPS_29_97), "00;00;59;28");
         assert_eq!(frames_to_timecode(1799, Rational::FPS_29_97), "00;00;59;29");
         assert_eq!(frames_to_timecode(1800, Rational::FPS_29_97), "00;01;00;02");
-        assert_eq!(frames_to_timecode(17_981, Rational::FPS_29_97), "00;09;59;29");
-        assert_eq!(frames_to_timecode(17_982, Rational::FPS_29_97), "00;10;00;00");
+        assert_eq!(
+            frames_to_timecode(17_981, Rational::FPS_29_97),
+            "00;09;59;29"
+        );
+        assert_eq!(
+            frames_to_timecode(17_982, Rational::FPS_29_97),
+            "00;10;00;00"
+        );
         for f in [0, 1798, 1799, 1800, 17_981, 17_982, 107_892] {
             let tc = frames_to_timecode(f, Rational::FPS_29_97);
-            assert_eq!(timecode_to_frames(&tc, Rational::FPS_29_97), Some(f), "roundtrip 29.97 DF frame {f} -> {tc}");
+            assert_eq!(
+                timecode_to_frames(&tc, Rational::FPS_29_97),
+                Some(f),
+                "roundtrip 29.97 DF frame {f} -> {tc}"
+            );
         }
         // Drop-frame 59.94 minute boundary (skips 00..03 at minute 1, keeps 00 at minute 10)
         assert_eq!(frames_to_timecode(3599, Rational::FPS_59_94), "00;00;59;59");
         assert_eq!(frames_to_timecode(3600, Rational::FPS_59_94), "00;01;00;04");
-        assert_eq!(frames_to_timecode(35_964, Rational::FPS_59_94), "00;10;00;00");
-        assert_eq!(timecode_to_frames("00;01;00;04", Rational::FPS_59_94), Some(3600));
+        assert_eq!(
+            frames_to_timecode(35_964, Rational::FPS_59_94),
+            "00;10;00;00"
+        );
+        assert_eq!(
+            timecode_to_frames("00;01;00;04", Rational::FPS_59_94),
+            Some(3600)
+        );
         // Drop-frame 29.97 round-trip at 1 hour (107,892 frames)
         let df_1h = frames_to_timecode(107_892, Rational::FPS_29_97);
         assert_eq!(df_1h, "01;00;00;00");
-        assert_eq!(timecode_to_frames(&df_1h, Rational::FPS_29_97), Some(107_892));
+        assert_eq!(
+            timecode_to_frames(&df_1h, Rational::FPS_29_97),
+            Some(107_892)
+        );
     }
 
     #[test]

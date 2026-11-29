@@ -1,8 +1,8 @@
 use nle_core::{
-    frames_to_timecode, timecode_to_frames, AlphaMode, BlendMode, Clip, ClipSourceKind,
-    ColorConfig, DataLevels, Marker, MarkerScope, MediaAsset, MediaKind, MotionTransform, NleError,
-    NleFormat, NleResult, Project, ProjectReader, Rational, RetimeInterpolation, Sequence,
-    SequenceKind, Track, TrackKind, Transition,
+    AlphaMode, BlendMode, Clip, ClipSourceKind, ColorConfig, DataLevels, Marker, MarkerScope,
+    MediaAsset, MediaKind, MotionTransform, NleError, NleFormat, NleResult, Project, ProjectReader,
+    Rational, RetimeInterpolation, Sequence, SequenceKind, Track, TrackKind, Transition,
+    frames_to_timecode, timecode_to_frames,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -200,17 +200,17 @@ pub fn parse_edl_str(raw: &str, default_name: &str) -> NleResult<Project> {
     // Determine timeline start TC from the earliest event's record-in
     let min_rec_in = raw_events.iter().map(|e| e.rec_in).min().unwrap_or(0);
     let one_hour = 3600 * seq_fps.timebase();
-    let start_tc_frame = if min_rec_in >= one_hour && min_rec_in < one_hour + 3600 * seq_fps.timebase()
-    {
-        // Standard 01:00:00:00 timeline start when first event is at or shortly after 1 hour
-        if min_rec_in == one_hour {
-            one_hour
+    let start_tc_frame =
+        if min_rec_in >= one_hour && min_rec_in < one_hour + 3600 * seq_fps.timebase() {
+            // Standard 01:00:00:00 timeline start when first event is at or shortly after 1 hour
+            if min_rec_in == one_hour {
+                one_hour
+            } else {
+                min_rec_in
+            }
         } else {
-            min_rec_in
-        }
-    } else {
-        min_rec_in.max(0)
-    };
+            min_rec_in.max(0)
+        };
 
     // Pass 3: Convert raw CMX events into video/audio tracks, resolving dissolves & wipes
     let mut video_tracks_map: BTreeMap<usize, Track> = BTreeMap::new();
@@ -332,10 +332,7 @@ pub fn parse_edl_str(raw: &str, default_name: &str) -> NleResult<Project> {
             .filter(|s| !s.is_empty())
             .unwrap_or(&ev.reel)
             .to_string();
-        let media_path = ev
-            .source_file
-            .clone()
-            .unwrap_or_else(|| clip_name.clone());
+        let media_path = ev.source_file.clone().unwrap_or_else(|| clip_name.clone());
 
         let (speed_percent, reversed) = if let Some(m2) = ev.m2_fps {
             if m2.abs() < 1e-4 {

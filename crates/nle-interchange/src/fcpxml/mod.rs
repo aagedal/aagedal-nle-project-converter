@@ -489,6 +489,7 @@ mod tests {
             is_intrinsic: false,
             is_animated: false,
             parameters: vec![],
+            masks: vec![],
         });
         c1.markers.push(Marker {
             frame: 10,

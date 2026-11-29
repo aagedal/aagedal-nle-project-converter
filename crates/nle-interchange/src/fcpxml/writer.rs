@@ -1615,10 +1615,17 @@ fn write_clip_element(
         if !is_audio_only {
             for eff in &clip.effects {
                 if let Some((fx_rid, fx_name)) = res.clip_filter_effect_id(eff) {
-                    mc_video_inner.push_str(&format!(
-                        "{v_indent_pad}<filter-video ref=\"{fx_rid}\" name=\"{}\"/>\n",
-                        xml_escape(fx_name)
-                    ));
+                    write_filter_video_element(
+                        eff,
+                        fx_rid,
+                        fx_name,
+                        local_start,
+                        seq.frame_rate,
+                        seq.width,
+                        seq.height,
+                        &v_indent_pad,
+                        &mut mc_video_inner,
+                    );
                 }
             }
         }
@@ -1678,10 +1685,17 @@ fn write_clip_element(
     if !is_audio_only && !is_mc_clip {
         for eff in &clip.effects {
             if let Some((fx_rid, fx_name)) = res.clip_filter_effect_id(eff) {
-                xml.push_str(&format!(
-                    "{cpad}<filter-video ref=\"{fx_rid}\" name=\"{}\"/>\n",
-                    xml_escape(fx_name)
-                ));
+                write_filter_video_element(
+                    eff,
+                    fx_rid,
+                    fx_name,
+                    local_start,
+                    seq.frame_rate,
+                    seq.width,
+                    seq.height,
+                    &cpad,
+                    xml,
+                );
             }
         }
     }
@@ -1840,6 +1854,182 @@ fn find_anchor_slot(slots: &[SpineSlot<'_>], frame: i64) -> usize {
     slots.len().saturating_sub(1)
 }
 
+const FCP_GAUSSIAN_BLUR_UID: &str =
+    ".../Effects.localized/Blur.localized/Gaussian.localized/Gaussian.moef";
+const FCP_PIXELLATE_UID: &str =
+    ".../Effects.localized/Stylize.localized/Pixellate.localized/Pixellate.moef";
+
+#[allow(clippy::too_many_arguments)]
+fn write_filter_video_element(
+    eff: &nle_core::EffectInstance,
+    fx_rid: &str,
+    fx_name: &str,
+    local_start: FcpTime,
+    seq_fps: Rational,
+    seq_width: u32,
+    seq_height: u32,
+    pad: &str,
+    xml: &mut String,
+) {
+    let active_masks: Vec<&nle_core::MaskLayer> = eff
+        .masks
+        .iter()
+        .filter(|m| m.enabled && !m.is_ai_mask())
+        .collect();
+
+    let emit_inner_filter = |inner_pad: &str, out: &mut String| {
+        let lower_uid = extract_fcp_filter_uid(eff).unwrap_or("").to_ascii_lowercase();
+        let amount_param = if lower_uid.ends_with("gaussian.moef") {
+            eff.parameters.iter().find_map(|p| {
+                let n = p.name.trim().to_ascii_lowercase();
+                let v: f64 = p.value.trim().parse().ok()?;
+                if n == "hstrength" {
+                    Some(v.clamp(0.0, 1.0))
+                } else if n == "amount" || n == "blurriness" {
+                    Some(if v <= 1.0 { v.clamp(0.0, 1.0) } else { (v / 60.0).clamp(0.05, 1.0) })
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        if let Some(amt) = amount_param {
+            out.push_str(&format!(
+                "{inner_pad}<filter-video ref=\"{fx_rid}\" name=\"{}\">\n\
+                 {inner_pad}  <param name=\"Amount\" key=\"9999/986883766/100/986883767/2/100\" value=\"{amt:.4}\"/>\n\
+                 {inner_pad}</filter-video>\n",
+                xml_escape(fx_name)
+            ));
+        } else {
+            out.push_str(&format!(
+                "{inner_pad}<filter-video ref=\"{fx_rid}\" name=\"{}\"/>\n",
+                xml_escape(fx_name)
+            ));
+        }
+    };
+
+    if active_masks.is_empty() {
+        emit_inner_filter(pad, xml);
+        return;
+    }
+
+    let w = seq_width.max(1) as f64;
+    let h = seq_height.max(1) as f64;
+    xml.push_str(&format!("{pad}<filter-video-mask>\n"));
+    let mpad = format!("{pad}  ");
+    let ppad = format!("{pad}    ");
+    for (i, mask) in active_masks.iter().enumerate() {
+        let (blend_mode, inverted) = mask.normalized_blend_and_invert();
+        let blend_str = match blend_mode {
+            nle_core::MaskBlendMode::Add => "add",
+            nle_core::MaskBlendMode::Subtract => "subtract",
+            nle_core::MaskBlendMode::Intersect => "intersect",
+        };
+        let mname = if mask.name.is_empty() {
+            format!("Shape Mask {}", i + 1)
+        } else {
+            mask.name.clone()
+        };
+        let (cx, cy, rx, ry, rot_deg) = mask.geometry.bounding_center_and_radii();
+        let curvature_pct = match mask.geometry {
+            nle_core::MaskGeometry::Ellipse { .. } => 100.0,
+            _ => 0.0,
+        };
+        let rad_x_px = (rx * w).max(1.0);
+        let rad_y_px = (ry * h).max(1.0);
+        let pos_x_px = (cx - 0.5) * w;
+        let pos_y_px = (0.5 - cy) * h;
+        let rot_fcp = -rot_deg;
+        let feather_px = (mask.feather * w).clamp(0.0, 500.0);
+
+        xml.push_str(&format!(
+            "{mpad}<mask-shape name=\"{}\" blendMode=\"{blend_str}\">\n",
+            xml_escape(&mname)
+        ));
+        xml.push_str(&format!(
+            "{ppad}<param name=\"Radius\" value=\"{rad_x_px:.2} {rad_y_px:.2}\"/>\n"
+        ));
+        xml.push_str(&format!(
+            "{ppad}<param name=\"Curvature\" value=\"{curvature_pct:.1}%\"/>\n"
+        ));
+        if feather_px > 1e-3 {
+            xml.push_str(&format!(
+                "{ppad}<param name=\"Feather\" value=\"{feather_px:.2}\"/>\n"
+            ));
+        }
+        if inverted {
+            xml.push_str(&format!("{ppad}<param name=\"Invert Mask\" value=\"1\"/>\n"));
+        }
+        if mask.keyframes.len() > 1 {
+            xml.push_str(&format!(
+                "{ppad}<param name=\"Position\" value=\"{pos_x_px:.2} {pos_y_px:.2}\">\n\
+                 {ppad}  <keyframeAnimation>\n"
+            ));
+            for kf in &mask.keyframes {
+                let kt = local_start + FcpTime::from_frames((kf.time_sec.max(0.0) * seq_fps.as_f64().max(1.0)).round() as i64, seq_fps);
+                let kx = (kf.center_x - 0.5) * w;
+                let ky = (0.5 - kf.center_y) * h;
+                xml.push_str(&format!(
+                    "{ppad}    <keyframe time=\"{}\" value=\"{kx:.2} {ky:.2}\"/>\n",
+                    kt.to_fcpxml_string()
+                ));
+            }
+            xml.push_str(&format!(
+                "{ppad}  </keyframeAnimation>\n\
+                 {ppad}</param>\n"
+            ));
+
+            xml.push_str(&format!(
+                "{ppad}<param name=\"Scale\" value=\"1 1\">\n\
+                 {ppad}  <keyframeAnimation>\n"
+            ));
+            for kf in &mask.keyframes {
+                let kt = local_start + FcpTime::from_frames((kf.time_sec.max(0.0) * seq_fps.as_f64().max(1.0)).round() as i64, seq_fps);
+                let sx = if rx > 1e-6 { kf.radius_x / rx } else { 1.0 };
+                let sy = if ry > 1e-6 { kf.radius_y / ry } else { 1.0 };
+                xml.push_str(&format!(
+                    "{ppad}    <keyframe time=\"{}\" value=\"{sx:.4} {sy:.4}\"/>\n",
+                    kt.to_fcpxml_string()
+                ));
+            }
+            xml.push_str(&format!(
+                "{ppad}  </keyframeAnimation>\n\
+                 {ppad}</param>\n"
+            ));
+
+            xml.push_str(&format!(
+                "{ppad}<param name=\"Rotation\" value=\"{rot_fcp:.2}\">\n\
+                 {ppad}  <keyframeAnimation>\n"
+            ));
+            for kf in &mask.keyframes {
+                let kt = local_start + FcpTime::from_frames((kf.time_sec.max(0.0) * seq_fps.as_f64().max(1.0)).round() as i64, seq_fps);
+                let kr = -kf.rotation_deg;
+                xml.push_str(&format!(
+                    "{ppad}    <keyframe time=\"{}\" value=\"{kr:.2}\"/>\n",
+                    kt.to_fcpxml_string()
+                ));
+            }
+            xml.push_str(&format!(
+                "{ppad}  </keyframeAnimation>\n\
+                 {ppad}</param>\n"
+            ));
+        } else {
+            xml.push_str(&format!(
+                "{ppad}<param name=\"Position\" value=\"{pos_x_px:.2} {pos_y_px:.2}\"/>\n"
+            ));
+            if rot_fcp.abs() > 1e-3 {
+                xml.push_str(&format!(
+                    "{ppad}<param name=\"Rotation\" value=\"{rot_fcp:.2}\"/>\n"
+                ));
+            }
+        }
+        xml.push_str(&format!("{mpad}</mask-shape>\n"));
+    }
+    emit_inner_filter(&mpad, xml);
+    xml.push_str(&format!("{pad}</filter-video-mask>\n"));
+}
+
 fn extract_fcp_filter_uid(eff: &nle_core::EffectInstance) -> Option<&str> {
     if !eff.enabled || eff.is_intrinsic || eff.media_kind != nle_core::TrackKind::Video {
         return None;
@@ -1863,6 +2053,25 @@ fn extract_fcp_filter_uid(eff: &nle_core::EffectInstance) -> Option<&str> {
                 return Some(u);
             }
         }
+    let lower = m.to_ascii_lowercase();
+    let dlower = eff.display_name.to_ascii_lowercase();
+    if lower.contains("impact_blur_fx")
+        || lower.contains("resolvefx.gaussianblur")
+        || lower == "fcp.gaussian_blur"
+        || dlower == "gaussian blur"
+        || dlower == "gaussian"
+    {
+        return Some(FCP_GAUSSIAN_BLUR_UID);
+    }
+    if lower.contains("impact_mosaic_fx")
+        || lower.contains("resolvefx.mosaicblur")
+        || lower == "fcp.pixellate"
+        || dlower == "mosaic"
+        || dlower == "mosaic blur"
+        || dlower == "pixellate"
+    {
+        return Some(FCP_PIXELLATE_UID);
+    }
     None
 }
 

@@ -35,6 +35,7 @@ impl PluginFormat {
         matches!(
             (self, target_nle),
             (Self::PremiereMediaCore, NleFormat::PremierePro)
+                | (Self::OpenFx, NleFormat::DaVinciResolve)
                 | (Self::FxPlug | Self::MotionEffectTemplate, NleFormat::FinalCutPro)
         )
     }

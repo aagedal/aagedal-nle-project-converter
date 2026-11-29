@@ -741,6 +741,7 @@ impl<'a> OtioParseCtx<'a> {
                             is_intrinsic: false,
                             is_animated: false,
                             parameters: params,
+                            masks: Vec::new(),
                         });
                     }
                     None => {}

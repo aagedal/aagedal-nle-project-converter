@@ -105,12 +105,20 @@ pub fn parse_prproj_xml(xml_text: &str, project_name: &str) -> NleResult<Project
     let custom_metadata_schema = extract_custom_metadata_schema(root);
     let bins = extract_bins(root, &by_id, &by_uid, &custom_metadata_schema);
     let link_map = extract_link_groups(root, &by_id);
+    let arb_hash_index = crate::masks::build_arb_binary_hash_index(root);
 
     let mut media_map: BTreeMap<String, MediaAsset> = BTreeMap::new();
     let mut sequences = Vec::new();
 
     for seq_node in root.children().filter(|n| n.has_tag_name("Sequence")) {
-        let seq = parse_sequence(seq_node, &by_id, &by_uid, &link_map, &mut media_map);
+        let seq = parse_sequence(
+            seq_node,
+            &by_id,
+            &by_uid,
+            &link_map,
+            &arb_hash_index,
+            &mut media_map,
+        );
         sequences.push(seq);
     }
 
@@ -820,6 +828,7 @@ fn parse_sequence(
     by_id: &HashMap<&str, Node<'_, '_>>,
     by_uid: &HashMap<&str, Node<'_, '_>>,
     link_map: &HashMap<String, String>,
+    arb_hash_index: &HashMap<String, Vec<u8>>,
     media_map: &mut BTreeMap<String, MediaAsset>,
 ) -> Sequence {
     let id = seq_node
@@ -914,6 +923,7 @@ fn parse_sequence(
                     by_id,
                     by_uid,
                     link_map,
+                    arb_hash_index,
                     media_map,
                 );
                 for c in &track.clips {
@@ -1072,6 +1082,7 @@ fn parse_sequence(
                     by_id,
                     by_uid,
                     link_map,
+                    arb_hash_index,
                     media_map,
                 );
                 let audio_track = track_el.children().find(|n| n.has_tag_name("AudioTrack"));
@@ -1144,6 +1155,7 @@ fn parse_track(
     by_id: &HashMap<&str, Node<'_, '_>>,
     by_uid: &HashMap<&str, Node<'_, '_>>,
     link_map: &HashMap<String, String>,
+    arb_hash_index: &HashMap<String, Vec<u8>>,
     media_map: &mut BTreeMap<String, MediaAsset>,
 ) -> Track {
     let ct = track_el.children().find(|n| n.has_tag_name("ClipTrack"));
@@ -1211,6 +1223,7 @@ fn parse_track(
                     by_id,
                     by_uid,
                     link_map,
+                    arb_hash_index,
                     media_map,
                 );
                 clips.push(clip);
@@ -1297,6 +1310,7 @@ fn parse_clip(
     by_id: &HashMap<&str, Node<'_, '_>>,
     by_uid: &HashMap<&str, Node<'_, '_>>,
     link_map: &HashMap<String, String>,
+    arb_hash_index: &HashMap<String, Vec<u8>>,
     media_map: &mut BTreeMap<String, MediaAsset>,
 ) -> Clip {
     let ti_inner = cti.children().find(|n| n.has_tag_name("TrackItem"));
@@ -1775,7 +1789,20 @@ fn parse_clip(
                     // Only flag Opacity as a manual-review effect when it has unhandled animation
                     // (e.g. animated blend mode or unparseable mask/opacity curve); standard Opacity
                     // keyframes and static opacity/blend modes are natively represented in IR.
-                    if has_unhandled_animation {
+                    let opacity_masks = if kind == TrackKind::Video {
+                        crate::masks::parse_filter_masks(
+                            component,
+                            by_id,
+                            arb_hash_index,
+                            kf_ctx.in_ticks,
+                            kf_ctx.speed_factor,
+                            seq_w.max(1) as f64,
+                            seq_h.max(1) as f64,
+                        )
+                    } else {
+                        Vec::new()
+                    };
+                    if has_unhandled_animation || !opacity_masks.is_empty() {
                         effects.push(EffectInstance {
                             id: component.attribute("ObjectID").unwrap_or("").to_string(),
                             match_name,
@@ -1784,8 +1811,10 @@ fn parse_clip(
                             media_kind: kind,
                             enabled: true,
                             is_intrinsic: false,
-                            is_animated: true,
+                            is_animated: has_unhandled_animation
+                                || opacity_masks.iter().any(|m| m.is_tracked()),
                             parameters: params,
+                            masks: opacity_masks,
                         });
                     }
                     continue;
@@ -1852,7 +1881,21 @@ fn parse_clip(
 
                 if !match_name.is_empty() {
                     let params = extract_effect_params(component, by_id);
-                    let is_animated = params.iter().any(|p| p.is_animated);
+                    let masks = if kind == TrackKind::Video {
+                        crate::masks::parse_filter_masks(
+                            component,
+                            by_id,
+                            arb_hash_index,
+                            kf_ctx.in_ticks,
+                            kf_ctx.speed_factor,
+                            seq_w.max(1) as f64,
+                            seq_h.max(1) as f64,
+                        )
+                    } else {
+                        Vec::new()
+                    };
+                    let is_animated = params.iter().any(|p| p.is_animated)
+                        || masks.iter().any(|m| m.is_tracked());
                     let category = classify_effect_category(&lower, kind);
                     effects.push(EffectInstance {
                         id: component.attribute("ObjectID").unwrap_or("").to_string(),
@@ -1864,6 +1907,7 @@ fn parse_clip(
                         is_intrinsic: false,
                         is_animated,
                         parameters: params,
+                        masks,
                     });
                 }
             }
@@ -1908,6 +1952,7 @@ fn parse_clip(
                         is_intrinsic: false,
                         is_animated: false,
                         parameters: esp_params,
+                        masks: Vec::new(),
                     });
                 }
             }

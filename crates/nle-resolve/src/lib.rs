@@ -4,6 +4,7 @@ pub mod grade;
 pub mod reader;
 pub mod state;
 pub mod timemap;
+pub mod windows;
 pub mod writer;
 
 pub use reader::{read_drp_file, ResolveReader};

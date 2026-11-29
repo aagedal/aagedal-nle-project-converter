@@ -1,5 +1,6 @@
 pub mod fixture;
 pub mod lumetri;
+pub mod masks;
 pub mod reader;
 pub mod writer;
 

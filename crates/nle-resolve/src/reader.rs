@@ -4,6 +4,7 @@ use crate::binary::{
     decode_wrapper_hex, hex_decode, ProtoValue,
 };
 use crate::grade::{has_resolve_stabilization, parse_resolve_grade_nodes};
+use crate::windows::parse_resolve_ofx_and_windows;
 use crate::state::{
     decode_lockable_blob, decode_media_metadata_blob, resolve_color_to_premiere_label,
 };
@@ -703,6 +704,14 @@ fn parse_resolve_tracks(
 
                         if let Some(body) = active_body {
                             lumetri_effects = parse_resolve_grade_nodes(body);
+                            let ofx_and_windows = parse_resolve_ofx_and_windows(
+                                body,
+                                effective_in_frame,
+                                clip_fps.as_f64(),
+                                width,
+                                height,
+                            );
+                            clip_effects.extend(ofx_and_windows);
                             if has_resolve_stabilization(body) {
                                 clip_effects.push(EffectInstance {
                                     id: "resolve-stab".to_string(),
@@ -714,6 +723,7 @@ fn parse_resolve_tracks(
                                     is_intrinsic: false,
                                     is_animated: false,
                                     parameters: Vec::new(),
+                                    masks: Vec::new(),
                                 });
                             }
                         }

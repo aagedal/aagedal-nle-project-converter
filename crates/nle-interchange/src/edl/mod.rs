@@ -1,8 +1,8 @@
 pub mod reader;
 pub mod writer;
 
-pub use reader::{parse_edl_str, read_edl_file, EdlReader};
-pub use writer::{write_edl_file, EdlWriter};
+pub use reader::{EdlReader, parse_edl_str, read_edl_file};
+pub use writer::{EdlWriter, write_edl_file};
 
 #[cfg(test)]
 mod tests {
@@ -208,7 +208,10 @@ mod tests {
         let v1 = &seq.video_tracks[0];
         assert_eq!(v1.clips.len(), 2);
         assert_eq!(v1.clips[0].name, "A001_C001.mov");
-        assert_eq!(v1.clips[0].media_path, "/Volumes/RAID/Dailies/A001_C001.mov");
+        assert_eq!(
+            v1.clips[0].media_path,
+            "/Volumes/RAID/Dailies/A001_C001.mov"
+        );
         assert_eq!(v1.clips[0].start_frame, 0);
         assert_eq!(v1.clips[0].end_frame, 100);
         assert_eq!(v1.clips[0].label_name.as_deref(), Some("Blue"));
@@ -281,6 +284,9 @@ M2   AX       -024.0          01:00:10:00
                    * FROM CLIP NAME: Søndag_Å_Klipp.mov\n\
                    * ÅÆØ comment that previously sliced mid-UTF8-char\n";
         let proj = parse_edl_str(edl, "utf8_test").expect("parse utf-8 edl");
-        assert_eq!(proj.sequences[0].video_tracks[0].clips[0].name, "Søndag_Å_Klipp.mov");
+        assert_eq!(
+            proj.sequences[0].video_tracks[0].clips[0].name,
+            "Søndag_Å_Klipp.mov"
+        );
     }
 }

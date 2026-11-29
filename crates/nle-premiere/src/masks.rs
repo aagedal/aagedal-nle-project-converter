@@ -1,8 +1,8 @@
 use base64::Engine;
 use nle_core::{
-    decompose_homography_for_ellipse, mat3_apply_point, mat3_inv, mat3_mul, mat3_transpose,
-    AiMaskKind, AiMaskPrompt, BezierVertex, MaskBlendMode, MaskGeometry, MaskKeyframe, MaskLayer,
-    ADOBE_TICKS_PER_SECOND,
+    ADOBE_TICKS_PER_SECOND, AiMaskKind, AiMaskPrompt, BezierVertex, MaskBlendMode, MaskGeometry,
+    MaskKeyframe, MaskLayer, decompose_homography_for_ellipse, mat3_apply_point, mat3_inv,
+    mat3_mul, mat3_transpose,
 };
 use roxmltree::Node;
 use std::collections::{BTreeMap, HashMap};
@@ -22,7 +22,10 @@ pub fn build_arb_binary_hash_index(root: Node<'_, '_>) -> HashMap<String, Vec<u8
             if ch.tag_name().name() != "StartKeyframeValue" {
                 continue;
             }
-            let Some(hash) = ch.attribute("BinaryHash").map(str::trim).filter(|s| !s.is_empty())
+            let Some(hash) = ch
+                .attribute("BinaryHash")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
             else {
                 continue;
             };
@@ -351,8 +354,8 @@ fn sample_point_at(kfs: &[(i64, (f64, f64))], t: i64, default: (f64, f64)) -> (f
             }
             let alpha = (t - w[0].0) as f64 / dt;
             return (
-                w[0].1 .0 + (w[1].1 .0 - w[0].1 .0) * alpha,
-                w[0].1 .1 + (w[1].1 .1 - w[0].1 .1) * alpha,
+                w[0].1.0 + (w[1].1.0 - w[0].1.0) * alpha,
+                w[0].1.1 + (w[1].1.1 - w[0].1.1) * alpha,
             );
         }
     }
@@ -591,7 +594,9 @@ pub fn parse_filter_masks<'a>(
         if mask_type == 4 {
             let prompts = user_interactions_bytes
                 .as_deref()
-                .map(|b| parse_object_mask_prompts(b, clip_in_ticks, speed_factor, frame_w, frame_h))
+                .map(|b| {
+                    parse_object_mask_prompts(b, clip_in_ticks, speed_factor, frame_w, frame_h)
+                })
                 .unwrap_or_default();
             masks.push(MaskLayer {
                 name: if display_name == "Mask2" {
@@ -942,7 +947,8 @@ pub fn build_aemask2_subcomponent(
     let path_b64 = base64::engine::general_purpose::STANDARD.encode(&path_bin);
 
     let sec_to_ticks = |sec: f64| -> i64 {
-        clip_in_ticks + (sec * speed_factor.max(1e-4) * ADOBE_TICKS_PER_SECOND as f64).round() as i64
+        clip_in_ticks
+            + (sec * speed_factor.max(1e-4) * ADOBE_TICKS_PER_SECOND as f64).round() as i64
     };
 
     let has_homographies = mask.keyframes.iter().any(|k| k.homography.is_some());
@@ -1014,9 +1020,15 @@ pub fn build_aemask2_subcomponent(
     };
 
     let p4 = alloc_id();
-    push_p(p4, emit_scalar_param_xml(p4, 4, "", BOOL_CID, tracked_flag, None));
+    push_p(
+        p4,
+        emit_scalar_param_xml(p4, 4, "", BOOL_CID, tracked_flag, None),
+    );
     let p20 = alloc_id();
-    push_p(p20, emit_scalar_param_xml(p20, 20, "", BOOL_CID, tracked_flag, None));
+    push_p(
+        p20,
+        emit_scalar_param_xml(p20, 20, "", BOOL_CID, tracked_flag, None),
+    );
     let p6 = alloc_id();
     push_p(
         p6,
@@ -1039,12 +1051,26 @@ pub fn build_aemask2_subcomponent(
     let p26 = alloc_id();
     push_p(
         p26,
-        emit_scalar_param_xml(p26, 26, "Scale Height", FLOAT_CID, "100.", sh_kfs_str.as_deref()),
+        emit_scalar_param_xml(
+            p26,
+            26,
+            "Scale Height",
+            FLOAT_CID,
+            "100.",
+            sh_kfs_str.as_deref(),
+        ),
     );
     let p27 = alloc_id();
     push_p(
         p27,
-        emit_scalar_param_xml(p27, 27, "Scale Width", FLOAT_CID, "100.", sw_kfs_str.as_deref()),
+        emit_scalar_param_xml(
+            p27,
+            27,
+            "Scale Width",
+            FLOAT_CID,
+            "100.",
+            sw_kfs_str.as_deref(),
+        ),
     );
     let p28 = alloc_id();
     push_p(
@@ -1069,7 +1095,14 @@ pub fn build_aemask2_subcomponent(
     let p16 = alloc_id();
     push_p(
         p16,
-        emit_scalar_param_xml(p16, 16, "Expansion", FLOAT_CID, &fmt_f64(expansion_px), None),
+        emit_scalar_param_xml(
+            p16,
+            16,
+            "Expansion",
+            FLOAT_CID,
+            &fmt_f64(expansion_px),
+            None,
+        ),
     );
     let p17 = alloc_id();
     push_p(
@@ -1086,7 +1119,14 @@ pub fn build_aemask2_subcomponent(
     let p21 = alloc_id();
     push_p(
         p21,
-        emit_scalar_param_xml(p21, 21, "Blend Mode", ENUM_CID, &blend_code.to_string(), None),
+        emit_scalar_param_xml(
+            p21,
+            21,
+            "Blend Mode",
+            ENUM_CID,
+            &blend_code.to_string(),
+            None,
+        ),
     );
     let p22 = alloc_id();
     push_p(
@@ -1096,7 +1136,9 @@ pub fn build_aemask2_subcomponent(
 
     let mut params_refs = String::new();
     for (i, pid) in param_ids.iter().enumerate() {
-        params_refs.push_str(&format!("\t\t\t\t<Param Index=\"{i}\" ObjectRef=\"{pid}\" />\n"));
+        params_refs.push_str(&format!(
+            "\t\t\t\t<Param Index=\"{i}\" ObjectRef=\"{pid}\" />\n"
+        ));
     }
 
     let sub_cid = alloc_id();

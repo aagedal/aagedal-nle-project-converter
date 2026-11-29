@@ -1,11 +1,11 @@
-use super::time::{file_url_to_path, parse_frame_duration_to_fps, FcpTime};
+use super::time::{FcpTime, file_url_to_path, parse_frame_duration_to_fps};
 use nle_core::{
-    frames_to_timecode, AlphaMode, BlendMode, Clip, ClipSourceKind, ColorConfig, DataLevels,
-    EffectCategory, EffectInstance, EffectParameter, Marker, MarkerScope, MaskBlendMode,
-    MaskGeometry, MaskKeyframe, MaskLayer, MediaAsset, MediaKind, MotionTransform, NleError,
-    NleFormat, NleResult, PointKeyframe, Project, ProjectBin, ProjectReader, Rational,
-    RetimeInterpolation, ScalarKeyframe, Sequence, SequenceKind, SpeedKeyframe, Track, TrackKind,
-    Transition,
+    AlphaMode, BlendMode, Clip, ClipSourceKind, ColorConfig, DataLevels, EffectCategory,
+    EffectInstance, EffectParameter, Marker, MarkerScope, MaskBlendMode, MaskGeometry,
+    MaskKeyframe, MaskLayer, MediaAsset, MediaKind, MotionTransform, NleError, NleFormat,
+    NleResult, PointKeyframe, Project, ProjectBin, ProjectReader, Rational, RetimeInterpolation,
+    ScalarKeyframe, Sequence, SequenceKind, SpeedKeyframe, Track, TrackKind, Transition,
+    frames_to_timecode,
 };
 use roxmltree::{Document, Node, ParsingOptions};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -116,7 +116,9 @@ pub fn parse_fcpxml_str(xml: &str, default_name: &str) -> NleResult<Project> {
     let mut ctx = ParseContext::new();
 
     // 1. Parse <resources> (formats, assets, effects, and compound/multicam <media> definitions)
-    if let Some(res_node) = root.children().find(|n| n.is_element() && n.has_tag_name("resources"))
+    if let Some(res_node) = root
+        .children()
+        .find(|n| n.is_element() && n.has_tag_name("resources"))
     {
         ctx.parse_resources(res_node);
     }
@@ -126,29 +128,42 @@ pub fn parse_fcpxml_str(xml: &str, default_name: &str) -> NleResult<Project> {
     let mut bins: Vec<ProjectBin> = Vec::new();
     let mut sequences: Vec<Sequence> = Vec::new();
 
-    if let Some(lib) = root.children().find(|n| n.is_element() && n.has_tag_name("library")) {
+    if let Some(lib) = root
+        .children()
+        .find(|n| n.is_element() && n.has_tag_name("library"))
+    {
         if let Some(loc) = lib.attribute("location") {
             let p = file_url_to_path(loc);
             if let Some(stem) = Path::new(&p)
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .filter(|s| !s.is_empty())
-                && (project_name.is_empty() || project_name == "Info") {
-                    project_name = stem.to_string();
-                }
+                && (project_name.is_empty() || project_name == "Info")
+            {
+                project_name = stem.to_string();
+            }
         }
-        for ev in lib.children().filter(|n| n.is_element() && n.has_tag_name("event")) {
+        for ev in lib
+            .children()
+            .filter(|n| n.is_element() && n.has_tag_name("event"))
+        {
             ctx.parse_event(ev, &mut bins, &mut sequences);
         }
     }
 
     // Standalone <event> elements at root
-    for ev in root.children().filter(|n| n.is_element() && n.has_tag_name("event")) {
+    for ev in root
+        .children()
+        .filter(|n| n.is_element() && n.has_tag_name("event"))
+    {
         ctx.parse_event(ev, &mut bins, &mut sequences);
     }
 
     // Standalone <project> elements at root
-    for proj in root.children().filter(|n| n.is_element() && n.has_tag_name("project")) {
+    for proj in root
+        .children()
+        .filter(|n| n.is_element() && n.has_tag_name("project"))
+    {
         if let Some(seq) = ctx.parse_project_node(proj) {
             if project_name.is_empty() || project_name == "Final Cut Pro Project" {
                 project_name = seq.name.clone();
@@ -349,7 +364,10 @@ impl ParseContext {
         }
 
         // Pass 2: <media> compound clips & multicam clips
-        for child in res_node.children().filter(|n| n.is_element() && n.has_tag_name("media")) {
+        for child in res_node
+            .children()
+            .filter(|n| n.is_element() && n.has_tag_name("media"))
+        {
             self.parse_media_resource(child);
         }
     }
@@ -432,8 +450,14 @@ impl ParseContext {
             })
             .unwrap_or_else(|| res_id.to_string());
 
-        let has_video = node.attribute("hasVideo").map(|s| s == "1").unwrap_or(false);
-        let has_audio = node.attribute("hasAudio").map(|s| s == "1").unwrap_or(false);
+        let has_video = node
+            .attribute("hasVideo")
+            .map(|s| s == "1")
+            .unwrap_or(false);
+        let has_audio = node
+            .attribute("hasAudio")
+            .map(|s| s == "1")
+            .unwrap_or(false);
         let start = node
             .attribute("start")
             .and_then(FcpTime::parse)
@@ -449,7 +473,17 @@ impl ParseContext {
             .map(|ext| {
                 matches!(
                     ext.to_ascii_lowercase().as_str(),
-                    "png" | "jpg" | "jpeg" | "tif" | "tiff" | "psd" | "bmp" | "webp" | "heic" | "exr" | "dpx"
+                    "png"
+                        | "jpg"
+                        | "jpeg"
+                        | "tif"
+                        | "tiff"
+                        | "psd"
+                        | "bmp"
+                        | "webp"
+                        | "heic"
+                        | "exr"
+                        | "dpx"
                 )
             })
             .unwrap_or(false);
@@ -509,7 +543,8 @@ impl ParseContext {
         };
         let name = node.attribute("name").unwrap_or("Effect").to_string();
         let uid = node.attribute("uid").unwrap_or("").to_string();
-        self.effects.insert(id.to_string(), EffectInfo { name, uid });
+        self.effects
+            .insert(id.to_string(), EffectInfo { name, uid });
     }
 
     fn parse_media_resource(&mut self, node: Node<'_, '_>) {
@@ -531,7 +566,8 @@ impl ParseContext {
             .children()
             .find(|n| n.is_element() && n.has_tag_name("sequence"))
         {
-            let seq = self.parse_sequence_node(seq_node, &seq_id, &name, SequenceKind::CompoundClip);
+            let seq =
+                self.parse_sequence_node(seq_node, &seq_id, &name, SequenceKind::CompoundClip);
             self.media_defs
                 .insert(res_id.to_string(), MediaDef::Compound(seq));
         } else if let Some(mc_node) = node
@@ -667,7 +703,10 @@ impl ParseContext {
                     let ref_id = child.attribute("ref").or_else(|| {
                         child
                             .children()
-                            .find(|n| n.is_element() && (n.has_tag_name("video") || n.has_tag_name("audio")))
+                            .find(|n| {
+                                n.is_element()
+                                    && (n.has_tag_name("video") || n.has_tag_name("audio"))
+                            })
                             .and_then(|n| n.attribute("ref"))
                     });
                     if let Some(rid) = ref_id {
@@ -679,7 +718,8 @@ impl ParseContext {
                             .collect();
                         if let Some(asset) = self.assets.get_mut(rid) {
                             if !keywords.is_empty() {
-                                let existing = asset.metadata.entry("Keywords".to_string()).or_default();
+                                let existing =
+                                    asset.metadata.entry("Keywords".to_string()).or_default();
                                 for kw in keywords {
                                     if !existing.split(',').any(|k| k.trim() == kw) {
                                         if !existing.is_empty() {
@@ -697,15 +737,16 @@ impl ParseContext {
                 }
                 "ref-clip" | "mc-clip" => {
                     if let Some(rid) = child.attribute("ref")
-                        && let Some(mdef) = self.media_defs.get(rid) {
-                            let sid = match mdef {
-                                MediaDef::Compound(s) => s.id.clone(),
-                                MediaDef::Multicam { seq, .. } => seq.id.clone(),
-                            };
-                            if !sequence_ids.contains(&sid) {
-                                sequence_ids.push(sid);
-                            }
+                        && let Some(mdef) = self.media_defs.get(rid)
+                    {
+                        let sid = match mdef {
+                            MediaDef::Compound(s) => s.id.clone(),
+                            MediaDef::Multicam { seq, .. } => seq.id.clone(),
+                        };
+                        if !sequence_ids.contains(&sid) {
+                            sequence_ids.push(sid);
                         }
+                    }
                 }
                 _ => {}
             }
@@ -751,10 +792,12 @@ impl ParseContext {
             .and_then(|fid| self.formats.get(fid))
             .cloned()
             .unwrap_or_default();
-        if kind == SequenceKind::Timeline && self.primary_color_space.is_none()
-            && let Some(cs) = &fmt.color_space {
-                self.primary_color_space = Some(cs.clone());
-            }
+        if kind == SequenceKind::Timeline
+            && self.primary_color_space.is_none()
+            && let Some(cs) = &fmt.color_space
+        {
+            self.primary_color_space = Some(cs.clone());
+        }
 
         let tc_start = seq_node
             .attribute("tcStart")
@@ -807,22 +850,17 @@ impl ParseContext {
         tb: &mut TrackBuilder,
         markers: &mut Vec<Marker>,
     ) {
-        let children: Vec<Node<'_, '_>> = spine_node.children().filter(|n| n.is_element()).collect();
+        let children: Vec<Node<'_, '_>> =
+            spine_node.children().filter(|n| n.is_element()).collect();
         let is_secondary = spine_lane != 0;
         let mut cursor = spine_origin;
         for (idx, child) in children.iter().copied().enumerate() {
             let tag = child.tag_name().name();
             if tag == "transition" {
-                let has_prev = idx > 0
-                    && !matches!(
-                        children[idx - 1].tag_name().name(),
-                        "gap" | "transition"
-                    );
+                let has_prev =
+                    idx > 0 && !matches!(children[idx - 1].tag_name().name(), "gap" | "transition");
                 let has_next = idx + 1 < children.len()
-                    && !matches!(
-                        children[idx + 1].tag_name().name(),
-                        "gap" | "transition"
-                    );
+                    && !matches!(children[idx + 1].tag_name().name(), "gap" | "transition");
                 let alignment = match (has_prev, has_next) {
                     (false, true) => "start",
                     (true, false) => "end",
@@ -831,7 +869,11 @@ impl ParseContext {
                 self.parse_transition(
                     child,
                     cursor,
-                    if is_secondary { Some(spine_origin) } else { None },
+                    if is_secondary {
+                        Some(spine_origin)
+                    } else {
+                        None
+                    },
                     spine_lane,
                     alignment,
                     tb,
@@ -887,10 +929,26 @@ impl ParseContext {
                 self.parse_compound_wrapper_clip(node, timeline_offset, lane, tb, markers);
             }
             "video" => {
-                self.parse_bare_media_component(node, timeline_offset, lane, true, None, tb, markers);
+                self.parse_bare_media_component(
+                    node,
+                    timeline_offset,
+                    lane,
+                    true,
+                    None,
+                    tb,
+                    markers,
+                );
             }
             "audio" => {
-                self.parse_bare_media_component(node, timeline_offset, lane, false, None, tb, markers);
+                self.parse_bare_media_component(
+                    node,
+                    timeline_offset,
+                    lane,
+                    false,
+                    None,
+                    tb,
+                    markers,
+                );
             }
             "ref-clip" => {
                 self.parse_ref_clip(node, timeline_offset, lane, tb, markers);
@@ -922,7 +980,8 @@ impl ParseContext {
                 .attribute("offset")
                 .and_then(FcpTime::parse)
                 .unwrap_or(parent_local_start);
-            let child_timeline_offset = parent_timeline_offset + (child_offset - parent_local_start);
+            let child_timeline_offset =
+                parent_timeline_offset + (child_offset - parent_local_start);
 
             if child.has_tag_name("spine") {
                 self.walk_spine_children(child, child_timeline_offset, lane, tb, markers);
@@ -970,7 +1029,13 @@ impl ParseContext {
         let enabled = node.attribute("enabled").map(|s| s != "0").unwrap_or(true);
 
         let (speed_percent, reversed, src_in_frame, src_out_frame, speed_keyframes) =
-            parse_retiming_and_source_range(node, local_start, dur_time, asset.start, asset_fmt.fps);
+            parse_retiming_and_source_range(
+                node,
+                local_start,
+                dur_time,
+                asset.start,
+                asset_fmt.fps,
+            );
 
         let adj = self.parse_clip_adjustments_and_effects(
             node,
@@ -1114,11 +1179,7 @@ impl ParseContext {
                 effects: audio_effects,
                 markers: Vec::new(),
             };
-            let pref_a = if lane < 0 {
-                ((-lane) - 1) as usize
-            } else {
-                0
-            };
+            let pref_a = if lane < 0 { ((-lane) - 1) as usize } else { 0 };
             tb.place_audio_clip(pref_a, a_clip, asset.audio_channels.max(1));
         }
 
@@ -1217,7 +1278,11 @@ impl ParseContext {
 
         // Also handle connected audio/video inside <sync-clip> or <clip>
         self.collect_item_markers(node, timeline_offset, local_start, tb, markers);
-        if has_direct_media || node.children().any(|c| c.is_element() && c.attribute("lane").is_some()) {
+        if has_direct_media
+            || node
+                .children()
+                .any(|c| c.is_element() && c.attribute("lane").is_some())
+        {
             self.walk_connected_children(node, timeline_offset, local_start, tb, markers);
         }
     }
@@ -1288,20 +1353,21 @@ impl ParseContext {
             .unwrap_or(asset.start);
 
         // Clamp component to parent <clip> trimming window when nested inside a <clip>
-        let (eff_tl_offset, eff_local_start, eff_dur) = if let Some((win_start, win_end)) = clamp_window {
-            let raw_end = timeline_offset + raw_dur;
-            let clamped_start = if timeline_offset < win_start {
-                win_start
+        let (eff_tl_offset, eff_local_start, eff_dur) =
+            if let Some((win_start, win_end)) = clamp_window {
+                let raw_end = timeline_offset + raw_dur;
+                let clamped_start = if timeline_offset < win_start {
+                    win_start
+                } else {
+                    timeline_offset
+                };
+                let clamped_end = if raw_end > win_end { win_end } else { raw_end };
+                let trim_in = clamped_start - timeline_offset;
+                let dur = clamped_end - clamped_start;
+                (clamped_start, raw_local_start + trim_in, dur)
             } else {
-                timeline_offset
+                (timeline_offset, raw_local_start, raw_dur)
             };
-            let clamped_end = if raw_end > win_end { win_end } else { raw_end };
-            let trim_in = clamped_start - timeline_offset;
-            let dur = clamped_end - clamped_start;
-            (clamped_start, raw_local_start + trim_in, dur)
-        } else {
-            (timeline_offset, raw_local_start, raw_dur)
-        };
 
         let start_frame = (eff_tl_offset - tb.tc_start).to_frames(tb.seq_fps).max(0);
         let end_frame = (eff_tl_offset + eff_dur - tb.tc_start)
@@ -1317,7 +1383,13 @@ impl ParseContext {
         let enabled = parent_enabled && node.attribute("enabled").map(|s| s != "0").unwrap_or(true);
 
         let (speed_percent, reversed, src_in_frame, src_out_frame, speed_keyframes) =
-            parse_retiming_and_source_range(node, eff_local_start, eff_dur, asset.start, asset_fmt.fps);
+            parse_retiming_and_source_range(
+                node,
+                eff_local_start,
+                eff_dur,
+                asset.start,
+                asset_fmt.fps,
+            );
 
         let mut own = self.parse_clip_adjustments_and_effects(
             node,
@@ -1326,7 +1398,11 @@ impl ParseContext {
             tb.seq_fps,
             tb.seq_width,
             tb.seq_height,
-            if is_video { TrackKind::Video } else { TrackKind::Audio },
+            if is_video {
+                TrackKind::Video
+            } else {
+                TrackKind::Audio
+            },
         );
         let motion = if !is_video {
             MotionTransform::default()
@@ -1347,14 +1423,18 @@ impl ParseContext {
         } else if own.opacity_keyframes.len() > 1 {
             own.opacity_keyframes
         } else {
-            parent_adj.map(|p| p.opacity_keyframes.clone()).unwrap_or_default()
+            parent_adj
+                .map(|p| p.opacity_keyframes.clone())
+                .unwrap_or_default()
         };
         let blend_mode = if !is_video {
             BlendMode::Normal
         } else if !own.blend_mode.is_normal() {
             own.blend_mode
         } else {
-            parent_adj.map(|p| p.blend_mode).unwrap_or(BlendMode::Normal)
+            parent_adj
+                .map(|p| p.blend_mode)
+                .unwrap_or(BlendMode::Normal)
         };
         let volume_db = if is_video {
             0.0
@@ -1368,7 +1448,9 @@ impl ParseContext {
         } else if own.volume_keyframes.len() > 1 {
             own.volume_keyframes
         } else {
-            parent_adj.map(|p| p.volume_keyframes.clone()).unwrap_or_default()
+            parent_adj
+                .map(|p| p.volume_keyframes.clone())
+                .unwrap_or_default()
         };
         let (fade_in_frames, fade_out_frames) = if is_video {
             (
@@ -1416,7 +1498,9 @@ impl ParseContext {
             let pk = if !own.pan_keyframes.is_empty() {
                 own.pan_keyframes
             } else {
-                parent_adj.map(|pa| pa.pan_keyframes.clone()).unwrap_or_default()
+                parent_adj
+                    .map(|pa| pa.pan_keyframes.clone())
+                    .unwrap_or_default()
             };
             (p, pk)
         } else {
@@ -1478,7 +1562,10 @@ impl ParseContext {
         }
 
         // Handle nested <audio> inside <video> (both un-laned and lane="-1" embedded audio in <clip><video><audio .../></video></clip>)
-        for child in node.children().filter(|n| n.is_element() && n.has_tag_name("audio")) {
+        for child in node
+            .children()
+            .filter(|n| n.is_element() && n.has_tag_name("audio"))
+        {
             let child_lane = child
                 .attribute("lane")
                 .and_then(|s| s.parse::<i32>().ok())
@@ -1505,7 +1592,10 @@ impl ParseContext {
 
         self.collect_item_markers(node, timeline_offset, raw_local_start, tb, markers);
         // Walk any OTHER connected children (excluding <audio> already handled above)
-        for child in node.children().filter(|n| n.is_element() && !n.has_tag_name("audio")) {
+        for child in node
+            .children()
+            .filter(|n| n.is_element() && !n.has_tag_name("audio"))
+        {
             let Some(lane_str) = child.attribute("lane") else {
                 continue;
             };
@@ -1560,7 +1650,13 @@ impl ParseContext {
         let enabled = node.attribute("enabled").map(|s| s != "0").unwrap_or(true);
 
         let (speed_percent, reversed, src_in_frame, src_out_frame, speed_keyframes) =
-            parse_retiming_and_source_range(node, local_start, dur_time, comp_start, comp_seq.frame_rate);
+            parse_retiming_and_source_range(
+                node,
+                local_start,
+                dur_time,
+                comp_start,
+                comp_seq.frame_rate,
+            );
         let adj = self.parse_clip_adjustments_and_effects(
             node,
             local_start,
@@ -1683,8 +1779,10 @@ impl ParseContext {
         let Some(ref_id) = node.attribute("ref") else {
             return;
         };
-        let Some(MediaDef::Multicam { seq: mc_seq, angle_names }) =
-            self.media_defs.get(ref_id).cloned()
+        let Some(MediaDef::Multicam {
+            seq: mc_seq,
+            angle_names,
+        }) = self.media_defs.get(ref_id).cloned()
         else {
             return;
         };
@@ -1716,12 +1814,18 @@ impl ParseContext {
         let mut audio_angle: Option<String> = None;
         let mut has_audio_source = false;
         let mut video_mc_source: Option<Node<'_, '_>> = None;
-        for src in node.children().filter(|n| n.is_element() && n.has_tag_name("mc-source")) {
+        for src in node
+            .children()
+            .filter(|n| n.is_element() && n.has_tag_name("mc-source"))
+        {
             let aid = src.attribute("angleID").unwrap_or("");
-            let resolved_angle = angle_names
-                .get(aid)
-                .cloned()
-                .or_else(|| if !aid.is_empty() { Some(aid.to_string()) } else { None });
+            let resolved_angle = angle_names.get(aid).cloned().or_else(|| {
+                if !aid.is_empty() {
+                    Some(aid.to_string())
+                } else {
+                    None
+                }
+            });
             match src.attribute("srcEnable").unwrap_or("all") {
                 "video" => {
                     video_angle = resolved_angle;
@@ -1744,7 +1848,13 @@ impl ParseContext {
         }
 
         let (speed_percent, reversed, src_in_frame, src_out_frame, speed_keyframes) =
-            parse_retiming_and_source_range(node, local_start, dur_time, mc_start, mc_seq.frame_rate);
+            parse_retiming_and_source_range(
+                node,
+                local_start,
+                dur_time,
+                mc_start,
+                mc_seq.frame_rate,
+            );
         let mut adj = self.parse_clip_adjustments_and_effects(
             node,
             local_start,
@@ -1909,7 +2019,11 @@ impl ParseContext {
         // Extract visible text inside <text><text-style>...</text-style></text>
         let text_body: String = node
             .descendants()
-            .filter(|n| n.is_element() && n.has_tag_name("text-style") && n.parent().is_some_and(|p| p.has_tag_name("text")))
+            .filter(|n| {
+                n.is_element()
+                    && n.has_tag_name("text-style")
+                    && n.parent().is_some_and(|p| p.has_tag_name("text"))
+            })
             .filter_map(|n| n.text())
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
@@ -2022,7 +2136,11 @@ impl ParseContext {
         self.collect_item_markers(node, offset, FcpTime::ZERO, tb, markers);
     }
 
-    fn resolve_effect_ref(&self, filter_node: Node<'_, '_>, fallback_name: &str) -> (String, String) {
+    fn resolve_effect_ref(
+        &self,
+        filter_node: Node<'_, '_>,
+        fallback_name: &str,
+    ) -> (String, String) {
         let res_info = filter_node
             .attribute("ref")
             .and_then(|rid| self.effects.get(rid));
@@ -2086,30 +2204,34 @@ impl ParseContext {
                         }
                     }
                     if let Some(sc) = child.attribute("scale")
-                        && let Some((sx, sy)) = parse_f64_pair(sc) {
-                            if sx < 0.0 {
-                                motion.flip_h = true;
-                            }
-                            if sy < 0.0 {
-                                motion.flip_v = true;
-                            }
-                            let abs_x = sx.abs();
-                            let abs_y = sy.abs();
-                            motion.scale = abs_x * 100.0;
-                            if (abs_x - abs_y).abs() > 1e-4 {
-                                motion.scale_y = Some(abs_y * 100.0);
-                            }
+                        && let Some((sx, sy)) = parse_f64_pair(sc)
+                    {
+                        if sx < 0.0 {
+                            motion.flip_h = true;
                         }
-                    if let Some(rot) = child.attribute("rotation").and_then(|s| s.parse::<f64>().ok())
+                        if sy < 0.0 {
+                            motion.flip_v = true;
+                        }
+                        let abs_x = sx.abs();
+                        let abs_y = sy.abs();
+                        motion.scale = abs_x * 100.0;
+                        if (abs_x - abs_y).abs() > 1e-4 {
+                            motion.scale_y = Some(abs_y * 100.0);
+                        }
+                    }
+                    if let Some(rot) = child
+                        .attribute("rotation")
+                        .and_then(|s| s.parse::<f64>().ok())
                     {
                         // FCPXML rotation is CCW-positive; IR rotation is CW-positive (Premiere convention)
                         motion.rotation = -rot;
                     }
                     if let Some(anc) = child.attribute("anchor")
-                        && let Some((ax, ay)) = parse_f64_pair(anc) {
-                            motion.anchor_x = (ax / 100.0) / aspect;
-                            motion.anchor_y = -(ay / 100.0);
-                        }
+                        && let Some((ax, ay)) = parse_f64_pair(anc)
+                    {
+                        motion.anchor_x = (ax / 100.0) / aspect;
+                        motion.anchor_y = -(ay / 100.0);
+                    }
                     for param in child
                         .children()
                         .filter(|n| n.is_element() && n.has_tag_name("param"))
@@ -2218,16 +2340,19 @@ impl ParseContext {
                         .children()
                         .find(|n| n.is_element() && n.has_tag_name("trim-rect"))
                     {
-                        if let Some(v) = trim.attribute("left").and_then(|s| s.parse::<f64>().ok()) {
+                        if let Some(v) = trim.attribute("left").and_then(|s| s.parse::<f64>().ok())
+                        {
                             motion.crop_left = (v / aspect).clamp(0.0, 100.0);
                         }
-                        if let Some(v) = trim.attribute("right").and_then(|s| s.parse::<f64>().ok()) {
+                        if let Some(v) = trim.attribute("right").and_then(|s| s.parse::<f64>().ok())
+                        {
                             motion.crop_right = (v / aspect).clamp(0.0, 100.0);
                         }
                         if let Some(v) = trim.attribute("top").and_then(|s| s.parse::<f64>().ok()) {
                             motion.crop_top = v.clamp(0.0, 100.0);
                         }
-                        if let Some(v) = trim.attribute("bottom").and_then(|s| s.parse::<f64>().ok())
+                        if let Some(v) =
+                            trim.attribute("bottom").and_then(|s| s.parse::<f64>().ok())
                         {
                             motion.crop_bottom = v.clamp(0.0, 100.0);
                         }
@@ -2356,7 +2481,12 @@ impl ParseContext {
                                 param,
                                 clip_local_start,
                                 clip_dur_sec,
-                                |s| s.trim().parse::<f64>().ok().map(|v| (v * 100.0).clamp(0.0, 100.0)),
+                                |s| {
+                                    s.trim()
+                                        .parse::<f64>()
+                                        .ok()
+                                        .map(|v| (v * 100.0).clamp(0.0, 100.0))
+                                },
                             );
                             if let Some(first) = kfs.first() {
                                 opacity = first.value;
@@ -2475,7 +2605,10 @@ impl ParseContext {
                         value: stab_type.to_string(),
                         is_animated: false,
                     }];
-                    for p in child.children().filter(|n| n.is_element() && n.has_tag_name("param")) {
+                    for p in child
+                        .children()
+                        .filter(|n| n.is_element() && n.has_tag_name("param"))
+                    {
                         if let Some(pname) = p.attribute("name") {
                             params.push(EffectParameter {
                                 id: pname.to_string(),
@@ -2604,9 +2737,7 @@ impl ParseContext {
     }
 
     fn parse_filter_node(&mut self, child: Node<'_, '_>, kind: TrackKind) -> EffectInstance {
-        let res_info = child
-            .attribute("ref")
-            .and_then(|rid| self.effects.get(rid));
+        let res_info = child.attribute("ref").and_then(|rid| self.effects.get(rid));
         let display_name = child
             .attribute("name")
             .filter(|s| !s.trim().is_empty())
@@ -3129,7 +3260,11 @@ fn infer_fcp_effect_category(name: &str, match_name: &str, kind: TrackKind) -> E
         return EffectCategory::Audio;
     }
     let lower = format!("{name} {match_name}").to_ascii_lowercase();
-    if lower.contains("color") || lower.contains("lut") || lower.contains("hue") || lower.contains("curves") {
+    if lower.contains("color")
+        || lower.contains("lut")
+        || lower.contains("hue")
+        || lower.contains("curves")
+    {
         EffectCategory::Color
     } else if lower.contains("blur") || lower.contains("defocus") {
         EffectCategory::Blur
@@ -3223,12 +3358,8 @@ fn parse_fcpxml_mask_shape(
                     pos_x = x;
                     pos_y = y;
                 }
-                let kfs = parse_fcpxml_point_keyframes(
-                    p,
-                    clip_local_start,
-                    clip_dur_sec,
-                    |x, y| (x, y),
-                );
+                let kfs =
+                    parse_fcpxml_point_keyframes(p, clip_local_start, clip_dur_sec, |x, y| (x, y));
                 if kfs.len() > 1 {
                     pos_kfs = kfs;
                 }
@@ -3238,12 +3369,8 @@ fn parse_fcpxml_mask_shape(
                     scale_x = sx.abs().max(1e-4);
                     scale_y = sy.abs().max(1e-4);
                 }
-                let kfs = parse_fcpxml_point_keyframes(
-                    p,
-                    clip_local_start,
-                    clip_dur_sec,
-                    |x, y| (x, y),
-                );
+                let kfs =
+                    parse_fcpxml_point_keyframes(p, clip_local_start, clip_dur_sec, |x, y| (x, y));
                 if kfs.len() > 1 {
                     scale_kfs = kfs;
                 }
@@ -3324,7 +3451,11 @@ fn parse_fcpxml_mask_shape(
         for w in kfs.windows(2) {
             if t >= w[0].time_sec && t <= w[1].time_sec {
                 let dt = w[1].time_sec - w[0].time_sec;
-                let a = if dt > 1e-9 { (t - w[0].time_sec) / dt } else { 0.0 };
+                let a = if dt > 1e-9 {
+                    (t - w[0].time_sec) / dt
+                } else {
+                    0.0
+                };
                 return (
                     w[0].x + (w[1].x - w[0].x) * a,
                     w[0].y + (w[1].y - w[0].y) * a,
@@ -3346,7 +3477,11 @@ fn parse_fcpxml_mask_shape(
         for w in kfs.windows(2) {
             if t >= w[0].time_sec && t <= w[1].time_sec {
                 let dt = w[1].time_sec - w[0].time_sec;
-                let a = if dt > 1e-9 { (t - w[0].time_sec) / dt } else { 0.0 };
+                let a = if dt > 1e-9 {
+                    (t - w[0].time_sec) / dt
+                } else {
+                    0.0
+                };
                 return w[0].value + (w[1].value - w[0].value) * a;
             }
         }

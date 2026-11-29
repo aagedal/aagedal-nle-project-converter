@@ -1,8 +1,8 @@
 pub mod reader;
 pub mod writer;
 
-pub use reader::{parse_fcp7_xml_str, read_fcp7_xml_file, Fcp7XmlReader};
-pub use writer::{write_fcp7_xml_file, Fcp7XmlWriter};
+pub use reader::{Fcp7XmlReader, parse_fcp7_xml_str, read_fcp7_xml_file};
+pub use writer::{Fcp7XmlWriter, write_fcp7_xml_file};
 
 #[cfg(test)]
 mod tests {
@@ -103,10 +103,7 @@ mod tests {
                 sequence_ids: vec!["s1".into()],
                 custom_metadata: BTreeMap::new(),
             }],
-            sequences: vec![
-                mk_seq("s1", "Reel_1", true),
-                mk_seq("s2", "Reel_2", false),
-            ],
+            sequences: vec![mk_seq("s1", "Reel_1", true), mk_seq("s2", "Reel_2", false)],
             ..Default::default()
         };
 
@@ -145,7 +142,10 @@ mod tests {
             .iter()
             .find(|s| s.name == "Reel_2")
             .expect("Reel_2");
-        assert_eq!(r2.video_tracks[0].clips[0].media_path, "/Volumes/Media/Shared.mov");
+        assert_eq!(
+            r2.video_tracks[0].clips[0].media_path,
+            "/Volumes/Media/Shared.mov"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -371,7 +371,10 @@ mod tests {
         assert_eq!(seq.start_tc_frame, 90_000);
 
         let v0 = &seq.video_tracks[0].clips[0];
-        assert_eq!(v0.media_path, "/Volumes/Media/Shoot #1/Interview_Søndag.mov");
+        assert_eq!(
+            v0.media_path,
+            "/Volumes/Media/Shoot #1/Interview_Søndag.mov"
+        );
         assert_eq!(v0.start_frame, 0);
         assert_eq!(v0.end_frame, 100);
         assert_eq!(v0.source_in_frame, 10);
@@ -578,7 +581,10 @@ mod tests {
         assert_eq!(a001.width, 3840);
         assert_eq!(a001.source_tc_frame, 86_400);
         assert_eq!(a001.metadata.get("Scene").map(String::as_str), Some("4A"));
-        assert_eq!(a001.metadata.get("Tape Name").map(String::as_str), Some("REEL_01"));
+        assert_eq!(
+            a001.metadata.get("Tape Name").map(String::as_str),
+            Some("REEL_01")
+        );
 
         let main = proj
             .sequences

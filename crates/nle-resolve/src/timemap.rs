@@ -1,8 +1,8 @@
 use crate::binary::{
-    decode_flag_prefixed_bytes, decode_keyed_fields, decode_protobuf, encode_keyed_fields,
-    encode_protobuf, encode_utf16be, hex_decode, hex_encode, ProtoField, ProtoValue,
+    ProtoField, ProtoValue, decode_flag_prefixed_bytes, decode_keyed_fields, decode_protobuf,
+    encode_keyed_fields, encode_protobuf, encode_utf16be, hex_decode, hex_encode,
 };
-use nle_core::{clamped_speed_ease_handles, SpeedKeyframe};
+use nle_core::{SpeedKeyframe, clamped_speed_ease_handles};
 use uuid::Uuid;
 
 pub const STILL_SOURCE_IN: &str = "86400";
@@ -18,10 +18,22 @@ pub fn build_still_timemap() -> String {
     kf.extend_from_slice(&extent.to_le_bytes());
 
     let entries = vec![
-        ("YMin".into(), KEYED_DOUBLE, (-1.0_f64).to_be_bytes().to_vec()),
-        ("YMax".into(), KEYED_DOUBLE, (-1.0_f64).to_be_bytes().to_vec()),
+        (
+            "YMin".into(),
+            KEYED_DOUBLE,
+            (-1.0_f64).to_be_bytes().to_vec(),
+        ),
+        (
+            "YMax".into(),
+            KEYED_DOUBLE,
+            (-1.0_f64).to_be_bytes().to_vec(),
+        ),
         ("XMax".into(), KEYED_DOUBLE, extent.to_be_bytes().to_vec()),
-        ("UniqueId".into(), KEYED_STRING, encode_utf16be(&Uuid::new_v4().to_string())),
+        (
+            "UniqueId".into(),
+            KEYED_STRING,
+            encode_utf16be(&Uuid::new_v4().to_string()),
+        ),
         ("KeyframesBA".into(), KEYED_BYTES, kf),
         ("DbType".into(), KEYED_STRING, encode_utf16be("Sm2TimeMap")),
     ];
@@ -44,11 +56,27 @@ pub fn build_freeze_timemap(hold_sec: f64) -> String {
     kf.extend_from_slice(&hold.to_le_bytes());
 
     let entries = vec![
-        ("YMin".into(), KEYED_DOUBLE, (-1.0_f64).to_be_bytes().to_vec()),
-        ("YMax".into(), KEYED_DOUBLE, (-1.0_f64).to_be_bytes().to_vec()),
+        (
+            "YMin".into(),
+            KEYED_DOUBLE,
+            (-1.0_f64).to_be_bytes().to_vec(),
+        ),
+        (
+            "YMax".into(),
+            KEYED_DOUBLE,
+            (-1.0_f64).to_be_bytes().to_vec(),
+        ),
         ("XMax".into(), KEYED_DOUBLE, extent.to_be_bytes().to_vec()),
-        ("UniqueId".into(), KEYED_STRING, encode_utf16be(&Uuid::new_v4().to_string())),
-        ("LastValidYOffset".into(), KEYED_DOUBLE, hold.to_be_bytes().to_vec()),
+        (
+            "UniqueId".into(),
+            KEYED_STRING,
+            encode_utf16be(&Uuid::new_v4().to_string()),
+        ),
+        (
+            "LastValidYOffset".into(),
+            KEYED_DOUBLE,
+            hold.to_be_bytes().to_vec(),
+        ),
         ("KeyframesBA".into(), KEYED_BYTES, kf),
         ("DbType".into(), KEYED_STRING, encode_utf16be("Sm2TimeMap")),
     ];
@@ -104,10 +132,26 @@ pub fn build_media_timemap(
         kf.extend_from_slice(&record_end.to_le_bytes());
 
         let entries = vec![
-            ("YMin".into(), KEYED_DOUBLE, (-1.0_f64).to_be_bytes().to_vec()),
-            ("YMax".into(), KEYED_DOUBLE, (-1.0_f64).to_be_bytes().to_vec()),
-            ("XMax".into(), KEYED_DOUBLE, record_end.to_be_bytes().to_vec()),
-            ("UniqueId".into(), KEYED_STRING, encode_utf16be(&Uuid::new_v4().to_string())),
+            (
+                "YMin".into(),
+                KEYED_DOUBLE,
+                (-1.0_f64).to_be_bytes().to_vec(),
+            ),
+            (
+                "YMax".into(),
+                KEYED_DOUBLE,
+                (-1.0_f64).to_be_bytes().to_vec(),
+            ),
+            (
+                "XMax".into(),
+                KEYED_DOUBLE,
+                record_end.to_be_bytes().to_vec(),
+            ),
+            (
+                "UniqueId".into(),
+                KEYED_STRING,
+                encode_utf16be(&Uuid::new_v4().to_string()),
+            ),
             ("KeyframesBA".into(), KEYED_BYTES, kf),
             ("DbType".into(), KEYED_STRING, encode_utf16be("Sm2TimeMap")),
         ];
@@ -121,11 +165,31 @@ pub fn build_media_timemap(
     kf.extend_from_slice(&end_seconds.to_le_bytes());
 
     let entries = vec![
-        ("YMin".into(), KEYED_DOUBLE, (-1.0_f64).to_be_bytes().to_vec()),
-        ("YMax".into(), KEYED_DOUBLE, (-1.0_f64).to_be_bytes().to_vec()),
-        ("XMax".into(), KEYED_DOUBLE, record_end.to_be_bytes().to_vec()),
-        ("UniqueId".into(), KEYED_STRING, encode_utf16be(&Uuid::new_v4().to_string())),
-        ("LastValidYOffset".into(), KEYED_DOUBLE, end_seconds.to_be_bytes().to_vec()),
+        (
+            "YMin".into(),
+            KEYED_DOUBLE,
+            (-1.0_f64).to_be_bytes().to_vec(),
+        ),
+        (
+            "YMax".into(),
+            KEYED_DOUBLE,
+            (-1.0_f64).to_be_bytes().to_vec(),
+        ),
+        (
+            "XMax".into(),
+            KEYED_DOUBLE,
+            record_end.to_be_bytes().to_vec(),
+        ),
+        (
+            "UniqueId".into(),
+            KEYED_STRING,
+            encode_utf16be(&Uuid::new_v4().to_string()),
+        ),
+        (
+            "LastValidYOffset".into(),
+            KEYED_DOUBLE,
+            end_seconds.to_be_bytes().to_vec(),
+        ),
         ("KeyframesBA".into(), KEYED_BYTES, kf),
         ("DbType".into(), KEYED_STRING, encode_utf16be("Sm2TimeMap")),
     ];
@@ -187,12 +251,28 @@ pub fn build_speed_ramp_timemap(keyframes: &[SpeedKeyframe]) -> Option<String> {
     let y_last = last.source_sec.max(0.0);
 
     let entries = vec![
-        ("YMin".into(), KEYED_DOUBLE, (-1.0_f64).to_be_bytes().to_vec()),
-        ("YMax".into(), KEYED_DOUBLE, (-1.0_f64).to_be_bytes().to_vec()),
+        (
+            "YMin".into(),
+            KEYED_DOUBLE,
+            (-1.0_f64).to_be_bytes().to_vec(),
+        ),
+        (
+            "YMax".into(),
+            KEYED_DOUBLE,
+            (-1.0_f64).to_be_bytes().to_vec(),
+        ),
         ("XMax".into(), KEYED_DOUBLE, x_max.to_be_bytes().to_vec()),
-        ("UniqueId".into(), KEYED_STRING, encode_utf16be(&Uuid::new_v4().to_string())),
+        (
+            "UniqueId".into(),
+            KEYED_STRING,
+            encode_utf16be(&Uuid::new_v4().to_string()),
+        ),
         ("Mode".into(), KEYED_INT32, 2i32.to_be_bytes().to_vec()),
-        ("LastValidYOffset".into(), KEYED_DOUBLE, y_last.to_be_bytes().to_vec()),
+        (
+            "LastValidYOffset".into(),
+            KEYED_DOUBLE,
+            y_last.to_be_bytes().to_vec(),
+        ),
         ("KeyframesBA".into(), KEYED_BYTES, kf),
         ("DbType".into(), KEYED_STRING, encode_utf16be("Sm2TimeMap")),
     ];
@@ -265,11 +345,7 @@ pub fn decode_media_timemap_full(
         return None;
     }
     let dy = last.source_sec - first.source_sec;
-    let speed_keyframes = if points.len() > 2 {
-        points
-    } else {
-        Vec::new()
-    };
+    let speed_keyframes = if points.len() > 2 { points } else { Vec::new() };
     if dy.abs() < 1e-9 && speed_keyframes.is_empty() {
         return Some((0.0, false, Some(first.source_sec.max(0.0)), Vec::new()));
     }
@@ -307,7 +383,11 @@ pub fn retimed_source_in(
     reversed: bool,
 ) -> String {
     let src_rate = if source_fps > 0.0 { source_fps } else { 25.0 };
-    let tl_rate = if timeline_fps > 0.0 { timeline_fps } else { 25.0 };
+    let tl_rate = if timeline_fps > 0.0 {
+        timeline_fps
+    } else {
+        25.0
+    };
     let speed = if speed_percent.abs() > 1e-6 {
         speed_percent.abs() / 100.0
     } else {

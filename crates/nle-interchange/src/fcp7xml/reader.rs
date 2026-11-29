@@ -1,10 +1,10 @@
 use crate::fcpxml::time::file_url_to_path;
 use nle_core::{
-    frames_to_timecode, linear_to_db, timecode_to_frames, AlphaMode, BlendMode, Clip,
-    ClipSourceKind, ColorConfig, DataLevels, EffectCategory, EffectInstance, EffectParameter,
-    Marker, MarkerScope, MediaAsset, MediaKind, MotionTransform, NleError, NleFormat, NleResult,
-    PointKeyframe, Project, ProjectBin, ProjectReader, Rational, RetimeInterpolation,
-    ScalarKeyframe, Sequence, SequenceKind, SpeedKeyframe, Track, TrackKind, Transition,
+    AlphaMode, BlendMode, Clip, ClipSourceKind, ColorConfig, DataLevels, EffectCategory,
+    EffectInstance, EffectParameter, Marker, MarkerScope, MediaAsset, MediaKind, MotionTransform,
+    NleError, NleFormat, NleResult, PointKeyframe, Project, ProjectBin, ProjectReader, Rational,
+    RetimeInterpolation, ScalarKeyframe, Sequence, SequenceKind, SpeedKeyframe, Track, TrackKind,
+    Transition, frames_to_timecode, linear_to_db, timecode_to_frames,
 };
 use roxmltree::{Document, Node, ParsingOptions};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -169,7 +169,10 @@ impl Fcp7ParseCtx {
     }
 
     fn index_files(&mut self, root: Node<'_, '_>) {
-        for node in root.descendants().filter(|n| n.is_element() && n.has_tag_name("file")) {
+        for node in root
+            .descendants()
+            .filter(|n| n.is_element() && n.has_tag_name("file"))
+        {
             let Some(fid) = node.attribute("id").filter(|s| !s.is_empty()) else {
                 continue;
             };
@@ -319,7 +322,11 @@ impl Fcp7ParseCtx {
 
         let seq_fps = child_elem(seq_node, "rate")
             .and_then(parse_rate)
-            .or_else(|| vid_sample.and_then(|s| child_elem(s, "rate")).and_then(parse_rate))
+            .or_else(|| {
+                vid_sample
+                    .and_then(|s| child_elem(s, "rate"))
+                    .and_then(parse_rate)
+            })
             .unwrap_or(Rational::FPS_25);
 
         let width = vid_sample
@@ -613,19 +620,18 @@ impl Fcp7ParseCtx {
         // Resolve source: either nested <sequence> or <file>
         let (source_kind, media_id, media_path, media_kind, source_fps, source_w, source_h) =
             if let Some(nested_seq_node) = child_elem(node, "sequence") {
-                let nested_id = if let Some(nested_seq) =
-                    self.parse_sequence(nested_seq_node, seen_seq_ids)
-                {
-                    let id = nested_seq.id.clone();
-                    self.extra_sequences.push(nested_seq);
-                    id
-                } else {
-                    nested_seq_node
-                        .attribute("id")
-                        .filter(|s| !s.is_empty())
-                        .map(ToString::to_string)
-                        .unwrap_or_else(|| Uuid::new_v4().to_string())
-                };
+                let nested_id =
+                    if let Some(nested_seq) = self.parse_sequence(nested_seq_node, seen_seq_ids) {
+                        let id = nested_seq.id.clone();
+                        self.extra_sequences.push(nested_seq);
+                        id
+                    } else {
+                        nested_seq_node
+                            .attribute("id")
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| Uuid::new_v4().to_string())
+                    };
                 (
                     ClipSourceKind::NestedSequence,
                     nested_id,
@@ -636,8 +642,16 @@ impl Fcp7ParseCtx {
                         MediaKind::Video
                     },
                     clip_fps,
-                    if track_kind == TrackKind::Video { seq_w } else { 0 },
-                    if track_kind == TrackKind::Video { seq_h } else { 0 },
+                    if track_kind == TrackKind::Video {
+                        seq_w
+                    } else {
+                        0
+                    },
+                    if track_kind == TrackKind::Video {
+                        seq_h
+                    } else {
+                        0
+                    },
                 )
             } else if let Some(file_node) = child_elem(node, "file") {
                 let mut finfo = file_node
@@ -660,7 +674,11 @@ impl Fcp7ParseCtx {
                 } else {
                     (
                         if finfo.width > 0 { finfo.width } else { seq_w },
-                        if finfo.height > 0 { finfo.height } else { seq_h },
+                        if finfo.height > 0 {
+                            finfo.height
+                        } else {
+                            seq_h
+                        },
                     )
                 };
                 (
@@ -685,8 +703,16 @@ impl Fcp7ParseCtx {
                     String::new(),
                     mkind,
                     clip_fps,
-                    if track_kind == TrackKind::Video { seq_w } else { 0 },
-                    if track_kind == TrackKind::Video { seq_h } else { 0 },
+                    if track_kind == TrackKind::Video {
+                        seq_w
+                    } else {
+                        0
+                    },
+                    if track_kind == TrackKind::Video {
+                        seq_h
+                    } else {
+                        0
+                    },
                 )
             };
 
@@ -1125,7 +1151,10 @@ fn parse_pixel_aspect_ratio(raw: &str) -> Option<f64> {
         "ntsc-601" => Some(0.9091),
         "pal-601" => Some(1.0940),
         "hd-(960x720)" | "hd-(1280x1080)" | "hd-(1440x1080)" | "dvcpprohd-1080" => Some(1.3333),
-        other => other.parse::<f64>().ok().filter(|&v| v > 0.0 && (v - 1.0).abs() > 1e-4),
+        other => other
+            .parse::<f64>()
+            .ok()
+            .filter(|&v| v > 0.0 && (v - 1.0).abs() > 1e-4),
     }
 }
 
@@ -1153,9 +1182,7 @@ fn parse_transition_item(
     };
 
     let eff = child_elem(node, "effect");
-    let raw_name = eff
-        .and_then(|e| child_text(e, "name"))
-        .unwrap_or_default();
+    let raw_name = eff.and_then(|e| child_text(e, "name")).unwrap_or_default();
     let raw_id = eff
         .and_then(|e| child_text(e, "effectid"))
         .unwrap_or_default();
@@ -1287,9 +1314,7 @@ fn parse_timeremap_filter(
                     .children()
                     .filter(|n| n.is_element() && n.has_tag_name("keyframe"))
                 {
-                    if let (Some(when), Some(v)) =
-                        (child_f64(kf, "when"), child_f64(kf, "value"))
-                    {
+                    if let (Some(when), Some(v)) = (child_f64(kf, "when"), child_f64(kf, "value")) {
                         speed_keyframes.push(SpeedKeyframe::linear(when / fps_f, v / fps_f));
                     }
                 }
@@ -1403,7 +1428,8 @@ fn parse_basic_motion_filter(
         }
         match pid.as_str() {
             "scale" => {
-                let kfs = parse_fcp7_scalar_keyframes(param, source_in_frame, source_fps, clip_dur_sec);
+                let kfs =
+                    parse_fcp7_scalar_keyframes(param, source_in_frame, source_fps, clip_dur_sec);
                 if let Some(first) = kfs.first() {
                     motion.scale = first.value;
                 } else if let Some(v) = param_scalar(param) {
@@ -1414,7 +1440,8 @@ fn parse_basic_motion_filter(
                 }
             }
             "rotation" => {
-                let kfs = parse_fcp7_scalar_keyframes(param, source_in_frame, source_fps, clip_dur_sec);
+                let kfs =
+                    parse_fcp7_scalar_keyframes(param, source_in_frame, source_fps, clip_dur_sec);
                 if let Some(first) = kfs.first() {
                     motion.rotation = first.value;
                 } else if let Some(v) = param_scalar(param) {
@@ -1446,7 +1473,8 @@ fn parse_basic_motion_filter(
                 }
             }
             "anchorpoint" => {
-                let kfs = parse_fcp7_point_keyframes(param, source_in_frame, source_fps, clip_dur_sec);
+                let kfs =
+                    parse_fcp7_point_keyframes(param, source_in_frame, source_fps, clip_dur_sec);
                 if let Some(first) = kfs.first() {
                     motion.anchor_x = first.x;
                     motion.anchor_y = first.y;
@@ -1477,8 +1505,7 @@ fn parse_crop_filter(
         let pid = child_text(param, "parameterid")
             .unwrap_or_default()
             .to_ascii_lowercase();
-        let mut kfs =
-            parse_fcp7_scalar_keyframes(param, source_in_frame, source_fps, clip_dur_sec);
+        let mut kfs = parse_fcp7_scalar_keyframes(param, source_in_frame, source_fps, clip_dur_sec);
         for kf in &mut kfs {
             kf.value = kf.value.clamp(0.0, 100.0);
         }
@@ -1705,10 +1732,7 @@ fn build_link_groups(pairs: &[(String, String)]) -> HashMap<String, String> {
 
     let keys: Vec<String> = parent.keys().cloned().collect();
     let mut root_to_group: HashMap<String, String> = HashMap::new();
-    let mut sorted_roots: Vec<String> = keys
-        .iter()
-        .map(|k| find(&mut parent, k))
-        .collect();
+    let mut sorted_roots: Vec<String> = keys.iter().map(|k| find(&mut parent, k)).collect();
     sorted_roots.sort();
     sorted_roots.dedup();
     for (idx, r) in sorted_roots.into_iter().enumerate() {
@@ -1752,7 +1776,9 @@ fn child_elem<'a, 'b>(node: Node<'a, 'b>, tag: &str) -> Option<Node<'a, 'b>> {
 }
 
 fn child_text(node: Node<'_, '_>, tag: &str) -> Option<String> {
-    child_elem(node, tag).and_then(|n| n.text()).map(|s| s.trim().to_string())
+    child_elem(node, tag)
+        .and_then(|n| n.text())
+        .map(|s| s.trim().to_string())
 }
 
 fn child_i64(node: Node<'_, '_>, tag: &str) -> Option<i64> {

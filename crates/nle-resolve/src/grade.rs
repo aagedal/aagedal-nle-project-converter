@@ -1,4 +1,6 @@
-use crate::binary::{decode_protobuf, encode_protobuf, hex_decode, hex_encode, ProtoField, ProtoValue};
+use crate::binary::{
+    ProtoField, ProtoValue, decode_protobuf, encode_protobuf, hex_decode, hex_encode,
+};
 use nle_core::{ColorWheel, LumetriData};
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -8,32 +10,32 @@ use uuid::Uuid;
 // ── Resolve 21.2 Primary Corrector (Corrector 1) DRX Parameter IDs ────
 // Verified directly against live DaVinci Resolve Studio 21.2 `.drp` exports.
 #[allow(dead_code)]
-const DRX_HUE_ID: u64 = 0x0600_0004;         // 100_663_300: (ui - 50.0) / 50.0, neutral 0.0
-const DRX_SATURATION_ID: u64 = 0x0600_0005;  // 100_663_301: ui / 50.0, neutral 1.0
-const DRX_LIFT_R_ID: u64 = 0x0600_0018;      // 100_663_320: ui * 2.0, neutral 0.0
-const DRX_LIFT_G_ID: u64 = 0x0600_0019;      // 100_663_321: ui * 2.0, neutral 0.0
-const DRX_LIFT_B_ID: u64 = 0x0600_001A;      // 100_663_322: ui * 2.0, neutral 0.0
-const DRX_LIFT_Y_ID: u64 = 0x0600_001B;      // 100_663_323: ui * 2.0, neutral 0.0
-const DRX_GAIN_R_ID: u64 = 0x0600_001D;      // 100_663_325: ui * 1.0, neutral 1.0
-const DRX_GAIN_G_ID: u64 = 0x0600_001E;      // 100_663_326: ui * 1.0, neutral 1.0
-const DRX_GAIN_B_ID: u64 = 0x0600_001F;      // 100_663_327: ui * 1.0, neutral 1.0
-const DRX_GAIN_Y_ID: u64 = 0x0600_0020;      // 100_663_328: ui * 1.0, neutral 1.0
-const DRX_GAMMA_R_ID: u64 = 0x0600_0022;     // 100_663_330: ui * 4.0, neutral 0.0
-const DRX_GAMMA_G_ID: u64 = 0x0600_0023;     // 100_663_331: ui * 4.0, neutral 0.0
-const DRX_GAMMA_B_ID: u64 = 0x0600_0024;     // 100_663_332: ui * 4.0, neutral 0.0
-const DRX_GAMMA_Y_ID: u64 = 0x0600_0025;     // 100_663_333: ui * 4.0, neutral 0.0
-const DRX_OFFSET_R_ID: u64 = 0x0600_007D;    // 100_663_421: (ui - 25.0) / 25.0, neutral 0.0
-const DRX_OFFSET_G_ID: u64 = 0x0600_007E;    // 100_663_422: (ui - 25.0) / 25.0, neutral 0.0
-const DRX_OFFSET_B_ID: u64 = 0x0600_007F;    // 100_663_423: (ui - 25.0) / 25.0, neutral 0.0
+const DRX_HUE_ID: u64 = 0x0600_0004; // 100_663_300: (ui - 50.0) / 50.0, neutral 0.0
+const DRX_SATURATION_ID: u64 = 0x0600_0005; // 100_663_301: ui / 50.0, neutral 1.0
+const DRX_LIFT_R_ID: u64 = 0x0600_0018; // 100_663_320: ui * 2.0, neutral 0.0
+const DRX_LIFT_G_ID: u64 = 0x0600_0019; // 100_663_321: ui * 2.0, neutral 0.0
+const DRX_LIFT_B_ID: u64 = 0x0600_001A; // 100_663_322: ui * 2.0, neutral 0.0
+const DRX_LIFT_Y_ID: u64 = 0x0600_001B; // 100_663_323: ui * 2.0, neutral 0.0
+const DRX_GAIN_R_ID: u64 = 0x0600_001D; // 100_663_325: ui * 1.0, neutral 1.0
+const DRX_GAIN_G_ID: u64 = 0x0600_001E; // 100_663_326: ui * 1.0, neutral 1.0
+const DRX_GAIN_B_ID: u64 = 0x0600_001F; // 100_663_327: ui * 1.0, neutral 1.0
+const DRX_GAIN_Y_ID: u64 = 0x0600_0020; // 100_663_328: ui * 1.0, neutral 1.0
+const DRX_GAMMA_R_ID: u64 = 0x0600_0022; // 100_663_330: ui * 4.0, neutral 0.0
+const DRX_GAMMA_G_ID: u64 = 0x0600_0023; // 100_663_331: ui * 4.0, neutral 0.0
+const DRX_GAMMA_B_ID: u64 = 0x0600_0024; // 100_663_332: ui * 4.0, neutral 0.0
+const DRX_GAMMA_Y_ID: u64 = 0x0600_0025; // 100_663_333: ui * 4.0, neutral 0.0
+const DRX_OFFSET_R_ID: u64 = 0x0600_007D; // 100_663_421: (ui - 25.0) / 25.0, neutral 0.0
+const DRX_OFFSET_G_ID: u64 = 0x0600_007E; // 100_663_422: (ui - 25.0) / 25.0, neutral 0.0
+const DRX_OFFSET_B_ID: u64 = 0x0600_007F; // 100_663_423: (ui - 25.0) / 25.0, neutral 0.0
 #[allow(dead_code)]
-const DRX_LUM_MIX_ID: u64 = 0x8600_000B;     // 2_248_146_955: ui / 100.0, neutral 1.0
-const DRX_CONTRAST_ID: u64 = 0x8600_00C1;    // 2_248_147_137: ui * 1.0, neutral 1.0
-const DRX_HIGHLIGHTS_ID: u64 = 0x8600_0110;  // 2_248_147_216: ui * 1.0, neutral 0.0
-const DRX_SHADOWS_ID: u64 = 0x8600_0111;     // 2_248_147_217: ui * 1.0, neutral 0.0
+const DRX_LUM_MIX_ID: u64 = 0x8600_000B; // 2_248_146_955: ui / 100.0, neutral 1.0
+const DRX_CONTRAST_ID: u64 = 0x8600_00C1; // 2_248_147_137: ui * 1.0, neutral 1.0
+const DRX_HIGHLIGHTS_ID: u64 = 0x8600_0110; // 2_248_147_216: ui * 1.0, neutral 0.0
+const DRX_SHADOWS_ID: u64 = 0x8600_0111; // 2_248_147_217: ui * 1.0, neutral 0.0
 const DRX_COLOR_BOOST_ID: u64 = 0x8600_0112; // 2_248_147_218: ui * 1.0, neutral 0.0
-const DRX_MID_DETAIL_ID: u64 = 0x8600_0113;  // 2_248_147_219: ui * 1.0, neutral 0.0
-const DRX_TEMP_ID: u64 = 0x8600_0115;        // 2_248_147_221: ui * 1.0, neutral 0.0
-const DRX_TINT_ID: u64 = 0x8600_0116;        // 2_248_147_222: ui * 1.0, neutral 0.0
+const DRX_MID_DETAIL_ID: u64 = 0x8600_0113; // 2_248_147_219: ui * 1.0, neutral 0.0
+const DRX_TEMP_ID: u64 = 0x8600_0115; // 2_248_147_221: ui * 1.0, neutral 0.0
+const DRX_TINT_ID: u64 = 0x8600_0116; // 2_248_147_222: ui * 1.0, neutral 0.0
 
 // ── Inspector Stabilization (Corrector 10) ────────────────────────────
 const DRX_STAB_CORRECTOR_ID: u64 = 10;
@@ -67,7 +69,10 @@ const TEMP_PREMIERE_TO_RESOLVE: f64 = 10.0;
 
 fn grade_parameter(param_id: u64, value: f32) -> ProtoField {
     let val_msg = encode_protobuf(&[ProtoField::f32_le(1, value)]);
-    let entry = encode_protobuf(&[ProtoField::varint(1, param_id), ProtoField::bytes(2, val_msg)]);
+    let entry = encode_protobuf(&[
+        ProtoField::varint(1, param_id),
+        ProtoField::bytes(2, val_msg),
+    ]);
     ProtoField::bytes(3, entry)
 }
 
@@ -152,9 +157,12 @@ fn primary_corrector(lumetri: &LumetriData) -> Vec<u8> {
 
     // 1. Saturation (Premiere 0..200 neutral 100 -> Resolve UI 0..100 neutral 50 -> DRX 0.0..2.0 neutral 1.0)
     if let Some(sat) = lumetri.saturation
-        && sat.is_finite() && (0.0..=200.0).contains(&sat) && (sat - 100.0).abs() > 1e-6 {
-            params.insert(DRX_SATURATION_ID, (sat / 100.0) as f32);
-        }
+        && sat.is_finite()
+        && (0.0..=200.0).contains(&sat)
+        && (sat - 100.0).abs() > 1e-6
+    {
+        params.insert(DRX_SATURATION_ID, (sat / 100.0) as f32);
+    }
 
     // 2. Lift wheel = Shadows Color Wheel + Basic Correction Blacks (DRX = ui * 2.0, neutral 0.0)
     let mut lift = [0.0f64; 4]; // R, G, B, Y in Resolve UI units
@@ -168,13 +176,16 @@ fn primary_corrector(lumetri: &LumetriData) -> Vec<u8> {
         has_lift = true;
     }
     if let Some(blacks) = lumetri.blacks
-        && blacks.is_finite() && (-100.0..=100.0).contains(&blacks) && blacks.abs() > 1e-6 {
-            let d = (blacks / 100.0) * BLACKS_TO_LIFT_SCALE;
-            for ch in &mut lift {
-                *ch += d;
-            }
-            has_lift = true;
+        && blacks.is_finite()
+        && (-100.0..=100.0).contains(&blacks)
+        && blacks.abs() > 1e-6
+    {
+        let d = (blacks / 100.0) * BLACKS_TO_LIFT_SCALE;
+        for ch in &mut lift {
+            *ch += d;
         }
+        has_lift = true;
+    }
     if has_lift && lift.iter().any(|v| v.abs() > 1e-6) {
         params.insert(DRX_LIFT_R_ID, (lift[0] * 2.0) as f32);
         params.insert(DRX_LIFT_G_ID, (lift[1] * 2.0) as f32);
@@ -194,21 +205,27 @@ fn primary_corrector(lumetri: &LumetriData) -> Vec<u8> {
         has_gain = true;
     }
     if let Some(exp) = lumetri.exposure
-        && exp.is_finite() && (-5.0..=5.0).contains(&exp) && exp.abs() > 1e-6 {
-            let mult = 2.0_f64.powf(exp / EXPOSURE_GAMMA);
-            for ch in &mut gain {
-                *ch *= mult;
-            }
-            has_gain = true;
+        && exp.is_finite()
+        && (-5.0..=5.0).contains(&exp)
+        && exp.abs() > 1e-6
+    {
+        let mult = 2.0_f64.powf(exp / EXPOSURE_GAMMA);
+        for ch in &mut gain {
+            *ch *= mult;
         }
+        has_gain = true;
+    }
     if let Some(whites) = lumetri.whites
-        && whites.is_finite() && (-100.0..=100.0).contains(&whites) && whites.abs() > 1e-6 {
-            let mult = (1.0 + (whites / 100.0) * WHITES_TO_GAIN_SCALE).max(0.05);
-            for ch in &mut gain {
-                *ch *= mult;
-            }
-            has_gain = true;
+        && whites.is_finite()
+        && (-100.0..=100.0).contains(&whites)
+        && whites.abs() > 1e-6
+    {
+        let mult = (1.0 + (whites / 100.0) * WHITES_TO_GAIN_SCALE).max(0.05);
+        for ch in &mut gain {
+            *ch *= mult;
         }
+        has_gain = true;
+    }
     if has_gain && gain.iter().any(|v| (v - 1.0).abs() > 1e-6) {
         params.insert(DRX_GAIN_R_ID, gain[0].clamp(0.01, 16.0) as f32);
         params.insert(DRX_GAIN_G_ID, gain[1].clamp(0.01, 16.0) as f32);
@@ -230,56 +247,71 @@ fn primary_corrector(lumetri: &LumetriData) -> Vec<u8> {
     // 5. Offset RGB (preserved for Resolve round-trips, DRX = (ui - 25.0) / 25.0)
     if let Some([or, og, ob]) = lumetri.offset_rgb
         && [or, og, ob].iter().all(|v| v.is_finite())
-            && [or, og, ob].iter().any(|v| v.abs() > 1e-6)
-        {
-            params.insert(DRX_OFFSET_R_ID, or.clamp(-4.0, 4.0) as f32);
-            params.insert(DRX_OFFSET_G_ID, og.clamp(-4.0, 4.0) as f32);
-            params.insert(DRX_OFFSET_B_ID, ob.clamp(-4.0, 4.0) as f32);
-        }
+        && [or, og, ob].iter().any(|v| v.abs() > 1e-6)
+    {
+        params.insert(DRX_OFFSET_R_ID, or.clamp(-4.0, 4.0) as f32);
+        params.insert(DRX_OFFSET_G_ID, og.clamp(-4.0, 4.0) as f32);
+        params.insert(DRX_OFFSET_B_ID, ob.clamp(-4.0, 4.0) as f32);
+    }
 
     // 6. Contrast (Premiere -100..100 -> Resolve 0.5..1.5 neutral 1.0)
     if let Some(con) = lumetri.contrast
-        && con.is_finite() && (-100.0..=100.0).contains(&con) && con.abs() > 1e-6 {
-            params.insert(
-                DRX_CONTRAST_ID,
-                (1.0 + con * CONTRAST_PREMIERE_TO_RESOLVE).clamp(0.0, 2.0) as f32,
-            );
-        }
+        && con.is_finite()
+        && (-100.0..=100.0).contains(&con)
+        && con.abs() > 1e-6
+    {
+        params.insert(
+            DRX_CONTRAST_ID,
+            (1.0 + con * CONTRAST_PREMIERE_TO_RESOLVE).clamp(0.0, 2.0) as f32,
+        );
+    }
 
     // 7. Primary adjustment bars: Highlights, Shadows, Color Boost (Vibrance), Mid/Detail (Sharpen), Temp, Tint
     if let Some(hi) = lumetri.highlights
-        && hi.is_finite() && hi.abs() > 1e-6 {
-            params.insert(
-                DRX_HIGHLIGHTS_ID,
-                (hi * SHADOWS_HIGHLIGHTS_SCALE).clamp(-100.0, 100.0) as f32,
-            );
-        }
+        && hi.is_finite()
+        && hi.abs() > 1e-6
+    {
+        params.insert(
+            DRX_HIGHLIGHTS_ID,
+            (hi * SHADOWS_HIGHLIGHTS_SCALE).clamp(-100.0, 100.0) as f32,
+        );
+    }
     if let Some(sh) = lumetri.shadows
-        && sh.is_finite() && sh.abs() > 1e-6 {
-            params.insert(
-                DRX_SHADOWS_ID,
-                (sh * SHADOWS_HIGHLIGHTS_SCALE).clamp(-100.0, 100.0) as f32,
-            );
-        }
+        && sh.is_finite()
+        && sh.abs() > 1e-6
+    {
+        params.insert(
+            DRX_SHADOWS_ID,
+            (sh * SHADOWS_HIGHLIGHTS_SCALE).clamp(-100.0, 100.0) as f32,
+        );
+    }
     if let Some(vib) = lumetri.vibrance
-        && vib.is_finite() && vib.abs() > 1e-6 {
-            params.insert(DRX_COLOR_BOOST_ID, vib.clamp(-100.0, 100.0) as f32);
-        }
+        && vib.is_finite()
+        && vib.abs() > 1e-6
+    {
+        params.insert(DRX_COLOR_BOOST_ID, vib.clamp(-100.0, 100.0) as f32);
+    }
     if let Some(sharp) = lumetri.sharpen
-        && sharp.is_finite() && sharp.abs() > 1e-6 {
-            params.insert(DRX_MID_DETAIL_ID, sharp.clamp(-100.0, 100.0) as f32);
-        }
+        && sharp.is_finite()
+        && sharp.abs() > 1e-6
+    {
+        params.insert(DRX_MID_DETAIL_ID, sharp.clamp(-100.0, 100.0) as f32);
+    }
     if let Some(temp) = lumetri.temperature
-        && temp.is_finite() && temp.abs() > 1e-6 {
-            params.insert(
-                DRX_TEMP_ID,
-                (temp * TEMP_PREMIERE_TO_RESOLVE).clamp(-4000.0, 4000.0) as f32,
-            );
-        }
+        && temp.is_finite()
+        && temp.abs() > 1e-6
+    {
+        params.insert(
+            DRX_TEMP_ID,
+            (temp * TEMP_PREMIERE_TO_RESOLVE).clamp(-4000.0, 4000.0) as f32,
+        );
+    }
     if let Some(tint) = lumetri.tint
-        && tint.is_finite() && tint.abs() > 1e-6 {
-            params.insert(DRX_TINT_ID, tint.clamp(-100.0, 100.0) as f32);
-        }
+        && tint.is_finite()
+        && tint.abs() > 1e-6
+    {
+        params.insert(DRX_TINT_ID, tint.clamp(-100.0, 100.0) as f32);
+    }
 
     if params.is_empty() {
         return Vec::new();
@@ -331,10 +363,7 @@ fn drx_node(
             ProtoField::varint(1, 2_284_847_105),
             ProtoField::bytes(2, encode_protobuf(&[ProtoField::varint(2, 0)])),
         ]);
-        let c_cont = encode_protobuf(&[
-            ProtoField::varint(1, 1),
-            ProtoField::bytes(3, cp_inner),
-        ]);
+        let c_cont = encode_protobuf(&[ProtoField::varint(1, 1), ProtoField::bytes(3, cp_inner)]);
         let companion = encode_protobuf(&[ProtoField::bytes(
             1,
             encode_protobuf(&[
@@ -365,7 +394,11 @@ fn drx_node(
 }
 
 /// Build DaVinci Resolve native DRX grade `Body` bytes (`0x80` + protobuf) from ordered Lumetri effects.
-pub fn build_lumetri_grade_body(effects: &[LumetriData], width: u32, height: u32) -> Option<Vec<u8>> {
+pub fn build_lumetri_grade_body(
+    effects: &[LumetriData],
+    width: u32,
+    height: u32,
+) -> Option<Vec<u8>> {
     build_grade_and_stabilization_body(effects, false, width, height)
 }
 
@@ -425,11 +458,7 @@ pub fn build_grade_and_effects_body(
 
     let f1_bytes = if total_serial_nodes == 0 {
         // Minimal grade graph header matching Resolve 21.2 when only Inspector Stabilization is active
-        encode_protobuf(&[
-            ProtoField::varint(2, 1),
-            res,
-            ProtoField::varint(12, ts),
-        ])
+        encode_protobuf(&[ProtoField::varint(2, 1), res, ProtoField::varint(12, ts)])
     } else {
         // Reserve marker IDs to avoid collisions
         let mut ids: Vec<u64> = Vec::with_capacity(total_serial_nodes);
@@ -603,9 +632,10 @@ pub fn parse_resolve_grade_nodes(body_hex: &str) -> Vec<LumetriData> {
     };
     let Some(f1_bytes) = top.iter().find_map(|f| {
         if f.number == 1
-            && let ProtoValue::Bytes(b) = &f.value {
-                return Some(b.as_slice());
-            }
+            && let ProtoValue::Bytes(b) = &f.value
+        {
+            return Some(b.as_slice());
+        }
         None
     }) else {
         return Vec::new();
@@ -744,9 +774,14 @@ fn parse_drx_primary_node(node_bytes: &[u8]) -> Option<(u64, LumetriData)> {
     }
 
     // Gamma (DRX = ui * 4.0, neutral 0.0) -> Midtones Color Wheel
-    if [DRX_GAMMA_R_ID, DRX_GAMMA_G_ID, DRX_GAMMA_B_ID, DRX_GAMMA_Y_ID]
-        .iter()
-        .any(|id| params.contains_key(id))
+    if [
+        DRX_GAMMA_R_ID,
+        DRX_GAMMA_G_ID,
+        DRX_GAMMA_B_ID,
+        DRX_GAMMA_Y_ID,
+    ]
+    .iter()
+    .any(|id| params.contains_key(id))
     {
         let r = params.get(&DRX_GAMMA_R_ID).copied().unwrap_or(0.0) / 4.0;
         let g = params.get(&DRX_GAMMA_G_ID).copied().unwrap_or(0.0) / 4.0;
@@ -769,9 +804,18 @@ fn parse_drx_primary_node(node_bytes: &[u8]) -> Option<(u64, LumetriData)> {
     let has_gain_y = params.contains_key(&DRX_GAIN_Y_ID);
     if has_gain_rgb || has_gain_y {
         let y_raw = params.get(&DRX_GAIN_Y_ID).copied();
-        let r = params.get(&DRX_GAIN_R_ID).copied().unwrap_or_else(|| y_raw.unwrap_or(1.0));
-        let g = params.get(&DRX_GAIN_G_ID).copied().unwrap_or_else(|| y_raw.unwrap_or(1.0));
-        let b = params.get(&DRX_GAIN_B_ID).copied().unwrap_or_else(|| y_raw.unwrap_or(1.0));
+        let r = params
+            .get(&DRX_GAIN_R_ID)
+            .copied()
+            .unwrap_or_else(|| y_raw.unwrap_or(1.0));
+        let g = params
+            .get(&DRX_GAIN_G_ID)
+            .copied()
+            .unwrap_or_else(|| y_raw.unwrap_or(1.0));
+        let b = params
+            .get(&DRX_GAIN_B_ID)
+            .copied()
+            .unwrap_or_else(|| y_raw.unwrap_or(1.0));
         let y = y_raw.unwrap_or(LUMA_R * r + LUMA_G * g + LUMA_B * b);
 
         let chroma_span = r.max(g).max(b) - r.min(g).min(b);
@@ -892,12 +936,13 @@ fn extract_primary_corrector_params(f9_bytes: &[u8]) -> BTreeMap<u64, f64> {
                                 if let Ok(vf) = decode_protobuf(&vb) {
                                     for vitem in vf {
                                         if vitem.number == 1
-                                            && let ProtoValue::Fixed32(arr) = vitem.value {
-                                                let f = f32::from_le_bytes(arr) as f64;
-                                                if f.is_finite() {
-                                                    val = Some(f);
-                                                }
+                                            && let ProtoValue::Fixed32(arr) = vitem.value
+                                        {
+                                            let f = f32::from_le_bytes(arr) as f64;
+                                            if f.is_finite() {
+                                                val = Some(f);
                                             }
+                                        }
                                     }
                                 }
                             }
@@ -951,15 +996,16 @@ pub fn has_resolve_stabilization(body_hex: &str) -> bool {
                     continue;
                 };
                 if let Ok(corr_fields) = decode_protobuf(&corr_bytes)
-                    && corr_fields
-                        .iter()
-                        .any(|cf| cf.number == 1 && matches!(cf.value, ProtoValue::Varint(DRX_STAB_CORRECTOR_ID)))
+                    && corr_fields.iter().any(|cf| {
+                        cf.number == 1
+                            && matches!(cf.value, ProtoValue::Varint(DRX_STAB_CORRECTOR_ID))
+                    })
                     && !corr_fields
                         .iter()
                         .any(|cf| cf.number == 3 && matches!(cf.value, ProtoValue::Varint(0)))
-                    {
-                        return true;
-                    }
+                {
+                    return true;
+                }
             }
         }
     }
@@ -982,7 +1028,9 @@ mod tests {
 
     #[test]
     fn hsl_wheel_yrgb_roundtrips_across_all_hue_sectors() {
-        for hue in [0.0, 35.0, 60.0, 120.0, 163.1, 180.0, 231.8, 240.0, 303.4, 355.0] {
+        for hue in [
+            0.0, 35.0, 60.0, 120.0, 163.1, 180.0, 231.8, 240.0, 303.4, 355.0,
+        ] {
             let orig = ColorWheel {
                 hue_deg: hue,
                 luma: 0.43,
@@ -1054,7 +1102,9 @@ mod tests {
         assert!((sw.saturation - 0.239).abs() < 1e-3);
         let mw = parsed[0].midtones_wheel.expect("gamma -> midtones_wheel");
         assert!((mw.hue_deg - 264.65).abs() < 0.05);
-        let hw = parsed[0].highlights_wheel.expect("gain -> highlights_wheel");
+        let hw = parsed[0]
+            .highlights_wheel
+            .expect("gain -> highlights_wheel");
         assert!((hw.hue_deg - 136.18).abs() < 0.05);
 
         // Node 2: Basic Correction + Creative bars preserved accurately

@@ -7,8 +7,8 @@ pub mod timemap;
 pub mod windows;
 pub mod writer;
 
-pub use reader::{read_drp_file, ResolveReader};
-pub use writer::{write_drp_file, ResolveWriter};
+pub use reader::{ResolveReader, read_drp_file};
+pub use writer::{ResolveWriter, write_drp_file};
 
 #[cfg(test)]
 mod tests {
@@ -60,8 +60,14 @@ mod tests {
                     ("Scene".into(), "12A".into()),
                 ]),
                 custom_metadata: BTreeMap::from([
-                    ("External.Item.Id".into(), "11111111-2222-3333-4444-555555555555".into()),
-                    ("External.Artifact".into(), r#"{"type":"Segment","id":"abc"}"#.into()),
+                    (
+                        "External.Item.Id".into(),
+                        "11111111-2222-3333-4444-555555555555".into(),
+                    ),
+                    (
+                        "External.Artifact".into(),
+                        r#"{"type":"Segment","id":"abc"}"#.into(),
+                    ),
                 ]),
             }],
             sequences: vec![Sequence {
@@ -235,8 +241,14 @@ mod tests {
         assert_eq!(reread.sequences[0].height, 1080);
         assert_eq!(reread.sequences[0].frame_rate, Rational::FPS_25);
         assert_eq!(reread.sequences[0].video_tracks[0].clips.len(), 1);
-        assert_eq!(reread.sequences[0].video_tracks[0].clips[0].name, "A001.mov");
-        assert_eq!(reread.sequences[0].video_tracks[0].clips[0].label_preset_index, Some(8));
+        assert_eq!(
+            reread.sequences[0].video_tracks[0].clips[0].name,
+            "A001.mov"
+        );
+        assert_eq!(
+            reread.sequences[0].video_tracks[0].clips[0].label_preset_index,
+            Some(8)
+        );
         assert_eq!(reread.sequences[0].markers.len(), 1);
         assert_eq!(reread.sequences[0].markers[0].name, "Check Grade");
         assert_eq!(reread.sequences[0].markers[0].color, "Purple");
@@ -261,11 +273,17 @@ mod tests {
             RetimeInterpolation::OpticalFlow
         );
         assert_eq!(
-            reread.media_assets[0].metadata.get("Description").map(String::as_str),
+            reread.media_assets[0]
+                .metadata
+                .get("Description")
+                .map(String::as_str),
             Some("Studio interview A-cam")
         );
         assert_eq!(
-            reread.media_assets[0].metadata.get("Scene").map(String::as_str),
+            reread.media_assets[0]
+                .metadata
+                .get("Scene")
+                .map(String::as_str),
             Some("12A")
         );
         assert_eq!(
@@ -969,20 +987,39 @@ mod tests {
         write_drp_file(&project, &out_path, &ConversionOptions::default()).expect("write .drp");
 
         let reread = read_drp_file(&out_path).expect("re-read .drp");
-        let prores = reread.media_assets.iter().find(|a| a.name.contains("ProRes")).unwrap();
+        let prores = reread
+            .media_assets
+            .iter()
+            .find(|a| a.name.contains("ProRes"))
+            .unwrap();
         assert_eq!(prores.video_codec.as_deref(), Some("apch"));
         assert_eq!(prores.audio_codec.as_deref(), Some("Linear PCM"));
 
-        let mxf = reread.media_assets.iter().find(|a| a.name.ends_with(".mxf")).unwrap();
-        assert_eq!(mxf.video_codec, None, "MXF must not inherit placeholder avc1");
+        let mxf = reread
+            .media_assets
+            .iter()
+            .find(|a| a.name.ends_with(".mxf"))
+            .unwrap();
+        assert_eq!(
+            mxf.video_codec, None,
+            "MXF must not inherit placeholder avc1"
+        );
         assert_eq!(mxf.audio_codec.as_deref(), Some("Linear PCM"));
         assert_eq!(mxf.audio_channels, 4);
 
-        let mp3 = reread.media_assets.iter().find(|a| a.name.ends_with(".mp3")).unwrap();
+        let mp3 = reread
+            .media_assets
+            .iter()
+            .find(|a| a.name.ends_with(".mp3"))
+            .unwrap();
         assert_eq!(mp3.audio_codec.as_deref(), Some("MP3"));
         assert_eq!(mp3.audio_sample_rate, 44_100);
 
-        let flac = reread.media_assets.iter().find(|a| a.name.ends_with(".flac")).unwrap();
+        let flac = reread
+            .media_assets
+            .iter()
+            .find(|a| a.name.ends_with(".flac"))
+            .unwrap();
         assert_eq!(flac.audio_codec.as_deref(), Some("FLAC"));
         assert_eq!(flac.audio_channels, 1);
 
@@ -991,7 +1028,10 @@ mod tests {
         assert_eq!(vclip.speed_keyframes.len(), 3);
         assert!((vclip.speed_keyframes[1].timeline_sec - 2.0).abs() < 1e-6);
         assert!((vclip.speed_keyframes[1].source_sec - 1.0).abs() < 1e-6);
-        assert_eq!(vclip.retime_interpolation, RetimeInterpolation::FrameBlending);
+        assert_eq!(
+            vclip.retime_interpolation,
+            RetimeInterpolation::FrameBlending
+        );
 
         let aclip = &reread.sequences[0].audio_tracks[0].clips[0];
         assert_eq!(aclip.audio_channel, 3);
@@ -1173,7 +1213,12 @@ mod tests {
 
     #[test]
     fn roundtrips_clip_attributes_data_levels_and_alpha_mode() {
-        let mk_asset = |id: &str, name: &str, path: &str, alpha: AlphaMode, levels: DataLevels, cs: Option<&str>| MediaAsset {
+        let mk_asset = |id: &str,
+                        name: &str,
+                        path: &str,
+                        alpha: AlphaMode,
+                        levels: DataLevels,
+                        cs: Option<&str>| MediaAsset {
             id: id.into(),
             name: name.into(),
             path: path.into(),
@@ -1200,9 +1245,30 @@ mod tests {
             name: "ClipAttrsRoundtrip".into(),
             source_format: NleFormat::PremierePro,
             media_assets: vec![
-                mk_asset("m1", "FullStraightPQ.mov", "/Media/FullStraightPQ.mov", AlphaMode::Straight, DataLevels::Full, Some("Rec. 2100 PQ")),
-                mk_asset("m2", "VideoPremul.mov", "/Media/VideoPremul.mov", AlphaMode::Premultiplied, DataLevels::Video, None),
-                mk_asset("m3", "AutoNone.mov", "/Media/AutoNone.mov", AlphaMode::None, DataLevels::Auto, None),
+                mk_asset(
+                    "m1",
+                    "FullStraightPQ.mov",
+                    "/Media/FullStraightPQ.mov",
+                    AlphaMode::Straight,
+                    DataLevels::Full,
+                    Some("Rec. 2100 PQ"),
+                ),
+                mk_asset(
+                    "m2",
+                    "VideoPremul.mov",
+                    "/Media/VideoPremul.mov",
+                    AlphaMode::Premultiplied,
+                    DataLevels::Video,
+                    None,
+                ),
+                mk_asset(
+                    "m3",
+                    "AutoNone.mov",
+                    "/Media/AutoNone.mov",
+                    AlphaMode::None,
+                    DataLevels::Auto,
+                    None,
+                ),
             ],
             sequences: vec![Sequence {
                 id: "seq-1".into(),
@@ -1274,15 +1340,27 @@ mod tests {
         write_drp_file(&project, &out_path, &ConversionOptions::default()).expect("write .drp");
 
         let reread = read_drp_file(&out_path).expect("re-read .drp");
-        let a1 = reread.media_assets.iter().find(|a| a.name == "FullStraightPQ.mov").expect("m1");
+        let a1 = reread
+            .media_assets
+            .iter()
+            .find(|a| a.name == "FullStraightPQ.mov")
+            .expect("m1");
         assert_eq!(a1.alpha_mode, AlphaMode::Straight);
         assert_eq!(a1.data_levels, DataLevels::Full);
 
-        let a2 = reread.media_assets.iter().find(|a| a.name == "VideoPremul.mov").expect("m2");
+        let a2 = reread
+            .media_assets
+            .iter()
+            .find(|a| a.name == "VideoPremul.mov")
+            .expect("m2");
         assert_eq!(a2.alpha_mode, AlphaMode::Premultiplied);
         assert_eq!(a2.data_levels, DataLevels::Video);
 
-        let a3 = reread.media_assets.iter().find(|a| a.name == "AutoNone.mov").expect("m3");
+        let a3 = reread
+            .media_assets
+            .iter()
+            .find(|a| a.name == "AutoNone.mov")
+            .expect("m3");
         assert_eq!(a3.alpha_mode, AlphaMode::Default);
         assert_eq!(a3.data_levels, DataLevels::Auto);
 
@@ -1385,30 +1463,74 @@ mod tests {
                             anchor_y: -0.04,
                             has_keyframes: true,
                             position_keyframes: vec![
-                                PointKeyframe { time_sec: 0.0, x: -0.1, y: 0.05 },
-                                PointKeyframe { time_sec: 3.0, x: 0.15, y: -0.05 },
-                                PointKeyframe { time_sec: 6.0, x: 0.0, y: 0.0 },
+                                PointKeyframe {
+                                    time_sec: 0.0,
+                                    x: -0.1,
+                                    y: 0.05,
+                                },
+                                PointKeyframe {
+                                    time_sec: 3.0,
+                                    x: 0.15,
+                                    y: -0.05,
+                                },
+                                PointKeyframe {
+                                    time_sec: 6.0,
+                                    x: 0.0,
+                                    y: 0.0,
+                                },
                             ],
                             scale_keyframes: vec![
-                                ScalarKeyframe { time_sec: 0.0, value: 100.0 },
-                                ScalarKeyframe { time_sec: 6.0, value: 145.0 },
+                                ScalarKeyframe {
+                                    time_sec: 0.0,
+                                    value: 100.0,
+                                },
+                                ScalarKeyframe {
+                                    time_sec: 6.0,
+                                    value: 145.0,
+                                },
                             ],
                             rotation_keyframes: vec![
-                                ScalarKeyframe { time_sec: 0.0, value: 0.0 },
-                                ScalarKeyframe { time_sec: 3.0, value: -8.5 },
-                                ScalarKeyframe { time_sec: 6.0, value: 12.0 },
+                                ScalarKeyframe {
+                                    time_sec: 0.0,
+                                    value: 0.0,
+                                },
+                                ScalarKeyframe {
+                                    time_sec: 3.0,
+                                    value: -8.5,
+                                },
+                                ScalarKeyframe {
+                                    time_sec: 6.0,
+                                    value: 12.0,
+                                },
                             ],
                             anchor_keyframes: vec![
-                                PointKeyframe { time_sec: 0.0, x: 0.05, y: -0.04 },
-                                PointKeyframe { time_sec: 6.0, x: -0.02, y: 0.08 },
+                                PointKeyframe {
+                                    time_sec: 0.0,
+                                    x: 0.05,
+                                    y: -0.04,
+                                },
+                                PointKeyframe {
+                                    time_sec: 6.0,
+                                    x: -0.02,
+                                    y: 0.08,
+                                },
                             ],
                             ..Default::default()
                         },
                         opacity: 100.0,
                         opacity_keyframes: vec![
-                            ScalarKeyframe { time_sec: 0.0, value: 100.0 },
-                            ScalarKeyframe { time_sec: 2.0, value: 35.0 },
-                            ScalarKeyframe { time_sec: 6.0, value: 85.0 },
+                            ScalarKeyframe {
+                                time_sec: 0.0,
+                                value: 100.0,
+                            },
+                            ScalarKeyframe {
+                                time_sec: 2.0,
+                                value: 35.0,
+                            },
+                            ScalarKeyframe {
+                                time_sec: 6.0,
+                                value: 85.0,
+                            },
                         ],
                         fade_in_frames: 25,
                         fade_out_frames: 30,
@@ -1441,9 +1563,18 @@ mod tests {
                         audio_channel: 1,
                         volume_db: -6.5,
                         volume_keyframes: vec![
-                            ScalarKeyframe { time_sec: 0.0, value: -6.5 },
-                            ScalarKeyframe { time_sec: 2.0, value: 1.5 },
-                            ScalarKeyframe { time_sec: 6.0, value: -18.0 },
+                            ScalarKeyframe {
+                                time_sec: 0.0,
+                                value: -6.5,
+                            },
+                            ScalarKeyframe {
+                                time_sec: 2.0,
+                                value: 1.5,
+                            },
+                            ScalarKeyframe {
+                                time_sec: 6.0,
+                                value: -18.0,
+                            },
                         ],
                         fade_in_frames: 15,
                         fade_out_frames: 25,

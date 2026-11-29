@@ -1,5 +1,7 @@
 use nle_core::{ConversionOptions, NleFormat, ProjectInspection};
-use nle_effects::{analyze_project_effects, apply_effect_decisions, MappingAction, UserEffectDecisions};
+use nle_effects::{
+    MappingAction, UserEffectDecisions, analyze_project_effects, apply_effect_decisions,
+};
 
 #[test]
 fn full_premiere_to_resolve_and_interchange_pipeline() {
@@ -84,7 +86,11 @@ fn full_premiere_to_resolve_and_interchange_pipeline() {
     assert_eq!(resolve_project.sequences[0].video_tracks[0].clips.len(), 2);
     // Verify Lumetri Basic Correction survived Premiere -> Resolve DRX -> Readback
     let clip0_grades = &resolve_project.sequences[0].video_tracks[0].clips[0].lumetri_effects;
-    assert_eq!(clip0_grades.len(), 1, "expected 1 decoded Resolve primary grade node on clip 1");
+    assert_eq!(
+        clip0_grades.len(),
+        1,
+        "expected 1 decoded Resolve primary grade node on clip 1"
+    );
     assert!((clip0_grades[0].exposure.unwrap() - 0.45).abs() < 0.01);
     assert!((clip0_grades[0].contrast.unwrap() - 18.0).abs() < 0.05);
     assert!((clip0_grades[0].saturation.unwrap() - 112.0).abs() < 0.05);
@@ -101,9 +107,13 @@ fn full_premiere_to_resolve_and_interchange_pipeline() {
     assert!(
         resolve_project.media_assets.iter().any(|a| {
             a.metadata.get("Description").map(String::as_str) == Some("Studio interview A-cam")
-                && a.custom_metadata.get("External.Item.Id").map(String::as_str)
+                && a.custom_metadata
+                    .get("External.Item.Id")
+                    .map(String::as_str)
                     == Some("ext-item-12345")
-                && a.custom_metadata.get("External.Artifact").map(String::as_str)
+                && a.custom_metadata
+                    .get("External.Artifact")
+                    .map(String::as_str)
                     == Some(r#"{"id":"art-99"}"#)
         }),
         "expected standard & custom metadata on Resolve media asset"
@@ -137,8 +147,9 @@ fn full_premiere_to_resolve_and_interchange_pipeline() {
         target_format: NleFormat::PremierePro,
         ..Default::default()
     };
-    let prproj_rep = nle_premiere::write_prproj_file(&resolve_project, &back_prproj_path, &prproj_opts)
-        .expect("write native .prproj from .drp");
+    let prproj_rep =
+        nle_premiere::write_prproj_file(&resolve_project, &back_prproj_path, &prproj_opts)
+            .expect("write native .prproj from .drp");
     assert_eq!(prproj_rep.sequences_converted, 1);
     assert_eq!(prproj_rep.video_clips_converted, 2);
     assert_eq!(prproj_rep.audio_clips_converted, 1);
@@ -160,9 +171,13 @@ fn full_premiere_to_resolve_and_interchange_pipeline() {
     assert!(
         reread_prproj.media_assets.iter().any(|a| {
             a.metadata.get("Description").map(String::as_str) == Some("Studio interview A-cam")
-                && a.custom_metadata.get("External.Item.Id").map(String::as_str)
+                && a.custom_metadata
+                    .get("External.Item.Id")
+                    .map(String::as_str)
                     == Some("ext-item-12345")
-                && a.custom_metadata.get("External.Artifact").map(String::as_str)
+                && a.custom_metadata
+                    .get("External.Artifact")
+                    .map(String::as_str)
                     == Some(r#"{"id":"art-99"}"#)
         }),
         "expected standard & custom metadata on round-tripped Premiere media asset"
@@ -224,23 +239,31 @@ fn fcpxml_bundle_to_resolve_and_premiere_pipeline() {
     let plan_drp = analyze_project_effects(&for_resolve, &[], NleFormat::DaVinciResolve);
     assert!(plan_drp.needs_user_review_count >= 2); // Stabilization + Gaussian Blur
     assert!(plan_drp.native_auto_count >= 1); // Motion (Transform)
-    let fx_res = apply_effect_decisions(&mut for_resolve, &plan_drp, &UserEffectDecisions::default(), true);
+    let fx_res = apply_effect_decisions(
+        &mut for_resolve,
+        &plan_drp,
+        &UserEffectDecisions::default(),
+        true,
+    );
     assert!(fx_res.markers_injected >= 2);
 
     // 3. Convert FCP -> Resolve .drp & re-read
     let drp_path = dir.join("from_fcp.drp");
-    let drp_rep = nle_resolve::write_drp_file(&for_resolve, &drp_path, &ConversionOptions::default())
-        .expect("write .drp from FCP");
+    let drp_rep =
+        nle_resolve::write_drp_file(&for_resolve, &drp_path, &ConversionOptions::default())
+            .expect("write .drp from FCP");
     assert_eq!(drp_rep.sequences_converted, 1);
     assert_eq!(drp_rep.video_clips_converted, 2);
     assert_eq!(drp_rep.audio_clips_converted, 2);
 
     let reread_drp = nle_resolve::read_drp_file(&drp_path).expect("re-read .drp");
     assert_eq!(reread_drp.sequences[0].video_tracks.len(), 2);
-    assert!(reread_drp.sequences[0].video_tracks[0].clips[0]
-        .effects
-        .iter()
-        .any(|e| e.match_name == "resolve.inspector.stabilization"));
+    assert!(
+        reread_drp.sequences[0].video_tracks[0].clips[0]
+            .effects
+            .iter()
+            .any(|e| e.match_name == "resolve.inspector.stabilization")
+    );
 
     // 4. Convert FCP -> Premiere .prproj & re-read
     let mut for_pr = fcp_proj.clone();
@@ -258,10 +281,12 @@ fn fcpxml_bundle_to_resolve_and_premiere_pipeline() {
 
     let reread_pr = nle_premiere::read_prproj_file(&pr_path).expect("re-read .prproj");
     assert_eq!(reread_pr.sequences[0].video_tracks.len(), 2);
-    assert!(reread_pr.sequences[0].video_tracks[0].clips[0]
-        .effects
-        .iter()
-        .any(|e| e.match_name == "AE.ADBE SubspaceStabilizer"));
+    assert!(
+        reread_pr.sequences[0].video_tracks[0].clips[0]
+            .effects
+            .iter()
+            .any(|e| e.match_name == "AE.ADBE SubspaceStabilizer")
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -337,7 +362,8 @@ fn flatten_multicam_and_speed_ramp_across_formats() {
         flatten_nested_and_multicam: true,
         ..Default::default()
     };
-    let drp_rep = nle_resolve::write_drp_file(&proj, &drp_flat, &flat_opts).expect("write flat drp");
+    let drp_rep =
+        nle_resolve::write_drp_file(&proj, &drp_flat, &flat_opts).expect("write flat drp");
     assert_eq!(drp_rep.sequences_converted, 1);
 
     let reread_drp = nle_resolve::read_drp_file(&drp_flat).expect("read flat drp");
@@ -378,8 +404,8 @@ fn flatten_multicam_and_speed_ramp_across_formats() {
 #[test]
 fn cross_nle_third_party_plugin_matches_and_attaches_natively() {
     use nle_effects::{
-        analyze_project_effects_with_plugins, InstalledPlugin, InstalledPluginRegistry,
-        MappingFidelity, PluginFormat,
+        InstalledPlugin, InstalledPluginRegistry, MappingFidelity, PluginFormat,
+        analyze_project_effects_with_plugins,
     };
 
     let dir = std::env::temp_dir().join("aagedal_nle_cross_plugin_e2e");
@@ -471,10 +497,14 @@ fn cross_nle_third_party_plugin_matches_and_attaches_natively() {
 
     // 2. FCP -> Premiere Pro: Redact Anonymizer matches installed Premiere plugin & attaches natively!
     let mut to_pr = fcp_proj.clone();
-    let plan_pr = analyze_project_effects_with_plugins(&to_pr, &[], NleFormat::PremierePro, &registry);
+    let plan_pr =
+        analyze_project_effects_with_plugins(&to_pr, &[], NleFormat::PremierePro, &registry);
     assert_eq!(plan_pr.unmapped_count, 0);
     assert_eq!(plan_pr.needs_user_review_count, 1);
-    assert_eq!(plan_pr.effects[0].fidelity, MappingFidelity::AskUserSuggested);
+    assert_eq!(
+        plan_pr.effects[0].fidelity,
+        MappingFidelity::AskUserSuggested
+    );
     assert_eq!(
         plan_pr.effects[0].available_targets[0].id,
         "plugin.premiere:AE.AGDL Multi-Layer Anonymizer"
@@ -507,12 +537,18 @@ fn cross_nle_third_party_plugin_matches_and_attaches_natively() {
 
     // 3. Premiere Pro -> Final Cut Pro: Redact Anonymizer matches installed FxPlug & attaches natively!
     let mut to_fcp = pr_reread.clone();
-    let plan_fcp = analyze_project_effects_with_plugins(&to_fcp, &[], NleFormat::FinalCutPro, &registry);
+    let plan_fcp =
+        analyze_project_effects_with_plugins(&to_fcp, &[], NleFormat::FinalCutPro, &registry);
     assert_eq!(
         plan_fcp.effects[0].available_targets[0].id,
         "plugin.fcp:FxPlug:211035B9-C3CF-42E6-B8CB-F9C28DC3B98A"
     );
-    apply_effect_decisions(&mut to_fcp, &plan_fcp, &UserEffectDecisions::default(), true);
+    apply_effect_decisions(
+        &mut to_fcp,
+        &plan_fcp,
+        &UserEffectDecisions::default(),
+        true,
+    );
     let fcp_out = dir.join("back_to_fcp.fcpxml");
     nle_interchange::write_fcpxml_file(
         &to_fcp,
@@ -527,13 +563,18 @@ fn cross_nle_third_party_plugin_matches_and_attaches_natively() {
     assert!(fcp_text.contains("FxPlug:211035B9-C3CF-42E6-B8CB-F9C28DC3B98A"));
     assert!(fcp_text.contains("<filter-video"));
     let fcp_reread = nle_interchange::read_fcpxml_file(&fcp_out).expect("re-read fcpxml");
-    assert!(fcp_reread.sequences[0].video_tracks[0].clips[0]
-        .effects
-        .iter()
-        .any(|e| e.match_name.contains("FxPlug:211035B9-C3CF-42E6-B8CB-F9C28DC3B98A")));
+    assert!(
+        fcp_reread.sequences[0].video_tracks[0].clips[0]
+            .effects
+            .iter()
+            .any(|e| e
+                .match_name
+                .contains("FxPlug:211035B9-C3CF-42E6-B8CB-F9C28DC3B98A"))
+    );
 
     // 4. Premiere Pro -> DaVinci Resolve: matches installed Resolve OFX ID
-    let plan_drp = analyze_project_effects_with_plugins(&pr_reread, &[], NleFormat::DaVinciResolve, &registry);
+    let plan_drp =
+        analyze_project_effects_with_plugins(&pr_reread, &[], NleFormat::DaVinciResolve, &registry);
     assert_eq!(
         plan_drp.effects[0].available_targets[0].id,
         "plugin.resolve.ofx:me.aagedal.ofx.MultiLayerAnonymizer"
@@ -551,7 +592,13 @@ fn roundtrips_fades_transitions_opacity_and_blend_modes_across_all_three_nles() 
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create temp dir");
 
-    let mk_clip = |id: &str, name: &str, start: i64, end: i64, opacity: f64, blend: BlendMode, media_kind: MediaKind| Clip {
+    let mk_clip = |id: &str,
+                   name: &str,
+                   start: i64,
+                   end: i64,
+                   opacity: f64,
+                   blend: BlendMode,
+                   media_kind: MediaKind| Clip {
         id: id.into(),
         name: name.into(),
         media_id: "m1".into(),
@@ -634,8 +681,24 @@ fn roundtrips_fades_transitions_opacity_and_blend_modes_across_all_three_nles() 
                     audio_channels: 0,
                     output_bus_id: None,
                     clips: vec![
-                        mk_clip("v1", "Shot1", 0, 100, 100.0, BlendMode::Normal, MediaKind::Video),
-                        mk_clip("v2", "Shot2", 100, 200, 100.0, BlendMode::Normal, MediaKind::Video),
+                        mk_clip(
+                            "v1",
+                            "Shot1",
+                            0,
+                            100,
+                            100.0,
+                            BlendMode::Normal,
+                            MediaKind::Video,
+                        ),
+                        mk_clip(
+                            "v2",
+                            "Shot2",
+                            100,
+                            200,
+                            100.0,
+                            BlendMode::Normal,
+                            MediaKind::Video,
+                        ),
                     ],
                     transitions: vec![
                         // Head fade-in
@@ -676,8 +739,24 @@ fn roundtrips_fades_transitions_opacity_and_blend_modes_across_all_three_nles() 
                     audio_channels: 0,
                     output_bus_id: None,
                     clips: vec![
-                        mk_clip("v3", "OverlayFlare", 25, 125, 72.5, BlendMode::Screen, MediaKind::Video),
-                        mk_clip("v4", "MultiplyTex", 125, 175, 60.0, BlendMode::Multiply, MediaKind::Video),
+                        mk_clip(
+                            "v3",
+                            "OverlayFlare",
+                            25,
+                            125,
+                            72.5,
+                            BlendMode::Screen,
+                            MediaKind::Video,
+                        ),
+                        mk_clip(
+                            "v4",
+                            "MultiplyTex",
+                            125,
+                            175,
+                            60.0,
+                            BlendMode::Multiply,
+                            MediaKind::Video,
+                        ),
                     ],
                     transitions: vec![],
                     markers: vec![],
@@ -694,8 +773,24 @@ fn roundtrips_fades_transitions_opacity_and_blend_modes_across_all_three_nles() 
                 audio_channels: 2,
                 output_bus_id: None,
                 clips: vec![
-                    mk_clip("a1", "Audio1", 0, 100, 100.0, BlendMode::Normal, MediaKind::Audio),
-                    mk_clip("a2", "Audio2", 100, 200, 100.0, BlendMode::Normal, MediaKind::Audio),
+                    mk_clip(
+                        "a1",
+                        "Audio1",
+                        0,
+                        100,
+                        100.0,
+                        BlendMode::Normal,
+                        MediaKind::Audio,
+                    ),
+                    mk_clip(
+                        "a2",
+                        "Audio2",
+                        100,
+                        200,
+                        100.0,
+                        BlendMode::Normal,
+                        MediaKind::Audio,
+                    ),
                 ],
                 transitions: vec![
                     Transition {
@@ -729,15 +824,30 @@ fn roundtrips_fades_transitions_opacity_and_blend_modes_across_all_three_nles() 
     let drp_seq = &from_drp.sequences[0];
     assert_eq!(drp_seq.video_tracks[0].transitions.len(), 3);
     assert_eq!(drp_seq.video_tracks[0].transitions[0].alignment, "start");
-    assert_eq!(drp_seq.video_tracks[0].transitions[1].name, "Dip To Color Dissolve");
+    assert_eq!(
+        drp_seq.video_tracks[0].transitions[1].name,
+        "Dip To Color Dissolve"
+    );
     assert_eq!(drp_seq.video_tracks[0].transitions[2].alignment, "end");
     assert_eq!(drp_seq.audio_tracks[0].transitions.len(), 2);
-    assert_eq!(drp_seq.audio_tracks[0].transitions[0].name, "Cross Fade +3DB");
-    assert_eq!(drp_seq.audio_tracks[0].transitions[1].name, "Cross Fade -3DB");
+    assert_eq!(
+        drp_seq.audio_tracks[0].transitions[0].name,
+        "Cross Fade +3DB"
+    );
+    assert_eq!(
+        drp_seq.audio_tracks[0].transitions[1].name,
+        "Cross Fade -3DB"
+    );
     assert!((drp_seq.video_tracks[1].clips[0].opacity - 72.5).abs() < 1e-3);
-    assert_eq!(drp_seq.video_tracks[1].clips[0].blend_mode, BlendMode::Screen);
+    assert_eq!(
+        drp_seq.video_tracks[1].clips[0].blend_mode,
+        BlendMode::Screen
+    );
     assert!((drp_seq.video_tracks[1].clips[1].opacity - 60.0).abs() < 1e-3);
-    assert_eq!(drp_seq.video_tracks[1].clips[1].blend_mode, BlendMode::Multiply);
+    assert_eq!(
+        drp_seq.video_tracks[1].clips[1].blend_mode,
+        BlendMode::Multiply
+    );
 
     // 2. Resolve -> Premiere .prproj -> read back
     let pr_path = dir.join("fades_blends.prproj");
@@ -754,16 +864,28 @@ fn roundtrips_fades_transitions_opacity_and_blend_modes_across_all_three_nles() 
     let pr_seq = &from_pr.sequences[0];
     assert_eq!(pr_seq.video_tracks[0].transitions.len(), 3);
     assert_eq!(pr_seq.video_tracks[0].transitions[0].alignment, "start");
-    assert_eq!(pr_seq.video_tracks[0].transitions[1].effect_id, "AE.ADBE Dip to Black");
+    assert_eq!(
+        pr_seq.video_tracks[0].transitions[1].effect_id,
+        "AE.ADBE Dip to Black"
+    );
     assert_eq!(pr_seq.video_tracks[0].transitions[2].alignment, "end");
     assert_eq!(pr_seq.audio_tracks[0].transitions.len(), 2);
     assert_eq!(pr_seq.audio_tracks[0].transitions[0].alignment, "start");
-    assert_eq!(pr_seq.audio_tracks[0].transitions[1].effect_id, "Exponential Fade");
+    assert_eq!(
+        pr_seq.audio_tracks[0].transitions[1].effect_id,
+        "Exponential Fade"
+    );
     assert_eq!(pr_seq.audio_tracks[0].transitions[1].alignment, "end");
     assert!((pr_seq.video_tracks[1].clips[0].opacity - 72.5).abs() < 1e-3);
-    assert_eq!(pr_seq.video_tracks[1].clips[0].blend_mode, BlendMode::Screen);
+    assert_eq!(
+        pr_seq.video_tracks[1].clips[0].blend_mode,
+        BlendMode::Screen
+    );
     assert!((pr_seq.video_tracks[1].clips[1].opacity - 60.0).abs() < 1e-3);
-    assert_eq!(pr_seq.video_tracks[1].clips[1].blend_mode, BlendMode::Multiply);
+    assert_eq!(
+        pr_seq.video_tracks[1].clips[1].blend_mode,
+        BlendMode::Multiply
+    );
 
     // 3. Premiere -> Final Cut Pro .fcpxml -> read back
     let fcp_path = dir.join("fades_blends.fcpxml");
@@ -786,9 +908,15 @@ fn roundtrips_fades_transitions_opacity_and_blend_modes_across_all_three_nles() 
     assert_eq!(fcp_seq.audio_tracks[0].transitions[0].alignment, "start");
     assert_eq!(fcp_seq.audio_tracks[0].transitions[1].alignment, "end");
     assert!((fcp_seq.video_tracks[1].clips[0].opacity - 72.5).abs() < 1e-1);
-    assert_eq!(fcp_seq.video_tracks[1].clips[0].blend_mode, BlendMode::Screen);
+    assert_eq!(
+        fcp_seq.video_tracks[1].clips[0].blend_mode,
+        BlendMode::Screen
+    );
     assert!((fcp_seq.video_tracks[1].clips[1].opacity - 60.0).abs() < 1e-1);
-    assert_eq!(fcp_seq.video_tracks[1].clips[1].blend_mode, BlendMode::Multiply);
+    assert_eq!(
+        fcp_seq.video_tracks[1].clips[1].blend_mode,
+        BlendMode::Multiply
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -906,16 +1034,18 @@ fn otio_and_fcp7_xml_read_and_convert_to_resolve_and_premiere() {
     // Gaussian Blur should be detected with a Resolve equivalent, while SMPTE_Dissolve is standard native!
     assert_eq!(otio_plan.needs_user_review_count, 1);
     assert_eq!(otio_plan.unmapped_count, 0);
-    apply_effect_decisions(&mut otio_proj, &otio_plan, &UserEffectDecisions::default(), true);
+    apply_effect_decisions(
+        &mut otio_proj,
+        &otio_plan,
+        &UserEffectDecisions::default(),
+        true,
+    );
 
     // Convert OTIO -> Resolve .drp and re-read
     let drp_from_otio = dir.join("from_otio.drp");
-    let drp_rep = nle_resolve::write_drp_file(
-        &otio_proj,
-        &drp_from_otio,
-        &ConversionOptions::default(),
-    )
-    .expect("OTIO -> .drp");
+    let drp_rep =
+        nle_resolve::write_drp_file(&otio_proj, &drp_from_otio, &ConversionOptions::default())
+            .expect("OTIO -> .drp");
     assert_eq!(drp_rep.sequences_converted, 1);
     assert_eq!(drp_rep.video_clips_converted, 2);
 
@@ -1025,28 +1155,40 @@ fn otio_and_fcp7_xml_read_and_convert_to_resolve_and_premiere() {
     let fcp7_proj = nle_interchange::read_xml_interchange_file(&fcp7_in).expect("read FCP7 .xml");
     assert_eq!(fcp7_proj.source_format, NleFormat::Fcp7Xml);
     assert_eq!(fcp7_proj.bins.len(), 1);
-    assert_eq!(fcp7_proj.sequences[0].video_tracks[0].clips[0].end_frame, 75);
-    assert_eq!(fcp7_proj.sequences[0].video_tracks[0].clips[1].start_frame, 75);
-    assert_eq!(fcp7_proj.sequences[0].video_tracks[0].clips[0].source_kind, ClipSourceKind::Media);
+    assert_eq!(
+        fcp7_proj.sequences[0].video_tracks[0].clips[0].end_frame,
+        75
+    );
+    assert_eq!(
+        fcp7_proj.sequences[0].video_tracks[0].clips[1].start_frame,
+        75
+    );
+    assert_eq!(
+        fcp7_proj.sequences[0].video_tracks[0].clips[0].source_kind,
+        ClipSourceKind::Media
+    );
 
     // Convert FCP7 XML -> Resolve .drp & re-read
     let drp_from_fcp7 = dir.join("from_fcp7.drp");
-    let rep_drp = nle_resolve::write_drp_file(
-        &fcp7_proj,
-        &drp_from_fcp7,
-        &ConversionOptions::default(),
-    )
-    .expect("FCP7 XML -> .drp");
+    let rep_drp =
+        nle_resolve::write_drp_file(&fcp7_proj, &drp_from_fcp7, &ConversionOptions::default())
+            .expect("FCP7 XML -> .drp");
     assert_eq!(rep_drp.bins_created, 1);
     assert_eq!(rep_drp.video_clips_converted, 2);
     assert_eq!(rep_drp.audio_clips_converted, 1);
 
-    let reread_drp_fcp7 = nle_resolve::read_drp_file(&drp_from_fcp7).expect("re-read .drp from fcp7");
+    let reread_drp_fcp7 =
+        nle_resolve::read_drp_file(&drp_from_fcp7).expect("re-read .drp from fcp7");
     let v0 = &reread_drp_fcp7.sequences[0].video_tracks[0].clips[0];
     assert!((v0.motion.scale - 115.0).abs() < 0.2);
     assert!((v0.opacity - 80.0).abs() < 0.2);
     assert_eq!(v0.blend_mode, BlendMode::Screen);
-    assert_eq!(reread_drp_fcp7.sequences[0].video_tracks[0].transitions.len(), 1);
+    assert_eq!(
+        reread_drp_fcp7.sequences[0].video_tracks[0]
+            .transitions
+            .len(),
+        1
+    );
 
     // Convert FCP7 XML -> Premiere .prproj & re-read
     let pr_from_fcp7 = dir.join("from_fcp7.prproj");
@@ -1059,7 +1201,8 @@ fn otio_and_fcp7_xml_read_and_convert_to_resolve_and_premiere() {
         },
     )
     .expect("FCP7 XML -> .prproj");
-    let reread_pr_fcp7 = nle_premiere::read_prproj_file(&pr_from_fcp7).expect("re-read .prproj from fcp7");
+    let reread_pr_fcp7 =
+        nle_premiere::read_prproj_file(&pr_from_fcp7).expect("re-read .prproj from fcp7");
     let pv0 = &reread_pr_fcp7.sequences[0].video_tracks[0].clips[0];
     assert!((pv0.motion.scale - 115.0).abs() < 0.2);
     assert!((pv0.opacity - 80.0).abs() < 0.2);
@@ -1274,33 +1417,71 @@ fn roundtrips_keyframes_volume_and_fade_handles_across_formats() {
                         rotation: 0.0,
                         has_keyframes: true,
                         position_keyframes: vec![
-                            PointKeyframe { time_sec: 0.0, x: -0.1, y: 0.05 },
-                            PointKeyframe { time_sec: 4.0, x: 0.1, y: -0.05 },
+                            PointKeyframe {
+                                time_sec: 0.0,
+                                x: -0.1,
+                                y: 0.05,
+                            },
+                            PointKeyframe {
+                                time_sec: 4.0,
+                                x: 0.1,
+                                y: -0.05,
+                            },
                         ],
                         scale_keyframes: vec![
-                            ScalarKeyframe { time_sec: 0.0, value: 100.0 },
-                            ScalarKeyframe { time_sec: 4.0, value: 120.0 },
+                            ScalarKeyframe {
+                                time_sec: 0.0,
+                                value: 100.0,
+                            },
+                            ScalarKeyframe {
+                                time_sec: 4.0,
+                                value: 120.0,
+                            },
                         ],
                         rotation_keyframes: vec![
-                            ScalarKeyframe { time_sec: 0.0, value: 0.0 },
-                            ScalarKeyframe { time_sec: 4.0, value: 15.0 },
+                            ScalarKeyframe {
+                                time_sec: 0.0,
+                                value: 0.0,
+                            },
+                            ScalarKeyframe {
+                                time_sec: 4.0,
+                                value: 15.0,
+                            },
                         ],
                         crop_left: 10.0,
                         crop_bottom: 5.0,
                         crop_left_keyframes: vec![
-                            ScalarKeyframe { time_sec: 0.0, value: 10.0 },
-                            ScalarKeyframe { time_sec: 4.0, value: 25.0 },
+                            ScalarKeyframe {
+                                time_sec: 0.0,
+                                value: 10.0,
+                            },
+                            ScalarKeyframe {
+                                time_sec: 4.0,
+                                value: 25.0,
+                            },
                         ],
                         crop_bottom_keyframes: vec![
-                            ScalarKeyframe { time_sec: 0.0, value: 5.0 },
-                            ScalarKeyframe { time_sec: 4.0, value: 18.0 },
+                            ScalarKeyframe {
+                                time_sec: 0.0,
+                                value: 5.0,
+                            },
+                            ScalarKeyframe {
+                                time_sec: 4.0,
+                                value: 18.0,
+                            },
                         ],
                         ..Default::default()
                     },
                     opacity: 20.0,
                     opacity_keyframes: vec![
-                        ScalarKeyframe { time_sec: 0.0, value: 20.0 },
-                        ScalarKeyframe { time_sec: 2.0, value: 100.0 },
+                        ScalarKeyframe {
+                            time_sec: 0.0,
+                            value: 20.0,
+                        },
+                        ScalarKeyframe {
+                            time_sec: 2.0,
+                            value: 100.0,
+                        },
                     ],
                     fade_in_frames: 10,
                     fade_out_frames: 12,
@@ -1334,9 +1515,18 @@ fn roundtrips_keyframes_volume_and_fade_handles_across_formats() {
                     link_group_id: Some("lg-1".into()),
                     volume_db: -6.0,
                     volume_keyframes: vec![
-                        ScalarKeyframe { time_sec: 0.0, value: -6.0 },
-                        ScalarKeyframe { time_sec: 2.0, value: 0.0 },
-                        ScalarKeyframe { time_sec: 4.0, value: -12.0 },
+                        ScalarKeyframe {
+                            time_sec: 0.0,
+                            value: -6.0,
+                        },
+                        ScalarKeyframe {
+                            time_sec: 2.0,
+                            value: 0.0,
+                        },
+                        ScalarKeyframe {
+                            time_sec: 4.0,
+                            value: -12.0,
+                        },
                     ],
                     fade_in_frames: 15,
                     fade_out_frames: 20,
@@ -1421,10 +1611,29 @@ fn roundtrips_keyframes_volume_and_fade_handles_across_formats() {
     )
     .expect("write otio");
     let from_otio = nle_interchange::read_otio_file(&otio_path).expect("read otio");
-    assert_eq!(from_otio.sequences[0].video_tracks[0].clips[0].opacity_keyframes.len(), 2);
-    assert_eq!(from_otio.sequences[0].video_tracks[0].clips[0].motion.crop_left_keyframes.len(), 2);
-    assert_eq!(from_otio.sequences[0].audio_tracks[0].clips[0].volume_keyframes.len(), 3);
-    assert_eq!(from_otio.sequences[0].audio_tracks[0].clips[0].fade_in_frames, 15);
+    assert_eq!(
+        from_otio.sequences[0].video_tracks[0].clips[0]
+            .opacity_keyframes
+            .len(),
+        2
+    );
+    assert_eq!(
+        from_otio.sequences[0].video_tracks[0].clips[0]
+            .motion
+            .crop_left_keyframes
+            .len(),
+        2
+    );
+    assert_eq!(
+        from_otio.sequences[0].audio_tracks[0].clips[0]
+            .volume_keyframes
+            .len(),
+        3
+    );
+    assert_eq!(
+        from_otio.sequences[0].audio_tracks[0].clips[0].fade_in_frames,
+        15
+    );
 
     // 4. FCPXML -> Resolve .drp preserves ALL keyframe curves (Position, Scale, Rotation, Opacity, Volume)
     //    AND native Filter 72 / Filter 124 video & audio fade handles!
@@ -1511,7 +1720,11 @@ fn cli_binary_inspect_convert_no_markers_and_validation() {
         .args(["demo", pr_path.to_str().unwrap()])
         .output()
         .expect("run nle-convert demo");
-    assert!(out.status.success(), "demo failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "demo failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(pr_path.exists());
 
     // 2. `inspect --json` defaults to Resolve target for .prproj and emits valid JSON
@@ -1522,7 +1735,10 @@ fn cli_binary_inspect_convert_no_markers_and_validation() {
     assert!(inspect_out.status.success());
     let inspect_json: serde_json::Value =
         serde_json::from_slice(&inspect_out.stdout).expect("valid inspect json");
-    assert_eq!(inspect_json["effect_plan"]["target_format"], "da_vinci_resolve");
+    assert_eq!(
+        inspect_json["effect_plan"]["target_format"],
+        "da_vinci_resolve"
+    );
 
     // 3. `convert --no-markers` strips source timeline markers while STILL writing effect review markers!
     let conv_out = Command::new(bin)
@@ -1577,7 +1793,10 @@ fn cli_binary_inspect_convert_no_markers_and_validation() {
     assert!(drp_inspect.status.success());
     let drp_inspect_json: serde_json::Value =
         serde_json::from_slice(&drp_inspect.stdout).expect("valid drp inspect json");
-    assert_eq!(drp_inspect_json["effect_plan"]["target_format"], "premiere_pro");
+    assert_eq!(
+        drp_inspect_json["effect_plan"]["target_format"],
+        "premiere_pro"
+    );
 
     // 6. Strict validation: malformed --relink, unknown --sequence, and non-writable .fcpbundle output fail cleanly
     let bad_relink = Command::new(bin)
@@ -2208,10 +2427,12 @@ fn roundtrips_tracked_masks_negative_wall_masks_censoring_fx_and_ofx_across_all_
         true,
     );
     assert!(summary.markers_injected >= 1);
-    assert!(mapped_for_drp.sequences[0]
-        .markers
-        .iter()
-        .any(|m| m.name.contains("AI Mask") && m.comment.contains("0.28,0.57")));
+    assert!(
+        mapped_for_drp.sequences[0]
+            .markers
+            .iter()
+            .any(|m| m.name.contains("AI Mask") && m.comment.contains("0.28,0.57"))
+    );
 
     // 2. Write DaVinci Resolve .drp & re-read -> verify Power Windows, Subtract flag, tracking, homography, & third-party OFX!
     let drp_path = dir.join("masks.drp");
@@ -2223,7 +2444,10 @@ fn roundtrips_tracked_masks_negative_wall_masks_censoring_fx_and_ofx_across_all_
 
     // Clip 1: Gaussian Blur + tracked Circle (Add) + Quad wall mask (Subtract!)
     let blur_fx = &drp_clips[0].effects[0];
-    assert_eq!(blur_fx.match_name, "com.blackmagicdesign.resolvefx.gaussianblur");
+    assert_eq!(
+        blur_fx.match_name,
+        "com.blackmagicdesign.resolvefx.gaussianblur"
+    );
     assert_eq!(blur_fx.masks.len(), 2);
     assert_eq!(blur_fx.masks[0].blend_mode, MaskBlendMode::Add);
     assert_eq!(blur_fx.masks[0].keyframes.len(), 2);
@@ -2231,11 +2455,17 @@ fn roundtrips_tracked_masks_negative_wall_masks_censoring_fx_and_ofx_across_all_
     assert!((blur_fx.masks[0].keyframes[1].center_x - 0.62).abs() < 0.01);
     assert_eq!(blur_fx.masks[1].blend_mode, MaskBlendMode::Subtract);
     assert!(!blur_fx.masks[1].inverted);
-    assert!(matches!(blur_fx.masks[1].geometry, MaskGeometry::Quad { .. }));
+    assert!(matches!(
+        blur_fx.masks[1].geometry,
+        MaskGeometry::Quad { .. }
+    ));
 
     // Clip 2: Mosaic Blur + Cloud-Tracker 3×3 homography keyframes!
     let mos_fx = &drp_clips[1].effects[0];
-    assert_eq!(mos_fx.match_name, "com.blackmagicdesign.resolvefx.mosaicblur");
+    assert_eq!(
+        mos_fx.match_name,
+        "com.blackmagicdesign.resolvefx.mosaicblur"
+    );
     assert_eq!(mos_fx.masks.len(), 1);
     assert_eq!(mos_fx.masks[0].keyframes.len(), 2);
     assert!(mos_fx.masks[0].keyframes[1].homography.is_some());
@@ -2245,7 +2475,12 @@ fn roundtrips_tracked_masks_negative_wall_masks_censoring_fx_and_ofx_across_all_
     let red_fx = &drp_clips[2].effects[0];
     assert_eq!(red_fx.match_name, "me.aagedal.ofx.multilayeranonymizer");
     assert!(red_fx.parameters.iter().any(|p| p.name == "blurRadius"));
-    assert!(red_fx.parameters.iter().any(|p| p.name == "frostedGlass" && p.value == "true"));
+    assert!(
+        red_fx
+            .parameters
+            .iter()
+            .any(|p| p.name == "frostedGlass" && p.value == "true")
+    );
     assert_eq!(red_fx.masks.len(), 1);
     assert_eq!(red_fx.masks[0].blend_mode, MaskBlendMode::Subtract);
 

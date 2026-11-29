@@ -1,16 +1,19 @@
 use nle_core::{
-    apply_relink_rules, flatten_nested_and_multicam_clips, ConversionOptions, ConversionReport,
-    NleFormat, Project, ProjectInspection,
+    ConversionOptions, ConversionReport, NleFormat, Project, ProjectInspection, apply_relink_rules,
+    flatten_nested_and_multicam_clips,
 };
 use nle_effects::{
-    analyze_project_effects, apply_effect_decisions, EffectMappingPlan, EffectMappingPreset,
-    UserEffectDecisions,
+    EffectMappingPlan, EffectMappingPreset, UserEffectDecisions, analyze_project_effects,
+    apply_effect_decisions,
 };
 use std::path::Path;
 
 pub const SUPPORTED_TARGETS: &[(NleFormat, &str)] = &[
     (NleFormat::DaVinciResolve, "DaVinci Resolve Native (.drp)"),
-    (NleFormat::PremierePro, "Adobe Premiere Pro Native (.prproj)"),
+    (
+        NleFormat::PremierePro,
+        "Adobe Premiere Pro Native (.prproj)",
+    ),
     (NleFormat::FinalCutPro, "Final Cut Pro (.fcpxml)"),
     (NleFormat::OpenTimelineIo, "OpenTimelineIO (.otio)"),
     (NleFormat::Fcp7Xml, "FCP7 XML (.xml — Premiere / Resolve)"),
@@ -76,8 +79,8 @@ pub fn load_and_inspect_project(
 
 pub fn load_demo_project(requested_target: NleFormat) -> Result<LoadedProject, String> {
     let xml = nle_premiere::sample_prproj_xml();
-    let mut project =
-        nle_premiere::parse_prproj_xml(&xml, "Studio_Demo_Commercial").map_err(|e| e.to_string())?;
+    let mut project = nle_premiere::parse_prproj_xml(&xml, "Studio_Demo_Commercial")
+        .map_err(|e| e.to_string())?;
     project.source_path = Some("Built-in Demo (.prproj)".to_string());
     let target = effective_target_for(project.source_format, requested_target);
     let inspection = ProjectInspection::from_project(&project);
@@ -112,7 +115,11 @@ pub fn run_conversion(
     if !preserve_source_markers && options.inject_effect_review_markers {
         for seq in &mut project.sequences {
             seq.markers.clear();
-            for tr in seq.video_tracks.iter_mut().chain(seq.audio_tracks.iter_mut()) {
+            for tr in seq
+                .video_tracks
+                .iter_mut()
+                .chain(seq.audio_tracks.iter_mut())
+            {
                 tr.markers.clear();
                 for clip in &mut tr.clips {
                     clip.markers.clear();
@@ -140,13 +147,10 @@ pub fn run_conversion(
     }
 
     let mut report = match options.target_format {
-        NleFormat::PremierePro => {
-            nle_premiere::write_prproj_file(&project, output_path, &options)
-                .map_err(|e| e.to_string())?
-        }
-        NleFormat::DaVinciResolve => {
-            nle_resolve::write_drp_file(&project, output_path, &options).map_err(|e| e.to_string())?
-        }
+        NleFormat::PremierePro => nle_premiere::write_prproj_file(&project, output_path, &options)
+            .map_err(|e| e.to_string())?,
+        NleFormat::DaVinciResolve => nle_resolve::write_drp_file(&project, output_path, &options)
+            .map_err(|e| e.to_string())?,
         NleFormat::FinalCutPro => {
             nle_interchange::write_fcpxml_file(&project, output_path, &options)
                 .map_err(|e| e.to_string())?
@@ -155,18 +159,12 @@ pub fn run_conversion(
             nle_interchange::write_otio_file(&project, output_path, &options)
                 .map_err(|e| e.to_string())?
         }
-        NleFormat::Fcp7Xml => {
-            nle_interchange::write_fcp7_xml_file(&project, output_path, &options)
-                .map_err(|e| e.to_string())?
-        }
-        NleFormat::Edl => {
-            nle_interchange::write_edl_file(&project, output_path, &options)
-                .map_err(|e| e.to_string())?
-        }
-        NleFormat::Aaf => {
-            nle_interchange::write_aaf_file(&project, output_path, &options)
-                .map_err(|e| e.to_string())?
-        }
+        NleFormat::Fcp7Xml => nle_interchange::write_fcp7_xml_file(&project, output_path, &options)
+            .map_err(|e| e.to_string())?,
+        NleFormat::Edl => nle_interchange::write_edl_file(&project, output_path, &options)
+            .map_err(|e| e.to_string())?,
+        NleFormat::Aaf => nle_interchange::write_aaf_file(&project, output_path, &options)
+            .map_err(|e| e.to_string())?,
         other => {
             return Err(format!(
                 "Direct writing to {} is on the roadmap — please select Premiere Pro (.prproj), Resolve (.drp), Final Cut Pro (.fcpxml), OTIO (.otio), FCP7 XML (.xml), EDL (.edl), or AAF (.aaf).",
@@ -310,7 +308,10 @@ mod tests {
         .expect("write raw decisions");
         let loaded_raw = load_effect_preset(&raw_path).expect("load raw decisions");
         assert_eq!(
-            loaded_raw.decisions.actions.get("ae.adbe subspacestabilizer"),
+            loaded_raw
+                .decisions
+                .actions
+                .get("ae.adbe subspacestabilizer"),
             Some(&MappingAction::Skip)
         );
 
@@ -342,7 +343,8 @@ mod tests {
                 to_prefix: "/Volumes/B".into(),
             },
         ];
-        let (multi_matched, multi_total) = count_matching_relink_rules(&loaded.project, &multi_rules);
+        let (multi_matched, multi_total) =
+            count_matching_relink_rules(&loaded.project, &multi_rules);
         assert_eq!(multi_total, total);
         assert_eq!(multi_matched, matched);
 
@@ -355,11 +357,18 @@ mod tests {
             target_format: NleFormat::OpenTimelineIo,
             ..Default::default()
         };
-        run_conversion(&loaded.project, &otio_path, otio_opts, &decisions).expect("convert to otio");
+        run_conversion(&loaded.project, &otio_path, otio_opts, &decisions)
+            .expect("convert to otio");
         let reloaded_otio = load_and_inspect_project(&otio_path, NleFormat::OpenTimelineIo)
             .expect("reload written otio");
-        assert_eq!(reloaded_otio.inspection.source_format, NleFormat::OpenTimelineIo);
-        assert_eq!(reloaded_otio.effect_plan.target_format, NleFormat::DaVinciResolve);
+        assert_eq!(
+            reloaded_otio.inspection.source_format,
+            NleFormat::OpenTimelineIo
+        );
+        assert_eq!(
+            reloaded_otio.effect_plan.target_format,
+            NleFormat::DaVinciResolve
+        );
         assert_eq!(reloaded_otio.inspection.sequences.len(), 1);
 
         let fcp7_path = dir.join("gui_demo.xml");
@@ -367,11 +376,15 @@ mod tests {
             target_format: NleFormat::Fcp7Xml,
             ..Default::default()
         };
-        run_conversion(&loaded.project, &fcp7_path, fcp7_opts, &decisions).expect("convert to fcp7 xml");
+        run_conversion(&loaded.project, &fcp7_path, fcp7_opts, &decisions)
+            .expect("convert to fcp7 xml");
         let reloaded_fcp7 = load_and_inspect_project(&fcp7_path, NleFormat::Fcp7Xml)
             .expect("reload written fcp7 xml");
         assert_eq!(reloaded_fcp7.inspection.source_format, NleFormat::Fcp7Xml);
-        assert_eq!(reloaded_fcp7.effect_plan.target_format, NleFormat::DaVinciResolve);
+        assert_eq!(
+            reloaded_fcp7.effect_plan.target_format,
+            NleFormat::DaVinciResolve
+        );
         assert_eq!(reloaded_fcp7.inspection.sequences.len(), 1);
 
         let edl_path = dir.join("gui_demo.edl");

@@ -514,12 +514,7 @@ impl SpeedKeyframe {
     }
 
     /// Eased speed keyframe with explicit incoming and outgoing transition durations in seconds.
-    pub fn eased(
-        timeline_sec: f64,
-        source_sec: f64,
-        ease_in_sec: f64,
-        ease_out_sec: f64,
-    ) -> Self {
+    pub fn eased(timeline_sec: f64, source_sec: f64, ease_in_sec: f64, ease_out_sec: f64) -> Self {
         Self {
             timeline_sec,
             source_sec,
@@ -944,8 +939,15 @@ pub struct Sequence {
 
 impl Sequence {
     pub fn total_clip_count(&self) -> usize {
-        self.video_tracks.iter().map(|t| t.clips.len()).sum::<usize>()
-            + self.audio_tracks.iter().map(|t| t.clips.len()).sum::<usize>()
+        self.video_tracks
+            .iter()
+            .map(|t| t.clips.len())
+            .sum::<usize>()
+            + self
+                .audio_tracks
+                .iter()
+                .map(|t| t.clips.len())
+                .sum::<usize>()
     }
 
     pub fn computed_duration_frames(&self) -> i64 {

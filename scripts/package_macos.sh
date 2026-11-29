@@ -151,6 +151,30 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
       <key>CFBundleTypeExtensions</key>
       <array><string>fcpxml</string><string>fcpxmld</string><string>fcpbundle</string></array>
     </dict>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>OpenTimelineIO Project</string>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>CFBundleTypeExtensions</key>
+      <array><string>otio</string><string>otiod</string><string>otioz</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>CMX 3600 EDL</string>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>CFBundleTypeExtensions</key>
+      <array><string>edl</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>Advanced Authoring Format (AAF)</string>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>CFBundleTypeExtensions</key>
+      <array><string>aaf</string></array>
+    </dict>
   </array>
 </dict>
 </plist>

@@ -8,13 +8,18 @@ use crate::state::{
     decode_lockable_blob, decode_media_metadata_blob, resolve_color_to_premiere_label,
 };
 use crate::timemap::decode_media_timemap_full;
+use crate::titles::{
+    decode_edit_page_ofx_param, decode_fusion_text_plus_composition, decode_rich_title_blob,
+    decode_subtitle_fields_text,
+};
 use crate::windows::parse_resolve_ofx_and_windows;
 use nle_core::{
     AlphaMode, BlendMode, Clip, ClipSourceKind, ColorConfig, DataLevels, EffectCategory,
     EffectInstance, Marker, MarkerScope, MediaAsset, MediaKind, MotionTransform, NleError,
     NleFormat, NleResult, PointKeyframe, Project, ProjectBin, ProjectReader, Rational,
-    RetimeInterpolation, ScalarKeyframe, Sequence, SequenceKind, Track, TrackKind, Transition,
-    frames_to_timecode, slice_speed_curve,
+    RetimeInterpolation, ScalarKeyframe, Sequence, SequenceKind, SubtitleCue, SubtitleTrack,
+    TextStyle, TitleData, TitleKind, Track, TrackKind, Transition, frames_to_timecode,
+    slice_speed_curve,
 };
 use roxmltree::{Document, Node};
 use std::collections::{BTreeMap, HashMap};
@@ -247,6 +252,7 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
                         MediaKind::Video
                     };
                     let (mut width, mut height) = (0u32, 0u32);
+                    let mut pixel_aspect_ratio: Option<f64> = None;
                     let mut asset_fps = Rational::FPS_25;
                     let mut duration_frames = 0i64;
                     let mut source_tc_frame = 0i64;
@@ -261,11 +267,13 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
                         if let Some(clip_hex) = child_text(bvi, "Clip") {
                             video_codec = decode_bt_clip_codec(&clip_hex);
                         }
-                        if let Some(geo_hex) = child_text(bvi, "Geometry")
-                            && let Some((w, h)) = decode_bt_geometry(&geo_hex)
-                        {
-                            width = w;
-                            height = h;
+                        if let Some(geo_hex) = child_text(bvi, "Geometry") {
+                            let (dims, par) = decode_bt_geometry(&geo_hex);
+                            if let Some((w, h)) = dims {
+                                width = w;
+                                height = h;
+                            }
+                            pixel_aspect_ratio = par;
                         }
                         if let Some(time_hex) = child_text(bvi, "Time") {
                             let (sf, nf, fr) = decode_bt_time(&time_hex);
@@ -339,7 +347,7 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
                                 audio_codec,
                                 alpha_mode,
                                 data_levels,
-                                pixel_aspect_ratio: None,
+                                pixel_aspect_ratio,
                                 metadata: item_std_meta,
                                 custom_metadata: item_custom_meta,
                             },
@@ -431,11 +439,19 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
             }
         }
 
+        let subtitle_tracks = parse_resolve_subtitle_tracks(root, start_tc_frame);
+
         let dur = video_tracks
             .iter()
             .chain(audio_tracks.iter())
             .flat_map(|t| t.clips.iter())
             .map(|c| c.end_frame)
+            .chain(
+                subtitle_tracks
+                    .iter()
+                    .flat_map(|t| t.cues.iter())
+                    .map(|c| c.end_frame),
+            )
             .max()
             .unwrap_or(0);
 
@@ -454,6 +470,7 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
             mark_out: meta.and_then(|m| m.mark_out),
             video_tracks,
             audio_tracks,
+            subtitle_tracks,
             audio_buses,
             markers,
             metadata: BTreeMap::new(),
@@ -568,6 +585,102 @@ fn parse_resolve_tracks(
                     continue;
                 }
 
+                // Basic Title (`<Sm2TiGenerator PrettyType="Rich">`) on video tracks
+                if kind == TrackKind::Video
+                    && let Some(gnode) = item_el
+                        .children()
+                        .find(|n| n.has_tag_name("Sm2TiGenerator"))
+                {
+                    let pretty = child_text(gnode, "PrettyType").unwrap_or_default();
+                    let raw_start = child_text(gnode, "Start")
+                        .and_then(|s| s.trim().parse::<i64>().ok())
+                        .unwrap_or(0);
+                    let dur = child_text(gnode, "Duration")
+                        .and_then(|s| s.trim().parse::<i64>().ok())
+                        .unwrap_or(0);
+                    if dur > 0 {
+                        let start = (raw_start - start_tc_frame).max(0);
+                        let g_db_id = gnode.attribute("DbId").unwrap_or("").to_string();
+                        let g_name = child_text(gnode, "Name")
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| {
+                                if pretty.is_empty() {
+                                    "Title".to_string()
+                                } else {
+                                    pretty.clone()
+                                }
+                            });
+                        let fx = child_text(gnode, "EffectFiltersBA")
+                            .map(|h| decode_effect_filters(&h, 0, dur, seq_fps))
+                            .unwrap_or_default();
+                        let g_flags: u32 = child_text(gnode, "Flags")
+                            .and_then(|s| s.trim().parse().ok())
+                            .unwrap_or(0);
+                        let label_preset_index = clip_color_by_id
+                            .get(&g_db_id)
+                            .and_then(|&c| resolve_color_to_premiere_label(c));
+                        let label_name = label_preset_index
+                            .map(|idx| format!("BE.Prefs.LabelColors.{idx}"));
+                        let clip_markers = clip_markers_by_id
+                            .get(&g_db_id)
+                            .cloned()
+                            .unwrap_or_default();
+
+                        if let Some(title_data) = fx.rich_title.or_else(|| {
+                            if pretty.eq_ignore_ascii_case("Rich")
+                                || pretty.eq_ignore_ascii_case("Text")
+                                || pretty.to_ascii_lowercase().contains("title")
+                            {
+                                Some(TitleData {
+                                    text: g_name.clone(),
+                                    kind: TitleKind::Basic,
+                                    style: TextStyle::default(),
+                                })
+                            } else {
+                                None
+                            }
+                        }) {
+                            let display_name = title_data
+                                .text
+                                .lines()
+                                .next()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(|s| s.to_string())
+                                .unwrap_or(g_name);
+                            clips.push(Clip {
+                                id: g_db_id,
+                                name: display_name,
+                                media_id: String::new(),
+                                media_path: String::new(),
+                                media_kind: MediaKind::Video,
+                                source_kind: ClipSourceKind::Title,
+                                start_frame: start,
+                                end_frame: start + dur,
+                                source_in_frame: 0,
+                                source_out_frame: dur,
+                                source_fps: seq_fps,
+                                source_width: width,
+                                source_height: height,
+                                enabled: (g_flags & 2) == 0,
+                                label_name,
+                                label_preset_index,
+                                motion: fx.motion,
+                                opacity: fx.opacity,
+                                opacity_keyframes: fx.opacity_keyframes,
+                                blend_mode: fx.blend_mode,
+                                fade_in_frames: fx.video_fade_in_frames,
+                                fade_out_frames: fx.video_fade_out_frames,
+                                effects: fx.edit_ofx_effects,
+                                markers: clip_markers,
+                                title_data: Some(title_data),
+                                ..Default::default()
+                            });
+                        }
+                    }
+                    continue;
+                }
+
                 let Some(cnode) = item_el.children().find(|n| n.has_tag_name(clip_tag)) else {
                     continue;
                 };
@@ -601,10 +714,37 @@ fn parse_resolve_tracks(
                     .unwrap_or(1);
 
                 let clip_db_id = cnode.attribute("DbId").unwrap_or("").to_string();
-                let (source_kind, resolved_media_id) = match mp_container_by_id.get(&media_id) {
-                    Some((sk, inner_seq_id)) => (*sk, inner_seq_id.clone()),
-                    None => (ClipSourceKind::Media, media_id.clone()),
-                };
+                let pretty_type = child_text(cnode, "PrettyType").unwrap_or_default();
+                let mut title_data: Option<TitleData> = None;
+                let (source_kind, resolved_media_id) =
+                    if kind == TrackKind::Video && pretty_type.eq_ignore_ascii_case("Adjustment Clip")
+                    {
+                        (ClipSourceKind::AdjustmentLayer, String::new())
+                    } else if kind == TrackKind::Video
+                        && pretty_type.eq_ignore_ascii_case("Fusion Title")
+                    {
+                        let comp_ba = cnode
+                            .descendants()
+                            .find(|n| n.has_tag_name("CompositionBA"))
+                            .and_then(|n| n.text())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        title_data = comp_ba
+                            .and_then(decode_fusion_text_plus_composition)
+                            .or_else(|| {
+                                Some(TitleData {
+                                    text: cname.clone(),
+                                    kind: TitleKind::FusionTextPlus,
+                                    style: TextStyle::default(),
+                                })
+                            });
+                        (ClipSourceKind::Title, String::new())
+                    } else {
+                        match mp_container_by_id.get(&media_id) {
+                            Some((sk, inner_seq_id)) => (*sk, inner_seq_id.clone()),
+                            None => (ClipSourceKind::Media, media_id.clone()),
+                        }
+                    };
 
                 let (mut speed_percent, mut reversed, mut freeze_hold_sec, mut speed_keyframes) =
                     child_text(cnode, "MediaTimemapBA")
@@ -645,7 +785,22 @@ fn parse_resolve_tracks(
                     let s_out = ((s_max.max(0.0) * clip_fps.as_f64()).round() as i64).max(s_in + 1);
                     (s_in, s_out)
                 } else {
-                    (in_frame, in_frame + dur)
+                    let fps_ratio = if seq_fps.as_f64() > 0.0
+                        && clip_fps.as_f64() > 0.0
+                        && (seq_fps.as_f64() - clip_fps.as_f64()).abs() > 1e-3
+                    {
+                        clip_fps.as_f64() / seq_fps.as_f64()
+                    } else {
+                        1.0
+                    };
+                    let s_in = ((in_frame_f64.max(0.0)) * fps_ratio).round() as i64;
+                    let spd = if speed_percent.is_finite() && speed_percent.abs() > 1e-3 {
+                        speed_percent.abs() / 100.0
+                    } else {
+                        1.0
+                    };
+                    let s_dur = ((dur.max(1) as f64) * fps_ratio * spd).round().max(1.0) as i64;
+                    (s_in, s_in + s_dur)
                 };
 
                 let (active_angle, link_group_id) = child_text(cnode, "FieldsBlob")
@@ -707,7 +862,7 @@ fn parse_resolve_tracks(
                     .cloned()
                     .unwrap_or_default();
 
-                let mut clip_effects = Vec::new();
+                let mut clip_effects = fx.edit_ofx_effects;
                 let mut lumetri_effects = Vec::new();
                 if kind == TrackKind::Video
                     && let Some(vt) = cnode.children().find(|n| n.has_tag_name("pLmVerTable"))
@@ -772,9 +927,21 @@ fn parse_resolve_tracks(
                     .unwrap_or(0);
                 let clip_enabled = (clip_flags & 2) == 0;
 
+                let clip_display_name = if let Some(ref td) = title_data {
+                    td.text
+                        .lines()
+                        .next()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string())
+                        .unwrap_or(cname)
+                } else {
+                    cname
+                };
+
                 clips.push(Clip {
                     id: clip_db_id,
-                    name: cname,
+                    name: clip_display_name,
                     media_id: resolved_media_id,
                     media_path,
                     media_kind: if kind == TrackKind::Video {
@@ -849,6 +1016,7 @@ fn parse_resolve_tracks(
                     lumetri_effects,
                     effects: clip_effects,
                     markers: clip_markers,
+                    title_data,
                 });
             }
         }
@@ -876,6 +1044,109 @@ fn parse_resolve_tracks(
             clips,
             transitions,
             markers: Vec::new(),
+        });
+    }
+    tracks
+}
+
+/// Parse Resolve 21.2 `<SubtitleTrackVec>` tracks, including individual `<Sm2TiGenerator PrettyType="Subtitle">`
+/// cues and optional `<FusionCompHolderItems>` track-level Fusion `Text+` styling.
+fn parse_resolve_subtitle_tracks(root: Node<'_, '_>, start_tc_frame: i64) -> Vec<SubtitleTrack> {
+    let Some(vec_el) = root.children().find(|n| n.has_tag_name("SubtitleTrackVec")) else {
+        return Vec::new();
+    };
+    let mut tracks = Vec::new();
+    for (idx, elem) in vec_el
+        .children()
+        .filter(|n| n.has_tag_name("Element"))
+        .enumerate()
+    {
+        let Some(track_el) = elem.children().find(|n| n.has_tag_name("Sm2TiTrack")) else {
+            continue;
+        };
+        let flags: u32 = child_text(track_el, "Flags")
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0);
+        let locked = (flags & 1) != 0;
+        let disabled = (flags & 2) != 0;
+        let name = child_text(track_el, "UserDefinedName")
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("ST{}", idx + 1));
+
+        // Optional track-level Fusion Text+ style inside `<FusionCompHolderItems>`
+        let mut style = TextStyle::default();
+        if let Some(holder) = track_el
+            .children()
+            .find(|n| n.has_tag_name("FusionCompHolderItems"))
+            && let Some(comp_ba) = holder
+                .descendants()
+                .find(|n| n.has_tag_name("CompositionBA"))
+                .and_then(|n| n.text())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            && let Some(decoded) = decode_fusion_text_plus_composition(comp_ba)
+        {
+            style = decoded.style;
+        }
+
+        let mut cues = Vec::new();
+        if let Some(items_el) = track_el.children().find(|n| n.has_tag_name("Items")) {
+            for item_el in items_el.children().filter(|n| n.has_tag_name("Element")) {
+                let Some(gnode) = item_el
+                    .children()
+                    .find(|n| n.has_tag_name("Sm2TiGenerator"))
+                else {
+                    continue;
+                };
+                let raw_start = child_text(gnode, "Start")
+                    .and_then(|s| s.trim().parse::<i64>().ok())
+                    .unwrap_or(0);
+                let dur = child_text(gnode, "Duration")
+                    .and_then(|s| s.trim().parse::<i64>().ok())
+                    .unwrap_or(0);
+                if dur <= 0 {
+                    continue;
+                }
+                let start = (raw_start - start_tc_frame).max(0);
+                let g_flags: u32 = child_text(gnode, "Flags")
+                    .and_then(|s| s.trim().parse().ok())
+                    .unwrap_or(0);
+                let name_text = child_text(gnode, "Name")
+                    .map(|s| s.replace("\r\n", "\n").replace('\r', "\n"))
+                    .unwrap_or_default();
+                let text = if !name_text.trim().is_empty() {
+                    name_text.trim().to_string()
+                } else {
+                    child_text(gnode, "FieldsBlob")
+                        .as_deref()
+                        .and_then(decode_subtitle_fields_text)
+                        .unwrap_or_default()
+                };
+                if text.is_empty() {
+                    continue;
+                }
+                cues.push(SubtitleCue {
+                    id: gnode
+                        .attribute("DbId")
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("sub-{}-{}", idx + 1, cues.len() + 1)),
+                    start_frame: start,
+                    end_frame: start + dur,
+                    text,
+                    enabled: (g_flags & 2) == 0,
+                    style_override: None,
+                });
+            }
+        }
+        cues.sort_by_key(|c| c.start_frame);
+        tracks.push(SubtitleTrack {
+            index: idx + 1,
+            name,
+            language: None,
+            enabled: !disabled,
+            locked,
+            style,
+            cues,
         });
     }
     tracks
@@ -945,23 +1216,35 @@ fn decode_resolve_media_extents(hex: &str) -> Option<(f64, f64)> {
     }
 }
 
-fn decode_bt_geometry(hex: &str) -> Option<(u32, u32)> {
-    let raw = hex_decode(hex).ok()?;
-    let fields = decode_keyed_fields(&raw).ok()?;
+fn decode_bt_geometry(hex: &str) -> (Option<(u32, u32)>, Option<f64>) {
+    let Ok(raw) = hex_decode(hex) else {
+        return (None, None);
+    };
+    let Ok(fields) = decode_keyed_fields(&raw) else {
+        return (None, None);
+    };
+    let mut dims = None;
+    let mut par = None;
     for (k, _, v) in fields {
         if k == "Resolution" && v.len() >= 16 {
-            let w = u64::from_be_bytes(v[0..8].try_into().ok()?) as u32;
-            let h = u64::from_be_bytes(v[8..16].try_into().ok()?) as u32;
+            let w = u64::from_be_bytes(v[0..8].try_into().unwrap()) as u32;
+            let h = u64::from_be_bytes(v[8..16].try_into().unwrap()) as u32;
             if w > 0 && h > 0 {
-                return Some((w, h));
+                dims = Some((w, h));
+            }
+        } else if k == "PixelAspectRatio" && v.len() >= 8 {
+            let val = f64::from_be_bytes(v[0..8].try_into().unwrap());
+            if val.is_finite() && (0.25..=4.0).contains(&val) && (val - 1.0).abs() > 1e-3 {
+                par = Some(val);
             }
         }
     }
-    None
+    (dims, par)
 }
 
 fn decode_bt_time(hex: &str) -> (Option<i64>, Option<i64>, Option<Rational>) {
     let mut start_frame = None;
+    let mut timecode_str: Option<String> = None;
     let mut num_frames = None;
     let mut fps = None;
     let Ok(raw) = hex_decode(hex) else {
@@ -975,6 +1258,14 @@ fn decode_bt_time(hex: &str) -> (Option<i64>, Option<i64>, Option<Rational>) {
             "StartFrame" if v.len() >= 4 => {
                 start_frame = Some(i32::from_be_bytes(v[0..4].try_into().unwrap()) as i64);
             }
+            "Timecode" if !v.is_empty() => {
+                if let Ok(tc) = decode_utf16be(&v) {
+                    let trimmed = tc.trim();
+                    if !trimmed.is_empty() {
+                        timecode_str = Some(trimmed.to_string());
+                    }
+                }
+            }
             "NumFrames" if v.len() >= 4 => {
                 num_frames = Some(i32::from_be_bytes(v[0..4].try_into().unwrap()) as i64);
             }
@@ -985,6 +1276,14 @@ fn decode_bt_time(hex: &str) -> (Option<i64>, Option<i64>, Option<Rational>) {
                 }
             }
             _ => {}
+        }
+    }
+    if let Some(tc) = timecode_str {
+        let tc_fps = fps.unwrap_or(Rational::FPS_25);
+        if let Some(tc_frame) = nle_core::timecode_to_frames(&tc, tc_fps)
+            && (tc_frame > 0 || start_frame.is_none())
+        {
+            start_frame = Some(tc_frame);
         }
     }
     (start_frame, num_frames, fps)
@@ -1050,7 +1349,7 @@ fn decode_bt_audio_tracks(hex: &str) -> (Option<u32>, Option<u32>, Option<String
     let Ok(phys) = decode_keyed_fields(&raw) else {
         return (None, None, None);
     };
-    let mut channels = None;
+    let mut total_channels: u32 = 0;
     let mut sample_rate = None;
     let mut codec_name = None;
     for (_, _, track_raw) in phys {
@@ -1060,17 +1359,19 @@ fn decode_bt_audio_tracks(hex: &str) -> (Option<u32>, Option<u32>, Option<String
                     "NumChannels" if v.len() >= 4 => {
                         let c = u32::from_be_bytes(v[0..4].try_into().unwrap());
                         if c > 0 {
-                            channels = Some(c);
+                            total_channels = total_channels.saturating_add(c);
                         }
                     }
                     "SampleRate" if v.len() >= 4 => {
                         let r = u32::from_be_bytes(v[0..4].try_into().unwrap());
-                        if r > 0 {
+                        if r > 0 && sample_rate.is_none() {
                             sample_rate = Some(r);
                         }
                     }
                     "CodecName" if kind == 10 => {
-                        if let Ok(s) = decode_utf16be(&v) {
+                        if codec_name.is_none()
+                            && let Ok(s) = decode_utf16be(&v)
+                        {
                             let s = s.trim().to_string();
                             if !s.is_empty() {
                                 codec_name = Some(s);
@@ -1080,9 +1381,9 @@ fn decode_bt_audio_tracks(hex: &str) -> (Option<u32>, Option<u32>, Option<String
                     _ => {}
                 }
             }
-            break;
         }
     }
+    let channels = (total_channels > 0).then_some(total_channels);
     (channels, sample_rate, codec_name)
 }
 
@@ -1195,6 +1496,8 @@ struct DecodedResolveEffects {
     video_fade_out_frames: i64,
     audio_fade_in_frames: i64,
     audio_fade_out_frames: i64,
+    rich_title: Option<TitleData>,
+    edit_ofx_effects: Vec<EffectInstance>,
 }
 
 impl Default for DecodedResolveEffects {
@@ -1214,6 +1517,8 @@ impl Default for DecodedResolveEffects {
             video_fade_out_frames: 0,
             audio_fade_in_frames: 0,
             audio_fade_out_frames: 0,
+            rich_title: None,
+            edit_ofx_effects: Vec::new(),
         }
     }
 }
@@ -1701,6 +2006,14 @@ fn decode_effect_filters(
                 }
             }
 
+            // Edit-page OpenFX filter (Filter 50, Param 109)
+            if filter_id == 50 && pid == 109 {
+                if let Some(ofx_fx) = decode_edit_page_ofx_param(&pfields) {
+                    out.edit_ofx_effects.push(ofx_fx);
+                }
+                continue;
+            }
+
             // 2. Static protobuf curve (`param.f3`)
             let curve_bytes = pfields.iter().find_map(|pf| match (pf.number, &pf.value) {
                 (3, ProtoValue::Bytes(b)) => Some(b.as_slice()),
@@ -1712,6 +2025,29 @@ fn decode_effect_filters(
             let Ok(curve_fields) = decode_protobuf(curve_bytes) else {
                 continue;
             };
+
+            // Basic Title (`Rich`) binary text/style payload (Filter 48, Param 15, c.f1.k.f8)
+            if filter_id == 48 && pid == 15 {
+                let rich_blob = curve_fields.iter().find_map(|cf| {
+                    if cf.number != 1 {
+                        return None;
+                    }
+                    let ProtoValue::Bytes(kf_bytes) = &cf.value else {
+                        return None;
+                    };
+                    let kf_sub = decode_protobuf(kf_bytes).ok()?;
+                    kf_sub.iter().find_map(|k| match (k.number, &k.value) {
+                        (8, ProtoValue::Bytes(b)) => Some(b.clone()),
+                        _ => None,
+                    })
+                });
+                if let Some(blob) = rich_blob
+                    && let Some(title) = decode_rich_title_blob(&blob)
+                {
+                    out.rich_title = Some(title);
+                }
+                continue;
+            }
             let kf_count = curve_fields.iter().filter(|cf| cf.number == 1).count();
             if kf_count > 1 && filter_id == 4 {
                 out.motion.has_keyframes = true;

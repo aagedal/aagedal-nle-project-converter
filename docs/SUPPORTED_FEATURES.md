@@ -12,7 +12,7 @@ For technical wire-format details, see [PREMIERE_2026_SCHEMA.md](PREMIERE_2026_S
 |---|---|:---:|:---:|---|
 | **Adobe Premiere Pro** | `.prproj` | Yes | Yes | Verified live against **Premiere Pro 2026 (`26.5.3`, `Version="45"`)**. Earlier Premiere Pro versions may reject native `.prproj` output (use FCP7 XML `.xml` as fallback). |
 | **DaVinci Resolve** | `.drp`, `.drt` | Yes | Yes (`.drp`) | Verified live against **DaVinci Resolve Studio 21.2 (`DbPrjVer="17"`)**. Earlier Resolve versions may reject native `.drp` output (use `.fcpxml` or `.otio` as fallback). |
-| **Final Cut Pro** | `.fcpbundle`, `.fcpxml`, `.fcpxmld` | Yes | Experimental (`.fcpxml` 1.11) | Pure-Rust `.fcpbundle` CoreData SQLite / `NSKeyedArchiver` plist reader and FCPXML 1.8–1.15 reader verified against **Final Cut Pro 11** libraries/exports. `.fcpxml` output is pending full live FCP import verification. |
+| **Final Cut Pro** | `.fcpbundle`, `.fcpxml`, `.fcpxmld` | Yes | Yes (`.fcpxml` 1.11) | Pure-Rust `.fcpbundle` CoreData SQLite / `NSKeyedArchiver` plist reader, FCPXML 1.8–1.15 reader, and `.fcpxml` 1.11 writer live-verified against **Final Cut Pro 11** (including native `FFAdjustmentEffect` adjustment clips, titles, captions, and magnetic-timeline attached multi-channel audio components). |
 | **OpenTimelineIO** | `.otio`, `.otiod`, `.otioz` | Yes | Yes (`.otio`) | Reads `Timeline.1`, `SerializableCollection.1`, nested `Stack.1`, `.otiod`/`.otioz` bundles, and `media_references`. Writes `Timeline.1` (single) or `SerializableCollection.1` (multi-sequence), auto-flattening nested/multicam clips. |
 | **FCP7 XML (XMEML)** | `.xml` | Yes | Yes | XMEML v4/v5. Reader auto-detects `<fcpxml>` inside `.xml` files. Writer auto-flattens nested/multicam clips. |
 | **CMX 3600 EDL** | `.edl` | Yes | Yes | Cuts, dissolves/wipes, `BL` gaps, `M2` retiming/reverse/freeze, `* FROM CLIP NAME:` / `* SOURCE FILE:`, Avid `* LOC:` & Resolve pipe markers, and `A1`–`A4` audio. |
@@ -98,7 +98,7 @@ Legend: **R/W** = Read & Write · **R** = Read only · **W** = Write only · **P
 
 | Feature | Premiere Pro (`.prproj`) | DaVinci Resolve (`.drp`) | Final Cut Pro (`.fcpbundle` / `.fcpxml`) | FCP7 XML (`.xml`) | OTIO / EDL / AAF |
 |---|:---:|:---:|:---:|:---:|:---:|
-| Stereo vs. Mono track layouts | R/W (`ChannelType`) | R/W (`SubType` + `FLStudioModelBA`) | R/W | R/W | Partial |
+| Stereo vs. Mono & expanded per-channel layouts | R/W (`ChannelType`) | R/W (`SubType` + `FLStudioModelBA`) | R/W (`audioComponentsLayoutMap` + `<audio-channel-source>`, J/L-cuts, per-ch active/vol/fades) | R/W | Partial |
 | Multi-bus / Submix audio routing | R/W (`AudioTrackGroup` / `SubMixTracks`) | R/W (Fairlight FlexBus Section `7`) | — | — | — |
 | Clip volume (dB, static & keyframed) | R/W (`Internal Volume Stereo/Mono`) | R/W (Filter `124` Param `95`) | R/W (`<adjust-volume>`) | R/W (`Audio Levels`) | Partial |
 | Audio pan / balance (static & keyframed) | R/W (`AE.ADBE Panner`) | R/W (Filter `144` Param `96`) | R/W (`<adjust-panner>`) | — | — |
@@ -117,6 +117,14 @@ Legend: **R/W** = Read & Write · **R** = Read only · **W** = Write only · **P
 | Built-in cross-NLE effect equivalency catalog (30 rules: Ultra Key, DeNoise, EQ, Dynamics, Morph/Smooth Cut, etc.) | Interactive mapping + review markers | Interactive mapping + review markers | Interactive mapping + review markers |
 | Local third-party plugin scanner (Premiere MediaCore, Resolve OFX, FCP FxPlug / Motion Templates, AU, VST3) | Auto-detect + direct attachment | Auto-detect + direct OFX node attachment (incl. parameter mapping) | Auto-detect + direct attachment |
 | Reusable JSON effect mapping presets | CLI & GUI | CLI & GUI | CLI & GUI |
+
+### 9. Titles, Subtitles / Captions & Adjustment Layers
+
+| Feature | Premiere Pro (`.prproj`) | DaVinci Resolve (`.drp`) | Final Cut Pro (`.fcpbundle` / `.fcpxml`) |
+|---|:---:|:---:|:---:|
+| Basic Titles, Fusion `Text+` & Essential Graphics Titles (text, font, size, color, alignment, position, vertical text, shadow, background) | R/W (`GRFV` + `AE.ADBE Text` `Source Text` FlatBuffer) | R/W (Basic Title `Rich` Filter `48` Param `15` & Fusion `Text+` `CompositionBA`) | R/W (`<title>` + `<text>` / `<text-style-def>`) |
+| Subtitles / Captions & styled subtitle tracks (multi-line text, track style, language code) | R/W (`DataTrackGroup` → `CaptionDataClipTrack`, `CaptionDataTemplateStyle`, `FormattedTextData`) | R/W (`SubtitleTrackVec`, `PrettyType="Subtitle"`, `<FusionCompHolderItems>` styled `Text+` template) | R/W (`<caption>` iTT role + `<text>` / `<text-style-def>`) |
+| Adjustment Layers / Adjustment Clips (preserving grades, transforms, opacity, blend modes & effects) | R/W (Synthetic `BLKK` `<AdjustmentLayer>true</AdjustmentLayer>`) | R/W (`PrettyType="Adjustment Clip"`, Color Page grades, `EffectFiltersBA`, Edit-page ResolveFX OFX) | R/W (`Adjustment Layer` `<title>`) |
 
 ---
 
@@ -143,7 +151,6 @@ Legend: **R/W** = Read & Write · **R** = Read only · **W** = Write only · **P
    - **Advanced Color**: Lumetri Curves, HSL Secondary, and LUTs (and multi-node Resolve PowerGrades / Fusion comps) are flagged with review markers rather than approximated silently.
 2. **Premiere Pro audio variable speed ramps**: Premiere Pro does not support keyframed Time Remapping on audio clips; audio clips with variable speed ramps fall back to their average constant speed with a conversion warning.
 3. **Variable Frame Rate (VFR) media in generated `.prproj`**: VFR `.mp4` assets whose average frame ticks differ from rounded CFR values may appear offline on initial Premiere Pro open until relinked manually.
-4. **Live-import verification still in progress**:
-   - Generated `.prproj` clips with keyframed `Time Remapping` and `Pitch Shifter` (unit & round-trip tested; additional live Premiere Pro 2026 GUI import checks recommended).
-   - Generated `.fcpxml` files imported into Final Cut Pro 11.
-   - Generated `.aaf` files imported into Avid Media Composer, Pro Tools, and DaVinci Resolve.
+4. **Live-import verification status**:
+   - **Live-verified**: Final Cut Pro 11 (`.fcpxml` 1.11 from `.fcpbundle`, `.drp`, and `.prproj`), DaVinci Resolve Studio 21.2 (`.drp` incl. MXF demuxer/codec sniff, anamorphic PAR, multi-mono audio, titles, subtitles, and adjustment clips), and Adobe Premiere Pro 2026 (`.prproj` incl. bottom-up `FormattedText` FlatBuffers + `BinaryHash` for Essential Graphics Titles & Captions, 4-channel multi-mono MXF audio, and native `OriginalPAR` anamorphic handling; Adjustment Layer `AE.ADBE Geometry2` transform polish pending final confirmation).
+   - **Pending**: Generated `.prproj` clips with keyframed `Time Remapping` and `Pitch Shifter` (unit & round-trip tested; additional live Premiere Pro 2026 GUI import checks recommended), and generated `.aaf` files imported into Avid Media Composer, Pro Tools, and DaVinci Resolve.

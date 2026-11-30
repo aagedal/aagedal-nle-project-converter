@@ -121,6 +121,148 @@ pub enum ClipSourceKind {
     NestedSequence,
     CompoundClip,
     MulticamClip,
+    Title,
+    AdjustmentLayer,
+}
+
+impl ClipSourceKind {
+    /// True for nested containers (`NestedSequence`, `CompoundClip`, `MulticamClip`)
+    /// whose `media_id` references another `Sequence` in the project.
+    pub fn is_nested_container(self) -> bool {
+        matches!(
+            self,
+            Self::NestedSequence | Self::CompoundClip | Self::MulticamClip
+        )
+    }
+
+    /// True for synthetic timeline items (`Title`, `AdjustmentLayer`) that do not
+    /// reference an external media file on disk.
+    pub fn is_synthetic(self) -> bool {
+        matches!(self, Self::Title | Self::AdjustmentLayer)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextAlignment {
+    Left,
+    #[default]
+    Center,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TitleKind {
+    #[default]
+    Basic,
+    FusionTextPlus,
+    EssentialGraphic,
+}
+
+/// Shared typography and layout styling for both on-screen titles and subtitle tracks/cues.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct TextStyle {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_style: Option<String>,
+    /// Font size in points/pixels at 1080p reference height (e.g. `96.0` for title, `48.0` for subtitle).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_size: Option<f64>,
+    /// Text fill color as sRGB `[R, G, B]` (`0..=255`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_rgb: Option<[u8; 3]>,
+    #[serde(default)]
+    pub alignment: TextAlignment,
+    /// Normalized horizontal anchor position in `[0.0..=1.0]` (`0.5` = center, `+X` right).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_x: Option<f64>,
+    /// Normalized vertical anchor position in `[0.0..=1.0]` (`0.5` = center, `+Y` down; ~`0.89` = bottom subtitle).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_y: Option<f64>,
+    #[serde(default)]
+    pub vertical_text: bool,
+    #[serde(default)]
+    pub background_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_rgb: Option<[u8; 3]>,
+    #[serde(default)]
+    pub shadow_enabled: bool,
+    /// Optional NLE template identifier (e.g. `"Text+"`, `"Yellow with Solid Shadow"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_name: Option<String>,
+}
+
+impl TextStyle {
+    pub fn is_empty(&self) -> bool {
+        self.font_family.is_none()
+            && self.font_style.is_none()
+            && self.font_size.is_none()
+            && self.color_rgb.is_none()
+            && self.alignment == TextAlignment::Center
+            && self.position_x.is_none()
+            && self.position_y.is_none()
+            && !self.vertical_text
+            && !self.background_enabled
+            && self.background_rgb.is_none()
+            && !self.shadow_enabled
+            && self.template_name.is_none()
+    }
+}
+
+/// Canonical title/text generator payload attached to clips with `source_kind == ClipSourceKind::Title`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct TitleData {
+    /// Title text content with canonical `\n` line breaks.
+    pub text: String,
+    #[serde(default)]
+    pub kind: TitleKind,
+    #[serde(default)]
+    pub style: TextStyle,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Single timed subtitle/caption cue on a `SubtitleTrack`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubtitleCue {
+    pub id: String,
+    /// 0-based start frame relative to `Sequence.start_tc_frame`.
+    pub start_frame: i64,
+    /// 0-based exclusive end frame relative to `Sequence.start_tc_frame`.
+    pub end_frame: i64,
+    /// Cue text with canonical `\n` line breaks.
+    pub text: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style_override: Option<TextStyle>,
+}
+
+impl SubtitleCue {
+    pub fn duration_frames(&self) -> i64 {
+        (self.end_frame - self.start_frame).max(0)
+    }
+}
+
+/// Subtitle / caption track on a `Sequence`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubtitleTrack {
+    pub index: usize,
+    pub name: String,
+    /// Optional BCP-47 / ISO language tag (e.g. `"nb-no"`, `"en-us"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default)]
+    pub style: TextStyle,
+    pub cues: Vec<SubtitleCue>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -930,6 +1072,9 @@ pub struct Sequence {
     pub mark_out: Option<i64>,
     pub video_tracks: Vec<Track>,
     pub audio_tracks: Vec<Track>,
+    /// Subtitle / caption tracks attached to this sequence.
+    #[serde(default)]
+    pub subtitle_tracks: Vec<SubtitleTrack>,
     /// Audio mixer buses / submixes (main mix + submix stems) and their bus-to-bus routing.
     #[serde(default)]
     pub audio_buses: Vec<AudioBus>,
@@ -957,6 +1102,12 @@ impl Sequence {
             .chain(self.audio_tracks.iter())
             .flat_map(|t| t.clips.iter())
             .map(|c| c.end_frame)
+            .chain(
+                self.subtitle_tracks
+                    .iter()
+                    .flat_map(|t| t.cues.iter())
+                    .map(|c| c.end_frame),
+            )
             .max()
             .unwrap_or(0);
         self.duration_frames.max(clip_max)
@@ -1055,6 +1206,9 @@ pub struct Clip {
     pub lumetri_effects: Vec<LumetriData>,
     pub effects: Vec<EffectInstance>,
     pub markers: Vec<Marker>,
+    /// Title text & styling when `source_kind == ClipSourceKind::Title`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_data: Option<TitleData>,
 }
 
 impl Default for Clip {
@@ -1100,6 +1254,7 @@ impl Default for Clip {
             lumetri_effects: Vec::new(),
             effects: Vec::new(),
             markers: Vec::new(),
+            title_data: None,
         }
     }
 }

@@ -4,6 +4,7 @@ pub mod grade;
 pub mod reader;
 pub mod state;
 pub mod timemap;
+pub mod titles;
 pub mod windows;
 pub mod writer;
 
@@ -186,6 +187,7 @@ mod tests {
                     transitions: vec![],
                     markers: vec![],
                 }],
+                subtitle_tracks: vec![],
                 audio_buses: vec![
                     AudioBus {
                         id: "bus-0".into(),
@@ -393,6 +395,7 @@ mod tests {
                     }],
                     markers: vec![],
                 }],
+                subtitle_tracks: vec![],
                 audio_buses: vec![],
                 markers: vec![],
                 metadata: BTreeMap::new(),
@@ -582,7 +585,8 @@ mod tests {
                         markers: vec![],
                     }],
                     audio_tracks: vec![],
-                    audio_buses: vec![],
+                    subtitle_tracks: vec![],
+                audio_buses: vec![],
                     markers: vec![],
                     metadata: BTreeMap::new(),
                 },
@@ -727,7 +731,8 @@ mod tests {
                         transitions: vec![],
                         markers: vec![],
                     }],
-                    audio_buses: vec![],
+                    subtitle_tracks: vec![],
+                audio_buses: vec![],
                     markers: vec![],
                     metadata: BTreeMap::new(),
                 },
@@ -976,6 +981,7 @@ mod tests {
                     transitions: vec![],
                     markers: vec![],
                 }],
+                subtitle_tracks: vec![],
                 audio_buses: vec![],
                 markers: vec![],
                 metadata: BTreeMap::new(),
@@ -1174,6 +1180,7 @@ mod tests {
                     markers: vec![],
                 }],
                 audio_tracks: vec![],
+                subtitle_tracks: vec![],
                 audio_buses: vec![],
                 markers: vec![],
                 metadata: BTreeMap::new(),
@@ -1329,6 +1336,7 @@ mod tests {
                     markers: vec![],
                 }],
                 audio_tracks: vec![],
+                subtitle_tracks: vec![],
                 audio_buses: vec![],
                 markers: vec![],
                 metadata: BTreeMap::new(),
@@ -1583,6 +1591,7 @@ mod tests {
                     transitions: vec![],
                     markers: vec![],
                 }],
+                subtitle_tracks: vec![],
                 audio_buses: vec![],
                 markers: vec![],
                 metadata: BTreeMap::new(),
@@ -1734,6 +1743,7 @@ mod tests {
                     markers: vec![],
                 }],
                 audio_tracks: vec![],
+                subtitle_tracks: vec![],
                 audio_buses: vec![],
                 markers: vec![],
                 metadata: BTreeMap::new(),
@@ -1934,6 +1944,7 @@ mod tests {
                     transitions: vec![],
                     markers: vec![],
                 }],
+                subtitle_tracks: vec![],
                 audio_buses: vec![],
                 markers: vec![],
                 metadata: BTreeMap::new(),

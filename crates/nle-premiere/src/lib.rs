@@ -2,6 +2,7 @@ pub mod fixture;
 pub mod lumetri;
 pub mod masks;
 pub mod reader;
+pub mod text;
 pub mod writer;
 
 pub use fixture::{sample_prproj_xml, write_sample_prproj};
@@ -436,6 +437,7 @@ mod tests {
                         markers: vec![],
                     }],
                     audio_tracks: vec![],
+                    subtitle_tracks: vec![],
                     audio_buses: vec![],
                     markers: vec![],
                     metadata: BTreeMap::new(),
@@ -607,6 +609,7 @@ mod tests {
                         }],
                         markers: vec![],
                     }],
+                    subtitle_tracks: vec![],
                     audio_buses: vec![
                         AudioBus {
                             id: "bus-0".into(),
@@ -872,6 +875,7 @@ mod tests {
                     markers: vec![],
                 }],
                 audio_tracks: vec![],
+                subtitle_tracks: vec![],
                 audio_buses: vec![],
                 markers: vec![Marker {
                     frame: 50,
@@ -1002,6 +1006,7 @@ mod tests {
                     markers: vec![],
                 }],
                 audio_tracks: vec![],
+                subtitle_tracks: vec![],
                 audio_buses: vec![],
                 markers: vec![],
                 metadata: BTreeMap::new(),
@@ -1292,6 +1297,7 @@ mod tests {
                     transitions: vec![],
                     markers: vec![],
                 }],
+                subtitle_tracks: vec![],
                 audio_buses: vec![],
                 markers: vec![],
                 metadata: BTreeMap::new(),
@@ -1571,6 +1577,7 @@ mod tests {
                     transitions: vec![],
                     markers: vec![],
                 }],
+                subtitle_tracks: vec![],
                 audio_buses: vec![],
                 markers: vec![],
                 metadata: BTreeMap::new(),
@@ -1857,5 +1864,282 @@ mod tests {
             reread.sequences[0].audio_tracks[0].clips[0].maintain_audio_pitch,
             Some(true)
         );
+    }
+
+    #[test]
+    fn roundtrips_titles_captions_adjustment_layer_geometry2_and_multimono_audio() {
+        use nle_core::{
+            Clip, ClipSourceKind, ConversionOptions, MediaAsset, MediaKind, MotionTransform,
+            NleFormat, Project, Sequence, SequenceKind, SubtitleCue, SubtitleTrack, TextAlignment,
+            TextStyle, TitleData, TitleKind, Track, TrackKind,
+        };
+        use std::collections::BTreeMap;
+
+        let asset = MediaAsset {
+            id: "mxf-1".into(),
+            name: "interview_4ch.mxf".into(),
+            path: "/media/interview_4ch.mxf".into(),
+            media_kind: MediaKind::Video,
+            width: 1440,
+            height: 1080,
+            frame_rate: Rational::FPS_25,
+            duration_frames: 500,
+            source_tc_frame: 0,
+            source_tc_string: "00:00:00:00".into(),
+            audio_channels: 4,
+            audio_sample_rate: 48_000,
+            color_space: None,
+            video_codec: None,
+            audio_codec: None,
+            alpha_mode: nle_core::AlphaMode::Default,
+            data_levels: nle_core::DataLevels::Auto,
+            pixel_aspect_ratio: Some(4.0 / 3.0),
+            metadata: BTreeMap::new(),
+            custom_metadata: BTreeMap::new(),
+        };
+
+        let base_video = Clip {
+            id: "v1".into(),
+            name: "interview_4ch.mxf".into(),
+            media_id: "mxf-1".into(),
+            media_path: "/media/interview_4ch.mxf".into(),
+            media_kind: MediaKind::Video,
+            start_frame: 0,
+            end_frame: 250,
+            source_in_frame: 0,
+            source_out_frame: 250,
+            source_fps: Rational::FPS_25,
+            source_width: 1440,
+            source_height: 1080,
+            link_group_id: Some("link-1".into()),
+            ..Default::default()
+        };
+
+        let adj = Clip {
+            id: "adj-1".into(),
+            name: "Adjustment Clip".into(),
+            source_kind: ClipSourceKind::AdjustmentLayer,
+            start_frame: 50,
+            end_frame: 200,
+            source_fps: Rational::FPS_25,
+            source_width: 1920,
+            source_height: 1080,
+            motion: MotionTransform {
+                position_x: -0.02,
+                position_y: -0.02,
+                scale: 148.0,
+                scale_y: Some(141.0),
+                rotation: -4.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let title = Clip {
+            id: "title-1".into(),
+            name: "Hello Title".into(),
+            source_kind: ClipSourceKind::Title,
+            start_frame: 10,
+            end_frame: 110,
+            source_fps: Rational::FPS_25,
+            source_width: 1920,
+            source_height: 1080,
+            title_data: Some(TitleData {
+                text: "Hello Title".into(),
+                kind: TitleKind::EssentialGraphic,
+                style: TextStyle {
+                    font_family: Some("Helvetica".into()),
+                    font_size: Some(72.0),
+                    alignment: TextAlignment::Center,
+                    ..Default::default()
+                },
+            }),
+            ..Default::default()
+        };
+
+        let mut audio_tracks = Vec::new();
+        for ch in 1..=4u32 {
+            let ac = Clip {
+                id: format!("a{ch}"),
+                name: "interview_4ch.mxf".into(),
+                media_id: "mxf-1".into(),
+                media_path: "/media/interview_4ch.mxf".into(),
+                media_kind: MediaKind::Audio,
+                start_frame: 0,
+                end_frame: 250,
+                source_in_frame: 0,
+                source_out_frame: 250,
+                source_fps: Rational::FPS_25,
+                audio_channel: ch,
+                enabled: ch != 3,
+                link_group_id: Some("link-1".into()),
+                ..Default::default()
+            };
+            audio_tracks.push(Track {
+                index: ch as usize,
+                name: format!("A{ch}"),
+                kind: TrackKind::Audio,
+                clips: vec![ac],
+                enabled: true,
+                locked: false,
+                muted: false,
+                solo: false,
+                audio_channels: 1,
+                output_bus_id: None,
+                transitions: Vec::new(),
+                markers: Vec::new(),
+            });
+        }
+
+        let seq = Sequence {
+            id: "seq-1".into(),
+            name: "Main".into(),
+            kind: SequenceKind::Timeline,
+            width: 1920,
+            height: 1080,
+            frame_rate: Rational::FPS_25,
+            duration_frames: 250,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![
+                Track {
+                    index: 1,
+                    name: "V1".into(),
+                    kind: TrackKind::Video,
+                    clips: vec![base_video],
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 0,
+                    output_bus_id: None,
+                    transitions: Vec::new(),
+                    markers: Vec::new(),
+                },
+                Track {
+                    index: 2,
+                    name: "V2".into(),
+                    kind: TrackKind::Video,
+                    clips: vec![title, adj],
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 0,
+                    output_bus_id: None,
+                    transitions: Vec::new(),
+                    markers: Vec::new(),
+                },
+            ],
+            audio_tracks,
+            subtitle_tracks: vec![SubtitleTrack {
+                index: 1,
+                name: "ST1".into(),
+                language: Some("en-us".into()),
+                style: TextStyle {
+                    font_family: Some("Helvetica".into()),
+                    font_size: Some(48.0),
+                    alignment: TextAlignment::Center,
+                    ..Default::default()
+                },
+                cues: vec![SubtitleCue {
+                    id: "c1".into(),
+                    start_frame: 10,
+                    end_frame: 80,
+                    text: "Line one\nLine two".into(),
+                    style_override: None,
+                    enabled: true,
+                }],
+                enabled: true,
+                locked: false,
+            }],
+            audio_buses: Vec::new(),
+            markers: Vec::new(),
+            metadata: BTreeMap::new(),
+        };
+
+        let proj = Project {
+            name: "Test".into(),
+            source_format: NleFormat::FinalCutPro,
+            source_path: None,
+            color_config: Default::default(),
+            scale_to_frame_size: false,
+            bins: Vec::new(),
+            media_assets: vec![asset],
+            sequences: vec![seq],
+            metadata: BTreeMap::new(),
+            custom_metadata_schema: BTreeMap::new(),
+        };
+
+        let (xml, _report) =
+            build_prproj_xml(&proj, &ConversionOptions::default()).expect("build prproj");
+
+        // Adjustment Layer uses AE.ADBE Geometry2 (Transform), NOT intrinsic Motion, and is placed in Root Bin
+        assert!(xml.contains("<MatchName>AE.ADBE Geometry2</MatchName>"));
+        assert!(xml.contains("<DefaultMotion>true</DefaultMotion>"));
+        assert!(xml.contains("<IsAdjustmentLayer>true</IsAdjustmentLayer>"));
+        // Premiere Pro 2026 requires BinaryHash on base64 text/template/param blobs
+        assert!(xml.contains("<FormattedTextData Encoding=\"base64\" BinaryHash=\""));
+        assert!(xml.contains("<CaptionDataTemplateStyle Encoding=\"base64\" BinaryHash=\""));
+        assert!(xml.contains("<StartKeyframeValue Encoding=\"base64\" BinaryHash=\""));
+        // Anamorphic 1440x1080 MXF uses native OriginalPAR=4,3 on VideoStream and sequence FrameRect/1,1 on VCTI
+        assert!(xml.contains("<OriginalPAR>4,3</OriginalPAR>"));
+        assert!(!xml.contains("<IsPAROverridden>true</IsPAROverridden>"));
+        assert!(!xml.contains("<PixelAspectRatio>13333,10000</PixelAspectRatio>"));
+        // Multi-mono 4-channel MXF mapping
+        assert!(xml.contains("<SecondaryIndex>1</SecondaryIndex>"));
+        assert!(xml.contains("<SecondaryIndex>2</SecondaryIndex>"));
+        assert!(xml.contains("<SecondaryIndex>3</SecondaryIndex>"));
+        assert!(xml.contains("<OrigChGrp>3</OrigChGrp>"));
+        assert!(xml.contains(r#"[{"channellabel":0},{"channellabel":0},{"channellabel":0},{"channellabel":0}]"#));
+
+        let reread = parse_prproj_xml(&xml, "TestRT").expect("reread prproj");
+        assert!(
+            reread.media_assets[0]
+                .pixel_aspect_ratio
+                .is_some_and(|p| (p - 4.0 / 3.0).abs() < 1e-4)
+        );
+        let rseq = &reread.sequences[0];
+        assert_eq!(rseq.subtitle_tracks.len(), 1);
+        assert_eq!(rseq.subtitle_tracks[0].cues[0].text, "Line one\nLine two");
+        let rtitle = rseq.video_tracks[1]
+            .clips
+            .iter()
+            .find(|c| c.source_kind == ClipSourceKind::Title)
+            .expect("title clip");
+        assert_eq!(
+            rtitle.title_data.as_ref().map(|t| t.text.as_str()),
+            Some("Hello Title")
+        );
+        let rtitle_style = &rtitle.title_data.as_ref().unwrap().style;
+        assert!(
+            rtitle_style
+                .position_x
+                .is_some_and(|x| (x - 0.5).abs() < 1e-3),
+            "expected centered title X ~0.5, got {:?}",
+            rtitle_style.position_x
+        );
+        assert!(
+            rtitle_style
+                .position_y
+                .is_some_and(|y| (y - 0.5).abs() < 1e-3),
+            "expected centered title Y ~0.5, got {:?}",
+            rtitle_style.position_y
+        );
+        let radj = rseq.video_tracks[1]
+            .clips
+            .iter()
+            .find(|c| c.source_kind == ClipSourceKind::AdjustmentLayer)
+            .expect("adjustment clip");
+        assert!((radj.motion.scale - 148.0).abs() < 0.05);
+        assert!((radj.motion.scale_y.unwrap() - 141.0).abs() < 0.05);
+        assert!((radj.motion.rotation - (-4.0)).abs() < 0.05);
+        assert_eq!(rseq.audio_tracks.len(), 4);
+        assert_eq!(rseq.audio_tracks[0].clips[0].audio_channel, 1);
+        assert_eq!(rseq.audio_tracks[1].clips[0].audio_channel, 2);
+        assert_eq!(rseq.audio_tracks[2].clips[0].audio_channel, 3);
+        assert!(!rseq.audio_tracks[2].clips[0].enabled);
+        assert_eq!(rseq.audio_tracks[3].clips[0].audio_channel, 4);
     }
 }

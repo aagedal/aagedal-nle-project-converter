@@ -5,7 +5,7 @@ use nle_core::{
     AlphaMode, BlendMode, Clip, ClipSourceKind, ColorConfig, DataLevels, EffectCategory,
     EffectInstance, EffectParameter, Marker, MarkerScope, MediaAsset, MediaKind, MotionTransform,
     NleError, NleFormat, NleResult, Project, ProjectReader, Rational, RetimeInterpolation,
-    Sequence, SequenceKind, Track, TrackKind, Transition, frames_to_timecode,
+    Sequence, SequenceKind, Track, TrackKind, Transition, frames_to_timecode, linear_to_db,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -264,6 +264,7 @@ struct ParsedDescriptor {
     urls: Vec<String>,
     width: u32,
     height: u32,
+    aspect_ratio: Option<Rational>,
     sample_rate: Option<Rational>,
     length: i64,
     audio_channels: u32,
@@ -285,14 +286,17 @@ struct ParsedMob {
 struct ResolvedSource {
     name: String,
     path: String,
+    is_placeholder: bool,
     media_kind: MediaKind,
     width: u32,
     height: u32,
+    pixel_aspect_ratio: Option<f64>,
     fps: Rational,
     duration_frames: i64,
     source_tc_frame: i64,
     audio_channels: u32,
     audio_sample_rate: u32,
+    audio_channel_index: u32,
     tape_name: Option<String>,
     source_in_offset: i64,
 }
@@ -375,66 +379,133 @@ impl<'a> AafBuildCtx<'a> {
                     } else {
                         TrackKind::Audio
                     };
-                    let idx = if track_kind == TrackKind::Video {
-                        video_tracks.len() + 1
+
+                    // DaVinci Resolve and Avid stack multiple video tracks inside a single Picture
+                    // TimelineMobSlot whose Segment is a NestedScope (`Slots-c01{0..N}`).
+                    let sub_segments: Vec<usize> = if track_kind == TrackKind::Video
+                        && self
+                            .cfb
+                            .entry(seg_sid)
+                            .and_then(|e| smpte_class_code(&e.clsid))
+                            == Some(CLASS_NESTED_SCOPE)
+                        && let Ok(ns_props) = read_obj_properties(self.cfb, seg_sid)
+                    {
+                        let ns_slots = resolve_strong_ref_collection(
+                            self.cfb,
+                            seg_sid,
+                            &ns_props,
+                            PID_NESTED_SCOPE_SLOTS,
+                        );
+                        if ns_slots.is_empty() {
+                            vec![seg_sid]
+                        } else {
+                            ns_slots
+                        }
                     } else {
-                        audio_tracks.len() + 1
-                    };
-                    let track_name = if !slot.name.is_empty() {
-                        slot.name.clone()
-                    } else if track_kind == TrackKind::Video {
-                        format!("V{idx}")
-                    } else {
-                        format!("A{idx}")
+                        vec![seg_sid]
                     };
 
-                    let mut clips = Vec::new();
-                    let mut transitions = Vec::new();
-                    let mut cursor = slot.origin.max(0);
-                    self.walk_segment(
-                        seg_sid,
-                        track_kind,
-                        slot.edit_rate,
-                        seq_fps,
-                        &mut cursor,
-                        &mut clips,
-                        &mut transitions,
-                        None,
-                        &[],
-                    );
+                    let multi_scope = sub_segments.len() > 1;
+                    for sub_sid in sub_segments {
+                        let idx = if track_kind == TrackKind::Video {
+                            video_tracks.len() + 1
+                        } else {
+                            audio_tracks.len() + 1
+                        };
+                        let track_name = if !multi_scope && !slot.name.is_empty() {
+                            slot.name.clone()
+                        } else if track_kind == TrackKind::Video {
+                            format!("V{idx}")
+                        } else {
+                            format!("A{idx}")
+                        };
 
-                    if track_kind == TrackKind::Video && !found_res {
-                        for c in &clips {
-                            if c.source_width >= 64 && c.source_height >= 64 {
-                                seq_width = c.source_width;
-                                seq_height = c.source_height;
-                                found_res = true;
-                                break;
+                        let mut clips = Vec::new();
+                        let mut transitions = Vec::new();
+                        let mut cursor = slot.origin.max(0);
+                        self.walk_segment(
+                            sub_sid,
+                            track_kind,
+                            slot.edit_rate,
+                            seq_fps,
+                            &mut cursor,
+                            &mut clips,
+                            &mut transitions,
+                            None,
+                            None,
+                            &[],
+                        );
+
+                        if track_kind == TrackKind::Video && !found_res {
+                            for c in &clips {
+                                if c.source_width >= 64 && c.source_height >= 64 {
+                                    let par = self
+                                        .media_assets
+                                        .iter()
+                                        .find(|a| a.id == c.media_id)
+                                        .and_then(|a| a.pixel_aspect_ratio)
+                                        .unwrap_or(1.0);
+                                    seq_width =
+                                        ((c.source_width as f64) * par).round().max(64.0) as u32;
+                                    seq_height = c.source_height;
+                                    found_res = true;
+                                    break;
+                                }
                             }
                         }
-                    }
 
-                    let track = Track {
-                        index: idx,
-                        kind: track_kind,
-                        name: track_name,
-                        enabled: true,
-                        locked: false,
-                        muted: false,
-                        solo: false,
-                        audio_channels: if track_kind == TrackKind::Audio { 2 } else { 0 },
-                        output_bus_id: None,
-                        clips,
-                        transitions,
-                        markers: Vec::new(),
-                    };
-                    if track_kind == TrackKind::Video {
-                        video_tracks.push(track);
-                    } else {
-                        audio_tracks.push(track);
+                        // Detect mono vs stereo audio tracks: when multiple single-channel audio
+                        // tracks reference distinct channels on a multi-mono source (or single-channel
+                        // PCM), mark the track mono (`1`), otherwise default to stereo (`2`).
+                        let track_audio_ch = if track_kind == TrackKind::Audio {
+                            let has_mono_channel_ref = !clips.is_empty()
+                                && clips.iter().all(|c| {
+                                    self.media_assets
+                                        .iter()
+                                        .find(|a| a.id == c.media_id)
+                                        .map(|a| a.audio_channels != 2 || c.audio_channel > 1)
+                                        .unwrap_or(false)
+                                });
+                            if has_mono_channel_ref { 1 } else { 2 }
+                        } else {
+                            0
+                        };
+
+                        let track = Track {
+                            index: idx,
+                            kind: track_kind,
+                            name: track_name,
+                            enabled: true,
+                            locked: false,
+                            muted: false,
+                            solo: false,
+                            audio_channels: track_audio_ch,
+                            output_bus_id: None,
+                            clips,
+                            transitions,
+                            markers: Vec::new(),
+                        };
+                        if track_kind == TrackKind::Video {
+                            video_tracks.push(track);
+                        } else {
+                            audio_tracks.push(track);
+                        }
                     }
                 }
                 _ => {}
+            }
+        }
+
+        // If multiple audio tracks split channels of multi-mono sources (referencing channel > 1),
+        // treat all tracks referencing those multi-mono sources as mono (`1`).
+        let has_multimono_refs = audio_tracks.len() > 1
+            && audio_tracks
+                .iter()
+                .flat_map(|t| t.clips.iter())
+                .any(|c| c.audio_channel > 1);
+        if has_multimono_refs {
+            for tr in &mut audio_tracks {
+                tr.audio_channels = 1;
             }
         }
 
@@ -471,6 +542,7 @@ impl<'a> AafBuildCtx<'a> {
         clips: &mut Vec<Clip>,
         transitions: &mut Vec<Transition>,
         inherited_speed: Option<(f64, bool)>,
+        inherited_volume_db: Option<f64>,
         inherited_effects: &[EffectInstance],
     ) {
         let Some(entry) = self.cfb.entry(seg_sid) else {
@@ -485,10 +557,22 @@ impl<'a> AafBuildCtx<'a> {
             CLASS_SEQUENCE => {
                 let comps =
                     resolve_strong_ref_collection(self.cfb, seg_sid, &props, PID_SEQ_COMPONENTS);
-                // In AAF Sequences, a Transition sits between adjacent outgoing & incoming clips
-                // and overlaps them by `length` frames (with cut point at `cut_point` from transition start).
-                let mut prev_was_transition_len: i64 = 0;
-                for comp_sid in comps {
+                let is_gap_class = |sid: usize| -> bool {
+                    self.cfb
+                        .entry(sid)
+                        .and_then(|e| smpte_class_code(&e.clsid))
+                        .is_some_and(|c| c == CLASS_FILLER || c == CLASS_SCOPE_REFERENCE)
+                };
+                // In AAF Sequences, a Transition sits between adjacent components and reduces
+                // the total timeline duration by `len` frames.
+                // - `Filler -> Transition -> Clip`: clip fade-in (`fade_in_frames = len`)
+                // - `Clip -> Transition -> Filler`: clip fade-out (`fade_out_frames = len`)
+                // - `Clip -> Transition -> Clip`: clip-to-clip dissolve at `cut_point`
+                let mut prev_was_clip = false;
+                let mut pending_head_trim: i64 = 0;
+                let mut pending_fade_in: i64 = 0;
+
+                for (ci, &comp_sid) in comps.iter().enumerate() {
                     let Some(ce) = self.cfb.entry(comp_sid) else {
                         continue;
                     };
@@ -500,43 +584,66 @@ impl<'a> AafBuildCtx<'a> {
                                 tp.get_i64(PID_TRANSITION_CUT_POINT).unwrap_or(raw_len / 2);
                             let len = convert_frames(raw_len, slot_rate, seq_fps).max(1);
                             let cut = convert_frames(raw_cut, slot_rate, seq_fps).clamp(0, len);
-                            // In AAF Sequence timing, Transition reduces total duration by `len`:
-                            // outgoing clip overlaps the first `len` frames and incoming starts `len` frames earlier.
-                            let tr_start = (*cursor - len).max(0);
-                            let tr_end = tr_start + len;
-                            let alignment = if cut == 0 {
-                                "start"
-                            } else if cut >= len {
-                                "end"
+                            let next_is_gap = comps
+                                .get(ci + 1)
+                                .map(|&nsid| is_gap_class(nsid))
+                                .unwrap_or(true);
+
+                            if !prev_was_clip && !next_is_gap {
+                                // Filler -> Transition -> Clip: Fade-In
+                                *cursor = (*cursor - len).max(0);
+                                pending_fade_in = len;
+                                pending_head_trim = 0;
+                            } else if prev_was_clip && next_is_gap {
+                                // Clip -> Transition -> Filler: Fade-Out
+                                if let Some(prev) = clips.last_mut() {
+                                    prev.fade_out_frames = prev.fade_out_frames.max(len);
+                                }
+                                *cursor = (*cursor - len).max(0);
+                                pending_head_trim = 0;
+                                pending_fade_in = 0;
+                            } else if prev_was_clip && !next_is_gap {
+                                // Clip -> Transition -> Clip: real clip-to-clip transition
+                                let tr_start = (*cursor - len).max(0);
+                                let tr_end = tr_start + len;
+                                let alignment = if cut == 0 {
+                                    "start"
+                                } else if cut >= len {
+                                    "end"
+                                } else {
+                                    "center"
+                                };
+                                let (tr_name, tr_id) = resolve_transition_name(
+                                    self.cfb,
+                                    comp_sid,
+                                    &tp,
+                                    self.op_def_names,
+                                    track_kind,
+                                );
+                                transitions.push(Transition {
+                                    name: tr_name,
+                                    effect_id: tr_id,
+                                    start_frame: tr_start,
+                                    end_frame: tr_end,
+                                    alignment: alignment.to_string(),
+                                });
+                                let cut_pos = tr_start + cut;
+                                if let Some(prev) = clips.last_mut()
+                                    && prev.end_frame > cut_pos
+                                {
+                                    let trim = prev.end_frame - cut_pos;
+                                    prev.end_frame = cut_pos;
+                                    prev.source_out_frame =
+                                        (prev.source_out_frame - trim).max(prev.source_in_frame);
+                                }
+                                *cursor = cut_pos;
+                                pending_head_trim = cut;
+                                pending_fade_in = 0;
                             } else {
-                                "center"
-                            };
-                            let (tr_name, tr_id) = resolve_transition_name(
-                                self.cfb,
-                                comp_sid,
-                                &tp,
-                                self.op_def_names,
-                                track_kind,
-                            );
-                            transitions.push(Transition {
-                                name: tr_name,
-                                effect_id: tr_id,
-                                start_frame: tr_start,
-                                end_frame: tr_end,
-                                alignment: alignment.to_string(),
-                            });
-                            // Trim previous clip to cut point and set cursor back to cut point
-                            let cut_pos = tr_start + cut;
-                            if let Some(prev) = clips.last_mut()
-                                && prev.end_frame > cut_pos
-                            {
-                                let trim = prev.end_frame - cut_pos;
-                                prev.end_frame = cut_pos;
-                                prev.source_out_frame =
-                                    (prev.source_out_frame - trim).max(prev.source_in_frame);
+                                *cursor = (*cursor - len).max(0);
+                                pending_head_trim = 0;
+                                pending_fade_in = 0;
                             }
-                            *cursor = cut_pos;
-                            prev_was_transition_len = cut;
                         }
                         continue;
                     }
@@ -551,21 +658,30 @@ impl<'a> AafBuildCtx<'a> {
                         clips,
                         transitions,
                         inherited_speed,
+                        inherited_volume_db,
                         inherited_effects,
                     );
-                    // If immediately after a transition, trim incoming clip head by (len - cut) so it meets cut_pos cleanly
-                    if prev_was_transition_len > 0 && clips.len() > before_len {
-                        let incoming = &mut clips[before_len];
-                        let trim =
-                            prev_was_transition_len.min((incoming.duration_frames() - 1).max(0));
-                        incoming.end_frame -= trim;
-                        incoming.source_in_frame += trim;
-                        *cursor = incoming.end_frame;
+                    let added_clip = clips.len() > before_len;
+                    if added_clip {
+                        if pending_fade_in > 0 {
+                            clips[before_len].fade_in_frames =
+                                clips[before_len].fade_in_frames.max(pending_fade_in);
+                        }
+                        if pending_head_trim > 0 {
+                            let incoming = &mut clips[before_len];
+                            let trim = pending_head_trim
+                                .min((incoming.duration_frames() - 1).max(0));
+                            incoming.end_frame -= trim;
+                            incoming.source_in_frame += trim;
+                            *cursor = incoming.end_frame;
+                        }
                     }
-                    prev_was_transition_len = 0;
+                    prev_was_clip = added_clip;
+                    pending_head_trim = 0;
+                    pending_fade_in = 0;
                 }
             }
-            CLASS_FILLER => {
+            CLASS_FILLER | CLASS_SCOPE_REFERENCE => {
                 let raw_len = props.get_i64(PID_COMP_LENGTH).unwrap_or(0).max(0);
                 *cursor += convert_frames(raw_len, slot_rate, seq_fps);
             }
@@ -656,6 +772,7 @@ impl<'a> AafBuildCtx<'a> {
                     .unwrap_or_else(|| ResolvedSource {
                         name: "Offline Clip".into(),
                         path: String::new(),
+                        is_placeholder: true,
                         media_kind: if track_kind == TrackKind::Audio {
                             MediaKind::Audio
                         } else {
@@ -671,6 +788,7 @@ impl<'a> AafBuildCtx<'a> {
                         } else {
                             0
                         },
+                        pixel_aspect_ratio: None,
                         fps: slot_rate,
                         duration_frames: raw_len,
                         source_tc_frame: 0,
@@ -680,6 +798,7 @@ impl<'a> AafBuildCtx<'a> {
                         } else {
                             0
                         },
+                        audio_channel_index: if track_kind == TrackKind::Audio { 1 } else { 0 },
                         tape_name: None,
                         source_in_offset: 0,
                     });
@@ -697,7 +816,11 @@ impl<'a> AafBuildCtx<'a> {
                             .max(1.0) as i64
                 };
 
-                let media_id = self.register_asset(&resolved, source_out_frame);
+                let media_id = if resolved.is_placeholder {
+                    String::new()
+                } else {
+                    self.register_asset(&resolved, source_out_frame)
+                };
 
                 clips.push(Clip {
                     id: self.alloc_clip_id(),
@@ -721,13 +844,18 @@ impl<'a> AafBuildCtx<'a> {
                     speed_keyframes: Vec::new(),
                     retime_interpolation: RetimeInterpolation::Default,
                     enabled: true,
-                    audio_channel: if track_kind == TrackKind::Audio { 1 } else { 0 },
+                    audio_channel: if track_kind == TrackKind::Audio {
+                        resolved.audio_channel_index.max(1)
+                    } else {
+                        0
+                    },
                     link_group_id: None,
                     label_name: None,
                     label_preset_index: None,
                     motion: MotionTransform::default(),
                     opacity: 100.0,
                     blend_mode: BlendMode::Normal,
+                    volume_db: inherited_volume_db.unwrap_or(0.0),
                     lumetri_effects: Vec::new(),
                     effects: inherited_effects.to_vec(),
                     markers: Vec::new(),
@@ -742,6 +870,8 @@ impl<'a> AafBuildCtx<'a> {
                         op_auid.and_then(|a| {
                             if a == OPDEF_VIDEO_SPEED_CONTROL {
                                 Some("VideoSpeedControl".to_string())
+                            } else if a == OPDEF_AUDIO_GAIN {
+                                Some("Audio Gain".to_string())
                             } else {
                                 None
                             }
@@ -750,12 +880,15 @@ impl<'a> AafBuildCtx<'a> {
                     .unwrap_or_else(|| "AAF Effect".to_string());
 
                 let mut next_speed = inherited_speed;
+                let mut next_volume_db = inherited_volume_db;
                 let mut next_effects = inherited_effects.to_vec();
 
                 let is_speed_op = op_auid == Some(OPDEF_VIDEO_SPEED_CONTROL)
                     || op_name.to_ascii_lowercase().contains("speed")
                     || op_name.to_ascii_lowercase().contains("motion control")
                     || op_name.to_ascii_lowercase().contains("timewarp");
+                let is_audio_gain_op = op_auid == Some(OPDEF_AUDIO_GAIN)
+                    || op_name.to_ascii_lowercase().contains("audio gain");
 
                 let param_sids = resolve_strong_ref_collection(
                     self.cfb,
@@ -777,6 +910,11 @@ impl<'a> AafBuildCtx<'a> {
                             } else {
                                 next_speed = Some((ratio.abs() * 100.0, ratio < 0.0));
                             }
+                        } else if is_audio_gain_op
+                            && let Some(val_prop) = pp.get(PID_CONST_VAL_VALUE)
+                            && let Some(amp) = decode_indirect_f64_or_rational(&val_prop.data)
+                        {
+                            next_volume_db = Some(linear_to_db(amp.max(0.0)));
                         } else if let Some(val_prop) = pp.get(PID_CONST_VAL_VALUE)
                             && let Some(v) = decode_indirect_f64_or_rational(&val_prop.data)
                         {
@@ -791,7 +929,7 @@ impl<'a> AafBuildCtx<'a> {
                 }
 
                 if !is_speed_op
-                    && !op_name.to_ascii_lowercase().contains("audio gain")
+                    && !is_audio_gain_op
                     && !op_name.to_ascii_lowercase().contains("audio pan")
                 {
                     next_effects.push(EffectInstance {
@@ -836,6 +974,7 @@ impl<'a> AafBuildCtx<'a> {
                         clips,
                         transitions,
                         next_speed,
+                        next_volume_db,
                         &next_effects,
                     );
                     if group_len > 0 && clips.len() == before + 1 {
@@ -863,6 +1002,7 @@ impl<'a> AafBuildCtx<'a> {
                         clips,
                         transitions,
                         inherited_speed,
+                        inherited_volume_db,
                         inherited_effects,
                     );
                 }
@@ -880,6 +1020,7 @@ impl<'a> AafBuildCtx<'a> {
                         clips,
                         transitions,
                         inherited_speed,
+                        inherited_volume_db,
                         inherited_effects,
                     );
                 }
@@ -906,11 +1047,13 @@ impl<'a> AafBuildCtx<'a> {
         let mut best_path = String::new();
         let mut width = 0u32;
         let mut height = 0u32;
+        let mut aspect_ratio: Option<Rational> = None;
         let mut fps = fallback_fps;
         let mut duration_frames = 0i64;
         let mut source_tc_frame = 0i64;
         let mut audio_channels = 0u32;
         let mut audio_sample_rate = 0u32;
+        let mut audio_channel_index = if track_kind == TrackKind::Audio { 1 } else { 0 };
         let mut tape_name: Option<String> = None;
         let mut source_in_offset = 0i64;
 
@@ -932,6 +1075,9 @@ impl<'a> AafBuildCtx<'a> {
                     width = desc.width;
                     height = desc.height;
                 }
+                if aspect_ratio.is_none() && desc.aspect_ratio.is_some() {
+                    aspect_ratio = desc.aspect_ratio;
+                }
                 if let Some(sr) = desc.sample_rate
                     && sr.num > 0
                     && sr.den > 0
@@ -950,6 +1096,22 @@ impl<'a> AafBuildCtx<'a> {
                 }
                 if desc.is_tape && tape_name.is_none() && !mob.name.is_empty() {
                     tape_name = Some(mob.name.clone());
+                }
+                // Count multi-mono Sound slots on a file SourceMob when SoundDescriptor is absent
+                if !desc.is_tape {
+                    let sound_slots: Vec<&ParsedSlot> = mob
+                        .slots
+                        .iter()
+                        .filter(|s| s.media_kind == SlotMediaKind::Audio)
+                        .collect();
+                    if audio_channels == 0 && !sound_slots.is_empty() {
+                        audio_channels = sound_slots.len() as u32;
+                    }
+                    if track_kind == TrackKind::Audio
+                        && let Some(pos) = sound_slots.iter().position(|s| s.slot_id == cur_slot_id)
+                    {
+                        audio_channel_index = (pos as u32) + 1;
+                    }
                 }
             }
 
@@ -1003,6 +1165,7 @@ impl<'a> AafBuildCtx<'a> {
             cur_slot_id = next_slot;
         }
 
+        let is_placeholder = best_name.is_empty() && best_path.is_empty();
         if best_name.is_empty() && !best_path.is_empty() {
             best_name = Path::new(&best_path)
                 .file_name()
@@ -1011,7 +1174,7 @@ impl<'a> AafBuildCtx<'a> {
                 .to_string();
         }
         if best_name.is_empty() {
-            best_name = "Media".to_string();
+            best_name = "Offline Clip".to_string();
         }
 
         let media_kind = if track_kind == TrackKind::Audio && width == 0 {
@@ -1020,9 +1183,27 @@ impl<'a> AafBuildCtx<'a> {
             MediaKind::Video
         };
 
+        let pixel_aspect_ratio = if width > 0
+            && height > 0
+            && let Some(ar) = aspect_ratio
+            && ar.num > 0
+            && ar.den > 0
+        {
+            let dar = ar.as_f64();
+            let par = (dar * (height as f64)) / (width as f64);
+            if (par - 1.0).abs() > 0.01 {
+                Some(par)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         ResolvedSource {
             name: best_name,
             path: best_path,
+            is_placeholder,
             media_kind,
             width: if media_kind == MediaKind::Audio {
                 0
@@ -1038,6 +1219,7 @@ impl<'a> AafBuildCtx<'a> {
             } else {
                 1080
             },
+            pixel_aspect_ratio,
             fps,
             duration_frames,
             source_tc_frame,
@@ -1055,6 +1237,7 @@ impl<'a> AafBuildCtx<'a> {
             } else {
                 0
             },
+            audio_channel_index,
             tape_name,
             source_in_offset,
         }
@@ -1106,7 +1289,7 @@ impl<'a> AafBuildCtx<'a> {
             audio_codec: None,
             alpha_mode: AlphaMode::Default,
             data_levels: DataLevels::Auto,
-            pixel_aspect_ratio: None,
+            pixel_aspect_ratio: src.pixel_aspect_ratio,
             metadata,
             custom_metadata: BTreeMap::new(),
         };
@@ -1347,6 +1530,12 @@ fn collect_descriptor_into(cfb: &CfbFile<'_>, desc_sid: usize, out: &mut ParsedD
     {
         out.height = h;
     }
+    if let Some(ar) = props.get_rational(PID_IMAGE_DESC_ASPECT_RATIO)
+        && ar.num > 0
+        && ar.den > 0
+    {
+        out.aspect_ratio = Some(ar);
+    }
     if let Some(sr) = props.get_rational(PID_FILE_DESC_SAMPLE_RATE) {
         out.sample_rate = Some(sr);
     }
@@ -1474,7 +1663,7 @@ fn resolve_transition_name(
         if op_auid == OPDEF_VIDEO_DISSOLVE {
             return ("Cross Dissolve".into(), "AE.ADBE Cross Dissolve".into());
         }
-        if op_auid == OPDEF_AUDIO_DISSOLVE {
+        if op_auid == OPDEF_AUDIO_DISSOLVE || op_auid == OPDEF_AVID_AUDIO_DISSOLVE {
             return ("Constant Power".into(), "Constant Power".into());
         }
         if let Some(name) = op_def_names.get(&op_auid) {

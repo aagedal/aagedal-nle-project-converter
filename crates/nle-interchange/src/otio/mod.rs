@@ -1,7 +1,7 @@
 pub mod reader;
 pub mod writer;
 
-pub use reader::{OtioReader, parse_otio_str, read_otio_file};
+pub use reader::{OtioReader, extract_otioz_media, parse_otio_str, read_otio_file};
 pub use writer::{OtioWriter, write_otio_file};
 
 #[cfg(test)]
@@ -710,6 +710,469 @@ mod tests {
                 .ends_with("/Media/AfterGap.mov")
         );
         assert!(children[2].get("media_reference").is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_resolve_otio_effects_titles_adjustment_clips_mono_and_mixed_fps_avail_range() {
+        let dir = std::env::temp_dir().join("aagedal_otio_resolve_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let resolve_otio = r#"{
+            "OTIO_SCHEMA": "Timeline.1",
+            "name": "Resolve_50p",
+            "global_start_time": { "OTIO_SCHEMA": "RationalTime.1", "rate": 50.0, "value": 180000.0 },
+            "tracks": {
+                "OTIO_SCHEMA": "Stack.1",
+                "name": "tracks",
+                "children": [
+                    {
+                        "OTIO_SCHEMA": "Track.1",
+                        "name": "Video",
+                        "kind": "Video",
+                        "metadata": { "Resolve_OTIO": { "Locked": true } },
+                        "children": [
+                            {
+                                "OTIO_SCHEMA": "Clip.2",
+                                "name": "Interview.mxf",
+                                "source_range": {
+                                    "OTIO_SCHEMA": "TimeRange.1",
+                                    "start_time": { "OTIO_SCHEMA": "RationalTime.1", "rate": 50.0, "value": 2004378.0 },
+                                    "duration": { "OTIO_SCHEMA": "RationalTime.1", "rate": 50.0, "value": 100.0 }
+                                },
+                                "media_references": {
+                                    "DEFAULT_MEDIA": {
+                                        "OTIO_SCHEMA": "ExternalReference.1",
+                                        "target_url": "file:///Media/Interview.mxf",
+                                        "available_range": {
+                                            "OTIO_SCHEMA": "TimeRange.1",
+                                            "start_time": { "OTIO_SCHEMA": "RationalTime.1", "rate": 50.0, "value": 2004378.0 },
+                                            "duration": { "OTIO_SCHEMA": "RationalTime.1", "rate": 50.0, "value": 200.0 }
+                                        }
+                                    }
+                                },
+                                "active_media_reference_key": "DEFAULT_MEDIA",
+                                "effects": [
+                                    {
+                                        "OTIO_SCHEMA": "Effect.1",
+                                        "name": "",
+                                        "effect_name": "Resolve Effect",
+                                        "metadata": {
+                                            "Resolve_OTIO": {
+                                                "Effect Name": "Dynamic Zoom",
+                                                "Enabled": false,
+                                                "Type": 59
+                                            }
+                                        }
+                                    },
+                                    {
+                                        "OTIO_SCHEMA": "Effect.1",
+                                        "name": "",
+                                        "effect_name": "Resolve Effect",
+                                        "metadata": {
+                                            "Resolve_OTIO": {
+                                                "Effect Name": "Video Faders",
+                                                "Enabled": true,
+                                                "Type": 36,
+                                                "Parameters": [
+                                                    { "Parameter ID": "videoFaderIn", "Parameter Value": 12.0 },
+                                                    { "Parameter ID": "videoFaderOut", "Parameter Value": 24.0 }
+                                                ]
+                                            }
+                                        }
+                                    }
+                                ],
+                                "metadata": { "Resolve_OTIO": { "Link Group ID": 7 } }
+                            },
+                            {
+                                "OTIO_SCHEMA": "Gap.1",
+                                "source_range": {
+                                    "OTIO_SCHEMA": "TimeRange.1",
+                                    "start_time": { "OTIO_SCHEMA": "RationalTime.1", "rate": 50.0, "value": 0.0 },
+                                    "duration": { "OTIO_SCHEMA": "RationalTime.1", "rate": 50.0, "value": 22.0 }
+                                }
+                            }
+                        ]
+                    },
+                    {
+                        "OTIO_SCHEMA": "Track.1",
+                        "name": "Adjustment Layer",
+                        "kind": "Video",
+                        "children": [
+                            {
+                                "OTIO_SCHEMA": "Clip.2",
+                                "name": "Adjustment Clip",
+                                "source_range": {
+                                    "OTIO_SCHEMA": "TimeRange.1",
+                                    "start_time": { "OTIO_SCHEMA": "RationalTime.1", "rate": 50.0, "value": 0.0 },
+                                    "duration": { "OTIO_SCHEMA": "RationalTime.1", "rate": 50.0, "value": 60.0 }
+                                },
+                                "media_references": {
+                                    "DEFAULT_MEDIA": { "OTIO_SCHEMA": "MissingReference.1", "name": "" }
+                                },
+                                "effects": [
+                                    {
+                                        "OTIO_SCHEMA": "Effect.1",
+                                        "effect_name": "Resolve Effect",
+                                        "metadata": {
+                                            "Resolve_OTIO": {
+                                                "Effect Name": "Transform",
+                                                "Enabled": true,
+                                                "Type": 2,
+                                                "Parameters": [
+                                                    { "Parameter ID": "transformationZoomX", "Parameter Value": 1.18 },
+                                                    { "Parameter ID": "transformationZoomY", "Parameter Value": 1.18 },
+                                                    { "Parameter ID": "transformationPan", "Parameter Value": 0.0552 },
+                                                    { "Parameter ID": "transformationAnchorPoint", "Parameter Value": [-0.0145, 0.02] }
+                                                ]
+                                            }
+                                        }
+                                    },
+                                    {
+                                        "OTIO_SCHEMA": "Effect.1",
+                                        "effect_name": "Resolve Effect",
+                                        "metadata": {
+                                            "Resolve_OTIO": {
+                                                "Effect Name": "Composite",
+                                                "Enabled": true,
+                                                "Type": 1,
+                                                "Parameters": [
+                                                    { "Parameter ID": "composite mode", "Parameter Value": 12 },
+                                                    { "Parameter ID": "opacity", "Parameter Value": 58.78 }
+                                                ]
+                                            }
+                                        }
+                                    },
+                                    {
+                                        "OTIO_SCHEMA": "Effect.1",
+                                        "effect_name": "Resolve Effect",
+                                        "metadata": {
+                                            "Resolve_OTIO": { "Effect Name": "Effect", "Enabled": true, "Type": 74 }
+                                        }
+                                    }
+                                ]
+                            }
+                        ]
+                    },
+                    {
+                        "OTIO_SCHEMA": "Track.1",
+                        "name": "Titles",
+                        "kind": "Video",
+                        "children": [
+                            {
+                                "OTIO_SCHEMA": "Clip.2",
+                                "name": "Basic Title",
+                                "source_range": {
+                                    "OTIO_SCHEMA": "TimeRange.1",
+                                    "start_time": { "OTIO_SCHEMA": "RationalTime.1", "rate": 50.0, "value": 0.0 },
+                                    "duration": { "OTIO_SCHEMA": "RationalTime.1", "rate": 50.0, "value": 50.0 }
+                                },
+                                "media_references": {
+                                    "DEFAULT_MEDIA": {
+                                        "OTIO_SCHEMA": "GeneratorReference.1",
+                                        "generator_kind": "Rich",
+                                        "parameters": {
+                                            "Resolve_OTIO": [
+                                                {
+                                                    "Effect Name": "Rich Text",
+                                                    "Enabled": true,
+                                                    "Parameters": [
+                                                        {
+                                                            "Parameter ID": "title blob",
+                                                            "Title HTML": "<p align=\"center\"><span style=\" font-family:'Open Sans'; font-size:96pt; color:#ff8800;\">Hello Resolve</span></p>"
+                                                        }
+                                                    ]
+                                                }
+                                            ]
+                                        }
+                                    }
+                                }
+                            },
+                            {
+                                "OTIO_SCHEMA": "Clip.2",
+                                "name": "Text+",
+                                "source_range": {
+                                    "OTIO_SCHEMA": "TimeRange.1",
+                                    "start_time": { "OTIO_SCHEMA": "RationalTime.1", "rate": 50.0, "value": 0.0 },
+                                    "duration": { "OTIO_SCHEMA": "RationalTime.1", "rate": 50.0, "value": 50.0 }
+                                },
+                                "media_references": {
+                                    "DEFAULT_MEDIA": { "OTIO_SCHEMA": "MissingReference.1", "name": "" }
+                                }
+                            }
+                        ]
+                    },
+                    {
+                        "OTIO_SCHEMA": "Track.1",
+                        "name": "Audio 2",
+                        "kind": "Audio",
+                        "metadata": { "Resolve_OTIO": { "Audio Type": "Mono", "SoloOn": true } },
+                        "children": [
+                            {
+                                "OTIO_SCHEMA": "Clip.2",
+                                "name": "Interview.mxf",
+                                "source_range": {
+                                    "OTIO_SCHEMA": "TimeRange.1",
+                                    "start_time": { "OTIO_SCHEMA": "RationalTime.1", "rate": 50.0, "value": 2004378.0 },
+                                    "duration": { "OTIO_SCHEMA": "RationalTime.1", "rate": 50.0, "value": 100.0 }
+                                },
+                                "media_references": {
+                                    "DEFAULT_MEDIA": {
+                                        "OTIO_SCHEMA": "ExternalReference.1",
+                                        "target_url": "file:///Media/Interview.mxf"
+                                    }
+                                },
+                                "effects": [
+                                    {
+                                        "OTIO_SCHEMA": "Effect.1",
+                                        "effect_name": "Resolve Effect",
+                                        "metadata": {
+                                            "Resolve_OTIO": {
+                                                "Effect Name": "Fairlight Clip Volume and Fades",
+                                                "Enabled": true,
+                                                "Type": 62,
+                                                "Parameters": [
+                                                    { "Parameter ID": "gain", "Parameter Value": -3.5 },
+                                                    { "Parameter ID": "faderIn", "Parameter Value": 10.0 },
+                                                    { "Parameter ID": "faderOut", "Parameter Value": 20.0 }
+                                                ]
+                                            }
+                                        }
+                                    }
+                                ],
+                                "metadata": {
+                                    "Resolve_OTIO": {
+                                        "Link Group ID": 7,
+                                        "Channels": [{ "Source Track ID": 1 }]
+                                    }
+                                }
+                            }
+                        ]
+                    }
+                ]
+            }
+        }"#;
+
+        let p = reader::parse_otio_str(resolve_otio, "Fallback").expect("parse Resolve OTIO");
+        // Only Interview.mxf should be registered (Adjustment Clip, Basic Title, Text+ are synthetic)
+        assert_eq!(p.media_assets.len(), 1);
+        let seq = &p.sequences[0];
+        assert_eq!(seq.duration_frames, 122); // preserves trailing 22f Gap
+        assert!(seq.video_tracks[0].locked);
+
+        let v1 = &seq.video_tracks[0].clips[0];
+        assert_eq!(v1.fade_in_frames, 12);
+        assert_eq!(v1.fade_out_frames, 24);
+        assert!(v1.effects.is_empty()); // disabled Dynamic Zoom skipped
+        assert_eq!(v1.link_group_id.as_deref(), Some("resolve-otio-link-7"));
+
+        let adj = &seq.video_tracks[1].clips[0];
+        assert_eq!(adj.source_kind, ClipSourceKind::AdjustmentLayer);
+        assert!((adj.motion.scale - 118.0).abs() < 1e-3);
+        assert!((adj.motion.position_x - 0.0552).abs() < 1e-4);
+        assert!((adj.motion.anchor_x - (-0.0145)).abs() < 1e-4);
+        assert!((adj.motion.anchor_y - (-0.02)).abs() < 1e-4);
+        assert_eq!(adj.blend_mode, BlendMode::ColorBurn);
+        assert!((adj.opacity - 58.78).abs() < 1e-2);
+        assert!(adj.effects.is_empty());
+
+        let rich_title = &seq.video_tracks[2].clips[0];
+        assert_eq!(rich_title.source_kind, ClipSourceKind::Title);
+        let td = rich_title.title_data.as_ref().expect("rich title data");
+        assert_eq!(td.text, "Hello Resolve");
+        assert_eq!(td.style.font_family.as_deref(), Some("Open Sans"));
+        assert_eq!(td.style.font_size, Some(96.0));
+        assert_eq!(td.style.alignment, TextAlignment::Center);
+
+        let text_plus = &seq.video_tracks[2].clips[1];
+        assert_eq!(text_plus.source_kind, ClipSourceKind::Title);
+        assert_eq!(
+            text_plus.title_data.as_ref().map(|t| t.kind),
+            Some(TitleKind::FusionTextPlus)
+        );
+
+        let at = &seq.audio_tracks[0];
+        assert_eq!(at.audio_channels, 1);
+        assert!(at.solo);
+        let a1 = &at.clips[0];
+        assert_eq!(a1.audio_channel, 2);
+        assert!((a1.volume_db - (-3.5)).abs() < 1e-3);
+        assert_eq!(a1.fade_in_frames, 10);
+        assert_eq!(a1.fade_out_frames, 20);
+        assert_eq!(a1.link_group_id, v1.link_group_id);
+
+        // Verify OTIO writer does NOT double available_range.duration for 25fps media in 50fps sequence
+        let mixed_proj = Project {
+            name: "MixedFps".into(),
+            media_assets: vec![MediaAsset {
+                id: "m25".into(),
+                name: "Clip25.mxf".into(),
+                path: "/Media/Clip25.mxf".into(),
+                media_kind: MediaKind::Video,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 1994,
+                source_tc_frame: 1_002_189,
+                source_tc_string: "11:08:07:14".into(),
+                audio_channels: 2,
+                audio_sample_rate: 48_000,
+                color_space: None,
+                video_codec: None,
+                audio_codec: None,
+                alpha_mode: AlphaMode::Default,
+                data_levels: DataLevels::Auto,
+                pixel_aspect_ratio: None,
+                metadata: BTreeMap::new(),
+                custom_metadata: BTreeMap::new(),
+            }],
+            sequences: vec![Sequence {
+                id: "s50".into(),
+                name: "Seq50".into(),
+                kind: SequenceKind::Timeline,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_50,
+                duration_frames: 3888,
+                start_tc_frame: 180_000,
+                mark_in: None,
+                mark_out: None,
+                video_tracks: vec![Track {
+                    index: 1,
+                    kind: TrackKind::Video,
+                    name: "V1".into(),
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 0,
+                    output_bus_id: None,
+                    clips: vec![Clip {
+                        id: "c50".into(),
+                        name: "Clip25.mxf".into(),
+                        media_id: "m25".into(),
+                        media_path: "/Media/Clip25.mxf".into(),
+                        media_kind: MediaKind::Video,
+                        start_frame: 0,
+                        end_frame: 3888,
+                        source_in_frame: 0,
+                        source_out_frame: 1944,
+                        source_fps: Rational::FPS_25,
+                        ..Default::default()
+                    }],
+                    transitions: vec![],
+                    markers: vec![],
+                }],
+                audio_tracks: vec![],
+                subtitle_tracks: vec![],
+                audio_buses: vec![],
+                markers: vec![],
+                metadata: BTreeMap::new(),
+            }],
+            ..Default::default()
+        };
+        let mixed_out = dir.join("mixed_fps.otio");
+        write_otio_file(&mixed_proj, &mixed_out, &ConversionOptions::default()).unwrap();
+        let val: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&mixed_out).unwrap()).unwrap();
+        let avail = &val["tracks"]["children"][0]["children"][0]["media_references"]
+            ["DEFAULT_MEDIA"]["available_range"];
+        assert_eq!(avail["duration"]["rate"], 25.0);
+        assert_eq!(avail["duration"]["value"], 1994.0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_and_extracts_otioz_bundle_with_embedded_media_and_version() {
+        let dir = std::env::temp_dir().join("aagedal_otioz_bundle_media_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let otioz_path = dir.join("BundledCut.otioz");
+        let content = r#"{
+            "OTIO_SCHEMA": "Timeline.1",
+            "name": "BundledCut",
+            "tracks": {
+                "OTIO_SCHEMA": "Stack.1",
+                "name": "tracks",
+                "children": [{
+                    "OTIO_SCHEMA": "Track.1",
+                    "name": "V1",
+                    "kind": "Video",
+                    "children": [{
+                        "OTIO_SCHEMA": "Clip.2",
+                        "name": "ShotA.mxf",
+                        "source_range": {
+                            "OTIO_SCHEMA": "TimeRange.1",
+                            "start_time": { "OTIO_SCHEMA": "RationalTime.1", "rate": 50.0, "value": 0.0 },
+                            "duration": { "OTIO_SCHEMA": "RationalTime.1", "rate": 50.0, "value": 100.0 }
+                        },
+                        "media_references": {
+                            "DEFAULT_MEDIA": {
+                                "OTIO_SCHEMA": "ExternalReference.1",
+                                "name": "ShotA.mxf",
+                                "target_url": "media/ShotA.mxf"
+                            }
+                        },
+                        "active_media_reference_key": "DEFAULT_MEDIA"
+                    }]
+                }]
+            }
+        }"#;
+
+        {
+            let file = fs::File::create(&otioz_path).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("version.txt", opts).unwrap();
+            zw.write_all(b"1.0.0\n").unwrap();
+            zw.start_file("content.otio", opts).unwrap();
+            zw.write_all(content.as_bytes()).unwrap();
+            zw.start_file("media/ShotA.mxf", opts).unwrap();
+            zw.write_all(b"FAKE_MXF_PAYLOAD").unwrap();
+            zw.finish().unwrap();
+        }
+
+        // 1. Metadata & embedded archive entry tracking (without extracting on read)
+        let proj = read_otio_file(&otioz_path).expect("read .otioz with embedded media");
+        assert_eq!(
+            proj.metadata.get("otioz_bundle_version").map(String::as_str),
+            Some("1.0.0")
+        );
+        assert_eq!(
+            proj.metadata
+                .get("otioz_embedded_media_count")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(proj.media_assets.len(), 1);
+        assert_eq!(
+            proj.media_assets[0]
+                .metadata
+                .get("otioz_archive_entry")
+                .map(String::as_str),
+            Some("media/ShotA.mxf")
+        );
+
+        // 2. Explicit extraction unpacks media/ShotA.mxf cleanly
+        let extract_dir = dir.join("unpacked");
+        let extracted = extract_otioz_media(&otioz_path, &extract_dir).expect("extract .otioz media");
+        assert_eq!(extracted.len(), 1);
+        let unpacked_file = extracted.get("media/ShotA.mxf").expect("extracted ShotA.mxf");
+        assert_eq!(fs::read(unpacked_file).unwrap(), b"FAKE_MXF_PAYLOAD");
+
+        // 3. Sibling extracted `<stem>.otiod` folder is auto-detected when reading `.otioz`
+        let sibling_otiod = dir.join("BundledCut.otiod");
+        fs::create_dir_all(sibling_otiod.join("media")).unwrap();
+        fs::write(sibling_otiod.join("media/ShotA.mxf"), b"SIBLING").unwrap();
+        let proj_sibling = read_otio_file(&otioz_path).expect("read .otioz with sibling .otiod");
+        assert_eq!(
+            proj_sibling.media_assets[0].path,
+            sibling_otiod.join("media/ShotA.mxf").to_string_lossy()
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

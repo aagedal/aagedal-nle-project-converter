@@ -74,6 +74,9 @@ enum Commands {
         /// Flatten nested sequences, compound clips, and multicam cuts into source media clips
         #[arg(long)]
         flatten_nested: bool,
+        /// Extract embedded media files from a `.otioz` bundle alongside the output project and link to them
+        #[arg(long)]
+        extract_bundle_media: bool,
         /// Do not recreate project bins / Media Pool folders
         #[arg(long)]
         no_bins: bool,
@@ -312,6 +315,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 inspection.missing_media_count,
                 inspection.sequences.len()
             );
+            if inspection.missing_media_count > 0
+                && let Some(embedded) = project.metadata.get("otioz_embedded_media_count")
+            {
+                println!(
+                    "  Note: {embedded} media file(s) are embedded inside this .otioz bundle (pass --extract-bundle-media when converting to unpack and link them)."
+                );
+            }
             for seq in &inspection.sequences {
                 let kind_tag = match seq.kind {
                     SequenceKind::CompoundClip => " [Compound]",
@@ -403,6 +413,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             project_name,
             sequences,
             flatten_nested,
+            extract_bundle_media,
             no_bins,
             no_unused_media,
             no_markers,
@@ -439,6 +450,64 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             let mut project = load_project(&input)?;
+            if extract_bundle_media
+                && input
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("otioz"))
+                && project.metadata.contains_key("otioz_embedded_media_count")
+            {
+                let out_parent = output
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                let out_stem = output
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("otioz");
+                let media_dest = out_parent.join(format!("{out_stem}_bundle"));
+                let extracted = nle_interchange::extract_otioz_media(&input, &media_dest)?;
+                if !extracted.is_empty() {
+                    let mut path_remap = std::collections::HashMap::new();
+                    for asset in &mut project.media_assets {
+                        if let Some(entry_key) = asset.metadata.get("otioz_archive_entry")
+                            && let Some(new_path) = extracted.get(entry_key)
+                        {
+                            let new_str = new_path.to_string_lossy().into_owned();
+                            path_remap.insert(asset.path.clone(), new_str.clone());
+                            asset.path = new_str;
+                        }
+                    }
+                    for seq in &mut project.sequences {
+                        for track in seq
+                            .video_tracks
+                            .iter_mut()
+                            .chain(seq.audio_tracks.iter_mut())
+                        {
+                            for clip in &mut track.clips {
+                                if let Some(new_str) = path_remap.get(&clip.media_path) {
+                                    clip.media_path = new_str.clone();
+                                }
+                            }
+                        }
+                    }
+                    for bin in &mut project.bins {
+                        for p in &mut bin.media_paths {
+                            if let Some(new_str) = path_remap.get(p) {
+                                *p = new_str.clone();
+                            }
+                        }
+                    }
+                    if !json {
+                        println!(
+                            "Extracted {} embedded .otioz media file(s) to {}",
+                            extracted.len(),
+                            media_dest.display()
+                        );
+                    }
+                }
+            }
             let selected_sequence_ids = resolve_selected_sequences(&project, &sequences)?;
 
             let mut options = ConversionOptions {

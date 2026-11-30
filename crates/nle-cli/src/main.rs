@@ -23,7 +23,7 @@ enum EffectPolicyArg {
 #[command(
     name = "nle-convert",
     version,
-    about = "Direct open-source NLE project converter (Premiere Pro ↔ DaVinci Resolve, Final Cut Pro, Kdenlive, OTIO, FCP7 XML, EDL, AAF)"
+    about = "Direct open-source NLE project converter (Premiere Pro ↔ DaVinci Resolve, Final Cut Pro, Avid Media Composer, Kdenlive, OTIO, FCP7 XML, EDL, AAF)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -32,7 +32,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Inspect a .prproj, .drp/.drt, .fcpxml/.fcpxmld, .fcpbundle, .kdenlive, .otio/.otiod/.otioz, .xml, .edl, or .aaf project
+    /// Inspect a .prproj, .drp/.drt, .fcpxml/.fcpxmld, .fcpbundle, Avid project/.avp/.avb, .kdenlive, .otio/.otiod/.otioz, .xml, .edl, or .aaf project
     Inspect {
         input: PathBuf,
         /// Target format for effect mapping analysis (drp, prproj, fcpxml, kdenlive, otio, xml, edl, aaf; defaults automatically to the opposite NLE)
@@ -51,7 +51,7 @@ enum Commands {
         #[arg(long)]
         save_preset: Option<PathBuf>,
     },
-    /// Convert a .prproj, .drp/.drt, .fcpxml/.fcpxmld, .fcpbundle, .kdenlive, .otio/.otiod/.otioz, .xml, .edl, or .aaf directly to .prproj, .drp, .fcpxml, .kdenlive, .otio, .xml, .edl, or .aaf
+    /// Convert a .prproj, .drp/.drt, .fcpxml/.fcpxmld, .fcpbundle, Avid project/.avp/.avb, .kdenlive, .otio/.otiod/.otioz, .xml, .edl, or .aaf directly to .prproj, .drp, .fcpxml, .kdenlive, .otio, .xml, .edl, or .aaf
     Convert {
         input: PathBuf,
         #[arg(short, long)]
@@ -175,18 +175,25 @@ fn load_project(path: &Path) -> Result<Project, Box<dyn std::error::Error>> {
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
+    if path.is_dir() && ext.is_empty() && nle_interchange::is_avid_project_dir(path) {
+        return Ok(nle_interchange::read_avid_project(path)?);
+    }
     match ext.as_str() {
         "prproj" => Ok(nle_premiere::read_prproj_file(path)?),
         "drp" | "drt" => Ok(nle_resolve::read_drp_file(path)?),
         "fcpxml" | "fcpxmld" => Ok(nle_interchange::read_fcpxml_file(path)?),
         "fcpbundle" => Ok(nle_interchange::read_fcpbundle_file(path)?),
+        "avp" | "avb" => Ok(nle_interchange::read_avid_project(path)?),
         "kdenlive" => Ok(nle_interchange::read_kdenlive_file(path)?),
         "otio" | "otiod" | "otioz" => Ok(nle_interchange::read_otio_file(path)?),
         "xml" => Ok(nle_interchange::read_xml_interchange_file(path)?),
         "edl" => Ok(nle_interchange::read_edl_file(path)?),
         "aaf" => Ok(nle_interchange::read_aaf_file(path)?),
+        _ if path.is_dir() && nle_interchange::is_avid_project_dir(path) => {
+            Ok(nle_interchange::read_avid_project(path)?)
+        }
         _ => Err(format!(
-            "Unsupported input format '.{ext}'. Supported: .prproj, .drp, .drt, .fcpxml, .fcpxmld, .fcpbundle, .kdenlive, .otio, .otiod, .otioz, .xml, .edl, .aaf"
+            "Unsupported input format '.{ext}'. Supported: .prproj, .drp, .drt, .fcpxml, .fcpxmld, .fcpbundle, Avid project folder/.avp/.avb, .kdenlive, .otio, .otiod, .otioz, .xml, .edl, .aaf"
         )
         .into()),
     }
@@ -544,6 +551,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 NleFormat::Edl => nle_interchange::write_edl_file(&project, &output, &options)?,
                 NleFormat::Aaf => nle_interchange::write_aaf_file(&project, &output, &options)?,
+                NleFormat::AvidMediaComposer => {
+                    return Err(
+                        "Writing native Avid .avp/.avb bins is not supported yet; export to .aaf for Avid Media Composer."
+                            .into(),
+                    );
+                }
             };
             report.effect_markers_injected = fx_summary.markers_injected;
             pre_messages.append(&mut report.messages);

@@ -843,6 +843,7 @@ impl ConverterApp {
                         "fcpbundle",
                         "fcpxml",
                         "fcpxmld",
+                        "kdenlive",
                         "otio",
                         "otiod",
                         "otioz",
@@ -857,6 +858,7 @@ impl ConverterApp {
                     "Final Cut Pro Library / XML",
                     &["fcpbundle", "fcpxml", "fcpxmld"],
                 )
+                .add_filter("Kdenlive Project", &["kdenlive"])
                 .add_filter("OpenTimelineIO", &["otio", "otiod", "otioz"])
                 .add_filter("FCP7 XML (XMEML)", &["xml"])
                 .add_filter("CMX 3600 EDL", &["edl"])
@@ -1508,7 +1510,7 @@ impl ConverterApp {
                             .text_color(rgb(theme::MUTED))
                             .text_center()
                             .child(
-                                "Read Adobe Premiere Pro (.prproj), DaVinci Resolve (.drp/.drt), Final Cut Pro (.fcpbundle/.fcpxml/.fcpxmld), OpenTimelineIO (.otio/.otiod/.otioz), FCP7 XML (.xml), CMX 3600 EDL (.edl), and AAF (.aaf) directly in Rust, review effects interactively, and export ready-to-open projects. Drop a file here or open one below.",
+                                "Read Adobe Premiere Pro (.prproj), DaVinci Resolve (.drp/.drt), Final Cut Pro (.fcpbundle/.fcpxml/.fcpxmld), Kdenlive (.kdenlive), OpenTimelineIO (.otio/.otiod/.otioz), FCP7 XML (.xml), CMX 3600 EDL (.edl), and AAF (.aaf) directly in Rust, review effects interactively, and export ready-to-open projects. Drop a file here or open one below.",
                             ),
                     )
                     .child(

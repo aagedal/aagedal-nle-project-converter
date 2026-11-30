@@ -23,7 +23,7 @@ enum EffectPolicyArg {
 #[command(
     name = "nle-convert",
     version,
-    about = "Direct open-source NLE project converter (Premiere Pro ↔ DaVinci Resolve, Final Cut Pro, OTIO, FCP7 XML, EDL, AAF)"
+    about = "Direct open-source NLE project converter (Premiere Pro ↔ DaVinci Resolve, Final Cut Pro, Kdenlive, OTIO, FCP7 XML, EDL, AAF)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -32,10 +32,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Inspect a .prproj, .drp/.drt, .fcpxml/.fcpxmld, .fcpbundle, .otio/.otiod/.otioz, .xml, .edl, or .aaf project
+    /// Inspect a .prproj, .drp/.drt, .fcpxml/.fcpxmld, .fcpbundle, .kdenlive, .otio/.otiod/.otioz, .xml, .edl, or .aaf project
     Inspect {
         input: PathBuf,
-        /// Target format for effect mapping analysis (drp, prproj, fcpxml, otio, xml, edl, aaf; defaults automatically to the opposite NLE)
+        /// Target format for effect mapping analysis (drp, prproj, fcpxml, kdenlive, otio, xml, edl, aaf; defaults automatically to the opposite NLE)
         #[arg(long)]
         target: Option<String>,
         /// Optional sequence ID or exact name to scope effect inspection / saved preset (repeatable)
@@ -51,7 +51,7 @@ enum Commands {
         #[arg(long)]
         save_preset: Option<PathBuf>,
     },
-    /// Convert a .prproj, .drp/.drt, .fcpxml/.fcpxmld, .fcpbundle, .otio/.otiod/.otioz, .xml, .edl, or .aaf directly to .prproj, .drp, .fcpxml, .otio, .xml, .edl, or .aaf
+    /// Convert a .prproj, .drp/.drt, .fcpxml/.fcpxmld, .fcpbundle, .kdenlive, .otio/.otiod/.otioz, .xml, .edl, or .aaf directly to .prproj, .drp, .fcpxml, .kdenlive, .otio, .xml, .edl, or .aaf
     Convert {
         input: PathBuf,
         #[arg(short, long)]
@@ -114,6 +114,7 @@ fn writable_format_from_ext(ext: &str) -> Option<NleFormat> {
         "prproj" => Some(NleFormat::PremierePro),
         "drp" => Some(NleFormat::DaVinciResolve),
         "fcpxml" => Some(NleFormat::FinalCutPro),
+        "kdenlive" => Some(NleFormat::Kdenlive),
         "otio" => Some(NleFormat::OpenTimelineIo),
         "xml" => Some(NleFormat::Fcp7Xml),
         "edl" => Some(NleFormat::Edl),
@@ -179,12 +180,13 @@ fn load_project(path: &Path) -> Result<Project, Box<dyn std::error::Error>> {
         "drp" | "drt" => Ok(nle_resolve::read_drp_file(path)?),
         "fcpxml" | "fcpxmld" => Ok(nle_interchange::read_fcpxml_file(path)?),
         "fcpbundle" => Ok(nle_interchange::read_fcpbundle_file(path)?),
+        "kdenlive" => Ok(nle_interchange::read_kdenlive_file(path)?),
         "otio" | "otiod" | "otioz" => Ok(nle_interchange::read_otio_file(path)?),
         "xml" => Ok(nle_interchange::read_xml_interchange_file(path)?),
         "edl" => Ok(nle_interchange::read_edl_file(path)?),
         "aaf" => Ok(nle_interchange::read_aaf_file(path)?),
         _ => Err(format!(
-            "Unsupported input format '.{ext}'. Supported: .prproj, .drp, .drt, .fcpxml, .fcpxmld, .fcpbundle, .otio, .otiod, .otioz, .xml, .edl, .aaf"
+            "Unsupported input format '.{ext}'. Supported: .prproj, .drp, .drt, .fcpxml, .fcpxmld, .fcpbundle, .kdenlive, .otio, .otiod, .otioz, .xml, .edl, .aaf"
         )
         .into()),
     }
@@ -251,7 +253,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let target_fmt = match target {
                 Some(t) => writable_format_from_ext(&t).ok_or_else(|| {
                     format!(
-                        "Unsupported target format '{t}'. Supported: drp, prproj, fcpxml, otio, xml, edl, aaf"
+                        "Unsupported target format '{t}'. Supported: drp, prproj, fcpxml, kdenlive, otio, xml, edl, aaf"
                     )
                 })?,
                 None => default_target_for_source(project.source_format),
@@ -405,7 +407,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let out_ext = output.extension().and_then(|s| s.to_str()).unwrap_or("");
             let target_fmt = writable_format_from_ext(out_ext).ok_or_else(|| {
                 format!(
-                    "Unsupported output extension '.{out_ext}'. Supported writable outputs: .drp, .prproj, .fcpxml, .otio, .xml, .edl, .aaf"
+                    "Unsupported output extension '.{out_ext}'. Supported writable outputs: .drp, .prproj, .fcpxml, .kdenlive, .otio, .xml, .edl, .aaf"
                 )
             })?;
 
@@ -531,6 +533,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 NleFormat::FinalCutPro => {
                     nle_interchange::write_fcpxml_file(&project, &output, &options)?
                 }
+                NleFormat::Kdenlive => {
+                    nle_interchange::write_kdenlive_file(&project, &output, &options)?
+                }
                 NleFormat::OpenTimelineIo => {
                     nle_interchange::write_otio_file(&project, &output, &options)?
                 }
@@ -539,13 +544,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 NleFormat::Edl => nle_interchange::write_edl_file(&project, &output, &options)?,
                 NleFormat::Aaf => nle_interchange::write_aaf_file(&project, &output, &options)?,
-                other => {
-                    return Err(format!(
-                        "Direct writing to {} is not implemented yet.",
-                        other.display_name()
-                    )
-                    .into());
-                }
             };
             report.effect_markers_injected = fx_summary.markers_injected;
             pre_messages.append(&mut report.messages);

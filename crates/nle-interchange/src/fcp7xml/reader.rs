@@ -422,6 +422,7 @@ impl Fcp7ParseCtx {
             mark_out: None,
             video_tracks,
             audio_tracks,
+            subtitle_tracks: Vec::new(),
             audio_buses: Vec::new(),
             markers,
             metadata: BTreeMap::new(),
@@ -913,6 +914,7 @@ impl Fcp7ParseCtx {
             lumetri_effects: Vec::new(),
             effects,
             markers: clip_markers,
+            title_data: None,
         })
     }
 

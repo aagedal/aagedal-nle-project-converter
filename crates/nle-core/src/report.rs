@@ -109,6 +109,14 @@ pub struct SequenceSummary {
     pub nested_clip_count: usize,
     #[serde(default)]
     pub audio_bus_count: usize,
+    #[serde(default)]
+    pub subtitle_track_count: usize,
+    #[serde(default)]
+    pub subtitle_cue_count: usize,
+    #[serde(default)]
+    pub title_clip_count: usize,
+    #[serde(default)]
+    pub adjustment_layer_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -180,8 +188,23 @@ impl ProjectInspection {
                     .video_tracks
                     .iter()
                     .flat_map(|t| t.clips.iter())
-                    .filter(|c| c.source_kind != ClipSourceKind::Media)
+                    .filter(|c| c.source_kind.is_nested_container())
                     .count();
+                let title_clip_count: usize = seq
+                    .video_tracks
+                    .iter()
+                    .flat_map(|t| t.clips.iter())
+                    .filter(|c| c.source_kind == ClipSourceKind::Title)
+                    .count();
+                let adjustment_layer_count: usize = seq
+                    .video_tracks
+                    .iter()
+                    .flat_map(|t| t.clips.iter())
+                    .filter(|c| c.source_kind == ClipSourceKind::AdjustmentLayer)
+                    .count();
+                let subtitle_track_count = seq.subtitle_tracks.len();
+                let subtitle_cue_count: usize =
+                    seq.subtitle_tracks.iter().map(|t| t.cues.len()).sum();
                 let audio_bus_count = seq.audio_buses.len();
                 SequenceSummary {
                     id: seq.id.clone(),
@@ -203,6 +226,10 @@ impl ProjectInspection {
                     speed_ramp_clip_count,
                     nested_clip_count,
                     audio_bus_count,
+                    subtitle_track_count,
+                    subtitle_cue_count,
+                    title_clip_count,
+                    adjustment_layer_count,
                 }
             })
             .collect();

@@ -2,15 +2,41 @@ use crate::lumetri::{
     child_text, find_descendant, nested_text, parse_keyframe_bool, parse_keyframe_scalar,
     parse_lumetri_component,
 };
+use base64::Engine as _;
+use crate::text::{
+    DecodedPremiereText, decode_premiere_formatted_text, decode_premiere_formatted_text_b64,
+    decode_premiere_formatted_text_with_box,
+};
 use flate2::read::GzDecoder;
 use nle_core::{
     ADOBE_TICKS_PER_SECOND, AUDIO_SILENCE_DB, AlphaMode, AudioBus, BlendMode, Clip, ClipSourceKind,
     ColorConfig, DataLevels, EffectCategory, EffectInstance, EffectParameter, LumetriData, Marker,
     MarkerScope, MediaAsset, MediaKind, MotionTransform, NleError, NleFormat, NleResult,
     PointKeyframe, Project, ProjectBin, ProjectReader, Rational, RetimeInterpolation,
-    ScalarKeyframe, Sequence, SequenceKind, SpeedKeyframe, Track, TrackKind, Transition,
-    frames_to_timecode, linear_to_db, slice_speed_curve,
+    ScalarKeyframe, Sequence, SequenceKind, SpeedKeyframe, SubtitleCue, SubtitleTrack, TextStyle,
+    TitleData, TitleKind, Track, TrackKind, Transition, frames_to_timecode, linear_to_db,
+    slice_speed_curve,
 };
+
+const PREMIERE_SYNTHETIC_IMPL_ID: &str = "42008e7a-de6f-4270-96de-7e287abb9b4b";
+
+fn is_synthetic_media_node(media: Node<'_, '_>) -> bool {
+    if child_text(media, "ImplementationID")
+        .map(|s| s.trim().eq_ignore_ascii_case(PREMIERE_SYNTHETIC_IMPL_ID))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    let is_infinite = child_text(media, "Infinite")
+        .map(|s| s.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let path = child_text(media, "FilePath").unwrap_or_default();
+    is_infinite
+        && !path.is_empty()
+        && path.bytes().all(|b| b.is_ascii_digit())
+        && !path.contains('/')
+        && !path.contains('\\')
+}
 use roxmltree::{Document, Node};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
@@ -700,6 +726,9 @@ fn extract_media_asset(
     media: Node<'_, '_>,
     by_id: &HashMap<&str, Node<'_, '_>>,
 ) -> Option<(MediaAsset, bool)> {
+    if is_synthetic_media_node(media) {
+        return None;
+    }
     let path = child_text(media, "FilePath")
         .filter(|s| !s.is_empty())
         .or_else(|| child_text(media, "ActualMediaFilePath").filter(|s| !s.is_empty()))
@@ -801,7 +830,7 @@ fn extract_video_stream_par(vs: Node<'_, '_>) -> Option<f64> {
     let overridden = child_text(vs, "IsPAROverridden")
         .map(|v| v.trim().eq_ignore_ascii_case("true"))
         .unwrap_or(false);
-    let raw = child_text(vs, "PixelAspectRatio")?;
+    let raw = child_text(vs, "PixelAspectRatio").or_else(|| child_text(vs, "OriginalPAR"))?;
     let (n_str, d_str) = raw.split_once(',')?;
     let num = n_str.trim().parse::<f64>().ok()?;
     let den = d_str.trim().parse::<f64>().ok()?;
@@ -893,6 +922,7 @@ fn parse_sequence(
     let mut frame_rate = Rational::FPS_25;
     let mut video_tg: Option<Node<'_, '_>> = None;
     let mut audio_tg: Option<Node<'_, '_>> = None;
+    let mut data_tg: Option<Node<'_, '_>> = None;
 
     if let Some(tg_sec) = seq_node.children().find(|n| n.has_tag_name("TrackGroups")) {
         for tg_pair in tg_sec.children().filter(|n| n.has_tag_name("TrackGroup")) {
@@ -916,6 +946,8 @@ fn parse_sequence(
                 }
             } else if tg.has_tag_name("AudioTrackGroup") {
                 audio_tg = Some(tg);
+            } else if tg.has_tag_name("DataTrackGroup") {
+                data_tg = Some(tg);
             }
         }
     }
@@ -1156,6 +1188,30 @@ fn parse_sequence(
         }
     }
 
+    let mut subtitle_tracks = Vec::new();
+    if let Some(dtg) = data_tg
+        && let Some(tracks_el) = find_descendant(dtg, "Tracks")
+    {
+        for (idx, track_ref) in tracks_el
+            .children()
+            .filter(|n| n.has_tag_name("Track"))
+            .enumerate()
+        {
+            let Some(track_el) = resolve_node(track_ref, by_id, by_uid) else {
+                continue;
+            };
+            if track_el.tag_name().name() != "CaptionDataClipTrack" {
+                continue;
+            }
+            let sub_track =
+                parse_caption_track(track_el, idx + 1, frame_rate, by_id, by_uid, arb_hash_index);
+            for cue in &sub_track.cues {
+                max_end = max_end.max(cue.end_frame);
+            }
+            subtitle_tracks.push(sub_track);
+        }
+    }
+
     let start_tc_frame = nested_text(seq_node, &["Node", "Properties", "MZ.ZeroPoint"])
         .or_else(|| child_text(seq_node, "ZeroPoint"))
         .and_then(|s| s.trim().parse::<i64>().ok())
@@ -1176,9 +1232,168 @@ fn parse_sequence(
         mark_out,
         video_tracks,
         audio_tracks,
+        subtitle_tracks,
         audio_buses,
         markers,
         metadata: BTreeMap::new(),
+    }
+}
+
+fn decode_formatted_text_node(
+    node: Node<'_, '_>,
+    arb_hash_index: &HashMap<String, Vec<u8>>,
+) -> Option<(String, TextStyle)> {
+    if let Some(text) = node.text()
+        && let Some(decoded) = decode_premiere_formatted_text_b64(text)
+    {
+        return Some(decoded);
+    }
+    if let Some(hash) = node.attribute("BinaryHash").map(str::trim)
+        && let Some(bytes) = arb_hash_index.get(hash)
+    {
+        return decode_premiere_formatted_text(bytes);
+    }
+    None
+}
+
+fn decode_formatted_text_node_with_box(
+    node: Node<'_, '_>,
+    arb_hash_index: &HashMap<String, Vec<u8>>,
+) -> Option<DecodedPremiereText> {
+    if let Some(text) = node.text() {
+        let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        if !compact.is_empty()
+            && let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(&compact)
+            && let Some(decoded) = decode_premiere_formatted_text_with_box(&raw)
+        {
+            return Some(decoded);
+        }
+    }
+    if let Some(hash) = node.attribute("BinaryHash").map(str::trim)
+        && let Some(bytes) = arb_hash_index.get(hash)
+    {
+        return decode_premiere_formatted_text_with_box(bytes);
+    }
+    None
+}
+
+fn parse_caption_track(
+    track_el: Node<'_, '_>,
+    index: usize,
+    seq_fps: Rational,
+    by_id: &HashMap<&str, Node<'_, '_>>,
+    by_uid: &HashMap<&str, Node<'_, '_>>,
+    arb_hash_index: &HashMap<String, Vec<u8>>,
+) -> SubtitleTrack {
+    let ct = find_descendant(track_el, "ClipTrack");
+    let track_node = ct.and_then(|c| c.children().find(|n| n.has_tag_name("Track")));
+    let name = track_node
+        .and_then(|t| nested_text(t, &["Node", "Properties", "MZ.TrackName"]))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("Subtitle {index}"));
+    let locked = track_node
+        .and_then(|t| child_text(t, "IsLocked"))
+        .map(|v| v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let muted = track_node
+        .and_then(|t| child_text(t, "IsMuted"))
+        .map(|v| v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let language = child_text(track_el, "LanguageCodeISO").filter(|s| !s.is_empty());
+
+    let mut track_style = track_el
+        .children()
+        .find(|n| n.has_tag_name("CaptionDataTemplateStyle"))
+        .and_then(|n| decode_formatted_text_node(n, arb_hash_index))
+        .map(|(_, st)| st)
+        .unwrap_or_default();
+
+    let mut cues = Vec::new();
+    if let Some(clip_items) = ct.and_then(|c| c.children().find(|n| n.has_tag_name("ClipItems")))
+        && let Some(track_items) = clip_items
+            .children()
+            .find(|n| n.has_tag_name("TrackItems"))
+    {
+        for ti_ref in track_items
+            .children()
+            .filter(|n| n.has_tag_name("TrackItem"))
+        {
+            let Some(item_el) = resolve_node(ti_ref, by_id, by_uid) else {
+                continue;
+            };
+            let Some(ti_inner) = find_descendant(item_el, "TrackItem") else {
+                continue;
+            };
+            let start_ticks = child_text(ti_inner, "Start")
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .unwrap_or(0);
+            let end_ticks = child_text(ti_inner, "End")
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .unwrap_or(start_ticks);
+            let start_frame = seq_fps.adobe_ticks_to_frames(start_ticks);
+            let end_frame = seq_fps.adobe_ticks_to_frames(end_ticks);
+            if end_frame <= start_frame {
+                continue;
+            }
+            let enabled = child_text(ti_inner, "Disabled")
+                .map(|v| !v.eq_ignore_ascii_case("true"))
+                .unwrap_or(true);
+
+            let mut parts: Vec<String> = Vec::new();
+            let mut cue_style: Option<TextStyle> = None;
+            if let Some(bvec) = item_el.children().find(|n| n.has_tag_name("BlockVector")) {
+                for bref in bvec
+                    .children()
+                    .filter(|n| n.has_tag_name("BlockVectorItem"))
+                {
+                    let Some(blk) = resolve_node(bref, by_id, by_uid) else {
+                        continue;
+                    };
+                    if let Some(ftd) = blk.children().find(|n| n.has_tag_name("FormattedTextData"))
+                        && let Some((txt, st)) = decode_formatted_text_node(ftd, arb_hash_index)
+                    {
+                        if !txt.is_empty() {
+                            parts.push(txt);
+                        }
+                        if cue_style.is_none() {
+                            cue_style = Some(st);
+                        }
+                    }
+                }
+            }
+            let text = parts.join("\n");
+            if text.trim().is_empty() {
+                continue;
+            }
+            if track_style.is_empty()
+                && let Some(ref st) = cue_style
+            {
+                track_style = st.clone();
+            }
+            let style_override = cue_style.filter(|st| *st != track_style && !st.is_empty());
+            cues.push(SubtitleCue {
+                id: item_el
+                    .attribute("ObjectID")
+                    .map(|s| format!("cap-{s}"))
+                    .unwrap_or_else(|| format!("cap-{index}-{}", cues.len() + 1)),
+                start_frame,
+                end_frame,
+                text,
+                enabled,
+                style_override,
+            });
+        }
+    }
+    cues.sort_by_key(|c| c.start_frame);
+
+    SubtitleTrack {
+        index,
+        name,
+        language,
+        enabled: !muted,
+        locked,
+        style: track_style,
+        cues,
     }
 }
 
@@ -1405,6 +1620,8 @@ fn parse_clip(
     let mut label_name: Option<String> = None;
     let mut label_preset_index: Option<u8> = None;
     let mut clip_markers: Vec<Marker> = Vec::new();
+    let mut is_adjustment_layer = false;
+    let mut is_synthetic_graphic = false;
 
     if let Some(sc_el) = cti
         .children()
@@ -1414,36 +1631,46 @@ fn parse_clip(
         if let Some(n) = child_text(sc_el, "Name").filter(|s| !s.is_empty()) {
             name = n;
         }
-        // MasterClip -> LoggingInfo
+        // MasterClip -> LoggingInfo & IsAdjustmentLayer
         if let Some(mc_el) = sc_el
             .children()
             .find(|n| n.has_tag_name("MasterClip"))
             .and_then(|r| resolve_node(r, by_id, by_uid))
-            && let Some(cli) = mc_el
+        {
+            if child_text(mc_el, "IsAdjustmentLayer")
+                .map(|v| v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false)
+            {
+                is_adjustment_layer = true;
+            }
+            if let Some(cli) = mc_el
                 .children()
                 .find(|n| n.has_tag_name("LoggingInfo"))
                 .and_then(|r| resolve_node(r, by_id, by_uid))
-        {
-            if let Some(mfr_ticks) = child_text(cli, "MediaFrameRate")
-                .and_then(|s| s.trim().parse::<i64>().ok())
-                .filter(|&v| v > 0 && v < 9_000_000_000_000_000_000)
             {
-                let rate = Rational::from_adobe_frame_ticks(mfr_ticks);
-                if rate.as_f64() > 1000.0 {
-                    sample_rate = rate.as_f64().round() as u32;
-                } else {
-                    source_fps = rate;
+                if let Some(mfr_ticks) = child_text(cli, "MediaFrameRate")
+                    .and_then(|s| s.trim().parse::<i64>().ok())
+                    .filter(|&v| v > 0 && v < 9_000_000_000_000_000_000)
+                {
+                    let rate = Rational::from_adobe_frame_ticks(mfr_ticks);
+                    if rate.as_f64() > 1000.0 {
+                        sample_rate = rate.as_f64().round() as u32;
+                    } else {
+                        source_fps = rate;
+                    }
                 }
-            }
-            let mip = child_text(cli, "MediaInPoint").and_then(|s| s.trim().parse::<i64>().ok());
-            let mop = child_text(cli, "MediaOutPoint").and_then(|s| s.trim().parse::<i64>().ok());
-            if let Some(mip_ticks) = mip.filter(|&v| v >= 0) {
-                source_tc_frame = source_fps.adobe_ticks_to_frames(mip_ticks);
-            }
-            if let (Some(mip_t), Some(mop_t)) = (mip, mop)
-                && mop_t > mip_t
-            {
-                source_full_duration = source_fps.adobe_ticks_to_frames(mop_t - mip_t);
+                let mip =
+                    child_text(cli, "MediaInPoint").and_then(|s| s.trim().parse::<i64>().ok());
+                let mop =
+                    child_text(cli, "MediaOutPoint").and_then(|s| s.trim().parse::<i64>().ok());
+                if let Some(mip_ticks) = mip.filter(|&v| v >= 0) {
+                    source_tc_frame = source_fps.adobe_ticks_to_frames(mip_ticks);
+                }
+                if let (Some(mip_t), Some(mop_t)) = (mip, mop)
+                    && mop_t > mip_t
+                {
+                    source_full_duration = source_fps.adobe_ticks_to_frames(mop_t - mip_t);
+                }
             }
         }
 
@@ -1453,6 +1680,12 @@ fn parse_clip(
             .find(|n| n.has_tag_name("Clip"))
             .and_then(|r| resolve_node(r, by_id, by_uid))
         {
+            if child_text(clip_el, "AdjustmentLayer")
+                .map(|v| v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false)
+            {
+                is_adjustment_layer = true;
+            }
             if let Some(lbl) = find_descendant(clip_el, "asl.clip.label.name")
                 .and_then(|n| n.text())
                 .filter(|s| !s.is_empty())
@@ -1483,8 +1716,18 @@ fn parse_clip(
             } else if let Some((path, mid, media_node)) =
                 find_media_for_clip(clip_el, by_id, by_uid)
             {
-                media_path = path;
-                media_id = mid;
+                if is_synthetic_media_node(media_node) {
+                    if path == "1196574294"
+                        || child_text(media_node, "Title")
+                            .map(|t| t.eq_ignore_ascii_case("Graphic"))
+                            .unwrap_or(false)
+                    {
+                        is_synthetic_graphic = true;
+                    }
+                } else {
+                    media_path = path;
+                    media_id = mid;
+                }
                 let ext = Path::new(&media_path.replace('\\', "/"))
                     .extension()
                     .and_then(|s| s.to_str())
@@ -1661,7 +1904,19 @@ fn parse_clip(
     }
 
     // Register or update media asset record
-    let resolved_media_id = if !media_id.is_empty() {
+    if is_adjustment_layer && kind == TrackKind::Video {
+        source_kind = ClipSourceKind::AdjustmentLayer;
+        media_id.clear();
+        media_path.clear();
+    } else if is_synthetic_graphic && kind == TrackKind::Video {
+        source_kind = ClipSourceKind::Title;
+        media_id.clear();
+        media_path.clear();
+    }
+
+    let resolved_media_id = if source_kind.is_synthetic() {
+        String::new()
+    } else if !media_id.is_empty() {
         media_id.clone()
     } else if !media_path.is_empty() {
         media_path.clone()
@@ -1674,8 +1929,8 @@ fn parse_clip(
         .max((end_frame - start_frame).max(1));
 
     // Register or update media asset record only for actual media-backed clips
-    // (never pollute media_assets with nested sequence / multicam containers).
-    if source_kind == ClipSourceKind::Media {
+    // (never pollute media_assets with nested sequence / multicam / synthetic title / adjustment layer containers).
+    if source_kind == ClipSourceKind::Media && !media_path.is_empty() {
         media_map
             .entry(resolved_media_id.clone())
             .and_modify(|existing| {
@@ -1699,6 +1954,9 @@ fn parse_clip(
                 }
                 if existing.pixel_aspect_ratio.is_none() && media_par.is_some() {
                     existing.pixel_aspect_ratio = media_par;
+                }
+                if kind == TrackKind::Audio && audio_channel > existing.audio_channels {
+                    existing.audio_channels = audio_channel;
                 }
             })
             .or_insert_with(|| MediaAsset {
@@ -1724,7 +1982,11 @@ fn parse_clip(
                 duration_frames: dur_est,
                 source_tc_frame,
                 source_tc_string: frames_to_timecode(source_tc_frame, source_fps),
-                audio_channels: 2,
+                audio_channels: if kind == TrackKind::Audio {
+                    audio_channel.max(2)
+                } else {
+                    2
+                },
                 audio_sample_rate: sample_rate,
                 color_space: media_color_space.clone(),
                 video_codec: None,
@@ -1749,6 +2011,7 @@ fn parse_clip(
     let mut pitch_semitones = 0.0f64;
     let mut lumetri_effects: Vec<LumetriData> = Vec::new();
     let mut effects: Vec<EffectInstance> = Vec::new();
+    let mut title_data: Option<TitleData> = None;
 
     let clip_dur_sec = ((end_frame - start_frame).max(1) as f64) / seq_fps.as_f64().max(1.0);
     let kf_ctx = PremiereKeyframeCtx {
@@ -1820,6 +2083,14 @@ fn parse_clip(
                 if lower.contains("adbe motion") {
                     if !is_bypassed {
                         parse_motion_component(component, by_id, &kf_ctx, &mut motion);
+                    }
+                    continue;
+                }
+                if source_kind == ClipSourceKind::AdjustmentLayer
+                    && (lower == "ae.adbe geometry2" || lower.contains("adbe geometry2"))
+                {
+                    if !is_bypassed {
+                        parse_geometry2_component(component, by_id, &kf_ctx, &mut motion);
                     }
                     continue;
                 }
@@ -1998,6 +2269,39 @@ fn parse_clip(
                     }
                     continue;
                 }
+                // Parse Premiere Essential Graphics Text (`AE.ADBE Text`) into canonical TitleData
+                if kind == TrackKind::Video && lower == "ae.adbe text" {
+                    if !is_bypassed
+                        && let Some((txt, mut st)) = parse_premiere_text_component(
+                            component,
+                            by_id,
+                            arb_hash_index,
+                            seq_w,
+                            seq_h,
+                        )
+                    {
+                        if let Some(existing) = title_data.as_mut() {
+                            if !txt.is_empty() {
+                                if !existing.text.is_empty() {
+                                    existing.text.push('\n');
+                                }
+                                existing.text.push_str(&txt);
+                            }
+                        } else {
+                            if st.font_family.is_none() && st.font_size.is_none() {
+                                st.template_name = Some("Essential Graphics".to_string());
+                            }
+                            title_data = Some(TitleData {
+                                text: txt,
+                                kind: TitleKind::EssentialGraphic,
+                                style: st,
+                            });
+                        }
+                        source_kind = ClipSourceKind::Title;
+                        media_path.clear();
+                    }
+                    continue;
+                }
                 // Parse Premiere Pitch Shifter (`AE.ADBE PitchShifter` / `Pitch Shifter`)
                 if kind == TrackKind::Audio
                     && (lower.contains("pitchshifter")
@@ -2101,6 +2405,26 @@ fn parse_clip(
         }
     }
 
+    if source_kind == ClipSourceKind::Title {
+        if let Some(ref td) = title_data {
+            if let Some(first_line) = td
+                .text
+                .lines()
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                name = first_line.to_string();
+            }
+        } else {
+            title_data = Some(TitleData {
+                text: name.clone(),
+                kind: TitleKind::EssentialGraphic,
+                style: TextStyle::default(),
+            });
+        }
+    }
+
     Clip {
         id: if ti_obj_id.is_empty() {
             uuid::Uuid::new_v4().to_string()
@@ -2108,7 +2432,11 @@ fn parse_clip(
             ti_obj_id.to_string()
         },
         name,
-        media_id: resolved_media_id,
+        media_id: if source_kind.is_synthetic() {
+            String::new()
+        } else {
+            resolved_media_id
+        },
         media_path,
         media_kind,
         source_kind,
@@ -2146,7 +2474,87 @@ fn parse_clip(
         lumetri_effects,
         effects,
         markers: clip_markers,
+        title_data,
     }
+}
+
+/// Extract Essential Graphics text and styling from a Premiere `AE.ADBE Text` component:
+/// - `ParameterID = 1` (`Source Text`, `ArbVideoComponentParam` FlatBuffer)
+/// - `ParameterID = 3` (`Position`, `PointComponentParam` normalized `[0..1]`)
+fn parse_premiere_text_component(
+    component: Node<'_, '_>,
+    by_id: &HashMap<&str, Node<'_, '_>>,
+    arb_hash_index: &HashMap<String, Vec<u8>>,
+    seq_w: u32,
+    seq_h: u32,
+) -> Option<(String, TextStyle)> {
+    let params_el = find_descendant(component, "Params")?;
+    let mut text = String::new();
+    let mut style = TextStyle::default();
+    let mut box_dims: Option<(f64, f64)> = None;
+    let mut raw_pos: Option<(f64, f64)> = None;
+    let mut decoded_source = false;
+
+    for pref in params_el.children().filter(|n| n.has_tag_name("Param")) {
+        let Some(p) = pref
+            .attribute("ObjectRef")
+            .and_then(|id| by_id.get(id).copied())
+        else {
+            continue;
+        };
+        let pid = find_descendant(p, "ParameterID")
+            .and_then(|n| n.text())
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .unwrap_or(-1);
+        let pname = find_descendant(p, "Name")
+            .and_then(|n| n.text())
+            .unwrap_or("");
+        if pid == 1 || pname.eq_ignore_ascii_case("Source Text") {
+            if let Some(skv) = find_descendant(p, "StartKeyframeValue")
+                && let Some(decoded) = decode_formatted_text_node_with_box(skv, arb_hash_index)
+            {
+                text = decoded.text;
+                style = decoded.style;
+                box_dims = decoded.box_dims;
+                decoded_source = true;
+            }
+        } else if (pid == 3 || pname.eq_ignore_ascii_case("Position"))
+            && let Some(sk) = find_descendant(p, "StartKeyframe").and_then(|n| n.text())
+        {
+            let parts: Vec<&str> = sk.split(',').collect();
+            if let Some(val_str) = parts.get(1)
+                && let Some((xs, ys)) = val_str.split_once(':')
+                && let (Ok(x), Ok(y)) = (xs.trim().parse::<f64>(), ys.trim().parse::<f64>())
+                && x.is_finite()
+                && y.is_finite()
+            {
+                raw_pos = Some((x, y));
+            }
+        }
+    }
+
+    if let Some((x, y)) = raw_pos {
+        let (cx, cy) = if let Some((bw, bh)) = box_dims {
+            (
+                x + bw / (2.0 * (seq_w.max(1) as f64)),
+                y + bh / (2.0 * (seq_h.max(1) as f64)),
+            )
+        } else {
+            (x, y)
+        };
+        style.position_x = Some(cx.clamp(0.0, 1.0));
+        style.position_y = Some(cy.clamp(0.0, 1.0));
+    }
+
+    if !decoded_source {
+        let inst = find_descendant(component, "InstanceName")
+            .and_then(|n| n.text())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        text = inst.to_string();
+    }
+
+    Some((text, style))
 }
 
 struct PremiereKeyframeCtx {
@@ -2808,6 +3216,197 @@ fn parse_motion_component(
         } else {
             motion.scale_y = None;
         }
+        if !scale_w_kfs.is_empty() {
+            motion.scale_keyframes = scale_w_kfs;
+        }
+        if !scale_h_kfs.is_empty() {
+            motion.scale_y_keyframes = scale_h_kfs;
+        }
+    } else {
+        if let Some(s) = scale_h {
+            motion.scale = s;
+            motion.scale_y = None;
+        }
+        if !scale_h_kfs.is_empty() {
+            motion.scale_keyframes = scale_h_kfs;
+        }
+    }
+}
+
+/// Parse Premiere Pro's Distort -> Transform effect (`AE.ADBE Geometry2`) on Adjustment Layers
+/// into `MotionTransform`:
+/// `1` = Anchor Point, `2` = Position, `3` = Uniform Scale, `4` = Scale Height, `5` = Scale Width,
+/// `8` = Rotation.
+fn parse_geometry2_component(
+    component: Node<'_, '_>,
+    by_id: &HashMap<&str, Node<'_, '_>>,
+    ctx: &PremiereKeyframeCtx,
+    motion: &mut MotionTransform,
+) {
+    let Some(params_sec) = find_descendant(component, "Params") else {
+        return;
+    };
+    let mut scale_h: Option<f64> = None;
+    let mut scale_w: Option<f64> = None;
+    let mut uniform_scale: Option<bool> = None;
+    let mut scale_h_kfs: Vec<ScalarKeyframe> = Vec::new();
+    let mut scale_w_kfs: Vec<ScalarKeyframe> = Vec::new();
+
+    for p_ref in params_sec.children().filter(|n| n.has_tag_name("Param")) {
+        let Some(oid) = p_ref.attribute("ObjectRef") else {
+            continue;
+        };
+        let Some(p) = by_id.get(oid).copied() else {
+            continue;
+        };
+        let pid = child_text(p, "ParameterID").unwrap_or_default();
+        let raw_kf = child_text(p, "Keyframes").unwrap_or_default();
+        let is_tv = child_text(p, "IsTimeVarying")
+            .map(|v| v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        if is_tv || !raw_kf.trim().is_empty() {
+            motion.has_keyframes = true;
+        }
+
+        let mut parsed_from_kf = false;
+        if !raw_kf.trim().is_empty() {
+            match pid.as_str() {
+                "1" => {
+                    let kfs: Vec<PointKeyframe> = parse_premiere_point_keyframes(&raw_kf, ctx)
+                        .into_iter()
+                        .map(|kf| PointKeyframe {
+                            time_sec: kf.time_sec,
+                            x: kf.x - 0.5,
+                            y: kf.y - 0.5,
+                        })
+                        .collect();
+                    if let Some(first) = kfs.first() {
+                        motion.anchor_x = first.x;
+                        motion.anchor_y = first.y;
+                        parsed_from_kf = true;
+                    }
+                    if kfs.len() > 1 {
+                        motion.anchor_keyframes = kfs;
+                    }
+                }
+                "2" => {
+                    let kfs: Vec<PointKeyframe> = parse_premiere_point_keyframes(&raw_kf, ctx)
+                        .into_iter()
+                        .map(|kf| PointKeyframe {
+                            time_sec: kf.time_sec,
+                            x: kf.x - 0.5,
+                            y: -(kf.y - 0.5),
+                        })
+                        .collect();
+                    if let Some(first) = kfs.first() {
+                        motion.position_x = first.x;
+                        motion.position_y = first.y;
+                        parsed_from_kf = true;
+                    }
+                    if kfs.len() > 1 {
+                        motion.position_keyframes = kfs;
+                    }
+                }
+                "4" => {
+                    let kfs = parse_premiere_scalar_keyframes(&raw_kf, ctx);
+                    if let Some(first) = kfs.first() {
+                        scale_h = Some(first.value);
+                        parsed_from_kf = true;
+                    }
+                    if kfs.len() > 1 {
+                        scale_h_kfs = kfs;
+                    }
+                }
+                "5" => {
+                    let kfs = parse_premiere_scalar_keyframes(&raw_kf, ctx);
+                    if let Some(first) = kfs.first() {
+                        scale_w = Some(first.value);
+                        parsed_from_kf = true;
+                    }
+                    if kfs.len() > 1 {
+                        scale_w_kfs = kfs;
+                    }
+                }
+                "8" => {
+                    let kfs = parse_premiere_scalar_keyframes(&raw_kf, ctx);
+                    if let Some(first) = kfs.first() {
+                        motion.rotation = first.value;
+                        parsed_from_kf = true;
+                    }
+                    if kfs.len() > 1 {
+                        motion.rotation_keyframes = kfs;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if parsed_from_kf {
+            continue;
+        }
+        let Some(start_raw) = child_text(p, "StartKeyframe") else {
+            continue;
+        };
+        let val_part = start_raw.split(',').nth(1).unwrap_or("").trim();
+        match pid.as_str() {
+            "1" => {
+                if motion.anchor_keyframes.is_empty() {
+                    let coords: Vec<f64> = val_part
+                        .split(':')
+                        .filter_map(|s| s.parse::<f64>().ok())
+                        .collect();
+                    if coords.len() >= 2 {
+                        motion.anchor_x = coords[0] - 0.5;
+                        motion.anchor_y = coords[1] - 0.5;
+                    }
+                }
+            }
+            "2" => {
+                if motion.position_keyframes.is_empty() {
+                    let coords: Vec<f64> = val_part
+                        .split(':')
+                        .filter_map(|s| s.parse::<f64>().ok())
+                        .collect();
+                    if coords.len() >= 2 {
+                        motion.position_x = coords[0] - 0.5;
+                        motion.position_y = -(coords[1] - 0.5);
+                    }
+                }
+            }
+            "3" => {
+                if let Some(u) = parse_keyframe_bool(&start_raw) {
+                    uniform_scale = Some(u);
+                }
+            }
+            "4" => {
+                if scale_h.is_none()
+                    && let Some(s) = parse_keyframe_scalar(&start_raw)
+                {
+                    scale_h = Some(s);
+                }
+            }
+            "5" => {
+                if scale_w.is_none()
+                    && let Some(sw) = parse_keyframe_scalar(&start_raw)
+                {
+                    scale_w = Some(sw);
+                }
+            }
+            "8" => {
+                if motion.rotation_keyframes.is_empty()
+                    && let Some(r) = parse_keyframe_scalar(&start_raw)
+                {
+                    motion.rotation = r;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if uniform_scale == Some(false) {
+        let sx = scale_w.or(scale_h).unwrap_or(motion.scale);
+        let sy = scale_h.unwrap_or(sx);
+        motion.scale = sx;
+        motion.scale_y = ((sx - sy).abs() > 1e-4).then_some(sy);
         if !scale_w_kfs.is_empty() {
             motion.scale_keyframes = scale_w_kfs;
         }

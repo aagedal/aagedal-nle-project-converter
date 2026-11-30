@@ -152,5 +152,34 @@ Verified directly against live **Adobe Premiere Pro 2026** exports (`MaskAndTrac
     - `flts[18..25]`: reference-frame `(pos_x, pos_y, anchor_x, anchor_y, scale_w, scale_h, rot)`.
 - **Object Mask (`Type = 4`)**:
   - `Arb[23]` (`User Interactions`) and `Arb[24]` (`Tracker`) store FlatBuffers payloads containing user click prompt pixel coordinates `(x, y)` + timestamp and local matte cache UUIDs.
-- **`BinaryHash` Deduplication**:
-  - Premiere deduplicates identical `ArbVideoComponentParam` payloads by writing `<StartKeyframeValue Encoding="base64" BinaryHash="..."/>` with empty body on duplicated clips; readers must index decoded blobs by `BinaryHash`.
+- **`BinaryHash` Requirement & Deduplication (Live-Verified in Premiere Pro 2026)**:
+  - Premiere Pro 2026's XML loader **requires** a `BinaryHash="<uuid>"` attribute on non-empty `Encoding="base64"` elements (`FormattedTextData`, `CaptionDataTemplateStyle`, `ArbVideoComponentParam/StartKeyframeValue`, `PremiereFilterPrivateData`). Omitting `BinaryHash` causes Premiere to ignore the payload (captions show `<Type your caption here>` and graphics show `<empty>`).
+  - The 16-byte UUID consists of a 12-byte deterministic content digest followed by `(raw_len + 12)` as a big-endian `u32` in bytes `12..16`; Premiere accepts any deterministic hash following this layout.
+  - Premiere deduplicates identical payloads by writing `<StartKeyframeValue Encoding="base64" BinaryHash="..."/>` with empty body on duplicated clips; readers must index decoded blobs by `BinaryHash`.
+
+---
+
+## 7. Captions (`CaptionDataClipTrack`), Essential Graphics (`AE.ADBE Text`), Adjustment Layers & Anamorphic PAR
+
+Verified directly against live **Adobe Premiere Pro 2026** exports (`Title-Subtitle-Adjustmentlayer.prproj`) and live A/B/C imports:
+
+- **Anamorphic Media (`<VideoStream>` vs `<VideoClipTrackItem>`)**:
+  - Native anamorphic clips (e.g. `1440×1080` MXF 16:9) store `<OriginalPAR>4,3</OriginalPAR>` and `<FrameRect>0,0,1440,1080</FrameRect>` on `<VideoStream>` (without `<IsPAROverridden>true</IsPAROverridden>` or lossy `13333,10000` overrides).
+  - `<VideoClipTrackItem>` always stores the **sequence** `<FrameRect>0,0,{seq_w},{seq_h}</FrameRect>` and `<PixelAspectRatio>1,1</PixelAspectRatio>`, NOT the clip's source dimensions/PAR.
+- **Synthetic Media Importer (`ImplementationID="42008e7a-de6f-4270-96de-7e287abb9b4b"`)**:
+  - `<Media>` with `<Infinite>true</Infinite>` and numeric FourCC `<FilePath>`:
+    - `1112293707` (`'BLKK'`): Black Video / Adjustment Layer (`<VideoClip><AdjustmentLayer>true</AdjustmentLayer>` + `<MasterClip><IsAdjustmentLayer>true</IsAdjustmentLayer>`)
+    - `1196574294` (`'GRFV'`): Essential Graphics clip (`<VideoStream><AlphaType>1</AlphaType>`)
+    - `1396920390` (`'SCPF'`): SyntheticCaption (`<DataStream>` + `<DataMediaSource>` + `<TranscriptClip>`)
+  - Synthetic media items are skipped from on-disk `MediaAsset` collection so they never report as missing media.
+- **Universal Adobe `FormattedText` FlatBuffer (`[u64le fb_len][0x11223344][FlatBuffer]`)**:
+  - Used identically in `<CaptionDataClipTrack><CaptionDataTemplateStyle>`, `<Block><FormattedTextData>`, and `<VideoFilterComponent MatchName="AE.ADBE Text">` Param `1` (`Source Text`, `ArbVideoComponentParam`):
+    - Must be built bottom-up with deduplicated vtables (standard FlatBuffers wire order) AND paired with `BinaryHash`.
+    - Root `f0` → `TextDocument` table: `f0` = vector of `TextRun` tables (`f0` = UTF-8 text using `\r` for line breaks, `f1` = `RunStyle` with `f0` font index, `f1` `f32` font size, `f21` RGB fill color table), `f1` = vector of font family strings, `f2`/`f3` = paragraph box width/height in sequence pixels (`1028×603` for titles), `f4` = horizontal alignment (`0` Left / `1` Right / `2` Center), `f9` = vertical text flag, `f10`/`f11` = shadow color/enable, `f17`/`f18` = background color/enable.
+  - Implemented bidirectionally in `crates/nle-premiere/src/text.rs`.
+- **Captions (`DataTrackGroup` → `CaptionDataClipTrack`)**:
+  - Mounted on `<Sequence><TrackGroups><TrackGroup Index="2">` with `MediaType = d8143ffe-eec4-4d2a-a909-d5f7bf094dc5`.
+  - `<CaptionDataClipTrack>` carries `<CaptionDataTemplateStyle>`, `<LanguageCodeISO>` (e.g. `nb-no`), and `<CaptionDataClipTrackItem>` items whose `<BlockVector><BlockVectorItem>` references `<Block><FormattedTextData>`.
+- **Essential Graphics Titles (`AE.ADBE Text`)**:
+  - Attached as `<VideoFilterComponent MatchName="AE.ADBE Text">` inside the Graphic clip's `<VideoComponentChain>` with `ParameterID=1` (`Source Text`, `ArbVideoComponentParam`) and `ParameterID=3` (`Position`, `PointComponentParam` normalized `[0..1]`).
+  - When `TextDocument` defines a paragraph box (`f2=box_w, f3=box_h`, `Anchor Point = 0:0`), `Position` is the normalized **top-left corner** of that box: centering at `(cx, cy)` sets `Position = (cx - box_w / (2 * seq_w), cy - box_h / (2 * seq_h))`.

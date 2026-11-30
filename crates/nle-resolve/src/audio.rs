@@ -22,8 +22,13 @@ pub fn decode_virtual_audio_track(hex: &str) -> Option<(u32, u32)> {
             "ChannelsBA" if v.len() >= 12 => {
                 let count = u32::from_be_bytes(v[4..8].try_into().ok()?);
                 let ch0_raw = u32::from_be_bytes(v[8..12].try_into().ok()?);
-                let ch0 = if ch0_raw > 0x4000 {
-                    ch0_raw - 0x4000
+                // Resolve 21 packs `(stream_idx << 14) | chan_in_stream` (both 1-based):
+                // - Single 4-ch interleaved stream: 0x4001, 0x4002, 0x4003, 0x4004 -> 1..4
+                // - 4 discrete mono streams (MXF):  0x4001, 0x8001, 0xc001, 0x10001 -> 1..4
+                let ch0 = if ch0_raw >= 0x4000 {
+                    let stream_idx = ch0_raw >> 14;
+                    let chan_in_stream = ch0_raw & 0x3FFF;
+                    (stream_idx.saturating_sub(1) + chan_in_stream).max(1)
                 } else {
                     ch0_raw.max(1)
                 };
@@ -44,6 +49,22 @@ pub fn decode_virtual_audio_track(hex: &str) -> Option<(u32, u32)> {
         _ => None,
     })?;
     Some((ch_count, first_channel.unwrap_or(1)))
+}
+
+/// Encode a 1-based audio source channel in Resolve 21's version-2 `VirtualAudioTrackBA` (Mono).
+/// For discrete multi-mono stream containers (like `.mxf` with N separate 1-ch PCM streams),
+/// Resolve packs `(stream_idx << 14) | 1` (`0x4001`, `0x8001`, `0xc001`, `0x10001`).
+pub fn mono_stream_channel_mapping(source_stream: u32) -> String {
+    let st = source_stream.clamp(1, 64);
+    let mut channels_ba = Vec::with_capacity(12);
+    channels_ba.extend_from_slice(&2u32.to_be_bytes());
+    channels_ba.extend_from_slice(&1u32.to_be_bytes());
+    channels_ba.extend_from_slice(&((st << 14) | 1).to_be_bytes());
+    let entries = vec![
+        ("ChannelsBA".to_string(), 12u32, channels_ba),
+        ("AudioType".to_string(), 2u32, 1u32.to_be_bytes().to_vec()),
+    ];
+    hex_encode(&encode_keyed_fields(&entries))
 }
 
 /// Encode a 1-based audio source channel in Resolve 21's version-2 `VirtualAudioTrackBA` (Mono).

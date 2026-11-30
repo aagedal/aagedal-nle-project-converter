@@ -343,6 +343,9 @@ pub fn apply_relink_rules(project: &mut Project, rules: &[PathRelinkRule]) {
     };
     for asset in &mut project.media_assets {
         rewrite(&mut asset.path);
+        if let Some(ref mut proxy) = asset.proxy_path {
+            rewrite(proxy);
+        }
     }
     for bin in &mut project.bins {
         for p in &mut bin.media_paths {
@@ -512,6 +515,8 @@ mod tests {
                 id: "m1".into(),
                 name: "Clip.mov".into(),
                 path: "D:/Media/Shoot/Clip.mov".into(),
+                proxy_path: None,
+                audio_track_mappings: Vec::new(),
                 media_kind: MediaKind::Video,
                 width: 1920,
                 height: 1080,
@@ -561,6 +566,8 @@ mod tests {
         let mut sibling = Project {
             media_assets: vec![MediaAsset {
                 path: "/Volumes/MediaBackup/Clip.mov".into(),
+                proxy_path: None,
+                audio_track_mappings: Vec::new(),
                 ..project.media_assets[0].clone()
             }],
             ..Default::default()
@@ -588,6 +595,8 @@ mod tests {
             id: id.into(),
             name: id.into(),
             path: path.into(),
+            proxy_path: None,
+            audio_track_mappings: Vec::new(),
             media_kind: MediaKind::Video,
             width: 1920,
             height: 1080,

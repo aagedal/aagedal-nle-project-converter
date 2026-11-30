@@ -383,6 +383,8 @@ mod tests {
                 id: "m1".into(),
                 name: "ClipA.mov".into(),
                 path: "/Media/ClipA.mov".into(),
+                proxy_path: None,
+                audio_track_mappings: Vec::new(),
                 media_kind: MediaKind::Video,
                 width: 1920,
                 height: 1080,
@@ -423,6 +425,8 @@ mod tests {
                         solo: false,
                         audio_channels: 0,
                         output_bus_id: None,
+                        extra_output_bus_ids: Vec::new(),
+                        send_bus_ids: Vec::new(),
                         clips: vec![
                             Clip {
                                 id: "v1".into(),
@@ -493,6 +497,8 @@ mod tests {
                         solo: false,
                         audio_channels: 0,
                         output_bus_id: None,
+                        extra_output_bus_ids: Vec::new(),
+                        send_bus_ids: Vec::new(),
                         clips: vec![Clip {
                             id: "t1".into(),
                             name: "Lower Third".into(),
@@ -535,6 +541,8 @@ mod tests {
                     solo: false,
                     audio_channels: 2,
                     output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
                     clips: vec![Clip {
                         id: "a1".into(),
                         name: "ClipA.mov".into(),

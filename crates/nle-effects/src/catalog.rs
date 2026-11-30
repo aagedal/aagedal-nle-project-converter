@@ -571,6 +571,14 @@ pub fn builtin_effect_catalog() -> Vec<EffectRule> {
                     studio_only: false,
                     notes: "Built-in Final Cut Pro stabilizer.".into(),
                 },
+                TargetEffectOption {
+                    id: "resolve.inspector.stabilization".into(),
+                    display_name: "Inspector → Stabilization (Perspective)".into(),
+                    target_nle: NleFormat::DaVinciResolve,
+                    category: EffectCategory::Stabilization,
+                    studio_only: false,
+                    notes: "Preserves Resolve Inspector Stabilization (Corrector 10) for DaVinci Resolve round-trips.".into(),
+                },
             ],
         },
         EffectRule {

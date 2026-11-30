@@ -55,6 +55,8 @@ mod tests {
                     id: "m1".into(),
                     name: "Scene01_Søndag.mov".into(),
                     path: "/Volumes/Edit/Shoot #1/Scene01_Søndag.mov".into(),
+                    proxy_path: None,
+                    audio_track_mappings: Vec::new(),
                     media_kind: MediaKind::Video,
                     width: 3840,
                     height: 2160,
@@ -77,6 +79,8 @@ mod tests {
                     id: "m2".into(),
                     name: "Dialogue.wav".into(),
                     path: "/Volumes/Edit/Audio/Dialogue.wav".into(),
+                    proxy_path: None,
+                    audio_track_mappings: Vec::new(),
                     media_kind: MediaKind::Audio,
                     width: 0,
                     height: 0,
@@ -117,6 +121,8 @@ mod tests {
                     solo: false,
                     audio_channels: 0,
                     output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
                     clips: vec![
                         Clip {
                             id: "v1".into(),
@@ -206,6 +212,8 @@ mod tests {
                     solo: false,
                     audio_channels: 2,
                     output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
                     clips: vec![Clip {
                         id: "a1".into(),
                         name: "Dialogue.wav".into(),

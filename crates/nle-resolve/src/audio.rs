@@ -2,9 +2,51 @@ use crate::binary::{decode_keyed_fields, encode_keyed_fields, hex_decode, hex_en
 use flate2::Compression;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
-use nle_core::{AudioBus, NleError, NleResult};
+use nle_core::{AudioBus, AudioTrackMapping, NleError, NleResult};
 use std::collections::HashMap;
 use std::io::{Read, Write};
+
+/// Map Resolve Fairlight FlexBus format enum (`Sec0 0xBA` / `Sec7 0x1B4`) to channel count.
+/// Verified on DaVinci Resolve Studio 21.2: `1` = Mono, `2` = Stereo, `13` = 5.1 Surround.
+pub fn fairlight_format_to_channels(fmt: u32) -> u32 {
+    match fmt {
+        1 => 1,
+        2 => 2,
+        13 | 14 => 6,
+        19 | 20 => 8,
+        other if (1..=16).contains(&other) => other,
+        _ => 2,
+    }
+}
+
+/// Map canonical channel count to Resolve Fairlight FlexBus format enum (`Sec0 0xBA` / `Sec7 0x1B4`).
+pub fn channels_to_fairlight_format(channels: u32) -> u32 {
+    match channels {
+        1 => 1,
+        6 => 13,
+        8 => 19,
+        _ => 2,
+    }
+}
+
+/// Unpack a Resolve 21 packed channel word `(stream_1based << 14) | chan_in_stream_1based`
+/// into `(stream_1based, chan_in_stream_1based)`.
+pub fn unpack_resolve_channel_word(raw: u32) -> (u32, u32) {
+    if raw >= 0x4000 {
+        let stream_idx = (raw >> 14).max(1);
+        let chan_in_stream = (raw & 0x3FFF).max(1);
+        (stream_idx, chan_in_stream)
+    } else {
+        (1, raw.max(1))
+    }
+}
+
+/// Pack `(stream_1based, chan_in_stream_1based)` into Resolve 21's channel word.
+pub fn pack_resolve_channel_word(stream_1based: u32, chan_1based: u32) -> u32 {
+    let st = stream_1based.clamp(1, 0x3FFF);
+    let ch = chan_1based.clamp(1, 0x3FFF);
+    (st << 14) | ch
+}
 
 /// Decode Resolve 21's `VirtualAudioTrackBA` hex into `(channel_count, first_source_channel_1based)`.
 pub fn decode_virtual_audio_track(hex: &str) -> Option<(u32, u32)> {
@@ -25,10 +67,14 @@ pub fn decode_virtual_audio_track(hex: &str) -> Option<(u32, u32)> {
                 // Resolve 21 packs `(stream_idx << 14) | chan_in_stream` (both 1-based):
                 // - Single 4-ch interleaved stream: 0x4001, 0x4002, 0x4003, 0x4004 -> 1..4
                 // - 4 discrete mono streams (MXF):  0x4001, 0x8001, 0xc001, 0x10001 -> 1..4
+                // - Multi-stream 5.1 MKV (stream 6): 0x18001..0x18006 -> 6ch
                 let ch0 = if ch0_raw >= 0x4000 {
-                    let stream_idx = ch0_raw >> 14;
-                    let chan_in_stream = ch0_raw & 0x3FFF;
-                    (stream_idx.saturating_sub(1) + chan_in_stream).max(1)
+                    let (stream_idx, chan_in_stream) = unpack_resolve_channel_word(ch0_raw);
+                    if count >= 6 {
+                        chan_in_stream
+                    } else {
+                        (stream_idx.saturating_sub(1) + chan_in_stream).max(1)
+                    }
                 } else {
                     ch0_raw.max(1)
                 };
@@ -46,9 +92,131 @@ pub fn decode_virtual_audio_track(hex: &str) -> Option<(u32, u32)> {
     let ch_count = channel_count.or(match audio_type {
         Some(1) => Some(1),
         Some(0) => Some(2),
+        Some(4) => Some(6),
         _ => None,
     })?;
     Some((ch_count, first_channel.unwrap_or(1)))
+}
+
+/// Decode MediaPool `Sm2MpVideoClip/VirtualAudioTracksBA` (Clip Attributes → Audio channel mapping).
+/// Outer keyed-dict maps `"0"`, `"1"`, ... -> inner keyed-dict `{ AudioType, ChannelsBA, IsEnabled? }`.
+pub fn decode_virtual_audio_tracks_map(hex: &str) -> Vec<AudioTrackMapping> {
+    let Ok(raw) = hex_decode(hex) else {
+        return Vec::new();
+    };
+    let Ok(outer) = decode_keyed_fields(&raw) else {
+        return Vec::new();
+    };
+    let mut indexed: Vec<(usize, AudioTrackMapping)> = Vec::new();
+    for (key, kind, val) in outer {
+        let Ok(idx) = key.parse::<usize>() else {
+            continue;
+        };
+        if kind != 12 || val.is_empty() {
+            continue;
+        }
+        let Ok(inner) = decode_keyed_fields(&val) else {
+            continue;
+        };
+        let mut audio_type: Option<u32> = None;
+        let mut source_channels: Vec<(u32, u32)> = Vec::new();
+        let mut enabled = true;
+        for (ik, ikind, iv) in inner {
+            match ik.as_str() {
+                "AudioType" if iv.len() >= 4 => {
+                    audio_type = Some(u32::from_be_bytes(iv[0..4].try_into().unwrap()));
+                }
+                "IsEnabled" if ikind == 1 && !iv.is_empty() => {
+                    enabled = iv[0] != 0;
+                }
+                "ChannelsBA" if iv.len() >= 8 => {
+                    let count = u32::from_be_bytes(iv[4..8].try_into().unwrap()) as usize;
+                    for i in 0..count {
+                        let off = 8 + i * 4;
+                        if off + 4 > iv.len() {
+                            break;
+                        }
+                        let word = u32::from_be_bytes(iv[off..off + 4].try_into().unwrap());
+                        source_channels.push(unpack_resolve_channel_word(word));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let channels = if !source_channels.is_empty() {
+            source_channels.len() as u32
+        } else {
+            match audio_type {
+                Some(1) => 1,
+                Some(4) => 6,
+                _ => 2,
+            }
+        };
+        indexed.push((
+            idx,
+            AudioTrackMapping {
+                channels,
+                source_channels,
+                enabled,
+            },
+        ));
+    }
+    indexed.sort_by_key(|(idx, _)| *idx);
+    indexed.into_iter().map(|(_, m)| m).collect()
+}
+
+/// Encode `MediaAsset.audio_track_mappings` into Resolve 21 `Sm2MpVideoClip/VirtualAudioTracksBA`.
+pub fn encode_virtual_audio_tracks_map(mappings: &[AudioTrackMapping]) -> String {
+    let mut outer_entries: Vec<(String, u32, Vec<u8>)> = Vec::with_capacity(mappings.len());
+    for (idx, m) in mappings.iter().enumerate() {
+        let audio_type: u32 = match m.channels {
+            1 => 1,
+            2 => 0,
+            6 => 4,
+            _ => 3, // Adaptive
+        };
+        let count = if !m.source_channels.is_empty() {
+            m.source_channels.len() as u32
+        } else {
+            m.channels.max(1)
+        };
+        let mut channels_ba = Vec::with_capacity(8 + (count as usize) * 4);
+        channels_ba.extend_from_slice(&2u32.to_be_bytes());
+        channels_ba.extend_from_slice(&count.to_be_bytes());
+        if !m.source_channels.is_empty() {
+            for &(st, ch) in &m.source_channels {
+                channels_ba.extend_from_slice(&pack_resolve_channel_word(st, ch).to_be_bytes());
+            }
+        } else {
+            for ch in 1..=count {
+                channels_ba.extend_from_slice(&pack_resolve_channel_word(1, ch).to_be_bytes());
+            }
+        }
+        let mut inner_entries: Vec<(String, u32, Vec<u8>)> = Vec::with_capacity(3);
+        if !m.enabled {
+            inner_entries.push(("IsEnabled".into(), 1, vec![0u8]));
+        }
+        inner_entries.push(("ChannelsBA".into(), 12, channels_ba));
+        inner_entries.push(("AudioType".into(), 2, audio_type.to_be_bytes().to_vec()));
+        outer_entries.push((idx.to_string(), 12, encode_keyed_fields(&inner_entries)));
+    }
+    hex_encode(&encode_keyed_fields(&outer_entries))
+}
+
+/// Encode a 5.1 surround track clip mapping (6 channels on `stream_1based`) in Resolve 21's `VirtualAudioTrackBA`.
+pub fn surround_51_channel_mapping(stream_1based: u32) -> String {
+    let st = stream_1based.clamp(1, 64);
+    let mut channels_ba = Vec::with_capacity(8 + 6 * 4);
+    channels_ba.extend_from_slice(&2u32.to_be_bytes());
+    channels_ba.extend_from_slice(&6u32.to_be_bytes());
+    for ch in 1..=6u32 {
+        channels_ba.extend_from_slice(&pack_resolve_channel_word(st, ch).to_be_bytes());
+    }
+    let entries = vec![
+        ("ChannelsBA".into(), 12, channels_ba),
+        ("AudioType".into(), 2, 4u32.to_be_bytes().to_vec()),
+    ];
+    hex_encode(&encode_keyed_fields(&entries))
 }
 
 /// Encode a 1-based audio source channel in Resolve 21's version-2 `VirtualAudioTrackBA` (Mono).
@@ -101,17 +269,24 @@ pub fn stereo_channel_mapping(left_channel: u32) -> String {
 
 #[derive(Debug, Clone)]
 pub struct FairlightTrackSpec {
-    pub is_mono: bool,
+    /// Channel width (`1` = Mono, `2` = Stereo, `6` = 5.1 Surround).
+    pub channels: u32,
     pub name: String,
     pub enabled: bool,
     pub locked: bool,
     /// 0-based index into the sequence's Fairlight bus table (`0` = primary/main bus).
     pub bus_index: usize,
+    /// Additional 0-based direct output bus indices (`Sec0 0x40C..0x414`).
+    pub extra_bus_indices: Vec<usize>,
+    /// 0-based Fairlight send target bus indices (`Sec0 0x401..0x40A`).
+    pub send_bus_indices: Vec<usize>,
 }
 
 #[derive(Debug, Clone)]
 pub struct FairlightBusSpec {
     pub name: String,
+    /// Channel width (`1` = Mono, `2` = Stereo, `6` = 5.1 Surround).
+    pub channels: u32,
     pub is_main: bool,
     /// Optional 0-based index of the parent bus (`None` = main output bus).
     pub parent_bus_index: Option<usize>,
@@ -121,9 +296,13 @@ pub struct FairlightBusSpec {
 #[derive(Debug, Clone, Default)]
 pub struct FairlightMixerData {
     pub buses: Vec<AudioBus>,
-    /// 0-based timeline audio track index -> assigned `AudioBus.id`.
+    /// 0-based timeline audio track index -> assigned primary `AudioBus.id` (`Sec0 0x40B`).
     pub track_bus_ids: HashMap<usize, String>,
-    /// 0-based timeline audio track index -> channel count (1 = mono, 2 = stereo).
+    /// 0-based timeline audio track index -> additional direct output `AudioBus.id`s (`Sec0 0x40C..0x414`).
+    pub track_extra_bus_ids: HashMap<usize, Vec<String>>,
+    /// 0-based timeline audio track index -> send target `AudioBus.id`s (`Sec0 0x401..0x40A`).
+    pub track_send_bus_ids: HashMap<usize, Vec<String>>,
+    /// 0-based timeline audio track index -> channel count (`1` = mono, `2` = stereo, `6` = 5.1).
     pub track_channels: HashMap<usize, u32>,
 }
 
@@ -211,6 +390,18 @@ pub fn decode_fairlight_mixer(fields_blob: &[u8]) -> Option<FairlightMixerData> 
         })
         .unwrap_or_default();
 
+    let bus_formats: Vec<u32> = bus_rows
+        .iter()
+        .find_map(|(f, _, v)| {
+            if *f == 0x1B4
+                && let RowValues::Ints(ints) = v
+            {
+                return Some(ints.clone());
+            }
+            None
+        })
+        .unwrap_or_default();
+
     let mut buses = Vec::with_capacity(bus_names.len());
     for (idx, name) in bus_names.iter().enumerate() {
         let parent_raw = bus_parent_idx.get(idx).copied().unwrap_or(0xFFFF_FFFF);
@@ -221,6 +412,11 @@ pub fn decode_fairlight_mixer(fields_blob: &[u8]) -> Option<FairlightMixerData> 
             None
         };
         let is_main = bus_is_main.get(idx).copied().unwrap_or(0) != 0 || parent_bus_id.is_none();
+        let channels = bus_formats
+            .get(idx)
+            .copied()
+            .map(fairlight_format_to_channels)
+            .unwrap_or(2);
         buses.push(AudioBus {
             id: format!("bus-{idx}"),
             name: if name.trim().is_empty() {
@@ -228,38 +424,38 @@ pub fn decode_fairlight_mixer(fields_blob: &[u8]) -> Option<FairlightMixerData> 
             } else {
                 name.clone()
             },
-            channels: 2,
+            channels,
             is_main,
             parent_bus_id,
         });
     }
 
-    let tr_ids = track_rows.iter().find_map(|(f, _, v)| {
-        if *f == 0x458
-            && let RowValues::Ints(ints) = v
-        {
-            return Some(ints.clone());
-        }
-        None
-    });
-    let tr_bus = track_rows.iter().find_map(|(f, _, v)| {
-        if *f == 0x40B
-            && let RowValues::Ints(ints) = v
-        {
-            return Some(ints.clone());
-        }
-        None
-    });
-    let tr_width = track_rows.iter().find_map(|(f, _, v)| {
-        if *f == 0xBA
-            && let RowValues::Ints(ints) = v
-        {
-            return Some(ints.clone());
-        }
-        None
-    });
+    let find_track_ints = |field_id: u32| -> Option<&[u32]> {
+        track_rows.iter().find_map(|(f, _, v)| {
+            if *f == field_id
+                && let RowValues::Ints(ints) = v
+            {
+                return Some(ints.as_slice());
+            }
+            None
+        })
+    };
+
+    let tr_ids = find_track_ints(0x458);
+    let tr_bus = find_track_ints(0x40B);
+    let tr_width = find_track_ints(0xBA);
+    let tr_out_count = find_track_ints(0x400);
+    let tr_send_count = find_track_ints(0x3FF);
+    let tr_extra_outs: Vec<&[u32]> = (0x40C..=0x414)
+        .filter_map(find_track_ints)
+        .collect();
+    let tr_sends: Vec<&[u32]> = (0x401..=0x40A)
+        .filter_map(find_track_ints)
+        .collect();
 
     let mut track_bus_ids = HashMap::new();
+    let mut track_extra_bus_ids: HashMap<usize, Vec<String>> = HashMap::new();
+    let mut track_send_bus_ids: HashMap<usize, Vec<String>> = HashMap::new();
     let mut track_channels = HashMap::new();
     if let Some(ids) = tr_ids {
         for (ch_idx, &tid) in ids.iter().enumerate() {
@@ -267,18 +463,54 @@ pub fn decode_fairlight_mixer(fields_blob: &[u8]) -> Option<FairlightMixerData> 
                 continue;
             }
             let tid_usize = tid as usize;
-            if let Some(ref widths) = tr_width
+            if let Some(widths) = tr_width
                 && let Some(&w) = widths.get(ch_idx)
                 && w > 0
             {
-                track_channels.insert(tid_usize, w);
+                track_channels.insert(tid_usize, fairlight_format_to_channels(w));
             }
-            if let Some(ref b_assign) = tr_bus
+            if let Some(b_assign) = tr_bus
                 && let Some(&bidx) = b_assign.get(ch_idx)
                 && bidx != 0xFFFF_FFFF
                 && (bidx as usize) < buses.len()
             {
                 track_bus_ids.insert(tid_usize, format!("bus-{bidx}"));
+            }
+            // Additional direct bus outputs (0x40C..0x414)
+            let out_cnt = tr_out_count
+                .and_then(|c| c.get(ch_idx).copied())
+                .unwrap_or(1) as usize;
+            if out_cnt > 1 {
+                let mut extras = Vec::new();
+                for slot in tr_extra_outs.iter().take(out_cnt.saturating_sub(1)) {
+                    if let Some(&bidx) = slot.get(ch_idx)
+                        && bidx != 0xFFFF_FFFF
+                        && (bidx as usize) < buses.len()
+                    {
+                        extras.push(format!("bus-{bidx}"));
+                    }
+                }
+                if !extras.is_empty() {
+                    track_extra_bus_ids.insert(tid_usize, extras);
+                }
+            }
+            // FlexBus sends (0x401..0x40A)
+            let send_cnt = tr_send_count
+                .and_then(|c| c.get(ch_idx).copied())
+                .unwrap_or(0) as usize;
+            if send_cnt > 0 {
+                let mut sends = Vec::new();
+                for slot in tr_sends.iter().take(send_cnt) {
+                    if let Some(&bidx) = slot.get(ch_idx)
+                        && bidx != 0xFFFF_FFFF
+                        && (bidx as usize) < buses.len()
+                    {
+                        sends.push(format!("bus-{bidx}"));
+                    }
+                }
+                if !sends.is_empty() {
+                    track_send_bus_ids.insert(tid_usize, sends);
+                }
             }
         }
     }
@@ -286,6 +518,8 @@ pub fn decode_fairlight_mixer(fields_blob: &[u8]) -> Option<FairlightMixerData> 
     Some(FairlightMixerData {
         buses,
         track_bus_ids,
+        track_extra_bus_ids,
+        track_send_bus_ids,
         track_channels,
     })
 }
@@ -326,6 +560,7 @@ pub fn rebuild_fairlight_track_model(
 
     let default_buses = [FairlightBusSpec {
         name: "Bus 1".to_string(),
+        channels: 2,
         is_main: true,
         parent_bus_index: None,
     }];
@@ -475,7 +710,7 @@ fn rebuild_model_payload(
 
     let mut track_parts: Vec<u8> = Vec::new();
     if !tracks.is_empty() {
-        let total_channels: u32 = tracks.iter().map(|t| if t.is_mono { 1 } else { 2 }).sum();
+        let total_channels: u32 = tracks.iter().map(|t| t.channels.clamp(1, 8)).sum();
         let mut occurrences: HashMap<u32, usize> = HashMap::new();
 
         for (field, count, values) in &track_rows {
@@ -499,7 +734,8 @@ fn rebuild_model_payload(
             track_parts.extend_from_slice(&total_channels.to_le_bytes());
 
             for (track_idx, spec) in tracks.iter().enumerate() {
-                let width = if spec.is_mono { 1 } else { 2 };
+                let width = spec.channels.clamp(1, 8) as usize;
+                let is_mono = width == 1;
                 if *field == 0xBC {
                     let nb = spec.name.as_bytes();
                     for _ in 0..width {
@@ -513,13 +749,35 @@ fn rebuild_model_payload(
                     RowValues::Names(_) => continue,
                 };
                 for ch in 0..width {
-                    let mut val = ints.get(ch).copied().unwrap_or(0);
-                    if spec.is_mono {
+                    let mut val = ints
+                        .get(ch)
+                        .or_else(|| ints.first())
+                        .copied()
+                        .unwrap_or(0);
+                    if is_mono {
                         if let Some(d) = mono_default(*field, occ) {
                             val = d;
                         }
                         if (0x153..=0x16A).contains(field) {
                             val = 0;
+                        }
+                    } else if width > 2 {
+                        // Multi-channel surround strip (e.g. 5.1 = 6ch):
+                        // 0xAA = 1 (surround), 0xB4 = 1, 0xB8 = [1,..,1, -(width-1)],
+                        // 0xB9 = [1..=width], 0xBA = format enum (13 for 5.1).
+                        match (*field, occ) {
+                            (0xAA, 0) => val = 1,
+                            (0xB4, 0) => val = 1,
+                            (0xB8, 0) => {
+                                val = if ch + 1 < width {
+                                    1
+                                } else {
+                                    (-((width - 1) as i32)) as u32
+                                };
+                            }
+                            (0xB9, 0) => val = (ch + 1) as u32,
+                            (0xBA, 0) => val = channels_to_fairlight_format(width as u32),
+                            _ => {}
                         }
                     }
                     if *field == 0x458 {
@@ -532,10 +790,36 @@ fn rebuild_model_payload(
                         val = if spec.enabled { 0 } else { 1 };
                     } else if *field == 0xDB {
                         val = if spec.locked { 1 } else { 0 };
+                    } else if *field == 0x3FF {
+                        val = spec.send_bus_indices.len().min(10) as u32;
+                    } else if (0x401..=0x40A).contains(field) {
+                        let slot = (*field - 0x401) as usize;
+                        val = spec
+                            .send_bus_indices
+                            .get(slot)
+                            .copied()
+                            .filter(|&b| b < buses.len())
+                            .map(|b| b as u32)
+                            .unwrap_or(0xFFFF_FFFF);
                     } else if *field == 0x400 {
-                        val = 1;
+                        let valid_extras = spec
+                            .extra_bus_indices
+                            .iter()
+                            .filter(|&&b| b < buses.len())
+                            .count()
+                            .min(9);
+                        val = (1 + valid_extras) as u32;
                     } else if *field == 0x40B {
                         val = spec.bus_index.min(buses.len().saturating_sub(1)) as u32;
+                    } else if (0x40C..=0x414).contains(field) {
+                        let slot = (*field - 0x40C) as usize;
+                        val = spec
+                            .extra_bus_indices
+                            .get(slot)
+                            .copied()
+                            .filter(|&b| b < buses.len())
+                            .map(|b| b as u32)
+                            .unwrap_or(0xFFFF_FFFF);
                     }
                     track_parts.extend_from_slice(&val.to_le_bytes());
                 }
@@ -593,7 +877,22 @@ fn rebuild_model_payload(
 
             for (bus_idx, b) in buses.iter().enumerate() {
                 let is_root = b.parent_bus_index.is_none();
+                let is_surround = b.channels >= 6;
                 let val = match *field {
+                    0x0E => {
+                        if is_surround {
+                            0
+                        } else {
+                            base_val
+                        }
+                    }
+                    0x10 => {
+                        if is_surround {
+                            1
+                        } else {
+                            base_val
+                        }
+                    }
                     0xAA => {
                         if multi_bus && (b.is_main || is_root) {
                             1
@@ -622,6 +921,7 @@ fn rebuild_model_payload(
                             8
                         }
                     }
+                    0x1B4 => channels_to_fairlight_format(b.channels),
                     0x400 => {
                         if is_root {
                             0
@@ -635,6 +935,13 @@ fn rebuild_model_payload(
                         .map(|p| p as u32)
                         .unwrap_or(0xFFFF_FFFF),
                     0x458 => track_len + 1 + (bus_idx as u32),
+                    0x4B5 => {
+                        if is_surround {
+                            0
+                        } else {
+                            base_val
+                        }
+                    }
                     _ => base_val,
                 };
                 bus_parts.extend_from_slice(&val.to_le_bytes());

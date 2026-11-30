@@ -89,11 +89,15 @@ Unwrapping `EffectFiltersBA` (`0x80` or `0x81` zstd) yields repeated field `1` f
 - Filter `f1` (varint) = Filter ID
 - Filter `f9` (repeated bytes) = Parameter entries (`p.f1` = Param ID):
   - **Static (`p.f3`)**: Protobuf Curve message with repeated `c.f1` keyframes containing `k.f2` (`f64le`) or `k.f4` (enum varint) or `k.f5` (bool varint).
-  - **Animated (`p.f10`)**: Compact binary keyframe array verified live on Resolve 21.2 (`Keyframes_Test.drp`):
+  - **Animated (`p.f10`)**: Compact binary keyframe array verified live on Resolve 21.2 (`Keyframes_Test.drp`, `MultiCam_Compound_Sample.drp`):
     - `[0..4]`: `-(body_len as u32)` in **big-endian** (e.g. `80 -> ff ff ff b0`, `96 -> ff ff ff a0`).
     - Followed by packed records with `[0..4] i32le source_frame` (matching `<In>` source-media frame coordinates), `[4..6] u16le 0`, `[6..8] u16le flags`:
-      - `flags = 0x000C` (16 bytes/entry): scalar `f64le` at `[8..16]` (`ZoomX`, `ZoomY`, `Pan`, `Tilt`, `RotationAngle`, `Opacity`, `AudioVolume`).
-      - `flags = 0x0034` (24 bytes/entry): 2D `(f64le x, f64le y)` at `[8..24]` (`AnchorPoint` param `48`, normalized by `(width, height)`, `+right/+up`).
+      - Base value type (`flags & 0x003C`):
+        - `0x000C`: scalar `f64le` at `[8..16]` (16 bytes base — `ZoomX`, `ZoomY`, `Pan`, `Tilt`, `RotationAngle`, `Opacity`, `AudioVolume`, `Crop*`, Dynamic Zoom `61`).
+        - `0x0034`: 2D `(f64le x, f64le y)` at `[8..24]` (24 bytes base — `AnchorPoint` param `48`, Dynamic Zoom `60`).
+      - Optional trailing payload bits:
+        - `flags & 0x0001 != 0`: **+48 bytes** (6 × `f64le` Bezier tangent handles). Used by **AI Smart Reframe** (`Filter 4`, Params `40`/`41` `Pan`/`Tilt`, `flags = 0x000D`, 64 bytes/entry) and **Dynamic Zoom** (`Filter 118`, Param `60` `flags = 0x0035` 72 bytes/entry, Param `61` `flags = 0x000D` 64 bytes/entry).
+        - `flags & 0x0200 != 0`: **+8 bytes** (`f64le` audio curve tension, e.g. `0.333333`). Used by **Audio Volume keyframes** (`Filter 124`, Param `95`, `flags = 0x020C`, 24 bytes/entry).
 
 Verified Filter & Parameter IDs from Resolve 21.2:
 
@@ -127,20 +131,30 @@ Verified Filter & Parameter IDs from Resolve 21.2:
 ## 5. Media Pool Clip Attributes & Metadata (`Sm2MpVideoClip` / `BtMetadataLockableBlob`)
 
 - **Interpret Footage `FPS` & `Start TC` override**: persisted directly in `BtVideoInfo/Time` keyed-dict (`FrameRate`, `StartFrame`, `Timecode`, `NumFrames`), and timeline clips using that media item automatically receive updated `MediaTimemapBA` extents.
-- **Audio Channel Mapping** (stereo/mono routing, muted channels): persisted in `<VirtualAudioTracksBA>` (`ChannelsBA`, `AudioType`).
+- **Audio Channel Mapping (`VirtualAudioTracksBA`)**: outer version-1 keyed-dict `"0".."N"` mapping each virtual track to an inner keyed-dict `{ AudioType, ChannelsBA, IsEnabled? }`:
+  - `AudioType`: `0` = Stereo, `1` = Mono, `3` = Adaptive, **`4` = 5.1 Surround**.
+  - `ChannelsBA`: `[2u32be, count: u32be, ch0: u32be, ...]` where each channel word packs `(stream_1based << 14) | chan_in_stream_1based` (e.g. `0x18001..0x18006` = Stream 6 ch 1..6 for a 5.1 track in a multi-stream MKV).
+  - `IsEnabled` (kind `1`, bool): omitted when enabled, `0` (`false`) when a channel track is muted in Clip Attributes.
+- **Linked Proxy Media & Custom Display Names (`Sm2MpVideoClip/FieldsBlob`)**:
+  - `f1.f1.f1.f2` (UTF-8): custom Media Pool display clip name (e.g. MAM/Mimir clip title overriding the raw filename).
+  - `f2` (version-1 keyed-dict): key `"VIDEO_INFO"` → inner keyed-dict → key `"Clip"` (9-byte wrapper protobuf `{ f1: dir, f2: filename }`) stores the **linked proxy file path**.
 - **Alpha Mode (`Straight` / `Premultiplied` / `None`) & Data Level (`Auto` / `Video` / `Full`)**: stored directly inside `<BtVideoInfo><Radiometry>` (1-byte flag prefix `0x80` raw / `0x81` zstd + protobuf), verified live on DaVinci Resolve Studio 21.2.0.6:
   - Field `6` (`varint`): `Alpha mode` — `1` = `Premultiplied`, `3` = `Straight`, omitted (or `0`) = `None`.
   - Field `13` (`varint`): `Data Level` — `1` = `Video`, `2` = `Full`, omitted (or `0`) = `Auto`.
   - Implemented bidirectionally in `crates/nle-resolve/src/reader.rs` (`decode_bt_radiometry`) and `crates/nle-resolve/src/writer.rs` (`patch_bt_radiometry`).
-- **Standard & Third-Party Clip Metadata (`BtMetadataLockableBlob`)**: stored in `project.xml` `<LocableBlobSet>` with `<BlobOwner>` set to the clip's `<BtVideoInfo>` `DbId` (or `<BtAudioInfo>` `DbId` for audio-only items). Its `FieldsBlob` is a version-1 keyed-dict (`BlobData`) wrapping a `10001`-version `0x80`/`0x81` protobuf whose field `2` begins with an 8-byte header `[1_000_001: u32be][inner_len: u32be]` followed by an inner protobuf:
-  - Repeated field `2`: standard metadata entries (`f1` = varint enum ID, `f2` = UTF-8 value) — verified IDs include `64` (`Description`), `65` (`Comments`), `66` (`Scene`), `67` (`Shot`), `68` (`Take`), `69` (`Angle`), `74` (`Keywords`), `78` (`Shoot Day`), `80` (`Camera #`), `88` (`Location`), `96` (`Camera Manufacturer`), `97` (`Camera Type`), `100` (`Camera Notes`), `107` (`ISO`), `115` (`LUT Used`), `116` (`Lens Type`), `211` (`Audio Notes`), `304` (`Production Name`), and `336` (`Director`).
-  - Repeated field `4`: arbitrary third-party / MAM plugin metadata entries (`f1` = UTF-8 key, `f2` = UTF-8 value, surfaced in Resolve's `GetThirdPartyMetadata` / `SetThirdPartyMetadata` API; `Column.Intrinsic.TapeName` maps bidirectionally to Premiere `<ClipLoggingInfo><TapeName>`). Implemented in `crates/nle-resolve/src/state.rs`.
+- **Standard & Third-Party Clip Metadata (`BtMetadataLockableBlob` & `Sm2MpItemLockableBlob`)**: stored in `project.xml` `<LocableBlobSet>` with `<BlobOwner>` set to the clip's `<BtVideoInfo>` / `<BtAudioInfo>` `DbId` (`BtMetadataLockableBlob`, metadata at `f2`) or Media Pool item `DbId` (`Sm2MpItemLockableBlob`, metadata at `f3` and clip color at `f5`). The `FieldsBlob` wraps a `10001`-version `0x80`/`0x81` protobuf whose metadata payload begins with an 8-byte header `[1_000_001: u32be][inner_len: u32be]` followed by an inner protobuf:
+  - Repeated field `2`: standard metadata entries (`f1` = varint enum ID, `f2` = UTF-8 value) — verified IDs include `24` (`Date Recorded`), `64` (`Description`), `65` (`Comments`), `66` (`Scene`), `67` (`Shot`), `68` (`Take`), `69` (`Angle`), `74` (`Keywords`), **`77` (`Good Take`, `"1"` = true / `"2"` = false)**, `78` (`Shoot Day`), `80` (`Camera #`), `88` (`Location`), `96` (`Camera Manufacturer`), `97` (`Camera Type`), `98` (`Camera Serial #`), `100` (`Camera Notes`), `104` (`Camera FPS`), `107` (`ISO`), `108` (`White Balance Kelvin`), `110` (`Camera Model`), `112` (`Camera Firmware`), `113` (`Color Space`), `115` (`LUT Used`), `116` (`Lens Type`), `134` (`Shutter Angle`), `135` (`Shutter`), `146` (`Aspect Ratio`), `211` (`Audio Notes`), `304` (`Production Name`), and `336` (`Director`).
+  - Repeated field `4`: arbitrary third-party / MAM plugin metadata entries (`f1` = UTF-8 key, `f2` = UTF-8 value, e.g. `Mimir.Item.Id`, `Mimir.Artifact`; `Column.Intrinsic.TapeName` maps bidirectionally to Premiere `<ClipLoggingInfo><TapeName>`). Implemented in `crates/nle-resolve/src/state.rs`.
 
-## 6. Fairlight FlexBus Mixer & Stereo/Mono Audio Tracks (`FLStudioModelBA`)
+## 6. Fairlight FlexBus Mixer, 5.1 Surround & Multi-Bus/Send Routing (`FLStudioModelBA`)
 
 Stored inside `<Sm2Sequence><FieldsBlob>` under key `"FLStudioModelBA"` as Qt `qCompress` (`[u32be uncompressed_len][zlib]`). Its final `66 88 66 77` (`LastClient`) chunk contains columnar tables framed as `[u32le section_id]` followed by `(version=1, field_id, count, values)` records terminated by `0`:
-- **Section `0` (Track channels)**: `0x0B4`/`0x0B8`/`0x0B9`/`0x0BA` encode stereo vs. mono channel width (`2` stereo / `1` mono, matching `<Sm2TiTrack><SubType>` `0` stereo / `1` mono and `VirtualAudioTrackBA` `AudioType` `0` / `1`), `0x0BC` track names, `0x400`/`0x40B` assigned target bus index, and `0x458` timeline audio track index (`0xFFFF_FFFF` on stereo secondary channels).
-- **Section `7` (FlexBus buses)**: `0x0AA` main bus flag, `0x0BC` bus names, `0x10A`/`0x145`/`0x1A5` main vs. submix bus flags, `0x400`/`0x40B` parent bus routing index (`0xFFFF_FFFF` for main output bus), and `0x458` strip ID (`track_count + 1 + bus_idx`).
+- **Format Enum (`Sec0 0xBA` & `Sec7 0x1B4`)**: `1` = Mono, `2` = Stereo, **`13` = 5.1 Surround** (6 channels, matching `<Sm2TiTrack><SubType>` `0` = Stereo, `1` = Mono, **`4` = 5.1 Surround**, `256 + N` = Adaptive `N`-ch, and `VirtualAudioTrackBA` `AudioType` `4`).
+- **Section `0` (Track channels)**:
+  - `0x0AA` (`1` for surround, `0` mono/stereo), `0x0B4` (`0` mono, `1` multi-ch), `0x0B8` (`[1, …, -(width-1)]`), `0x0B9` (`[1..=width]`), `0x0BA` (format enum: `1`/`2`/`13`), `0x0BC` track names, `0x458` timeline audio track index (`0xFFFF_FFFF` on secondary channels of a multi-channel strip).
+  - **Direct Bus Outputs**: `0x400` = direct output count (`1..=10`), `0x40B` = primary bus index, `0x40C..0x414` = additional direct output bus indices (`0xFFFF_FFFF` unused).
+  - **FlexBus Sends**: `0x3FF` = send count (`0..=10`), `0x401..0x40A` = send target bus indices (`0xFFFF_FFFF` unused).
+- **Section `7` (FlexBus buses)**: `0x0AA` main bus flag, `0x0BC` bus names, `0x1B4` bus format enum (`1` mono, `2` stereo, **`13` 5.1 Surround**; surround buses also set `0x4B5 = 0`, `0x10 = 1`, `0x0E = 0`), `0x10A`/`0x145`/`0x1A5` main vs. submix bus flags, `0x400`/`0x40B` parent bus routing index (`0xFFFF_FFFF` for main output bus), and `0x458` strip ID (`track_count + 1 + bus_idx`).
 - **Post-bus tail**: Section `9` strip ID `0x458 = track_count`, `0x324 = track_count + bus_count`, `0x32F = track_count`. Implemented bidirectionally in `crates/nle-resolve/src/audio.rs`.
 
 ---
@@ -169,6 +183,10 @@ Each serial node `f7` carries Primary Corrector (`f1 = 1`) parameters under `f6.
 | `0x8600_0113` | `2248147219` | Mid/Detail | `ui * 1.0` (neutral `0.0`) |
 | `0x8600_0115` | `2248147221` | Temp | `ui * 1.0` (neutral `0.0`) |
 | `0x8600_0116` | `2248147222` | Tint | `ui * 1.0` (neutral `0.0`) |
+| `0x8600_0052..54` | `2248147026..028` | Blur / Sharpen Radius `R, G, B` | `f1: f32` delta from neutral `0.50` (negative = Sharpen, e.g. `-0.02` at UI `0.48`); enable `0x8600_0136` (`f2 = 2`) |
+| `0x8600_0506..09` | `2248148230..233` | Custom Curves `R, G, B, Luma` | `f8` message with repeated `f1` `{ f1: f32 x, f2: f32 y }` in `0..1023` (leading `(-1024, -1024)` sentinel); enables `0x8600_00BB/BD/BE/BF` (`f2 = 4`) |
+| `0x8600_0301..03` | `2248147713..715` | HDR Wheels Contrast / Pivot / Sat | `f1: f32` globals; zones in `0x8600_0305` (`f16` repeated `f1` `{ f1: name, f2: exp, f5: temp, f6: tint, f7: sat }`); enable `0x8600_0309` (`f2 = 4`); node tool `0xC000_00DB` (`f4 = 1`) |
+| `0x8600_0600..07` | `2248148480..487` | ColorSlice | `0x8600_0600..05` (`f1: f32` 6 globals), `0x8600_0606` (`f24` repeated `f1` `{ f1: 1, f2: density, f3: sat, f4: hue }` for 7 slices), `0x8600_0607` (`f12.f1` tail bytes); node tool `0xC000_00DC` (`f4 = 1`) |
 
 ### Inspector Stabilization (`f3`, Corrector `10`)
 

@@ -29,6 +29,8 @@ mod tests {
                     id: "m1".into(),
                     name: "A001_C001.mov".into(),
                     path: "/Volumes/RAID/Dailies/A001_C001.mov".into(),
+                    proxy_path: None,
+                    audio_track_mappings: Vec::new(),
                     media_kind: MediaKind::Video,
                     width: 1920,
                     height: 1080,
@@ -51,6 +53,8 @@ mod tests {
                     id: "m2".into(),
                     name: "B002_SlowMo.mov".into(),
                     path: "/Volumes/RAID/Dailies/B002_SlowMo.mov".into(),
+                    proxy_path: None,
+                    audio_track_mappings: Vec::new(),
                     media_kind: MediaKind::Video,
                     width: 1920,
                     height: 1080,
@@ -91,6 +95,8 @@ mod tests {
                     solo: false,
                     audio_channels: 0,
                     output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
                     clips: vec![
                         Clip {
                             id: "c1".into(),

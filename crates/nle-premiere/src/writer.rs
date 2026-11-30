@@ -32,6 +32,15 @@ const TICKS_PER_48KHZ_SAMPLE: i64 = 5_292_000;
 
 const LAYOUT_MONO: &str = r#"[{"channellabel":0}]"#;
 const LAYOUT_STEREO: &str = r#"[{"channellabel":100},{"channellabel":101}]"#;
+const LAYOUT_51: &str = r#"[{"channellabel":100},{"channellabel":101},{"channellabel":102},{"channellabel":103},{"channellabel":104},{"channellabel":105}]"#;
+
+fn premiere_channel_type_and_layout(channels: u32) -> (u32, &'static str) {
+    match channels {
+        1 => (0, LAYOUT_MONO),
+        6 => (2, LAYOUT_51),
+        _ => (1, LAYOUT_STEREO),
+    }
+}
 
 const COLOR_SPACE_709_8BIT: &str = r#"{"baseColorProfile":{"colorProfileData":"AQAAAGQAAAA=","colorProfileName":"BT.709,8-bit,Display-Referred"},"baseProfileType":1,"colorSpaceMetadata":{"peakLuminance":100}}"#;
 const COLOR_MGMT_PROJECT: &str =
@@ -409,6 +418,8 @@ impl<'a> PrprojBuilder<'a> {
                         id: id_key,
                         name: clip.name.clone(),
                         path: clip.media_path.clone(),
+                        proxy_path: None,
+                        audio_track_mappings: Vec::new(),
                         media_kind: clip.media_kind,
                         width: clip.source_width,
                         height: clip.source_height,
@@ -472,8 +483,20 @@ impl<'a> PrprojBuilder<'a> {
             let effective_ch = asset.audio_channels.max(placed_max_ch);
             let uses_discrete_mono = media_uses_discrete_mono.contains(&asset.id)
                 || media_uses_discrete_mono.contains(&asset.path);
-            let is_multi_mono =
-                needs_audio && (effective_ch > 2 || (effective_ch >= 2 && uses_discrete_mono));
+            let has_explicit_51 = asset
+                .audio_track_mappings
+                .iter()
+                .any(|m| m.enabled && m.channels == 6);
+            let is_surround_51 = has_explicit_51
+                || (effective_ch == 6
+                    && !uses_discrete_mono
+                    && !asset
+                        .audio_track_mappings
+                        .iter()
+                        .any(|m| m.enabled && m.channels == 1));
+            let is_multi_mono = needs_audio
+                && !is_surround_51
+                && (effective_ch > 2 || (effective_ch >= 2 && uses_discrete_mono));
             let handle =
                 self.emit_media_asset(asset, needs_audio, effective_ch, is_multi_mono);
             if !asset.id.is_empty() {
@@ -746,8 +769,11 @@ impl<'a> PrprojBuilder<'a> {
         let dur_ticks = fps.frames_to_adobe_ticks(dur_frames);
         let start_tc_ticks = fps.frames_to_adobe_ticks(asset.source_tc_frame.max(0));
         let is_video = asset.media_kind != MediaKind::Audio;
+        let is_51 = !is_multi_mono && (effective_audio_channels == 6 || asset.audio_channels == 6);
         let ch_total = if is_multi_mono {
             effective_audio_channels.max(2)
+        } else if is_51 {
+            6
         } else if effective_audio_channels == 1 || asset.audio_channels == 1 {
             1
         } else {
@@ -757,12 +783,20 @@ impl<'a> PrprojBuilder<'a> {
         let audio_layout = if is_multi_mono {
             let entries: Vec<&str> = vec!["{\"channellabel\":0}"; ch_total as usize];
             format!("[{}]", entries.join(","))
+        } else if is_51 {
+            LAYOUT_51.to_string()
         } else if is_stereo {
             LAYOUT_STEREO.to_string()
         } else {
             LAYOUT_MONO.to_string()
         };
-        let audio_channel_type = if is_stereo { 1 } else { 0 };
+        let audio_channel_type = if is_51 {
+            2
+        } else if is_stereo {
+            1
+        } else {
+            0
+        };
         let sample_rate = asset.audio_sample_rate.max(8_000) as i64;
         let sample_ticks = ADOBE_TICKS_PER_SECOND / sample_rate;
         let w = if asset.width > 0 { asset.width } else { 1920 };
@@ -993,7 +1027,7 @@ impl<'a> PrprojBuilder<'a> {
                      \t</AudioComponentChain>"
                 ));
                 master_audio_chain_ids.push(ach_id);
-                master_channel_groups_id = Some(self.emit_channel_groups(is_stereo));
+                master_channel_groups_id = Some(self.emit_channel_groups(ch_total));
             }
         }
 
@@ -1139,9 +1173,13 @@ impl<'a> PrprojBuilder<'a> {
         grp_id
     }
 
-    fn emit_channel_groups(&mut self, is_stereo: bool) -> u64 {
-        let ch_count = if is_stereo { 2u32 } else { 1u32 };
-        let ch_type = if is_stereo { 1u32 } else { 0u32 };
+    fn emit_channel_groups(&mut self, channels: u32) -> u64 {
+        let ch_count = match channels {
+            1 => 1u32,
+            6 => 6u32,
+            _ => 2u32,
+        };
+        let (ch_type, _) = premiere_channel_type_and_layout(ch_count);
         let mut ch_ids = Vec::new();
         for ch in 0..ch_count {
             let cid = self.alloc_id();
@@ -1339,6 +1377,7 @@ impl<'a> PrprojBuilder<'a> {
             1,
             0,
             main_bus_name,
+            main_bus.map(|b| b.channels).unwrap_or(2),
             None,
             &master_sources,
         );
@@ -1364,6 +1403,7 @@ impl<'a> PrprojBuilder<'a> {
                     track_num,
                     s_idx,
                     Some(bus.name.as_str()),
+                    bus.channels,
                     assign_parent,
                     sources,
                 );
@@ -1618,7 +1658,7 @@ impl<'a> PrprojBuilder<'a> {
             seq_handle.video_source_id,
             Uuid::new_v4()
         ));
-        let seq_cg_id = self.emit_channel_groups(true);
+        let seq_cg_id = self.emit_channel_groups(2);
         self.push(format!(
             "\t<MasterClip ObjectUID=\"{}\" ClassID=\"fb11c33a-b0a9-4465-aa94-b6d5db2628cf\" Version=\"12\">\n\
              \t\t<LoggingInfo ObjectRef=\"{seq_log_id}\" />\n\
@@ -1797,7 +1837,8 @@ impl<'a> PrprojBuilder<'a> {
             }
         }
 
-        let (track_chain_id, panner_id) = self.emit_audio_track_mixer_components(false);
+        let (track_chain_id, panner_id) =
+            self.emit_audio_track_mixer_components(false, track.audio_channels);
 
         let mut clips_xml = String::new();
         for (i, id) in item_ids.iter().enumerate() {
@@ -1858,7 +1899,9 @@ impl<'a> PrprojBuilder<'a> {
                     .map(|h| h.is_stereo && !h.is_multi_mono)
                     .unwrap_or(false)
         });
-        let channel_type_el = if track.audio_channels == 1 && !track_has_stereo_clip {
+        let channel_type_el = if track.audio_channels == 6 {
+            "\t\t\t<ChannelType>2</ChannelType>\n"
+        } else if track.audio_channels == 1 && !track_has_stereo_clip {
             "\t\t\t<ChannelType>0</ChannelType>\n"
         } else {
             ""
@@ -1921,10 +1964,12 @@ impl<'a> PrprojBuilder<'a> {
         track_num_id: usize,
         track_index: usize,
         name: Option<&str>,
+        channels: u32,
         assign_parent: Option<usize>,
         sources: &[(bool, String)],
     ) {
-        let (chain_id, panner_id) = self.emit_audio_track_mixer_components(is_master);
+        let (ch_type, layout) = premiere_channel_type_and_layout(channels);
+        let (chain_id, panner_id) = self.emit_audio_track_mixer_components(is_master, channels);
         let inlet_id = self.alloc_id();
         let mut sources_xml = String::new();
         for (i, (is_uref, id)) in sources.iter().enumerate() {
@@ -1943,7 +1988,7 @@ impl<'a> PrprojBuilder<'a> {
              \t\t<Sources Version=\"1\">\n\
              {sources_xml}\
              \t\t</Sources>\n\
-             \t\t<AudioChannelLayout>{LAYOUT_STEREO}</AudioChannelLayout>\n\
+             \t\t<AudioChannelLayout>{layout}</AudioChannelLayout>\n\
              \t</AudioTrackInlet>"
         ));
         let sub_type = if is_master { 3 } else { 2 };
@@ -1951,6 +1996,11 @@ impl<'a> PrprojBuilder<'a> {
             "\t\t\t<Assign>0</Assign>\n".to_string()
         } else if let Some(parent_num) = assign_parent {
             format!("\t\t\t<Assign>{parent_num}</Assign>\n")
+        } else {
+            String::new()
+        };
+        let channel_type_el = if ch_type != 1 {
+            format!("\t\t\t<ChannelType>{ch_type}</ChannelType>\n")
         } else {
             String::new()
         };
@@ -1969,6 +2019,7 @@ impl<'a> PrprojBuilder<'a> {
              \t\t\t<SubType>{sub_type}</SubType>\n\
              {assign_el}\
              \t\t\t<NextPannerID>4294967279</NextPannerID>\n\
+             {channel_type_el}\
              \t\t</AudioTrack>\n\
              \t\t<Track Version=\"4\">\n\
              \t\t\t<Node Version=\"1\">\n\
@@ -1988,7 +2039,8 @@ impl<'a> PrprojBuilder<'a> {
         ));
     }
 
-    fn emit_audio_track_mixer_components(&mut self, is_master: bool) -> (u64, u64) {
+    fn emit_audio_track_mixer_components(&mut self, is_master: bool, channels: u32) -> (u64, u64) {
+        let (ch_type, layout) = premiere_channel_type_and_layout(channels);
         let vol_param = self.alloc_id();
         self.push(format!(
             "\t<AudioComponentParam ObjectID=\"{vol_param}\" ClassID=\"a714635e-a628-4b27-9d59-77eba47dbc1a\" Version=\"10\">\n\
@@ -2016,10 +2068,10 @@ impl<'a> PrprojBuilder<'a> {
              \t\t\t\t</Params>\n\
              \t\t\t\t<ID>1</ID>\n\
              \t\t\t</Component>\n\
-             \t\t\t<AudioChannelLayout>{LAYOUT_STEREO}</AudioChannelLayout>\n\
+             \t\t\t<AudioChannelLayout>{layout}</AudioChannelLayout>\n\
              \t\t\t<AudioComponentType>1</AudioComponentType>\n\
              \t\t\t<FrameRate>{TICKS_PER_48KHZ_SAMPLE}</FrameRate>\n\
-             \t\t\t<ChannelType>1</ChannelType>\n\
+             \t\t\t<ChannelType>{ch_type}</ChannelType>\n\
              \t\t</AudioComponent>\n\
              \t</AudioFader>"
         ));
@@ -2028,10 +2080,10 @@ impl<'a> PrprojBuilder<'a> {
             "\t<AudioMeter ObjectID=\"{meter_id}\" ClassID=\"72ea4700-f615-11d5-abc4-c186585e63e0\" Version=\"2\">\n\
              \t\t<AudioComponent Version=\"3\">\n\
              \t\t\t<Component Version=\"7\"><ID>2</ID></Component>\n\
-             \t\t\t<AudioChannelLayout>{LAYOUT_STEREO}</AudioChannelLayout>\n\
+             \t\t\t<AudioChannelLayout>{layout}</AudioChannelLayout>\n\
              \t\t\t<AudioComponentType>2</AudioComponentType>\n\
              \t\t\t<FrameRate>{TICKS_PER_48KHZ_SAMPLE}</FrameRate>\n\
-             \t\t\t<ChannelType>1</ChannelType>\n\
+             \t\t\t<ChannelType>{ch_type}</ChannelType>\n\
              \t\t</AudioComponent>\n\
              \t</AudioMeter>"
         ));
@@ -2044,26 +2096,26 @@ impl<'a> PrprojBuilder<'a> {
              \t\t\t\t<Component Index=\"1\" ObjectRef=\"{meter_id}\" />\n\
              \t\t\t</Components>\n\
              \t\t</ComponentChain>\n\
-             \t\t<AudioChannelLayout>{LAYOUT_STEREO}</AudioChannelLayout>\n\
-             \t\t<ChannelType>1</ChannelType>\n\
+             \t\t<AudioChannelLayout>{layout}</AudioChannelLayout>\n\
+             \t\t<ChannelType>{ch_type}</ChannelType>\n\
              \t</AudioComponentChain>"
         ));
 
         let panner_id = self.alloc_id();
-        if is_master {
+        if is_master || ch_type == 2 {
             self.push(format!(
                 "\t<DefaultPanProcessor ObjectID=\"{panner_id}\" ClassID=\"33a94282-ee2c-11d5-abc4-c1cd7f9e3c10\" Version=\"2\">\n\
                  \t\t<PanProcessor Version=\"3\">\n\
                  \t\t\t<AudioComponent Version=\"3\">\n\
                  \t\t\t\t<Component Version=\"7\"><ID>4294967280</ID></Component>\n\
-                 \t\t\t\t<AudioChannelLayout>{LAYOUT_STEREO}</AudioChannelLayout>\n\
+                 \t\t\t\t<AudioChannelLayout>{layout}</AudioChannelLayout>\n\
                  \t\t\t\t<AudioComponentType>0</AudioComponentType>\n\
                  \t\t\t\t<FrameRate>{TICKS_PER_48KHZ_SAMPLE}</FrameRate>\n\
-                 \t\t\t\t<ChannelType>1</ChannelType>\n\
+                 \t\t\t\t<ChannelType>{ch_type}</ChannelType>\n\
                  \t\t\t</AudioComponent>\n\
                  \t\t</PanProcessor>\n\
-                 \t\t<DefaultPannerOutputChannelType>1</DefaultPannerOutputChannelType>\n\
-                 \t\t<DefaultPannerInputChannelType>1</DefaultPannerInputChannelType>\n\
+                 \t\t<DefaultPannerOutputChannelType>{ch_type}</DefaultPannerOutputChannelType>\n\
+                 \t\t<DefaultPannerInputChannelType>{ch_type}</DefaultPannerInputChannelType>\n\
                  \t</DefaultPanProcessor>"
             ));
         } else {
@@ -2086,10 +2138,10 @@ impl<'a> PrprojBuilder<'a> {
                  \t\t\t\t\t</Params>\n\
                  \t\t\t\t\t<ID>4294967280</ID>\n\
                  \t\t\t\t</Component>\n\
-                 \t\t\t\t<AudioChannelLayout>{LAYOUT_STEREO}</AudioChannelLayout>\n\
+                 \t\t\t\t<AudioChannelLayout>{layout}</AudioChannelLayout>\n\
                  \t\t\t\t<AudioComponentType>0</AudioComponentType>\n\
                  \t\t\t\t<FrameRate>{TICKS_PER_48KHZ_SAMPLE}</FrameRate>\n\
-                 \t\t\t\t<ChannelType>1</ChannelType>\n\
+                 \t\t\t\t<ChannelType>{ch_type}</ChannelType>\n\
                  \t\t\t</AudioComponent>\n\
                  \t\t</PanProcessor>\n\
                  \t</StereoToStereoPanProcessor>"
@@ -2623,18 +2675,16 @@ impl<'a> PrprojBuilder<'a> {
         let is_stereo = media_handle.map(|h| h.is_stereo).unwrap_or(true);
         let is_multi_mono = media_handle.map(|h| h.is_multi_mono).unwrap_or(false);
         let start_ch = clip.audio_channel.saturating_sub(1);
-        let ch_count = if is_multi_mono || track_channels == 1 || clip.audio_channel > 1 {
+        let ch_count = if track_channels == 6 && clip.audio_channel <= 1 {
+            6
+        } else if is_multi_mono || track_channels == 1 || clip.audio_channel > 1 {
             1
         } else if track_channels >= 2 || (is_stereo && start_ch == 0) {
             2
         } else {
             1
         };
-        let audio_layout = if ch_count >= 2 {
-            LAYOUT_STEREO
-        } else {
-            LAYOUT_MONO
-        };
+        let (_, audio_layout) = premiere_channel_type_and_layout(ch_count);
         let secondary_idx_xml = if ch_count == 1 && start_ch > 0 {
             format!("\t\t<SecondaryIndex>{start_ch}</SecondaryIndex>\n")
         } else {
@@ -2723,7 +2773,7 @@ impl<'a> PrprojBuilder<'a> {
             ((clip.end_frame - clip.start_frame).max(1) as f64) / fps.as_f64().max(1.0);
         let chain_id = self.emit_audio_component_chain(
             clip,
-            ch_count >= 2,
+            ch_count,
             audio_layout,
             in_ticks,
             speed_factor,
@@ -3507,7 +3557,7 @@ impl<'a> PrprojBuilder<'a> {
     fn emit_audio_component_chain(
         &mut self,
         clip: &Clip,
-        is_stereo: bool,
+        channels: u32,
         audio_layout: &str,
         in_ticks: i64,
         speed_factor: f64,
@@ -3584,18 +3634,22 @@ impl<'a> PrprojBuilder<'a> {
             ));
         }
 
-        let (channel_type, filter_match_name, channel_config) = if is_stereo {
-            (
+        let (channel_type, filter_match_name, channel_config) = match channels {
+            6 => (
+                2,
+                "Internal Volume 5.1",
+                r#"{"in":[{"layout":[100,101,102,103,104,105],"name":"5.1 In","type":0}],"out":[{"layout":[100,101,102,103,104,105],"name":"5.1 Out","type":0}]}"#,
+            ),
+            2.. => (
                 1,
                 "Internal Volume Stereo",
                 r#"{"in":[{"layout":[100,101],"name":"Stereo In","type":0}],"out":[{"layout":[100,101],"name":"Stereo Out","type":0}]}"#,
-            )
-        } else {
-            (
+            ),
+            _ => (
                 0,
                 "Internal Volume Mono",
                 r#"{"in":[{"layout":[0],"name":"Mono In","type":0}],"out":[{"layout":[0],"name":"Mono Out","type":0}]}"#,
-            )
+            ),
         };
 
         let mut audio_comp_ids: Vec<u64> = Vec::new();
@@ -3871,6 +3925,30 @@ impl<'a> PrprojBuilder<'a> {
                 comp_ids.push(self.emit_lumetri_component(lum, next_comp_id));
                 next_comp_id += 1;
                 report.grades_attached += 1;
+
+                let mut approx_parts: Vec<&str> = Vec::new();
+                if lum.curves.as_ref().is_some_and(|c| !c.is_empty()) {
+                    approx_parts.push("Custom RGB/Luma Curves");
+                }
+                if lum.hue.is_some_and(|h| h.abs() > 1e-4) {
+                    approx_parts.push("Primary Hue Rotation");
+                }
+                if lum.color_slice.as_ref().is_some_and(|cs| !cs.is_empty()) {
+                    approx_parts.push("ColorSlice");
+                }
+                if !approx_parts.is_empty() {
+                    report.messages.push(ConversionMessage {
+                        severity: Severity::Warning,
+                        code: "COLOR_GRADE_PARTIAL".into(),
+                        sequence: None,
+                        clip: Some(clip.name.clone()),
+                        message: format!(
+                            "Lumetri Color attached for '{}', but Resolve-specific {} adjustments do not have a 1:1 Premiere parameter and may need manual refinement.",
+                            lum.display_name,
+                            approx_parts.join(", ")
+                        ),
+                    });
+                }
             }
         }
         let has_stabilization = clip.effects.iter().any(|e| {
@@ -4407,11 +4485,12 @@ impl<'a> PrprojBuilder<'a> {
 
     fn emit_lumetri_component(&mut self, lum: &LumetriData, comp_id_num: u32) -> u64 {
         let mut params = Vec::new();
-        // Premiere Lumetri has no standalone 4th Offset wheel; fold Resolve Primary Offset RGB
-        // gently into Temperature, Tint, and Exposure so global warm/cool/luma shifts survive.
+        // Premiere Lumetri has no standalone 4th Offset wheel or Resolve HDR zone wheels;
+        // fold Primary Offset RGB and HDR Global zone gently into Basic Correction.
         let mut temp = lum.temperature.unwrap_or(0.0);
         let mut tint = lum.tint.unwrap_or(0.0);
         let mut exp = lum.exposure.unwrap_or(0.0);
+        let mut sat = lum.saturation;
         if let Some([or, og, ob]) = lum.offset_rgb
             && [or, og, ob].iter().all(|v| v.is_finite())
         {
@@ -4420,6 +4499,51 @@ impl<'a> PrprojBuilder<'a> {
             temp = (temp + (or - ob) * 120.0).clamp(-100.0, 100.0);
             tint = (tint + ((or + ob) * 0.5 - og) * 120.0).clamp(-100.0, 100.0);
         }
+        if let Some(ref hdr) = lum.hdr_grade {
+            if let Some(global) = hdr
+                .zones
+                .iter()
+                .find(|z| z.name.eq_ignore_ascii_case("global"))
+            {
+                if lum.exposure.is_none() && global.exposure.is_finite() && global.exposure.abs() > 1e-4
+                {
+                    exp = (exp + global.exposure).clamp(-5.0, 5.0);
+                }
+                if lum.temperature.is_none()
+                    && let Some(ht) = global.temp
+                    && ht.is_finite()
+                    && ht.abs() > 1e-4
+                {
+                    temp = (temp + ht * 100.0).clamp(-100.0, 100.0);
+                }
+                if lum.tint.is_none()
+                    && let Some(hti) = global.tint
+                    && hti.is_finite()
+                    && hti.abs() > 1e-4
+                {
+                    tint = (tint + hti * 100.0).clamp(-100.0, 100.0);
+                }
+                if sat.is_none()
+                    && let Some(hs) = global.saturation
+                    && hs.is_finite()
+                    && (hs - 1.0).abs() > 1e-4
+                {
+                    sat = Some((hs * 100.0).clamp(0.0, 200.0));
+                }
+            }
+        }
+        // Approximate negative Resolve Color-page Blur radius (sharpen) into Lumetri Creative Sharpen
+        // when no explicit Mid/Detail Sharpen value is set.
+        let eff_sharpen = lum.sharpen.or_else(|| {
+            lum.blur_radius_rgb.and_then(|[r, g, b]| {
+                let avg = (r + g + b) / 3.0;
+                if avg.is_finite() && avg < -1e-4 {
+                    Some((-avg * 1000.0).clamp(0.0, 100.0))
+                } else {
+                    None
+                }
+            })
+        });
         let has_basic = lum.temperature.is_some()
             || temp.abs() > 1e-6
             || lum.tint.is_some()
@@ -4431,7 +4555,7 @@ impl<'a> PrprojBuilder<'a> {
             || lum.shadows.is_some()
             || lum.whites.is_some()
             || lum.blacks.is_some()
-            || lum.saturation.is_some();
+            || sat.is_some();
         if has_basic {
             params.push(self.emit_bool_param(" ", 3, true));
         }
@@ -4459,13 +4583,13 @@ impl<'a> PrprojBuilder<'a> {
         if let Some(v) = lum.blacks {
             params.push(self.emit_float_param("Blacks", 16, v, -100.0, 100.0, None, None));
         }
-        if let Some(v) = lum.saturation {
+        if let Some(v) = sat {
             params.push(self.emit_float_param("Saturation", 20, v, 0.0, 200.0, None, None));
         }
-        if lum.sharpen.is_some() || lum.vibrance.is_some() {
+        if eff_sharpen.is_some() || lum.vibrance.is_some() {
             params.push(self.emit_bool_param(" ", 23, true));
         }
-        if let Some(v) = lum.sharpen {
+        if let Some(v) = eff_sharpen {
             params.push(self.emit_float_param("Sharpen", 29, v, -100.0, 100.0, None, None));
         }
         if let Some(v) = lum.vibrance {
@@ -5465,6 +5589,8 @@ fn empty_track(index: usize, kind: TrackKind, name: &str) -> Track {
         solo: false,
         audio_channels: if kind == TrackKind::Audio { 2 } else { 0 },
         output_bus_id: None,
+        extra_output_bus_ids: Vec::new(),
+        send_bus_ids: Vec::new(),
         clips: Vec::new(),
         transitions: Vec::new(),
         markers: Vec::new(),

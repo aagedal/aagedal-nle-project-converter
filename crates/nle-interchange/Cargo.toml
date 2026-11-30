@@ -3,7 +3,7 @@ name = "nle-interchange"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Final Cut Pro FCPXML 1.8–1.15 / .fcpxmld & .fcpbundle, Kdenlive (.kdenlive), OpenTimelineIO (.otio/.otiod/.otioz), FCP7 XMEML v4/v5, CMX 3600 EDL (.edl), and AAF (.aaf) readers & writers"
+description = "Final Cut Pro FCPXML 1.8–1.15 / .fcpxmld & .fcpbundle, Avid Media Composer (.avp/.avb), Kdenlive (.kdenlive), OpenTimelineIO (.otio/.otiod/.otioz), FCP7 XMEML v4/v5, CMX 3600 EDL (.edl), and AAF (.aaf) readers & writers"
 
 [dependencies]
 nle-core.workspace = true

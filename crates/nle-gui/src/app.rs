@@ -843,6 +843,8 @@ impl ConverterApp {
                         "fcpbundle",
                         "fcpxml",
                         "fcpxmld",
+                        "avp",
+                        "avb",
                         "kdenlive",
                         "otio",
                         "otiod",
@@ -858,6 +860,7 @@ impl ConverterApp {
                     "Final Cut Pro Library / XML",
                     &["fcpbundle", "fcpxml", "fcpxmld"],
                 )
+                .add_filter("Avid Media Composer Project / Bin", &["avp", "avb"])
                 .add_filter("Kdenlive Project", &["kdenlive"])
                 .add_filter("OpenTimelineIO", &["otio", "otiod", "otioz"])
                 .add_filter("FCP7 XML (XMEML)", &["xml"])
@@ -916,7 +919,7 @@ impl ConverterApp {
 
         cx.spawn_in(window, async move |this, cx| {
             let mut dialog = rfd::AsyncFileDialog::new()
-                .set_title("Open Project Bundle (.fcpbundle, .fcpxmld, or .otiod)");
+                .set_title("Open Project Folder / Bundle (Avid Project, .fcpbundle, .fcpxmld, .otiod)");
             if let Some(dir) = last_dir {
                 dialog = dialog.set_directory(dir);
             }
@@ -1510,7 +1513,7 @@ impl ConverterApp {
                             .text_color(rgb(theme::MUTED))
                             .text_center()
                             .child(
-                                "Read Adobe Premiere Pro (.prproj), DaVinci Resolve (.drp/.drt), Final Cut Pro (.fcpbundle/.fcpxml/.fcpxmld), Kdenlive (.kdenlive), OpenTimelineIO (.otio/.otiod/.otioz), FCP7 XML (.xml), CMX 3600 EDL (.edl), and AAF (.aaf) directly in Rust, review effects interactively, and export ready-to-open projects. Drop a file here or open one below.",
+                                "Read Adobe Premiere Pro (.prproj), DaVinci Resolve (.drp/.drt), Final Cut Pro (.fcpbundle/.fcpxml/.fcpxmld), Avid Media Composer (project folder/.avp/.avb), Kdenlive (.kdenlive), OpenTimelineIO (.otio/.otiod/.otioz), FCP7 XML (.xml), CMX 3600 EDL (.edl), and AAF (.aaf) directly in Rust, review effects interactively, and export ready-to-open projects. Drop a file or folder here, or open one below.",
                             ),
                     )
                     .child(

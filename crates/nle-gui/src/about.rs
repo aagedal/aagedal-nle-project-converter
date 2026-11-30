@@ -221,6 +221,10 @@ impl Render for AboutWindow {
                                                 PillTone::Green,
                                             ))
                                             .child(theme::pill(
+                                                "Avid Media Composer (.avp / .avb)",
+                                                PillTone::Purple,
+                                            ))
+                                            .child(theme::pill(
                                                 "Kdenlive (.kdenlive)",
                                                 PillTone::Green,
                                             ))

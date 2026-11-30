@@ -1,4 +1,5 @@
 pub mod aaf;
+pub mod avid;
 pub mod edl;
 pub mod fcp7xml;
 pub mod fcpbundle;
@@ -7,6 +8,9 @@ pub mod kdenlive;
 pub mod otio;
 
 pub use aaf::{AafReader, AafWriter, parse_aaf_bytes, read_aaf_file, write_aaf_file};
+pub use avid::{
+    AvidReader, is_avid_project_dir, parse_avb_bytes, read_avid_bin_file, read_avid_project,
+};
 pub use edl::{EdlReader, EdlWriter, parse_edl_str, read_edl_file, write_edl_file};
 pub use fcp7xml::{
     Fcp7XmlReader, Fcp7XmlWriter, parse_fcp7_xml_str, read_fcp7_xml_file, write_fcp7_xml_file,

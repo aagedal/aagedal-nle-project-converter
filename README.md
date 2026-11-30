@@ -2,6 +2,8 @@
 
 # Aagedal NLE Project Converter
 
+> **Latest Release: [`v0.4.0-beta.1`](https://github.com/aagedal/aagedal-nle-project-converter/releases/tag/v0.4.0-beta.1)** — Signed & notarized **macOS** desktop app (Apple Silicon & Intel `.dmg`/`.zip`) + **Linux** and **Windows** `nle-convert` CLI builds. ([All Releases](https://github.com/aagedal/aagedal-nle-project-converter/releases))
+
 > **Beta Release** — Core Adobe Premiere Pro ↔ DaVinci Resolve, Final Cut Pro, Kdenlive, and Avid Media Composer conversions are actively tested against live NLE builds, though edge cases remain. **Always convert copies of production projects** and keep original project backups.
 
 A free, open-source (**GPL-3.0-or-later**) desktop GUI and CLI built in **100% Rust** (**Rust + GPUI**) that converts NLE project files directly — 100% locally, with zero cloud dependencies.
@@ -14,13 +16,14 @@ A free, open-source (**GPL-3.0-or-later**) desktop GUI and CLI built in **100% R
 
 Traditional FCP7 XML and FCPXML round-trips drop critical editorial, color, audio, and organizational data. Converting native project files directly preserves:
 
-1. **Full Project Structure, Unused Media & Custom Metadata** — Recreates nested bin / Media Pool hierarchies, keeps unplaced bin clips (skipping Premiere proxy duplicates), and transfers standard & custom/MAM clip metadata between Premiere Pro and DaVinci Resolve.
+1. **Full Project Structure, Unused Media, Linked Proxies & Custom Metadata** — Recreates nested bin / Media Pool hierarchies, keeps unplaced bin clips and linked proxy paths, and transfers standard (`Good Take`, Scene, Shot, Take, Reel, etc.) & custom/MAM clip metadata between Premiere Pro and DaVinci Resolve.
 2. **Live Nested Timelines, Compound Clips & Multicam Cuts** — Preserves native multicam angle cuts, compound clips, and nested sequences (Resolve's own FCPXML exporter turns nested timelines into gaps, and FCP7 XML detaches multicam and drops sequence markers). Optional `--flatten-nested` fallback is included when you want a flat conform timeline.
-3. **Color Grades & Tracked Censoring Masks** — Translates Lumetri Basic Correction, Creative Vibrance/Sharpen, and Color Wheels directly into DaVinci Resolve primary grade nodes (and back), plus tracked vector & negative/occlusion masks (with 3×3 homography tracking) and native Gaussian Blur / Mosaic censoring effects.
-4. **Eased Speed Ramps, Keyframe Curves & Clip Attributes** — Carries multi-point variable speed ramps (with smooth ease-in/out handles), true freeze frames, Transform/Crop/Opacity/Volume/Pan keyframe curves, fade handles, 26 blend modes, Flip H/V, and Interpret Footage / Clip Attributes (FPS override, Start TC, PAR, Alpha Mode, Data Levels).
-5. **Stereo/Mono Tracks & Multi-Bus Audio Routing** — Preserves stereo vs. mono track layouts and Premiere Submix ↔ Resolve Fairlight FlexBus routing alongside clip volume curves, pan, and pitch shift.
-6. **Direct `.fcpbundle` Input & Smart Plugin/Effect Mapping** — Reads Final Cut Pro `.fcpbundle` libraries directly without Final Cut Pro installed, detects locally installed cross-NLE plugins (Premiere MediaCore, Resolve OFX, FCP FxPlug/Motion, AU, VST3) for direct attachment, and places color-coded timeline review markers with original parameters for anything that needs manual attention.
-7. **Fast, Offline Native Rust App** — Single-language Rust workspace with a GPU-accelerated GPUI desktop app and scriptable `nle-convert` CLI — zero Electron, WebView, or Node runtime.
+3. **Titles, Subtitles / Captions & Adjustment Layers** — Converts Essential Graphics Titles, Resolve Basic & Fusion `Text+` titles, styled subtitle/caption tracks, Avid `Titler+`, Kdenlive `kdenlivetitle` + `.ass`/`.srt` sidecars, and Adjustment Layers/Clips (preserving grades, transforms, opacity, blend modes, and effects).
+4. **Color Grades & Tracked Censoring Masks** — Translates Lumetri Basic Correction, Creative Vibrance/Sharpen, and Color Wheels directly into DaVinci Resolve primary grade nodes (and back), round-trips Resolve DRX Primary Hue, Custom Curves, HDR Wheels, ColorSlice, and Color-page Blur/Sharpen, reads Avid primary grades, and carries tracked vector & negative/occlusion masks (with 3×3 homography tracking) plus native Gaussian Blur / Mosaic censoring effects.
+5. **Eased Speed Ramps, Keyframe Curves & Clip Attributes** — Carries multi-point variable speed ramps (with smooth ease-in/out handles), true freeze frames, Transform/Crop/Opacity/Volume/Pan & AI Smart Reframe Bezier keyframe curves, fade handles, 26 blend modes, Flip H/V, and Interpret Footage / Clip Attributes (FPS override, Start TC, PAR, Alpha Mode, Data Levels).
+6. **Mono, Stereo, 5.1 Surround & Multi-Bus Audio Routing** — Preserves mono, multi-mono MXF, stereo, and 5.1 surround track/bus layouts (`LAYOUT_51` ↔ Fairlight `SubType` / `VirtualAudioTracksBA` channel mapping) plus Premiere Submix ↔ Resolve Fairlight FlexBus direct outs & sends alongside clip volume curves, pan, and pitch shift.
+7. **Direct `.fcpbundle` & Avid `.avp`/`.avb` Input + Smart Plugin/Effect Mapping** — Reads Final Cut Pro `.fcpbundle` libraries and Avid Media Composer projects/bins directly without either NLE installed, detects locally installed cross-NLE plugins (Premiere MediaCore, Resolve OFX, FCP FxPlug/Motion, AU, VST3) for direct attachment, and places color-coded timeline review markers with original parameters for anything that needs manual attention.
+8. **Fast, Offline Native Rust App** — Single-language Rust workspace with a GPU-accelerated GPUI desktop app and scriptable `nle-convert` CLI — zero Electron, WebView, or Node runtime.
 
 ---
 
@@ -32,11 +35,11 @@ Traditional FCP7 XML and FCPXML round-trips drop critical editorial, color, audi
 | **DaVinci Resolve** (`.drp` / `.drt`) | Yes | Yes (`.drp`) | Live-verified on **DaVinci Resolve Studio 21.2** (`DbPrjVer="17"`). Use `.fcpxml`/`.otio` for older Resolve versions. |
 | **Final Cut Pro** (`.fcpbundle`, `.fcpxml`, `.fcpxmld`) | Yes | Yes (`.fcpxml`) | Pure-Rust reader & `.fcpxml` 1.11 writer live-verified on **Final Cut Pro 11**. |
 | **Avid Media Composer** (project folder, `.avp`, `.avb`) | Yes | Via `.aaf` | Pure-Rust `DomainDJBO` / `AObjDoc` reader verified on **Media Composer 26.8** (bins, multi-track video & individually trimmed mono audio, `PVOL` gain/pan & `CTRL` volume keyframes, `Avid Titler+`, tracked `BZFX` Paint/Blur masks, `EFF2_RGB_COLOR_CORRECTION` grades, and video/audio dissolves). |
-| **Kdenlive** (`.kdenlive`) | Yes | Yes | Pure-Rust MLT 7 / Kdenlive 23–26+ reader & writer (multi-track video/audio, multi-mono channels, `timewarp`, `timeremap` speed ramps, `qtblend` transform/opacity/blend, fades, transitions, titles, `.ass`/`.srt` subtitles, groups, guides & bins). |
-| **OpenTimelineIO** (`.otio`, `.otiod`, `.otioz`) | Yes | Yes (`.otio`) | Single & multi-timeline collections; auto-flattens nested/multicam clips on write. |
-| **FCP7 XML** (`.xml`) | Yes | Yes | XMEML v4/v5 (reader auto-detects `<fcpxml>` in `.xml`); auto-flattens nested/multicam clips on write. |
+| **Kdenlive** (`.kdenlive`) | Yes | Yes | Pure-Rust MLT 7 / Kdenlive 23–26+ reader & writer verified on **Kdenlive 26.08.3** (multi-track video/audio, multi-mono channels, `timewarp`, `timeremap` speed ramps, `qtblend` transform/opacity/blend, fades, transitions, titles, `.ass`/`.srt` subtitles, groups, guides & bins). |
+| **OpenTimelineIO** (`.otio`, `.otiod`, `.otioz`) | Yes | Yes (`.otio`) | Single & multi-timeline collections, `Resolve_OTIO` effects/titles/adjustment clips, and `.otioz` embedded bundle media extraction (`--extract-bundle-media`); auto-flattens nested/multicam clips on write. |
+| **FCP7 XML** (`.xml`) | Yes | Yes | XMEML v4/v5 (reader auto-detects `<fcpxml>` in `.xml`, parses `<generatoritem>` titles & Resolve `Slug` adjustment/Fusion clips); auto-flattens nested/multicam clips on write. |
 | **CMX 3600 EDL** (`.edl`) | Yes | Yes | Cuts, dissolves/wipes, `M2` retimes, source paths, markers, and `A1`–`A4` audio. |
-| **AAF** (`.aaf`) | Yes | Experimental | Pure-Rust OLE2/CFB AAF v1.1 reader & writer (output pending live Avid/Pro Tools verification). |
+| **AAF** (`.aaf`) | Yes | Experimental | Pure-Rust OLE2/CFB AAF v1.1 reader & writer (`NestedScope` multi-track video, fades, `OPDEF_AUDIO_GAIN`, PAR; output pending live Avid/Pro Tools verification). |
 
 > **Full Feature Breakdown:** See **[docs/SUPPORTED_FEATURES.md](docs/SUPPORTED_FEATURES.md)** for the complete feature-by-feature compatibility matrix and known limitations.
 
@@ -44,7 +47,9 @@ Traditional FCP7 XML and FCPXML round-trips drop critical editorial, color, audi
 
 ## Building & Running
 
-Requires the Rust toolchain (`cargo` / `rustc`, Rust edition 2024).
+Pre-built signed & notarized macOS apps and Linux/Windows CLI archives are available on the **[Releases page](https://github.com/aagedal/aagedal-nle-project-converter/releases/tag/v0.4.0-beta.1)**.
+
+To build from source, you need the Rust toolchain (`cargo` / `rustc`, Rust edition 2024):
 
 ```bash
 # Run all workspace unit & round-trip tests
@@ -57,6 +62,7 @@ cargo run -p nle-gui
 cargo build --release -p nle-gui -p nle-cli
 
 # Package a macOS .app bundle, .dmg, and .zip into dist/
+# (set CODESIGN_IDENTITY and --notarize-profile for Developer ID signing & Apple notarization)
 ./scripts/package_macos.sh
 ```
 
@@ -69,7 +75,7 @@ cargo run -p nle-cli -- demo /tmp/demo.prproj
 # Inspect any supported project & save an editable effect-mapping preset
 cargo run -p nle-cli -- inspect /tmp/demo.prproj --target drp --save-preset /tmp/preset.json
 
-# Convert directly between formats (with optional preset, relinking, sequence filter, or flattening)
+# Convert directly between formats (with optional preset, relinking, sequence filter, flattening, or .otioz extraction)
 cargo run -p nle-cli -- convert /tmp/demo.prproj -o /tmp/demo.drp \
   --preset /tmp/preset.json \
   --relink "D:\Media=/Volumes/RAID/Media"
@@ -89,7 +95,7 @@ cargo run -p nle-cli -- plugins
 
 | Crate | Purpose |
 |---|---|
-| `crates/nle-core` | Canonical IR (`Project`, `Sequence`, `Track`, `Clip`, `MaskLayer`, `EffectInstance`, exact `Rational` time), flatten pass, & traits |
+| `crates/nle-core` | Canonical IR (`Project`, `Sequence`, `Track`, `Clip`, `TitleData`, `SubtitleTrack`, `MaskLayer`, `EffectInstance`, exact `Rational` time), flatten pass, & traits |
 | `crates/nle-effects` | Cross-NLE effect equivalency catalog, local plugin scanner, interactive `EffectMappingPlan`, & JSON presets |
 | `crates/nle-premiere` | Direct Adobe Premiere Pro `.prproj` reader, native `.prproj` writer, & demo fixture generator |
 | `crates/nle-resolve` | Direct DaVinci Resolve `.drp` / `.drt` native reader & writer |

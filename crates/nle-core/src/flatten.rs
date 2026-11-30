@@ -224,6 +224,8 @@ fn flatten_track_set(
                         0
                     },
                     output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
                     clips: Vec::new(),
                     transitions: Vec::new(),
                     markers: Vec::new(),
@@ -670,6 +672,8 @@ mod tests {
             solo: false,
             audio_channels: if kind == TrackKind::Audio { 2 } else { 0 },
             output_bus_id: None,
+            extra_output_bus_ids: Vec::new(),
+            send_bus_ids: Vec::new(),
             clips,
             transitions: Vec::new(),
             markers: Vec::new(),

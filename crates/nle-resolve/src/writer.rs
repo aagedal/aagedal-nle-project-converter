@@ -1,11 +1,13 @@
 use crate::audio::{
-    FairlightBusSpec, FairlightTrackSpec, mono_channel_mapping, mono_stream_channel_mapping,
-    rebuild_fairlight_track_model, stereo_channel_mapping,
+    FairlightBusSpec, FairlightTrackSpec, encode_virtual_audio_tracks_map, mono_channel_mapping,
+    mono_stream_channel_mapping, rebuild_fairlight_track_model, stereo_channel_mapping,
+    surround_51_channel_mapping,
 };
 use crate::binary::{
     ProtoField, ProtoValue, decode_flag_prefixed_hex, decode_keyed_fields, decode_protobuf,
     decode_wrapper_hex, encode_flag_prefixed_hex, encode_keyed_fields, encode_protobuf,
-    encode_utf16be, encode_utf16le, encode_wrapper_hex, hex_decode, hex_encode, replace_subslice,
+    encode_utf16be, encode_utf16le, encode_wrapper_bytes, encode_wrapper_hex, hex_decode,
+    hex_encode, replace_subslice,
 };
 use crate::grade::{build_grade_and_effects_body, build_version_table_xml};
 use crate::state::{
@@ -974,10 +976,27 @@ pub fn write_drp_file(
                     "Duration",
                     &clip.duration_frames().max(1).to_string(),
                 );
-                let is_stereo_track = track.audio_channels != 1;
+                let is_51_track = track.audio_channels == 6;
+                let is_stereo_track = track.audio_channels != 1 && !is_51_track;
                 let is_mxf_discrete_mono = !is_stereo_track
+                    && !is_51_track
                     && clip.media_path.to_ascii_lowercase().ends_with(".mxf");
-                let vat_hex = if is_stereo_track {
+                let vat_hex = if is_51_track {
+                    let pkey = path_key(&clip.media_path, &clip.name);
+                    let matched_asset = asset_by_id
+                        .get(clip.media_id.as_str())
+                        .copied()
+                        .or_else(|| asset_by_path.get(&pkey).copied());
+                    let stream_1based = matched_asset
+                        .and_then(|a| {
+                            a.audio_track_mappings
+                                .iter()
+                                .find(|m| m.enabled && m.channels == 6)
+                                .and_then(|m| m.source_channels.first().map(|&(st, _)| st))
+                        })
+                        .unwrap_or(1);
+                    surround_51_channel_mapping(stream_1based)
+                } else if is_stereo_track {
                     stereo_channel_mapping(clip.audio_channel.max(1))
                 } else if is_mxf_discrete_mono {
                     mono_stream_channel_mapping(clip.audio_channel.max(1))
@@ -1368,6 +1387,7 @@ pub fn write_drp_file(
                                     .or(if i > 0 && !b.is_main { Some(0) } else { None });
                                 FairlightBusSpec {
                                     name: b.name.clone(),
+                                    channels: b.channels.max(1),
                                     is_main: b.is_main || parent_idx.is_none(),
                                     parent_bus_index: parent_idx,
                                 }
@@ -1383,12 +1403,24 @@ pub fn write_drp_file(
                                     .as_deref()
                                     .and_then(|bid| bus_idx_by_id.get(bid).copied())
                                     .unwrap_or(0);
+                                let extra_bus_indices: Vec<usize> = t
+                                    .extra_output_bus_ids
+                                    .iter()
+                                    .filter_map(|bid| bus_idx_by_id.get(bid.as_str()).copied())
+                                    .collect();
+                                let send_bus_indices: Vec<usize> = t
+                                    .send_bus_ids
+                                    .iter()
+                                    .filter_map(|bid| bus_idx_by_id.get(bid.as_str()).copied())
+                                    .collect();
                                 FairlightTrackSpec {
-                                    is_mono: t.audio_channels == 1,
+                                    channels: t.audio_channels.max(1),
                                     name: t.name.clone(),
                                     enabled: t.enabled && !t.muted,
                                     locked: t.locked,
                                     bus_index,
+                                    extra_bus_indices,
+                                    send_bus_indices,
                                 }
                             })
                             .collect();
@@ -1946,6 +1978,10 @@ fn ensure_media_pool_item(
     )?;
     node = rewritten;
 
+    if let Some(a) = asset {
+        node = apply_mp_asset_extras(node, a, &display_name);
+    }
+
     if let (Some(a), Some(info_id)) = (asset, primary_info_id.as_deref())
         && let Some(blob) =
             media_metadata_lockable_blob_xml(info_id, &a.metadata, &a.custom_metadata)
@@ -2036,6 +2072,8 @@ fn ensure_media_pool_asset(
     )?;
     node = rewritten;
 
+    node = apply_mp_asset_extras(node, asset, &display_name);
+
     if let Some(info_id) = primary_info_id.as_deref()
         && let Some(blob) =
             media_metadata_lockable_blob_xml(info_id, &asset.metadata, &asset.custom_metadata)
@@ -2048,6 +2086,120 @@ fn ensure_media_pool_asset(
         format!("   <Element>\n{node}\n   </Element>"),
     ));
     Ok(item_id)
+}
+
+/// Apply MediaPool asset extras to a `<Sm2MpVideoClip>` / `<Sm2MpAudioClip>` XML block:
+/// - `<VirtualAudioTracksBA>` when `asset.audio_track_mappings` is non-empty (Clip Attributes)
+/// - Root `<FieldsBlob>` custom display name (`f1.f1.f1.f2`) and linked proxy path
+///   (`f2` keyed-dict `"VIDEO_INFO"` -> `"Clip"` wrapper protobuf).
+fn apply_mp_asset_extras(
+    mut node: String,
+    asset: &nle_core::MediaAsset,
+    file_name: &str,
+) -> String {
+    if !asset.audio_track_mappings.is_empty() {
+        let vat_hex = encode_virtual_audio_tracks_map(&asset.audio_track_mappings);
+        node = set_child_text(&node, "VirtualAudioTracksBA", &vat_hex);
+    }
+
+    let custom_name = (!asset.name.is_empty() && asset.name != file_name).then_some(asset.name.as_str());
+    let proxy_path = asset.proxy_path.as_deref().filter(|p| !p.trim().is_empty());
+
+    if custom_name.is_none() && proxy_path.is_none() {
+        return node;
+    }
+
+    static RE_MP_FIELDS_BLOB: OnceLock<Regex> = OnceLock::new();
+    let re = RE_MP_FIELDS_BLOB.get_or_init(|| {
+        Regex::new(r"(?s)(<Sm2Mp(?:Video|Audio)Clip\b[^>]*>\s*<FieldsBlob>)([0-9a-fA-F]+)(</FieldsBlob>)")
+            .unwrap()
+    });
+    let Some(caps) = re.captures(&node) else {
+        return node;
+    };
+    let Ok(raw) = decode_wrapper_hex(&caps[2]) else {
+        return node;
+    };
+    let Ok(mut top_fields) = decode_protobuf(&raw) else {
+        return node;
+    };
+
+    if let Some(cname) = custom_name {
+        let mut updated = false;
+        for f in &mut top_fields {
+            if f.number == 1
+                && let ProtoValue::Bytes(f1_bytes) = &mut f.value
+                && let Ok(mut f1_fields) = decode_protobuf(f1_bytes)
+            {
+                for sf in &mut f1_fields {
+                    if sf.number == 1
+                        && let ProtoValue::Bytes(f11_bytes) = &mut sf.value
+                        && let Ok(mut f11_fields) = decode_protobuf(f11_bytes)
+                    {
+                        let mut found_f111 = false;
+                        for ssf in &mut f11_fields {
+                            if ssf.number == 1
+                                && let ProtoValue::Bytes(f111_bytes) = &mut ssf.value
+                                && let Ok(mut f111_fields) = decode_protobuf(f111_bytes)
+                            {
+                                f111_fields.retain(|lf| lf.number != 2);
+                                f111_fields.push(ProtoField::bytes(2, cname.as_bytes().to_vec()));
+                                *f111_bytes = encode_protobuf(&f111_fields);
+                                found_f111 = true;
+                                updated = true;
+                            }
+                        }
+                        if !found_f111 {
+                            let f111 = encode_protobuf(&[ProtoField::bytes(
+                                2,
+                                cname.as_bytes().to_vec(),
+                            )]);
+                            f11_fields.insert(0, ProtoField::bytes(1, f111));
+                            updated = true;
+                        }
+                        *f11_bytes = encode_protobuf(&f11_fields);
+                    }
+                }
+                *f1_bytes = encode_protobuf(&f1_fields);
+            }
+        }
+        if !updated {
+            let f111 = encode_protobuf(&[ProtoField::bytes(2, cname.as_bytes().to_vec())]);
+            let f11 = encode_protobuf(&[ProtoField::bytes(1, f111)]);
+            let f1 = encode_protobuf(&[ProtoField::bytes(1, f11)]);
+            top_fields.insert(0, ProtoField::bytes(1, f1));
+        }
+    }
+
+    if let Some(ppath) = proxy_path {
+        let norm = ppath.replace('\\', "/");
+        let p_dir = Path::new(&norm)
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let p_file = Path::new(&norm)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&norm)
+            .to_string();
+        let clip_proto = encode_protobuf(&[
+            ProtoField::bytes(1, p_dir.as_bytes().to_vec()),
+            ProtoField::bytes(2, p_file.as_bytes().to_vec()),
+        ]);
+        let clip_wrapped = encode_wrapper_bytes(&clip_proto);
+        let vi_kd = encode_keyed_fields(&[("Clip".to_string(), 12u32, clip_wrapped)]);
+        let outer_kd = encode_keyed_fields(&[("VIDEO_INFO".to_string(), 12u32, vi_kd)]);
+        top_fields.retain(|f| f.number != 2);
+        top_fields.push(ProtoField::bytes(2, outer_kd));
+    }
+
+    let new_hex = encode_wrapper_hex(&encode_protobuf(&top_fields));
+    let m = caps.get(2).unwrap();
+    let mut next = String::with_capacity(node.len() + new_hex.len());
+    next.push_str(&node[..m.start()]);
+    next.push_str(&new_hex);
+    next.push_str(&node[m.end()..]);
+    next
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3022,7 +3174,11 @@ fn build_track_xml(
     node = set_child_text(&node, "FusionCompHolderItems", "");
     node = set_child_text(&node, "LayersVec", "");
     if is_audio {
-        let sub_type = if track.audio_channels == 1 { "1" } else { "0" };
+        let sub_type = match track.audio_channels {
+            1 => "1",
+            6 => "4",
+            _ => "0",
+        };
         node = set_child_text(&node, "SubType", sub_type);
     }
     node = set_child_text(&node, "UserDefinedName", &xml_escape(&track.name));

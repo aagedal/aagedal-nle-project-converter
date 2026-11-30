@@ -153,6 +153,22 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
     </dict>
     <dict>
       <key>CFBundleTypeName</key>
+      <string>Avid Media Composer Project / Bin</string>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>CFBundleTypeExtensions</key>
+      <array><string>avp</string><string>avb</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>Kdenlive Project</string>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>CFBundleTypeExtensions</key>
+      <array><string>kdenlive</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key>
       <string>OpenTimelineIO Project</string>
       <key>CFBundleTypeRole</key>
       <string>Viewer</string>

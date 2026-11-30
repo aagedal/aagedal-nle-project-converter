@@ -4499,37 +4499,36 @@ impl<'a> PrprojBuilder<'a> {
             temp = (temp + (or - ob) * 120.0).clamp(-100.0, 100.0);
             tint = (tint + ((or + ob) * 0.5 - og) * 120.0).clamp(-100.0, 100.0);
         }
-        if let Some(ref hdr) = lum.hdr_grade {
-            if let Some(global) = hdr
+        if let Some(ref hdr) = lum.hdr_grade
+            && let Some(global) = hdr
                 .zones
                 .iter()
                 .find(|z| z.name.eq_ignore_ascii_case("global"))
+        {
+            if lum.exposure.is_none() && global.exposure.is_finite() && global.exposure.abs() > 1e-4
             {
-                if lum.exposure.is_none() && global.exposure.is_finite() && global.exposure.abs() > 1e-4
-                {
-                    exp = (exp + global.exposure).clamp(-5.0, 5.0);
-                }
-                if lum.temperature.is_none()
-                    && let Some(ht) = global.temp
-                    && ht.is_finite()
-                    && ht.abs() > 1e-4
-                {
-                    temp = (temp + ht * 100.0).clamp(-100.0, 100.0);
-                }
-                if lum.tint.is_none()
-                    && let Some(hti) = global.tint
-                    && hti.is_finite()
-                    && hti.abs() > 1e-4
-                {
-                    tint = (tint + hti * 100.0).clamp(-100.0, 100.0);
-                }
-                if sat.is_none()
-                    && let Some(hs) = global.saturation
-                    && hs.is_finite()
-                    && (hs - 1.0).abs() > 1e-4
-                {
-                    sat = Some((hs * 100.0).clamp(0.0, 200.0));
-                }
+                exp = (exp + global.exposure).clamp(-5.0, 5.0);
+            }
+            if lum.temperature.is_none()
+                && let Some(ht) = global.temp
+                && ht.is_finite()
+                && ht.abs() > 1e-4
+            {
+                temp = (temp + ht * 100.0).clamp(-100.0, 100.0);
+            }
+            if lum.tint.is_none()
+                && let Some(hti) = global.tint
+                && hti.is_finite()
+                && hti.abs() > 1e-4
+            {
+                tint = (tint + hti * 100.0).clamp(-100.0, 100.0);
+            }
+            if sat.is_none()
+                && let Some(hs) = global.saturation
+                && hs.is_finite()
+                && (hs - 1.0).abs() > 1e-4
+            {
+                sat = Some((hs * 100.0).clamp(0.0, 200.0));
             }
         }
         // Approximate negative Resolve Color-page Blur radius (sharpen) into Lumetri Creative Sharpen

@@ -2,7 +2,7 @@
 
 # Aagedal NLE Project Converter
 
-> **Alpha Release** — Core Adobe Premiere Pro ↔ DaVinci Resolve and Final Cut Pro conversions are actively tested against live NLE builds, but edge cases remain. **Always convert copies of production projects** and keep original project backups.
+> **Beta Release** — Core Adobe Premiere Pro ↔ DaVinci Resolve, Final Cut Pro, Kdenlive, and Avid Media Composer conversions are actively tested against live NLE builds, though edge cases remain. **Always convert copies of production projects** and keep original project backups.
 
 A free, open-source (**GPL-3.0-or-later**) desktop GUI and CLI built in **100% Rust** (**Rust + GPUI**) that converts NLE project files directly — 100% locally, with zero cloud dependencies.
 

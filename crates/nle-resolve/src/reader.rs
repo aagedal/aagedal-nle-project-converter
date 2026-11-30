@@ -2087,6 +2087,36 @@ fn decode_effect_filters(
                 continue;
             }
 
+            // Handle static 2D AnchorPoint (Filter 4 param 48, QPointF stored as two big-endian f64s in k.f7)
+            if filter_id == 4 && pid == 48 {
+                let first_pt = curve_fields.iter().find_map(|cf| {
+                    if cf.number != 1 {
+                        return None;
+                    }
+                    let ProtoValue::Bytes(kf_bytes) = &cf.value else {
+                        return None;
+                    };
+                    let kf_sub = decode_protobuf(kf_bytes).ok()?;
+                    kf_sub.iter().find_map(|k| match (k.number, &k.value) {
+                        (7, ProtoValue::Bytes(b)) if b.len() >= 16 => {
+                            let x = f64::from_be_bytes(b[0..8].try_into().ok()?);
+                            let y = f64::from_be_bytes(b[8..16].try_into().ok()?);
+                            if x.is_finite() && y.is_finite() {
+                                Some((x, -y))
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    })
+                });
+                if let Some((ax, ay)) = first_pt {
+                    out.motion.anchor_x = ax;
+                    out.motion.anchor_y = ay;
+                }
+                continue;
+            }
+
             // Handle bool-valued parameters:
             // - Filter 4 param 50: FlipX
             // - Filter 4 param 51: FlipY
@@ -2220,4 +2250,30 @@ fn decode_effect_filters(
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::binary::{ProtoField, encode_protobuf, encode_wrapper_hex};
+
+    #[test]
+    fn decodes_static_anchor_point_filter4_param48_qpointf() {
+        // Resolve 21.2 stores static AnchorPoint (Filter 4, Param 48) as p.f3 -> c.f1 -> k.f7
+        // containing 16 bytes of two big-endian f64 values (QPointF: x right, y up).
+        let mut qpoint = Vec::with_capacity(16);
+        qpoint.extend_from_slice(&(-0.014583333333333332_f64).to_be_bytes());
+        qpoint.extend_from_slice(&0.025_f64.to_be_bytes());
+
+        let kf = encode_protobuf(&[ProtoField::bytes(7, qpoint)]);
+        let curve = encode_protobuf(&[ProtoField::bytes(1, kf)]);
+        let param = encode_protobuf(&[ProtoField::varint(1, 48), ProtoField::bytes(3, curve)]);
+        let filter = encode_protobuf(&[ProtoField::varint(1, 4), ProtoField::bytes(9, param)]);
+        let outer = encode_protobuf(&[ProtoField::bytes(1, filter)]);
+        let hex = encode_wrapper_hex(&outer);
+
+        let parsed = decode_effect_filters(&hex, 0, 100, Rational::FPS_50);
+        assert!((parsed.motion.anchor_x - (-0.014583333333333332)).abs() < 1e-12);
+        assert!((parsed.motion.anchor_y - (-0.025)).abs() < 1e-12);
+    }
 }

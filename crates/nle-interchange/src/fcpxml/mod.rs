@@ -1035,4 +1035,74 @@ mod tests {
             ..Default::default()
         }
     }
+
+    #[test]
+    fn parses_fcpxml_18_inline_asset_src_jl_cut_and_bold_title() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE fcpxml>
+<fcpxml version="1.8">
+    <resources>
+        <format height="1080" width="1920" name="FFVideoFormat1080p50" frameDuration="1/50s" id="r0"/>
+        <format height="1080" width="1440" name="FFVideoFormat1440x1080p50" frameDuration="1/50s" id="r1"/>
+        <effect name="Basic Title" uid=".../Basic Title.moti" id="r4"/>
+        <asset duration="1994/25s" audioChannels="1" start="1002189/25s" audioSources="1" hasVideo="1" name="interview.mxf" format="r1" hasAudio="1" id="r2" src="file:///Media/interview.mxf"/>
+    </resources>
+    <library>
+        <event name="Timeline 1 (Resolve)">
+            <project name="Timeline 1 (Resolve)">
+                <sequence duration="4010/50s" format="r0" tcFormat="NDF" tcStart="3600/1s">
+                    <spine>
+                        <asset-clip duration="1944/25s" enabled="1" start="1002189/25s" audioDuration="1947/25s" offset="3600/1s" name="interview.mxf" format="r1" audioStart="1002236/25s" tcFormat="NDF" ref="r2">
+                            <title duration="384/25s" enabled="1" start="3600/1s" lane="2" offset="1002189/25s" name="Rich" ref="r4">
+                                <text roll-up-height="0">
+                                    <text-style ref="ts0">Basic Title Text</text-style>
+                                </text>
+                                <text-style-def id="ts0">
+                                    <text-style bold="1" alignment="center" font="Open Sans" fontSize="96" fontColor="1 1 1 1" italic="0"/>
+                                </text-style-def>
+                            </title>
+                        </asset-clip>
+                        <gap duration="11/25s" start="3600/1s" name="Gap" offset="91944/25s"/>
+                    </spine>
+                </sequence>
+            </project>
+        </event>
+    </library>
+</fcpxml>"#;
+
+        let proj = parse_fcpxml_str(xml, "Timeline 1").expect("parse FCPXML 1.8");
+        assert_eq!(proj.media_assets.len(), 1);
+        assert_eq!(proj.media_assets[0].path, "/Media/interview.mxf");
+        assert_eq!(proj.media_assets[0].width, 1440);
+        assert_eq!(proj.media_assets[0].height, 1080);
+
+        let seq = &proj.sequences[0];
+        assert_eq!(seq.width, 1920);
+        assert_eq!(seq.height, 1080);
+        assert_eq!(seq.frame_rate, Rational::FPS_50);
+        assert_eq!(seq.start_tc_frame, 180_000);
+        assert_eq!(seq.duration_frames, 4010);
+
+        let v1 = &seq.video_tracks[0].clips[0];
+        assert_eq!(v1.start_frame, 0);
+        assert_eq!(v1.end_frame, 3888);
+        assert_eq!(v1.media_path, "/Media/interview.mxf");
+
+        // Audio J/L cut: audioStart = 1002236/25s (+47@25 = +94@50), audioDuration = 1947/25s = 3894@50
+        let a1 = &seq.audio_tracks[0].clips[0];
+        assert_eq!(a1.start_frame, 94);
+        assert_eq!(a1.end_frame, 3988);
+        assert_eq!(a1.link_group_id, v1.link_group_id);
+
+        // Attached title on lane="2" -> V3
+        let title_clip = &seq.video_tracks[2].clips[0];
+        assert_eq!(title_clip.source_kind, ClipSourceKind::Title);
+        assert_eq!(title_clip.start_frame, 0);
+        assert_eq!(title_clip.end_frame, 768);
+        let td = title_clip.title_data.as_ref().expect("title_data");
+        assert_eq!(td.text, "Basic Title Text");
+        assert_eq!(td.style.font_family.as_deref(), Some("Open Sans"));
+        assert_eq!(td.style.font_size, Some(96.0));
+        assert_eq!(td.style.alignment, TextAlignment::Center);
+    }
 }

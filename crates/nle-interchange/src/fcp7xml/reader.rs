@@ -3,8 +3,9 @@ use nle_core::{
     AlphaMode, BlendMode, Clip, ClipSourceKind, ColorConfig, DataLevels, EffectCategory,
     EffectInstance, EffectParameter, Marker, MarkerScope, MediaAsset, MediaKind, MotionTransform,
     NleError, NleFormat, NleResult, PointKeyframe, Project, ProjectBin, ProjectReader, Rational,
-    RetimeInterpolation, ScalarKeyframe, Sequence, SequenceKind, SpeedKeyframe, Track, TrackKind,
-    Transition, frames_to_timecode, linear_to_db, timecode_to_frames,
+    RetimeInterpolation, ScalarKeyframe, Sequence, SequenceKind, SpeedKeyframe, TextStyle,
+    TitleData, TitleKind, Track, TrackKind, Transition, frames_to_timecode, linear_to_db,
+    timecode_to_frames,
 };
 use roxmltree::{Document, Node, ParsingOptions};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -140,6 +141,7 @@ struct Fcp7FileInfo {
     audio_channels: u32,
     audio_sample_rate: u32,
     reel_name: Option<String>,
+    is_slug: bool,
     metadata: BTreeMap<String, String>,
 }
 
@@ -372,11 +374,17 @@ impl Fcp7ParseCtx {
         }
 
         if let Some(anode) = audio_node {
+            let mut explicit_stereo = Vec::new();
             for (idx, tr_node) in anode
                 .children()
                 .filter(|n| n.is_element() && n.has_tag_name("track"))
                 .enumerate()
             {
+                let is_explicit_stereo = tr_node
+                    .attribute("PremiereTrackType")
+                    .map(|t| t.eq_ignore_ascii_case("Stereo"))
+                    .unwrap_or(false);
+                explicit_stereo.push(is_explicit_stereo);
                 let track = self.parse_track(
                     tr_node,
                     TrackKind::Audio,
@@ -388,6 +396,21 @@ impl Fcp7ParseCtx {
                     &mut link_pairs,
                 );
                 audio_tracks.push(track);
+            }
+
+            // In Resolve/classic FCP7 XML (without PremiereTrackType attributes), multi-mono
+            // tracks each carry one channel via `<sourcetrack><trackindex>1..N</trackindex>`.
+            let has_multimono_refs = audio_tracks.len() > 1
+                && audio_tracks
+                    .iter()
+                    .flat_map(|t| t.clips.iter())
+                    .any(|c| c.audio_channel > 1);
+            if has_multimono_refs {
+                for (tr, is_stereo) in audio_tracks.iter_mut().zip(explicit_stereo.iter()) {
+                    if !*is_stereo {
+                        tr.audio_channels = 1;
+                    }
+                }
             }
         }
 
@@ -453,10 +476,11 @@ impl Fcp7ParseCtx {
                 TrackKind::Audio => format!("A{index}"),
             });
 
-        // Walk direct <clipitem> and <transitionitem> children in DOM order so -1 boundaries
+        // Walk direct <clipitem>, <generatoritem>, and <transitionitem> children in DOM order so -1 boundaries
         // on clips adjacent to transitions resolve accurately.
         enum TrackElem<'a, 'b> {
             Clip(Node<'a, 'b>),
+            Generator(Node<'a, 'b>),
             Transition(i64), // cut_frame
         }
 
@@ -466,6 +490,7 @@ impl Fcp7ParseCtx {
         for ch in track_node.children().filter(|n| n.is_element()) {
             match ch.tag_name().name() {
                 "clipitem" => elems.push(TrackElem::Clip(ch)),
+                "generatoritem" => elems.push(TrackElem::Generator(ch)),
                 "transitionitem" => {
                     if let Some((tr, cut_frame)) = parse_transition_item(ch, seq_fps, kind) {
                         transitions.push(tr);
@@ -478,9 +503,6 @@ impl Fcp7ParseCtx {
 
         let mut clips = Vec::new();
         for (i, elem) in elems.iter().enumerate() {
-            let TrackElem::Clip(ci_node) = elem else {
-                continue;
-            };
             let prev_cut = if i > 0 {
                 match &elems[i - 1] {
                     TrackElem::Transition(cut) => Some(*cut),
@@ -498,18 +520,30 @@ impl Fcp7ParseCtx {
                 None
             };
 
-            if let Some(clip) = self.parse_clipitem(
-                *ci_node,
-                kind,
-                seq_fps,
-                seq_w,
-                seq_h,
-                prev_cut,
-                next_cut,
-                seen_seq_ids,
-                link_pairs,
-            ) {
-                clips.push(clip);
+            match elem {
+                TrackElem::Clip(ci_node) => {
+                    if let Some(clip) = self.parse_clipitem(
+                        *ci_node,
+                        kind,
+                        seq_fps,
+                        seq_w,
+                        seq_h,
+                        prev_cut,
+                        next_cut,
+                        seen_seq_ids,
+                        link_pairs,
+                    ) {
+                        clips.push(clip);
+                    }
+                }
+                TrackElem::Generator(gen_node) => {
+                    if let Some(clip) = self.parse_generatoritem(
+                        *gen_node, kind, seq_fps, seq_w, seq_h, prev_cut, next_cut,
+                    ) {
+                        clips.push(clip);
+                    }
+                }
+                TrackElem::Transition(_) => {}
             }
         }
 
@@ -618,7 +652,8 @@ impl Fcp7ParseCtx {
                 .filter(|s| !s.is_empty())
         });
 
-        // Resolve source: either nested <sequence> or <file>
+        // Resolve source: either nested <sequence> or <file> (including Resolve Slug placeholders)
+        let mut title_data: Option<TitleData> = None;
         let (source_kind, media_id, media_path, media_kind, source_fps, source_w, source_h) =
             if let Some(nested_seq_node) = child_elem(node, "sequence") {
                 let nested_id =
@@ -661,19 +696,18 @@ impl Fcp7ParseCtx {
                     .cloned()
                     .unwrap_or_default();
                 merge_file_node(&mut finfo, file_node);
-                if finfo.name.is_empty() {
-                    finfo.name = name.clone();
-                }
-                for (k, v) in parse_logging_info(node) {
-                    finfo.metadata.entry(k).or_insert(v);
-                }
-                let src_fps = finfo.frame_rate.unwrap_or(clip_fps);
-                let mid = self.ensure_asset_from_file(&finfo, track_kind, src_fps, seq_w, seq_h);
-                let mkind = infer_file_media_kind(&finfo, track_kind);
-                let (sw, sh) = if mkind == MediaKind::Audio {
-                    (0, 0)
-                } else {
+                if track_kind == TrackKind::Video
+                    && finfo.is_slug
+                    && finfo.path.is_empty()
+                    && (name.eq_ignore_ascii_case("Adjustment Clip")
+                        || name.to_ascii_lowercase().contains("adjustment layer"))
+                {
                     (
+                        ClipSourceKind::AdjustmentLayer,
+                        String::new(),
+                        String::new(),
+                        MediaKind::Video,
+                        finfo.frame_rate.unwrap_or(clip_fps),
                         if finfo.width > 0 { finfo.width } else { seq_w },
                         if finfo.height > 0 {
                             finfo.height
@@ -681,16 +715,63 @@ impl Fcp7ParseCtx {
                             seq_h
                         },
                     )
-                };
-                (
-                    ClipSourceKind::Media,
-                    mid,
-                    finfo.path,
-                    mkind,
-                    src_fps,
-                    sw,
-                    sh,
-                )
+                } else if track_kind == TrackKind::Video
+                    && finfo.is_slug
+                    && finfo.path.is_empty()
+                    && (name.eq_ignore_ascii_case("Fusion Title")
+                        || name.eq_ignore_ascii_case("Text+"))
+                {
+                    title_data = Some(TitleData {
+                        text: name.clone(),
+                        kind: TitleKind::FusionTextPlus,
+                        style: TextStyle::default(),
+                    });
+                    (
+                        ClipSourceKind::Title,
+                        String::new(),
+                        String::new(),
+                        MediaKind::Video,
+                        finfo.frame_rate.unwrap_or(clip_fps),
+                        if finfo.width > 0 { finfo.width } else { seq_w },
+                        if finfo.height > 0 {
+                            finfo.height
+                        } else {
+                            seq_h
+                        },
+                    )
+                } else {
+                    if finfo.name.is_empty() {
+                        finfo.name = name.clone();
+                    }
+                    for (k, v) in parse_logging_info(node) {
+                        finfo.metadata.entry(k).or_insert(v);
+                    }
+                    let src_fps = finfo.frame_rate.unwrap_or(clip_fps);
+                    let mid =
+                        self.ensure_asset_from_file(&finfo, track_kind, src_fps, seq_w, seq_h);
+                    let mkind = infer_file_media_kind(&finfo, track_kind);
+                    let (sw, sh) = if mkind == MediaKind::Audio {
+                        (0, 0)
+                    } else {
+                        (
+                            if finfo.width > 0 { finfo.width } else { seq_w },
+                            if finfo.height > 0 {
+                                finfo.height
+                            } else {
+                                seq_h
+                            },
+                        )
+                    };
+                    (
+                        ClipSourceKind::Media,
+                        mid,
+                        finfo.path,
+                        mkind,
+                        src_fps,
+                        sw,
+                        sh,
+                    )
+                }
             } else {
                 // Generator / slug / offline clip without <file>
                 let mkind = if track_kind == TrackKind::Audio {
@@ -737,6 +818,8 @@ impl Fcp7ParseCtx {
         let mut opacity_keyframes: Vec<ScalarKeyframe> = Vec::new();
         let mut volume_db = 0.0;
         let mut volume_keyframes: Vec<ScalarKeyframe> = Vec::new();
+        let mut pan = 0.0;
+        let mut pan_keyframes: Vec<ScalarKeyframe> = Vec::new();
         let mut speed_percent = 100.0;
         let mut reversed = false;
         let mut speed_keyframes: Vec<SpeedKeyframe> = Vec::new();
@@ -835,7 +918,16 @@ impl Fcp7ParseCtx {
                     }
                 }
                 "audiopan" => {
-                    // Standard intrinsic audio pan filter
+                    if filter_enabled {
+                        parse_audio_pan_filter(
+                            eff_node,
+                            source_in_frame,
+                            source_fps,
+                            clip_dur_sec,
+                            &mut pan,
+                            &mut pan_keyframes,
+                        );
+                    }
                 }
                 _ => {
                     let media_kind = if eff_media.eq_ignore_ascii_case("audio")
@@ -906,15 +998,249 @@ impl Fcp7ParseCtx {
             blend_mode,
             volume_db,
             volume_keyframes,
-            pan: 0.0,
-            pan_keyframes: Vec::new(),
+            pan,
+            pan_keyframes,
             pitch_semitones: 0.0,
             fade_in_frames: 0,
             fade_out_frames: 0,
             lumetri_effects: Vec::new(),
             effects,
             markers: clip_markers,
-            title_data: None,
+            title_data,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn parse_generatoritem(
+        &mut self,
+        node: Node<'_, '_>,
+        track_kind: TrackKind,
+        seq_fps: Rational,
+        seq_w: u32,
+        seq_h: u32,
+        prev_transition_cut: Option<i64>,
+        next_transition_cut: Option<i64>,
+    ) -> Option<Clip> {
+        let clip_id = node
+            .attribute("id")
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| self.alloc_clip_id());
+        let clip_fps = child_elem(node, "rate")
+            .and_then(parse_rate)
+            .unwrap_or(seq_fps);
+
+        let raw_start = child_i64(node, "start").unwrap_or(-1);
+        let raw_end = child_i64(node, "end").unwrap_or(-1);
+        let raw_dur = child_i64(node, "duration").unwrap_or(0);
+
+        let start_frame = if raw_start >= 0 {
+            convert_frames(raw_start, clip_fps, seq_fps)
+        } else {
+            prev_transition_cut.unwrap_or(0)
+        };
+        let end_frame = if raw_end >= 0 {
+            convert_frames(raw_end, clip_fps, seq_fps)
+        } else if let Some(cut) = next_transition_cut {
+            cut
+        } else {
+            start_frame + convert_frames(raw_dur, clip_fps, seq_fps).max(1)
+        };
+        if end_frame <= start_frame {
+            return None;
+        }
+
+        let mut name = child_text(node, "name")
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Generator".to_string());
+        let enabled = child_bool(node, "enabled").unwrap_or(true);
+        let blend_mode = child_text(node, "compositemode")
+            .and_then(|s| BlendMode::parse_name(&s))
+            .unwrap_or(BlendMode::Normal);
+
+        let raw_in = child_i64(node, "in").unwrap_or(0).max(0);
+        let raw_out = child_i64(node, "out").unwrap_or(-1);
+        let source_in_frame = convert_frames(raw_in, clip_fps, seq_fps);
+        let source_out_frame = if raw_out >= 0 {
+            convert_frames(raw_out, clip_fps, seq_fps)
+        } else {
+            source_in_frame + (end_frame - start_frame)
+        };
+
+        let mut source_kind = ClipSourceKind::Media;
+        let mut title_data: Option<TitleData> = None;
+
+        if let Some(eff) = child_elem(node, "effect") {
+            let eff_cat = child_text(eff, "effectcategory").unwrap_or_default();
+            let eff_id = child_text(eff, "effectid").unwrap_or_default();
+            let eff_name = child_text(eff, "name").unwrap_or_default();
+            let is_text = eff_cat.eq_ignore_ascii_case("Text")
+                || eff_id.to_ascii_lowercase().contains("text")
+                || eff_id.to_ascii_lowercase().contains("title")
+                || eff_name.to_ascii_lowercase().contains("text")
+                || eff_name.to_ascii_lowercase().contains("title")
+                || name.eq_ignore_ascii_case("Rich");
+            if is_text {
+                let mut text = String::new();
+                let mut style = TextStyle::default();
+                for param in eff
+                    .children()
+                    .filter(|n| n.is_element() && n.has_tag_name("parameter"))
+                {
+                    let pid = child_text(param, "parameterid")
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    match pid.as_str() {
+                        "s" | "str" | "text" => {
+                            if let Some(v) = child_text(param, "value").filter(|s| !s.is_empty()) {
+                                text = v;
+                            }
+                        }
+                        "font" | "fontname" => {
+                            if let Some(v) = child_text(param, "value")
+                                .filter(|s| !s.is_empty() && !s.starts_with('.'))
+                            {
+                                style.font_family = Some(v);
+                            }
+                        }
+                        "size" | "fontsize" => {
+                            if let Some(sz) = child_f64(param, "value").filter(|&v| v > 0.0) {
+                                style.font_size = Some(sz);
+                            }
+                        }
+                        "col" | "fontcolor" => {
+                            if let Some(val_el) = child_elem(param, "value")
+                                && let (Some(r), Some(g), Some(b)) = (
+                                    child_i64(val_el, "red"),
+                                    child_i64(val_el, "green"),
+                                    child_i64(val_el, "blue"),
+                                )
+                            {
+                                style.color_rgb = Some([
+                                    r.clamp(0, 255) as u8,
+                                    g.clamp(0, 255) as u8,
+                                    b.clamp(0, 255) as u8,
+                                ]);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if !text.is_empty() {
+                    if let Some(first_line) = text.lines().next().map(str::trim).filter(|s| !s.is_empty()) {
+                        name = first_line.to_string();
+                    }
+                } else {
+                    text = name.clone();
+                }
+                source_kind = ClipSourceKind::Title;
+                title_data = Some(TitleData {
+                    text,
+                    kind: TitleKind::Basic,
+                    style,
+                });
+            }
+        }
+
+        let mut motion = MotionTransform::default();
+        let mut opacity = 100.0;
+        let mut opacity_keyframes: Vec<ScalarKeyframe> = Vec::new();
+        let clip_dur_sec = ((end_frame - start_frame).max(1) as f64) / seq_fps.as_f64().max(1.0);
+
+        for filter_node in node
+            .children()
+            .filter(|n| n.is_element() && n.has_tag_name("filter"))
+        {
+            if !child_bool(filter_node, "enabled").unwrap_or(true) {
+                continue;
+            }
+            let Some(eff_node) = child_elem(filter_node, "effect") else {
+                continue;
+            };
+            let eff_id = child_text(eff_node, "effectid").unwrap_or_default();
+            match eff_id.to_ascii_lowercase().as_str() {
+                "basic" => parse_basic_motion_filter(
+                    eff_node,
+                    source_in_frame,
+                    seq_fps,
+                    clip_dur_sec,
+                    &mut motion,
+                ),
+                "crop" => parse_crop_filter(
+                    eff_node,
+                    source_in_frame,
+                    seq_fps,
+                    clip_dur_sec,
+                    &mut motion,
+                ),
+                "opacity" => {
+                    let _ = parse_opacity_filter(
+                        eff_node,
+                        source_in_frame,
+                        seq_fps,
+                        clip_dur_sec,
+                        &mut opacity,
+                        &mut opacity_keyframes,
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        Some(Clip {
+            id: clip_id,
+            name,
+            media_id: String::new(),
+            media_path: String::new(),
+            media_kind: if track_kind == TrackKind::Audio {
+                MediaKind::Audio
+            } else {
+                MediaKind::Video
+            },
+            source_kind,
+            active_angle: None,
+            start_frame,
+            end_frame,
+            source_in_frame,
+            source_out_frame,
+            source_in_ticks: None,
+            source_out_ticks: None,
+            source_fps: seq_fps,
+            source_width: if track_kind == TrackKind::Video {
+                seq_w
+            } else {
+                0
+            },
+            source_height: if track_kind == TrackKind::Video {
+                seq_h
+            } else {
+                0
+            },
+            speed_percent: 100.0,
+            reversed: false,
+            speed_keyframes: Vec::new(),
+            retime_interpolation: RetimeInterpolation::Default,
+            maintain_audio_pitch: None,
+            enabled,
+            audio_channel: 0,
+            link_group_id: None,
+            label_name: None,
+            label_preset_index: None,
+            motion,
+            opacity,
+            opacity_keyframes,
+            blend_mode,
+            volume_db: 0.0,
+            volume_keyframes: Vec::new(),
+            pan: 0.0,
+            pan_keyframes: Vec::new(),
+            pitch_semitones: 0.0,
+            fade_in_frames: 0,
+            fade_out_frames: 0,
+            lumetri_effects: Vec::new(),
+            effects: Vec::new(),
+            markers: Vec::new(),
+            title_data,
         })
     }
 
@@ -1045,6 +1371,14 @@ fn merge_file_node(info: &mut Fcp7FileInfo, node: Node<'_, '_>) {
         if !decoded.is_empty() {
             info.path = decoded;
         }
+    }
+    if let Some(ms) = child_text(node, "mediaSource")
+        && ms.eq_ignore_ascii_case("Slug")
+    {
+        info.is_slug = true;
+    }
+    if info.path.is_empty() && info.name.eq_ignore_ascii_case("Slug") {
+        info.is_slug = true;
     }
     if let Some(r) = child_elem(node, "rate").and_then(parse_rate) {
         info.frame_rate = Some(r);
@@ -1474,7 +1808,7 @@ fn parse_basic_motion_filter(
                     motion.position_keyframes = kfs;
                 }
             }
-            "anchorpoint" => {
+            "anchorpoint" | "centeroffset" => {
                 let kfs =
                     parse_fcp7_point_keyframes(param, source_in_frame, source_fps, clip_dur_sec);
                 if let Some(first) = kfs.first() {
@@ -1628,6 +1962,42 @@ fn parse_audio_levels_filter(
             }
             if kfs.len() > 1 {
                 *volume_keyframes = kfs;
+            }
+        }
+    }
+}
+
+fn parse_audio_pan_filter(
+    eff_node: Node<'_, '_>,
+    source_in_frame: i64,
+    source_fps: Rational,
+    clip_dur_sec: f64,
+    pan: &mut f64,
+    pan_keyframes: &mut Vec<ScalarKeyframe>,
+) {
+    for param in eff_node
+        .children()
+        .filter(|n| n.is_element() && n.has_tag_name("parameter"))
+    {
+        let pid = child_text(param, "parameterid")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if pid == "pan" {
+            let kfs: Vec<ScalarKeyframe> =
+                parse_fcp7_scalar_keyframes(param, source_in_frame, source_fps, clip_dur_sec)
+                    .into_iter()
+                    .map(|kf| ScalarKeyframe {
+                        time_sec: kf.time_sec,
+                        value: (kf.value * 100.0).clamp(-100.0, 100.0),
+                    })
+                    .collect();
+            if let Some(first) = kfs.first() {
+                *pan = first.value;
+            } else if let Some(v) = param_scalar(param) {
+                *pan = (v * 100.0).clamp(-100.0, 100.0);
+            }
+            if kfs.len() > 1 {
+                *pan_keyframes = kfs;
             }
         }
     }

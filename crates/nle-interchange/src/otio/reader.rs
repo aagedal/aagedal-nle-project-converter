@@ -3,13 +3,14 @@ use nle_core::{
     AlphaMode, BlendMode, Clip, ClipSourceKind, ColorConfig, DataLevels, EffectCategory,
     EffectInstance, EffectParameter, Marker, MarkerScope, MediaAsset, MediaKind, MotionTransform,
     NleError, NleFormat, NleResult, Project, ProjectReader, Rational, RetimeInterpolation,
-    Sequence, SequenceKind, Track, TrackKind, Transition, frames_to_timecode,
+    Sequence, SequenceKind, TextAlignment, TextStyle, TitleData, TitleKind, Track, TrackKind,
+    Transition, frames_to_timecode,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use uuid::Uuid;
 
 pub struct OtioReader;
@@ -49,9 +50,35 @@ pub fn read_otio_file(path: &Path) -> NleResult<Project> {
         .unwrap_or(false);
 
     if is_otioz {
-        let json_str = read_otioz_content(path)?;
-        let mut project = parse_otio_str_with_base(&json_str, &default_name, path.parent())?;
+        let bundle = read_otioz_bundle(path)?;
+        let effective_base = pick_otioz_media_base(path, &bundle.embedded_entries);
+        let mut project =
+            parse_otio_str_with_base(&bundle.content_json, &default_name, effective_base.as_deref())?;
         project.source_path = Some(path.to_string_lossy().into_owned());
+        if let Some(ver) = bundle.bundle_version {
+            project
+                .metadata
+                .insert("otioz_bundle_version".into(), ver);
+        }
+        if !bundle.embedded_entries.is_empty() {
+            let mut matched = 0usize;
+            for asset in &mut project.media_assets {
+                if let Some(entry_name) =
+                    match_embedded_otioz_entry(&asset.path, effective_base.as_deref(), &bundle.embedded_entries)
+                {
+                    asset
+                        .metadata
+                        .insert("otioz_archive_entry".into(), entry_name.to_string());
+                    matched += 1;
+                }
+            }
+            if matched > 0 {
+                project.metadata.insert(
+                    "otioz_embedded_media_count".into(),
+                    matched.to_string(),
+                );
+            }
+        }
         return Ok(project);
     }
 
@@ -94,35 +121,188 @@ fn resolve_otiod_content(bundle_dir: &Path) -> NleResult<PathBuf> {
     )))
 }
 
-fn read_otioz_content(path: &Path) -> NleResult<String> {
+struct OtiozBundle {
+    content_json: String,
+    bundle_version: Option<String>,
+    /// Map of normalized relative path (relative to `content.otio`'s directory inside the zip,
+    /// e.g. `"media/clip.mxf"`) -> raw zip entry name.
+    embedded_entries: HashMap<String, String>,
+}
+
+fn normalize_zip_rel_path(raw: &str) -> String {
+    raw.replace('\\', "/").trim_start_matches("./").to_string()
+}
+
+fn read_otioz_bundle(path: &Path) -> NleResult<OtiozBundle> {
     let file = fs::File::open(path)?;
     let mut archive = zip::ZipArchive::new(file)
         .map_err(|e| NleError::Archive(format!("Invalid .otioz archive: {e}")))?;
 
     let mut target_idx: Option<usize> = None;
+    let mut target_name = String::new();
+    let mut version_idx: Option<usize> = None;
+    let mut all_file_entries: Vec<String> = Vec::new();
+
     for i in 0..archive.len() {
         let entry = archive
             .by_index(i)
             .map_err(|e| NleError::Archive(format!("Failed reading .otioz entry: {e}")))?;
-        let name = entry.name();
-        if name == "content.otio" || name.ends_with("/content.otio") {
-            target_idx = Some(i);
-            break;
+        let name = entry.name().to_string();
+        if entry.is_dir() {
+            continue;
         }
-        if target_idx.is_none() && name.to_ascii_lowercase().ends_with(".otio") {
+        let norm = normalize_zip_rel_path(&name);
+        if norm == "content.otio"
+            || norm.ends_with("/content.otio")
+            || (target_idx.is_none() && norm.to_ascii_lowercase().ends_with(".otio"))
+        {
             target_idx = Some(i);
+            target_name = norm.clone();
         }
+        if norm == "version.txt" || norm.ends_with("/version.txt") {
+            version_idx = Some(i);
+        }
+        all_file_entries.push(name);
     }
 
     let idx = target_idx.ok_or_else(|| {
         NleError::InvalidFormat(format!("No content.otio found inside '{}'", path.display()))
     })?;
-    let mut entry = archive
-        .by_index(idx)
-        .map_err(|e| NleError::Archive(format!("Failed opening content.otio: {e}")))?;
-    let mut out = String::new();
-    entry.read_to_string(&mut out)?;
-    Ok(out)
+
+    let prefix = match target_name.rfind('/') {
+        Some(pos) => &target_name[..=pos],
+        None => "",
+    };
+
+    let mut embedded_entries = HashMap::new();
+    for raw_name in all_file_entries {
+        let norm = normalize_zip_rel_path(&raw_name);
+        if norm == target_name || norm == format!("{prefix}version.txt") {
+            continue;
+        }
+        let rel = norm.strip_prefix(prefix).unwrap_or(&norm);
+        if !rel.is_empty() && !rel.starts_with("__MACOSX/") {
+            embedded_entries.insert(rel.to_string(), raw_name);
+        }
+    }
+
+    let mut content_json = String::new();
+    {
+        let mut entry = archive
+            .by_index(idx)
+            .map_err(|e| NleError::Archive(format!("Failed opening content.otio: {e}")))?;
+        entry.read_to_string(&mut content_json)?;
+    }
+
+    let bundle_version = if let Some(v_idx) = version_idx {
+        let mut v_str = String::new();
+        if let Ok(mut ve) = archive.by_index(v_idx)
+            && ve.read_to_string(&mut v_str).is_ok()
+        {
+            let trimmed = v_str.trim().to_string();
+            (!trimmed.is_empty()).then_some(trimmed)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Ok(OtiozBundle {
+        content_json,
+        bundle_version,
+        embedded_entries,
+    })
+}
+
+fn pick_otioz_media_base(
+    otioz_path: &Path,
+    embedded_entries: &HashMap<String, String>,
+) -> Option<PathBuf> {
+    let parent = otioz_path.parent()?;
+    if embedded_entries.is_empty() {
+        return Some(parent.to_path_buf());
+    }
+    let stem = otioz_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let candidates = [
+        parent.join(format!("{stem}.otiod")),
+        parent.join(stem),
+        parent.to_path_buf(),
+    ];
+    for dir in &candidates {
+        if dir.is_dir() && embedded_entries.keys().any(|rel| dir.join(rel).is_file()) {
+            return Some(dir.clone());
+        }
+    }
+    Some(parent.to_path_buf())
+}
+
+fn match_embedded_otioz_entry<'a>(
+    asset_path: &str,
+    base_dir: Option<&Path>,
+    embedded_entries: &'a HashMap<String, String>,
+) -> Option<&'a str> {
+    if asset_path.is_empty() || embedded_entries.is_empty() {
+        return None;
+    }
+    let rel_str = if let Some(base) = base_dir
+        && let Ok(stripped) = Path::new(asset_path).strip_prefix(base)
+    {
+        normalize_zip_rel_path(&stripped.to_string_lossy())
+    } else {
+        normalize_zip_rel_path(asset_path)
+    };
+    embedded_entries.get(&rel_str).map(String::as_str)
+}
+
+/// Extract embedded media files from an OpenTimelineIO `.otioz` zip bundle into `dest_dir`,
+/// preserving their relative paths (e.g. `media/clip.mxf`). Returns a map from zip entry name
+/// (as stored in `MediaAsset.metadata["otioz_archive_entry"]`) to the extracted file path.
+pub fn extract_otioz_media(
+    otioz_path: &Path,
+    dest_dir: &Path,
+) -> NleResult<HashMap<String, PathBuf>> {
+    let bundle = read_otioz_bundle(otioz_path)?;
+    if bundle.embedded_entries.is_empty() {
+        return Ok(HashMap::new());
+    }
+    fs::create_dir_all(dest_dir)?;
+
+    let file = fs::File::open(otioz_path)?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|e| NleError::Archive(format!("Invalid .otioz archive: {e}")))?;
+
+    let mut extracted = HashMap::new();
+    for (rel_path, raw_entry_name) in &bundle.embedded_entries {
+        let rel = Path::new(rel_path);
+        // Guard against zip-slip path traversal
+        if rel.is_absolute()
+            || rel.components().any(|c| {
+                matches!(
+                    c,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            })
+        {
+            return Err(NleError::InvalidFormat(format!(
+                "Unsafe embedded path '{rel_path}' in .otioz bundle"
+            )));
+        }
+        let target = dest_dir.join(rel);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut entry = archive.by_name(raw_entry_name).map_err(|e| {
+            NleError::Archive(format!(
+                "Failed reading embedded .otioz entry '{raw_entry_name}': {e}"
+            ))
+        })?;
+        let mut out_file = fs::File::create(&target)?;
+        std::io::copy(&mut entry, &mut out_file)?;
+        extracted.insert(raw_entry_name.clone(), target);
+    }
+
+    Ok(extracted)
 }
 
 fn parse_otio_str_with_base(
@@ -347,6 +527,7 @@ impl<'a> OtioParseCtx<'a> {
 
         let mut video_tracks = Vec::new();
         let mut audio_tracks = Vec::new();
+        let mut max_track_end: i64 = 0;
 
         if let Some(children) = stack.get("children").and_then(Value::as_array) {
             for child in children {
@@ -366,7 +547,9 @@ impl<'a> OtioParseCtx<'a> {
                     } else {
                         video_tracks.len() + 1
                     };
-                    let track = self.parse_track(child, track_kind, idx, seq_fps, width, height);
+                    let (track, end_cursor) =
+                        self.parse_track(child, track_kind, idx, seq_fps, width, height);
+                    max_track_end = max_track_end.max(end_cursor);
                     if is_audio {
                         audio_tracks.push(track);
                     } else {
@@ -392,7 +575,7 @@ impl<'a> OtioParseCtx<'a> {
             width,
             height,
             frame_rate: seq_fps,
-            duration_frames: 0,
+            duration_frames: max_track_end,
             start_tc_frame: 0,
             mark_in: None,
             mark_out: None,
@@ -415,7 +598,7 @@ impl<'a> OtioParseCtx<'a> {
         seq_fps: Rational,
         seq_w: u32,
         seq_h: u32,
-    ) -> Track {
+    ) -> (Track, i64) {
         let default_name = match kind {
             TrackKind::Video => format!("V{index}"),
             TrackKind::Audio => format!("A{index}"),
@@ -427,10 +610,29 @@ impl<'a> OtioParseCtx<'a> {
             .unwrap_or(&default_name)
             .to_string();
         let enabled = node.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+        let locked = node
+            .pointer("/metadata/Resolve_OTIO/Locked")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let solo = node
+            .pointer("/metadata/Resolve_OTIO/SoloOn")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let audio_channels = if kind == TrackKind::Audio {
             node.pointer("/metadata/aagedal_nle_converter/audio_channels")
                 .and_then(Value::as_u64)
                 .map(|c| c as u32)
+                .or_else(|| {
+                    node.pointer("/metadata/Resolve_OTIO/Audio Type")
+                        .and_then(Value::as_str)
+                        .and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+                            "mono" => Some(1),
+                            "stereo" => Some(2),
+                            "5.1" | "5.1 film" => Some(6),
+                            "7.1" | "7.1 film" => Some(8),
+                            _ => None,
+                        })
+                })
                 .unwrap_or(2)
         } else {
             0
@@ -596,20 +798,23 @@ impl<'a> OtioParseCtx<'a> {
             }
         }
 
-        Track {
-            index,
-            kind,
-            name,
-            enabled,
-            locked: false,
-            muted: false,
-            solo: false,
-            audio_channels,
-            output_bus_id: None,
-            clips,
-            transitions,
-            markers: track_markers,
-        }
+        (
+            Track {
+                index,
+                kind,
+                name,
+                enabled,
+                locked,
+                muted: false,
+                solo,
+                audio_channels,
+                output_bus_id: None,
+                clips,
+                transitions,
+                markers: track_markers,
+            },
+            cursor,
+        )
     }
 
     fn parse_clip(
@@ -677,10 +882,14 @@ impl<'a> OtioParseCtx<'a> {
             raw_src_start.max(0)
         };
 
-        // Parse effects: FreezeFrame, LinearTimeWarp, and any custom Effects
+        // Parse clip metadata first so Resolve_OTIO effects can populate or supplement transform/opacity/fades
+        let mut clip_meta = parse_clip_metadata(node);
+
+        // Parse effects: FreezeFrame, LinearTimeWarp, Resolve_OTIO inspector effects, and custom Effects
         let mut speed_percent = 100.0f64;
         let mut reversed = false;
         let mut is_freeze = false;
+        let mut has_resolve_adj_effect = false;
         let mut effects = Vec::new();
 
         if let Some(eff_arr) = node.get("effects").and_then(Value::as_array) {
@@ -703,6 +912,18 @@ impl<'a> OtioParseCtx<'a> {
                     }
                     Some("TimeEffect") => {}
                     Some(_) => {
+                        if let Some(r_meta) = eff.pointer("/metadata/Resolve_OTIO")
+                            && apply_resolve_otio_effect(
+                                r_meta,
+                                ei,
+                                track_kind,
+                                &mut clip_meta,
+                                &mut has_resolve_adj_effect,
+                                &mut effects,
+                            )
+                        {
+                            continue;
+                        }
                         let eff_name = eff
                             .get("effect_name")
                             .and_then(Value::as_str)
@@ -759,22 +980,66 @@ impl<'a> OtioParseCtx<'a> {
             source_in_frame + consumed
         };
 
-        let media_id = self.register_asset(
-            &name,
-            &ref_info.path,
-            ref_info.media_kind,
-            ref_info.width,
-            ref_info.height,
-            source_fps,
-            ref_info
-                .avail_dur_frames
-                .unwrap_or(source_out_frame)
-                .max(source_out_frame),
-            asset_tc,
-            ref_info.audio_channels,
-        );
+        // Detect synthetic Resolve OTIO clips (Rich Basic Title, Text+ Fusion Title, Adjustment Clip)
+        let ref_schema = media_ref.and_then(schema_base);
+        let mut source_kind = ClipSourceKind::Media;
+        let mut title_data: Option<TitleData> = None;
+        let mut clip_name = name;
 
-        let clip_meta = parse_clip_metadata(node);
+        if track_kind == TrackKind::Video {
+            if ref_schema == Some("GeneratorReference")
+                && let Some(mref) = media_ref
+                && let Some(td) = parse_resolve_otio_generator_title(mref, &clip_name)
+            {
+                if let Some(first_line) = td
+                    .text
+                    .lines()
+                    .next()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    clip_name = first_line.to_string();
+                }
+                title_data = Some(td);
+                source_kind = ClipSourceKind::Title;
+            } else if ref_schema == Some("MissingReference") {
+                if has_resolve_adj_effect
+                    || clip_name.eq_ignore_ascii_case("Adjustment Clip")
+                    || clip_name.eq_ignore_ascii_case("Adjustment Layer")
+                {
+                    source_kind = ClipSourceKind::AdjustmentLayer;
+                } else if clip_name.eq_ignore_ascii_case("Text+")
+                    || clip_name.eq_ignore_ascii_case("Fusion Title")
+                {
+                    source_kind = ClipSourceKind::Title;
+                    title_data = Some(TitleData {
+                        text: clip_name.clone(),
+                        kind: TitleKind::FusionTextPlus,
+                        style: TextStyle::default(),
+                    });
+                }
+            }
+        }
+
+        let (media_id, media_path) = if source_kind.is_synthetic() {
+            (String::new(), String::new())
+        } else {
+            let mid = self.register_asset(
+                &clip_name,
+                &ref_info.path,
+                ref_info.media_kind,
+                ref_info.width,
+                ref_info.height,
+                source_fps,
+                ref_info
+                    .avail_dur_frames
+                    .unwrap_or(source_out_frame)
+                    .max(source_out_frame),
+                asset_tc,
+                ref_info.audio_channels,
+            );
+            (mid, ref_info.path)
+        };
 
         let mut clip_markers = Vec::new();
         if let Some(mk_arr) = node.get("markers").and_then(Value::as_array) {
@@ -790,13 +1055,19 @@ impl<'a> OtioParseCtx<'a> {
             }
         }
 
+        let audio_channel = if track_kind == TrackKind::Audio {
+            clip_meta.audio_channel.unwrap_or(1)
+        } else {
+            0
+        };
+
         let clip = Clip {
             id: self.alloc_clip_id(),
-            name,
+            name: clip_name,
             media_id,
-            media_path: ref_info.path,
+            media_path,
             media_kind: ref_info.media_kind,
-            source_kind: ClipSourceKind::Media,
+            source_kind,
             active_angle: None,
             start_frame: cursor,
             end_frame: cursor + tl_dur_frames,
@@ -813,7 +1084,7 @@ impl<'a> OtioParseCtx<'a> {
             retime_interpolation: RetimeInterpolation::Default,
             maintain_audio_pitch: None,
             enabled: node.get("enabled").and_then(Value::as_bool).unwrap_or(true),
-            audio_channel: if track_kind == TrackKind::Audio { 1 } else { 0 },
+            audio_channel,
             link_group_id: clip_meta.link_group_id,
             label_name: clip_meta.label_name,
             label_preset_index: None,
@@ -831,7 +1102,7 @@ impl<'a> OtioParseCtx<'a> {
             lumetri_effects: Vec::new(),
             effects,
             markers: clip_markers,
-            title_data: None,
+            title_data,
         };
 
         Some((clip, tl_dur_frames))
@@ -1295,6 +1566,7 @@ struct OtioClipMeta {
     fade_out_frames: i64,
     label_name: Option<String>,
     link_group_id: Option<String>,
+    audio_channel: Option<u32>,
 }
 
 fn parse_clip_metadata(node: &Value) -> OtioClipMeta {
@@ -1462,7 +1734,7 @@ fn parse_clip_metadata(node: &Value) -> OtioClipMeta {
         }
     }
 
-    // Fallback: Resolve OTIO clip color metadata if present
+    // Fallback: Resolve OTIO clip metadata (Color, Link Group ID, Channels)
     if label_name.is_none()
         && let Some(col) = node
             .pointer("/metadata/Resolve_OTIO/Color")
@@ -1472,6 +1744,24 @@ fn parse_clip_metadata(node: &Value) -> OtioClipMeta {
     {
         label_name = Some(col.to_string());
     }
+    if link_group_id.is_none()
+        && let Some(lg_val) = node.pointer("/metadata/Resolve_OTIO/Link Group ID")
+    {
+        if let Some(n) = lg_val.as_i64() {
+            link_group_id = Some(format!("resolve-otio-link-{n}"));
+        } else if let Some(s) = lg_val.as_str().filter(|s| !s.trim().is_empty()) {
+            link_group_id = Some(format!("resolve-otio-link-{s}"));
+        }
+    }
+    let audio_channel = node
+        .pointer("/metadata/Resolve_OTIO/Channels")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|ch| {
+            ch.get("Source Track ID")
+                .and_then(Value::as_u64)
+                .map(|id| (id as u32) + 1)
+        });
 
     OtioClipMeta {
         motion,
@@ -1484,6 +1774,483 @@ fn parse_clip_metadata(node: &Value) -> OtioClipMeta {
         fade_out_frames,
         label_name,
         link_group_id,
+        audio_channel,
+    }
+}
+
+/// Apply a DaVinci Resolve `Resolve_OTIO` effect entry into canonical `OtioClipMeta` fields
+/// (Transform, Composite, Crop, Video Faders, Fairlight Volume/Fades) or push a named effect.
+/// Returns `true` if the effect was handled (either applied natively, skipped as disabled,
+/// or converted into a named `EffectInstance`).
+fn apply_resolve_otio_effect(
+    r_meta: &Value,
+    idx: usize,
+    track_kind: TrackKind,
+    clip_meta: &mut OtioClipMeta,
+    has_adj_effect: &mut bool,
+    effects: &mut Vec<EffectInstance>,
+) -> bool {
+    let enabled = r_meta
+        .get("Enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    if !enabled {
+        return true;
+    }
+
+    let eff_name = r_meta
+        .get("Effect Name")
+        .or_else(|| r_meta.get("Name"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let eff_type = r_meta.get("Type").and_then(Value::as_u64).unwrap_or(0);
+    let params = r_meta.get("Parameters").and_then(Value::as_array);
+
+    match eff_type {
+        // Type 2: Transform
+        2 => {
+            if let Some(arr) = params {
+                let mut zx: Option<f64> = None;
+                let mut zy: Option<f64> = None;
+                for p in arr {
+                    let pid = p
+                        .get("Parameter ID")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let val = p.get("Parameter Value");
+                    match pid {
+                        "transformationZoomX" => zx = val.and_then(Value::as_f64),
+                        "transformationZoomY" => zy = val.and_then(Value::as_f64),
+                        "transformationPan" => {
+                            if let Some(v) = val.and_then(Value::as_f64) {
+                                clip_meta.motion.position_x = v;
+                            }
+                        }
+                        "transformationTilt" => {
+                            if let Some(v) = val.and_then(Value::as_f64) {
+                                clip_meta.motion.position_y = v;
+                            }
+                        }
+                        "transformationRotationAngle" => {
+                            if let Some(v) = val.and_then(Value::as_f64) {
+                                clip_meta.motion.rotation = -v;
+                            }
+                        }
+                        "transformationAnchorPoint" => {
+                            if let Some(pt) = val.and_then(Value::as_array)
+                                && pt.len() >= 2
+                                && let (Some(x), Some(y)) = (pt[0].as_f64(), pt[1].as_f64())
+                            {
+                                clip_meta.motion.anchor_x = x;
+                                clip_meta.motion.anchor_y = -y;
+                            }
+                        }
+                        "transformationFlipH" => {
+                            if let Some(b) = val.and_then(Value::as_bool) {
+                                clip_meta.motion.flip_h = b;
+                            }
+                        }
+                        "transformationFlipV" => {
+                            if let Some(b) = val.and_then(Value::as_bool) {
+                                clip_meta.motion.flip_v = b;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(x) = zx {
+                    clip_meta.motion.scale = x * 100.0;
+                    if let Some(y) = zy
+                        && (y - x).abs() > 1e-4
+                    {
+                        clip_meta.motion.scale_y = Some(y * 100.0);
+                    }
+                } else if let Some(y) = zy {
+                    clip_meta.motion.scale_y = Some(y * 100.0);
+                }
+            }
+            return true;
+        }
+        // Type 1: Composite (blend mode + opacity)
+        1 => {
+            if let Some(arr) = params {
+                for p in arr {
+                    let pid = p
+                        .get("Parameter ID")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let val = p.get("Parameter Value");
+                    match pid {
+                        "composite mode" => {
+                            if let Some(code) = val.and_then(Value::as_u64)
+                                && let Some(bm) = BlendMode::from_resolve_code(code)
+                            {
+                                clip_meta.blend_mode = bm;
+                            }
+                        }
+                        "opacity" => {
+                            if let Some(v) = val.and_then(Value::as_f64) {
+                                clip_meta.opacity = v.clamp(0.0, 100.0);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            return true;
+        }
+        // Type 3: Cropping
+        3 => {
+            if let Some(arr) = params {
+                for p in arr {
+                    let pid = p
+                        .get("Parameter ID")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if let Some(v) = p.get("Parameter Value").and_then(Value::as_f64) {
+                        let pct = if v <= 1.0 { v * 100.0 } else { v }.clamp(0.0, 100.0);
+                        match pid {
+                            "cropLeft" => clip_meta.motion.crop_left = pct,
+                            "cropRight" => clip_meta.motion.crop_right = pct,
+                            "cropTop" => clip_meta.motion.crop_top = pct,
+                            "cropBottom" => clip_meta.motion.crop_bottom = pct,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+        // Type 36: Video Faders
+        36 => {
+            if let Some(arr) = params {
+                for p in arr {
+                    let pid = p
+                        .get("Parameter ID")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if let Some(v) = p.get("Parameter Value").and_then(Value::as_f64) {
+                        let fr = v.round().max(0.0) as i64;
+                        match pid {
+                            "videoFaderIn" => clip_meta.fade_in_frames = fr,
+                            "videoFaderOut" => clip_meta.fade_out_frames = fr,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+        // Type 62: Fairlight Clip Volume and Fades
+        62 => {
+            if let Some(arr) = params {
+                for p in arr {
+                    let pid = p
+                        .get("Parameter ID")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if let Some(v) = p.get("Parameter Value").and_then(Value::as_f64) {
+                        match pid {
+                            "faderIn" => clip_meta.fade_in_frames = v.round().max(0.0) as i64,
+                            "faderOut" => clip_meta.fade_out_frames = v.round().max(0.0) as i64,
+                            "gain" | "volume" => {
+                                clip_meta.volume_db = v.clamp(nle_core::AUDIO_SILENCE_DB, 24.0);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+        // Type 74: Adjustment Clip marker effect (empty parameters)
+        74 => {
+            *has_adj_effect = true;
+            return true;
+        }
+        // Type 59: Dynamic Zoom (skip if still disabled or default no-op)
+        59 => {
+            return true;
+        }
+        _ => {}
+    }
+
+    // Any other enabled Resolve_OTIO effect: expose under its real Resolve Effect Name
+    if !eff_name.is_empty() {
+        let mut fx_params = Vec::new();
+        if let Some(arr) = params {
+            for p in arr {
+                let pid = p
+                    .get("Parameter ID")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if pid.is_empty() {
+                    continue;
+                }
+                let val_str = match p.get("Parameter Value") {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(Value::Number(n)) => n.to_string(),
+                    Some(Value::Bool(b)) => b.to_string(),
+                    _ => continue,
+                };
+                fx_params.push(EffectParameter {
+                    id: pid.to_string(),
+                    name: pid.to_string(),
+                    value: val_str,
+                    is_animated: false,
+                });
+            }
+        }
+        effects.push(EffectInstance {
+            id: format!("otio-resolve-fx-{}", idx + 1),
+            match_name: eff_name.to_string(),
+            display_name: eff_name.to_string(),
+            category: guess_effect_category(eff_name, eff_name, track_kind),
+            media_kind: track_kind,
+            enabled: true,
+            is_intrinsic: false,
+            is_animated: false,
+            parameters: fx_params,
+            masks: Vec::new(),
+        });
+        return true;
+    }
+
+    false
+}
+
+/// Parse a Resolve OTIO `GeneratorReference.1` (`generator_kind: "Rich"`) into `TitleData`.
+fn parse_resolve_otio_generator_title(mref: &Value, fallback_name: &str) -> Option<TitleData> {
+    let gen_kind = mref
+        .get("generator_kind")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let is_rich = gen_kind.eq_ignore_ascii_case("Rich")
+        || mref
+            .pointer("/metadata/Resolve_OTIO/Generator Type")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("Rich"));
+    if !is_rich {
+        return None;
+    }
+
+    let mut text = String::new();
+    let mut style = TextStyle::default();
+
+    if let Some(resolve_arr) = mref
+        .pointer("/parameters/Resolve_OTIO")
+        .and_then(Value::as_array)
+    {
+        for block in resolve_arr {
+            let bname = block
+                .get("Effect Name")
+                .or_else(|| block.get("Name"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let b_enabled = block
+                .get("Enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let Some(params) = block.get("Parameters").and_then(Value::as_array) else {
+                continue;
+            };
+            if bname.eq_ignore_ascii_case("Rich Text") {
+                for p in params {
+                    let pid = p.get("Parameter ID").and_then(Value::as_str).unwrap_or("");
+                    match pid {
+                        "title blob" => {
+                            if let Some(html) = p.get("Title HTML").and_then(Value::as_str) {
+                                let (parsed_txt, parsed_style) = parse_qt_title_html(html);
+                                if !parsed_txt.is_empty() {
+                                    text = parsed_txt;
+                                }
+                                if parsed_style.font_family.is_some() {
+                                    style.font_family = parsed_style.font_family;
+                                }
+                                if parsed_style.font_style.is_some() {
+                                    style.font_style = parsed_style.font_style;
+                                }
+                                if parsed_style.font_size.is_some() {
+                                    style.font_size = parsed_style.font_size;
+                                }
+                                if parsed_style.color_rgb.is_some() {
+                                    style.color_rgb = parsed_style.color_rgb;
+                                }
+                                style.alignment = parsed_style.alignment;
+                            }
+                        }
+                        "rich text" if text.is_empty() => {
+                            if let Some(s) = p
+                                .get("Parameter Value")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                            {
+                                text = s.to_string();
+                            }
+                        }
+                        "position" => {
+                            if let Some(pt) = p.get("Parameter Value").and_then(Value::as_array)
+                                && pt.len() >= 2
+                                && let (Some(x), Some(y)) = (pt[0].as_f64(), pt[1].as_f64())
+                            {
+                                style.position_x = Some(x);
+                                style.position_y = Some(1.0 - y);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            } else if bname.eq_ignore_ascii_case("Drop Shadow") && b_enabled {
+                let has_nonzero_shadow = params.iter().any(|p| {
+                    let pid = p.get("Parameter ID").and_then(Value::as_str).unwrap_or("");
+                    if pid.contains("offset") {
+                        p.get("Parameter Value")
+                            .and_then(Value::as_array)
+                            .is_some_and(|a| a.iter().any(|v| v.as_f64().unwrap_or(0.0).abs() > 1e-4))
+                    } else {
+                        false
+                    }
+                });
+                if has_nonzero_shadow {
+                    style.shadow_enabled = true;
+                }
+            } else if bname.eq_ignore_ascii_case("Background") && b_enabled {
+                let mut bg_h = 0.0f64;
+                let mut bg_col: Option<[u8; 3]> = None;
+                for p in params {
+                    let pid = p.get("Parameter ID").and_then(Value::as_str).unwrap_or("");
+                    if pid == "backgroundHeight" {
+                        bg_h = p.get("Parameter Value").and_then(Value::as_f64).unwrap_or(0.0);
+                    } else if pid == "backgroundColor"
+                        && let Some(hex) = p.get("Parameter Value").and_then(Value::as_str)
+                    {
+                        bg_col = parse_hex_rgb(hex);
+                    }
+                }
+                if bg_h > 1e-4 {
+                    style.background_enabled = true;
+                    style.background_rgb = bg_col;
+                }
+            }
+        }
+    }
+
+    if text.is_empty() {
+        text = fallback_name.to_string();
+    }
+
+    Some(TitleData {
+        text,
+        kind: TitleKind::Basic,
+        style,
+    })
+}
+
+fn parse_qt_title_html(html: &str) -> (String, TextStyle) {
+    let mut style = TextStyle::default();
+    let body = if let Some(b_start) = html.find("<body") {
+        let after = &html[b_start..];
+        after.find('>').map(|i| &after[i + 1..]).unwrap_or(html)
+    } else {
+        html
+    };
+    let body = body.split("</body>").next().unwrap_or(body);
+
+    // Alignment from `<p align="...">`
+    if let Some(pos) = body.find("align=\"") {
+        let rest = &body[pos + 7..];
+        if let Some(end) = rest.find('"') {
+            match rest[..end].to_ascii_lowercase().as_str() {
+                "left" => style.alignment = TextAlignment::Left,
+                "right" => style.alignment = TextAlignment::Right,
+                _ => style.alignment = TextAlignment::Center,
+            }
+        }
+    }
+
+    // Extract typography from first `<span style="...">`
+    if let Some(sp) = body.find("<span")
+        && let Some(st_pos) = body[sp..].find("style=\"")
+    {
+        let css_start = sp + st_pos + 7;
+        if let Some(css_end) = body[css_start..].find('"') {
+            let css = &body[css_start..css_start + css_end];
+            for decl in css.split(';') {
+                let Some((k, v)) = decl.split_once(':') else {
+                    continue;
+                };
+                let key = k.trim().to_ascii_lowercase();
+                let val = v.trim().trim_matches('\'').trim_matches('"').trim();
+                match key.as_str() {
+                    "font-family" if !val.is_empty() => {
+                        style.font_family = Some(val.to_string());
+                    }
+                    "font-size" => {
+                        let num_str = val.trim_end_matches("pt").trim_end_matches("px").trim();
+                        if let Ok(sz) = num_str.parse::<f64>()
+                            && sz > 0.0
+                        {
+                            style.font_size = Some(sz);
+                        }
+                    }
+                    "font-weight" => {
+                        if let Ok(w) = val.parse::<u32>() {
+                            if w >= 700 {
+                                style.font_style = Some("Bold".to_string());
+                            } else if w >= 500 {
+                                style.font_style = Some("Semibold".to_string());
+                            }
+                        } else if val.eq_ignore_ascii_case("bold") {
+                            style.font_style = Some("Bold".to_string());
+                        }
+                    }
+                    "color" => {
+                        if let Some(rgb) = parse_hex_rgb(val) {
+                            style.color_rgb = Some(rgb);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // Strip tags, preserving paragraph / `<br>` line breaks
+    let normalized = body
+        .replace("<br/>", "\n")
+        .replace("<br />", "\n")
+        .replace("<br>", "\n")
+        .replace("</p>", "\n");
+    let mut plain = String::with_capacity(normalized.len());
+    let mut in_tag = false;
+    for ch in normalized.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => plain.push(ch),
+            _ => {}
+        }
+    }
+    let decoded = plain
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'");
+    let cleaned = decoded.trim().to_string();
+    (cleaned, style)
+}
+
+fn parse_hex_rgb(raw: &str) -> Option<[u8; 3]> {
+    let h = raw.trim().trim_start_matches('#');
+    if h.len() == 6 {
+        let r = u8::from_str_radix(&h[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&h[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&h[4..6], 16).ok()?;
+        Some([r, g, b])
+    } else {
+        None
     }
 }
 

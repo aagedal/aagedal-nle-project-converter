@@ -221,6 +221,10 @@ impl Render for AboutWindow {
                                                 PillTone::Green,
                                             ))
                                             .child(theme::pill(
+                                                "Kdenlive (.kdenlive)",
+                                                PillTone::Green,
+                                            ))
+                                            .child(theme::pill(
                                                 "OpenTimelineIO (.otio)",
                                                 PillTone::Neutral,
                                             ))

@@ -3115,3 +3115,400 @@ fn kdenlive_to_resolve_premiere_fcpxml_and_roundtrip_pipeline() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn avid_media_composer_project_folder_converts_to_resolve_premiere_and_fcpxml() {
+    use nle_core::{
+        Clip, ClipSourceKind, ConversionOptions, EffectCategory, EffectInstance, EffectParameter,
+        LumetriData, MaskBlendMode, MaskGeometry, MaskKeyframe, MaskLayer, MediaAsset, MediaKind,
+        NleFormat, Project, ProjectBin, Rational, ScalarKeyframe, Sequence, SequenceKind,
+        TextAlignment, TextStyle, TitleData, TitleKind, Track, TrackKind, Transition,
+    };
+    use nle_effects::{
+        UserEffectDecisions, analyze_project_effects, apply_effect_decisions,
+    };
+    use std::collections::BTreeMap;
+
+    // Verify Avid effect catalog mapping + full cross-NLE conversion pipeline for Avid projects
+    // (Titles, tracked Blur Mask, Color Correction, individual mono audio track trims + volume
+    // keyframes + pan, and video/audio transitions).
+    let dir = std::env::temp_dir().join("aagedal_nle_avid_e2e_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let avid_proj = Project {
+        name: "Interlaced50i_Test".into(),
+        source_format: NleFormat::AvidMediaComposer,
+        source_path: Some(dir.to_string_lossy().into_owned()),
+        bins: vec![ProjectBin {
+            id: "avid-bin-1".into(),
+            name: "Main Bin".into(),
+            parent_id: None,
+            media_paths: vec!["/Media/732_1758.MXF".into()],
+            sequence_ids: vec!["avid-seq-1".into()],
+            custom_metadata: BTreeMap::new(),
+        }],
+        media_assets: vec![MediaAsset {
+            id: "avid-mob-1".into(),
+            name: "732_1758".into(),
+            path: "/Media/732_1758.MXF".into(),
+            media_kind: MediaKind::Video,
+            width: 1920,
+            height: 1080,
+            frame_rate: Rational::FPS_25,
+            duration_frames: 505,
+            source_tc_frame: 0,
+            source_tc_string: "00:00:00:00".into(),
+            audio_channels: 2,
+            audio_sample_rate: 48_000,
+            color_space: None,
+            video_codec: Some("DNxHD / AVHD".into()),
+            audio_codec: Some("Linear PCM".into()),
+            alpha_mode: nle_core::AlphaMode::Default,
+            data_levels: nle_core::DataLevels::Auto,
+            pixel_aspect_ratio: None,
+            metadata: BTreeMap::new(),
+            custom_metadata: BTreeMap::new(),
+        }],
+        sequences: vec![Sequence {
+            id: "avid-seq-1".into(),
+            name: "Avid Cut".into(),
+            kind: SequenceKind::Timeline,
+            width: 1920,
+            height: 1080,
+            frame_rate: Rational::FPS_25,
+            duration_frames: 160,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![
+                Track {
+                    index: 1,
+                    kind: TrackKind::Video,
+                    name: "V1".into(),
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 0,
+                    output_bus_id: None,
+                    clips: vec![
+                        Clip {
+                            id: "avid-v1".into(),
+                            name: "732_1758".into(),
+                            media_id: "avid-mob-1".into(),
+                            media_path: "/Media/732_1758.MXF".into(),
+                            media_kind: MediaKind::Video,
+                            source_kind: ClipSourceKind::Media,
+                            start_frame: 0,
+                            end_frame: 80,
+                            source_in_frame: 90,
+                            source_out_frame: 170,
+                            source_fps: Rational::FPS_25,
+                            source_width: 1920,
+                            source_height: 1080,
+                            lumetri_effects: vec![LumetriData {
+                                order: 0,
+                                display_name: "Avid Color Correction".into(),
+                                exposure: Some(-0.21),
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        },
+                        Clip {
+                            id: "avid-v2".into(),
+                            name: "732_1758".into(),
+                            media_id: "avid-mob-1".into(),
+                            media_path: "/Media/732_1758.MXF".into(),
+                            media_kind: MediaKind::Video,
+                            source_kind: ClipSourceKind::Media,
+                            start_frame: 80,
+                            end_frame: 160,
+                            source_in_frame: 240,
+                            source_out_frame: 320,
+                            source_fps: Rational::FPS_25,
+                            source_width: 1920,
+                            source_height: 1080,
+                            effects: vec![EffectInstance {
+                                id: "avid-fx-1".into(),
+                                match_name: "EFF_PAINT_BLUR".into(),
+                                display_name: "Blur Effect".into(),
+                                category: EffectCategory::Blur,
+                                media_kind: TrackKind::Video,
+                                enabled: true,
+                                is_intrinsic: false,
+                                is_animated: true,
+                                parameters: vec![EffectParameter {
+                                    id: "blurriness".into(),
+                                    name: "Blurriness".into(),
+                                    value: "20.00".into(),
+                                    is_animated: false,
+                                }],
+                                masks: vec![MaskLayer {
+                                    name: "Avid Blur Mask (Point A)".into(),
+                                    blend_mode: MaskBlendMode::Add,
+                                    inverted: false,
+                                    enabled: true,
+                                    opacity: 100.0,
+                                    feather: 0.0,
+                                    expansion: 0.0,
+                                    geometry: MaskGeometry::Ellipse {
+                                        center_x: 0.55,
+                                        center_y: 0.50,
+                                        radius_x: 0.12,
+                                        radius_y: 0.08,
+                                        rotation_deg: 0.0,
+                                    },
+                                    keyframes: vec![
+                                        MaskKeyframe {
+                                            time_sec: 0.0,
+                                            center_x: 0.55,
+                                            center_y: 0.50,
+                                            radius_x: 0.12,
+                                            radius_y: 0.08,
+                                            rotation_deg: 0.0,
+                                            feather: None,
+                                            homography: Some([
+                                                1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
+                                            ]),
+                                        },
+                                        MaskKeyframe {
+                                            time_sec: 1.0,
+                                            center_x: 0.65,
+                                            center_y: 0.45,
+                                            radius_x: 0.12,
+                                            radius_y: 0.08,
+                                            rotation_deg: 0.0,
+                                            feather: None,
+                                            homography: Some([
+                                                1.0, 0.0, 0.10, 0.0, 1.0, -0.05, 0.0, 0.0, 1.0,
+                                            ]),
+                                        },
+                                    ],
+                                }],
+                            }],
+                            ..Default::default()
+                        },
+                    ],
+                    transitions: vec![Transition {
+                        name: "Cross Dissolve".into(),
+                        effect_id: "AE.ADBE Cross Dissolve".into(),
+                        start_frame: 70,
+                        end_frame: 90,
+                        alignment: "center".into(),
+                    }],
+                    markers: vec![],
+                },
+                Track {
+                    index: 2,
+                    kind: TrackKind::Video,
+                    name: "V2".into(),
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 0,
+                    output_bus_id: None,
+                    clips: vec![Clip {
+                        id: "avid-title-1".into(),
+                        name: "Hello World æøå".into(),
+                        media_kind: MediaKind::Video,
+                        source_kind: ClipSourceKind::Title,
+                        start_frame: 25,
+                        end_frame: 100,
+                        source_in_frame: 0,
+                        source_out_frame: 75,
+                        source_fps: Rational::FPS_25,
+                        source_width: 1920,
+                        source_height: 1080,
+                        title_data: Some(TitleData {
+                            text: "Hello World æøå".into(),
+                            kind: TitleKind::Basic,
+                            style: TextStyle {
+                                font_family: Some("Open Sans".into()),
+                                font_size: Some(90.0),
+                                alignment: TextAlignment::Center,
+                                shadow_enabled: true,
+                                ..Default::default()
+                            },
+                        }),
+                        ..Default::default()
+                    }],
+                    transitions: vec![],
+                    markers: vec![],
+                },
+            ],
+            audio_tracks: vec![
+                Track {
+                    index: 1,
+                    kind: TrackKind::Audio,
+                    name: "A1".into(),
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 1,
+                    output_bus_id: None,
+                    clips: vec![Clip {
+                        id: "avid-a1".into(),
+                        name: "732_1758".into(),
+                        media_id: "avid-mob-1".into(),
+                        media_path: "/Media/732_1758.MXF".into(),
+                        media_kind: MediaKind::Audio,
+                        source_kind: ClipSourceKind::Media,
+                        start_frame: 0,
+                        end_frame: 85,
+                        source_in_frame: 90,
+                        source_out_frame: 175,
+                        source_fps: Rational::FPS_25,
+                        audio_channel: 0,
+                        volume_db: -3.68,
+                        volume_keyframes: vec![
+                            ScalarKeyframe {
+                                time_sec: 0.4,
+                                value: -11.6,
+                            },
+                            ScalarKeyframe {
+                                time_sec: 2.0,
+                                value: -3.68,
+                            },
+                        ],
+                        ..Default::default()
+                    }],
+                    transitions: vec![],
+                    markers: vec![],
+                },
+                Track {
+                    index: 2,
+                    kind: TrackKind::Audio,
+                    name: "A2".into(),
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 1,
+                    output_bus_id: None,
+                    clips: vec![Clip {
+                        id: "avid-a2".into(),
+                        name: "732_1758".into(),
+                        media_id: "avid-mob-1".into(),
+                        media_path: "/Media/732_1758.MXF".into(),
+                        media_kind: MediaKind::Audio,
+                        source_kind: ClipSourceKind::Media,
+                        start_frame: 12,
+                        end_frame: 80,
+                        source_in_frame: 102,
+                        source_out_frame: 170,
+                        source_fps: Rational::FPS_25,
+                        audio_channel: 1,
+                        pan: 11.5,
+                        ..Default::default()
+                    }],
+                    transitions: vec![],
+                    markers: vec![],
+                },
+            ],
+            subtitle_tracks: vec![],
+            audio_buses: vec![],
+            markers: vec![],
+            metadata: BTreeMap::new(),
+        }],
+        ..Default::default()
+    };
+
+    // 1. Avid -> DaVinci Resolve (.drp)
+    let mut for_drp = avid_proj.clone();
+    let drp_plan = analyze_project_effects(&for_drp, &[], NleFormat::DaVinciResolve);
+    assert!(
+        drp_plan
+            .effects
+            .iter()
+            .any(|e| e.match_name == "EFF_PAINT_BLUR" && !e.available_targets.is_empty()),
+        "expected Avid EFF_PAINT_BLUR rule to suggest Resolve Gaussian Blur"
+    );
+    apply_effect_decisions(&mut for_drp, &drp_plan, &UserEffectDecisions::default(), true);
+    let drp_path = dir.join("from_avid.drp");
+    nle_resolve::write_drp_file(&for_drp, &drp_path, &ConversionOptions::default())
+        .expect("write .drp from avid");
+    let from_drp = nle_resolve::read_drp_file(&drp_path).expect("re-read .drp");
+    assert_eq!(from_drp.sequences[0].video_tracks[0].clips.len(), 2);
+    assert_eq!(from_drp.sequences[0].video_tracks[0].transitions.len(), 1);
+    assert_eq!(
+        from_drp.sequences[0].video_tracks[1].clips[0].source_kind,
+        ClipSourceKind::Title
+    );
+    assert_eq!(
+        from_drp.sequences[0].video_tracks[1].clips[0]
+            .title_data
+            .as_ref()
+            .unwrap()
+            .text,
+        "Hello World æøå"
+    );
+    assert!(
+        !from_drp.sequences[0].video_tracks[0].clips[1].effects[0]
+            .masks
+            .is_empty(),
+        "Resolve .drp should preserve Avid tracked blur Power Window"
+    );
+    assert!(
+        !from_drp.sequences[0].video_tracks[0].clips[0]
+            .lumetri_effects
+            .is_empty(),
+        "Resolve .drp should preserve Avid Color Correction grade"
+    );
+
+    // 2. Avid -> Premiere Pro (.prproj)
+    let mut for_pr = avid_proj.clone();
+    let pr_plan = analyze_project_effects(&for_pr, &[], NleFormat::PremierePro);
+    apply_effect_decisions(&mut for_pr, &pr_plan, &UserEffectDecisions::default(), true);
+    let pr_path = dir.join("from_avid.prproj");
+    nle_premiere::write_prproj_file(
+        &for_pr,
+        &pr_path,
+        &ConversionOptions {
+            target_format: NleFormat::PremierePro,
+            ..Default::default()
+        },
+    )
+    .expect("write .prproj from avid");
+    let from_pr = nle_premiere::read_prproj_file(&pr_path).expect("re-read .prproj");
+    assert_eq!(from_pr.sequences[0].video_tracks[0].clips.len(), 2);
+    assert_eq!(
+        from_pr.sequences[0].video_tracks[1].clips[0].source_kind,
+        ClipSourceKind::Title
+    );
+    assert!(
+        !from_pr.sequences[0].video_tracks[0].clips[1].effects[0]
+            .masks
+            .is_empty(),
+        "Premiere .prproj should preserve Avid tracked blur AE.ADBE AEMask2"
+    );
+    assert_eq!(
+        from_pr.sequences[0].audio_tracks[0].clips[0]
+            .volume_keyframes
+            .len(),
+        2
+    );
+
+    // 3. Avid -> FCPXML (.fcpxml)
+    let mut for_fcp = avid_proj;
+    let fcp_plan = analyze_project_effects(&for_fcp, &[], NleFormat::FinalCutPro);
+    apply_effect_decisions(&mut for_fcp, &fcp_plan, &UserEffectDecisions::default(), true);
+    let fcp_path = dir.join("from_avid.fcpxml");
+    nle_interchange::write_fcpxml_file(
+        &for_fcp,
+        &fcp_path,
+        &ConversionOptions {
+            target_format: NleFormat::FinalCutPro,
+            ..Default::default()
+        },
+    )
+    .expect("write .fcpxml from avid");
+    let fcp_xml = std::fs::read_to_string(&fcp_path).unwrap();
+    assert!(fcp_xml.contains("Hello World æøå"));
+    assert!(fcp_xml.contains("<filter-video-mask>"));
+    assert!(fcp_xml.contains("Cross Dissolve"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -35,11 +35,15 @@ pub fn load_project_from_disk(path: &Path) -> Result<Project, String> {
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
+    if path.is_dir() && ext.is_empty() && nle_interchange::is_avid_project_dir(path) {
+        return nle_interchange::read_avid_project(path).map_err(|e| e.to_string());
+    }
     match ext.as_str() {
         "prproj" => nle_premiere::read_prproj_file(path).map_err(|e| e.to_string()),
         "drp" | "drt" => nle_resolve::read_drp_file(path).map_err(|e| e.to_string()),
         "fcpxml" | "fcpxmld" => nle_interchange::read_fcpxml_file(path).map_err(|e| e.to_string()),
         "fcpbundle" => nle_interchange::read_fcpbundle_file(path).map_err(|e| e.to_string()),
+        "avp" | "avb" => nle_interchange::read_avid_project(path).map_err(|e| e.to_string()),
         "kdenlive" => nle_interchange::read_kdenlive_file(path).map_err(|e| e.to_string()),
         "otio" | "otiod" | "otioz" => {
             nle_interchange::read_otio_file(path).map_err(|e| e.to_string())
@@ -47,8 +51,11 @@ pub fn load_project_from_disk(path: &Path) -> Result<Project, String> {
         "xml" => nle_interchange::read_xml_interchange_file(path).map_err(|e| e.to_string()),
         "edl" => nle_interchange::read_edl_file(path).map_err(|e| e.to_string()),
         "aaf" => nle_interchange::read_aaf_file(path).map_err(|e| e.to_string()),
+        _ if path.is_dir() && nle_interchange::is_avid_project_dir(path) => {
+            nle_interchange::read_avid_project(path).map_err(|e| e.to_string())
+        }
         _ => Err(format!(
-            "Unsupported project file '.{ext}'. Supported inputs: .prproj (Premiere Pro), .drp/.drt (DaVinci Resolve), .fcpbundle/.fcpxml/.fcpxmld (Final Cut Pro), .kdenlive (Kdenlive), .otio/.otiod/.otioz (OpenTimelineIO), .xml (FCP7 XML), .edl (CMX 3600 EDL), .aaf (AAF)."
+            "Unsupported project file '.{ext}'. Supported inputs: .prproj (Premiere Pro), .drp/.drt (DaVinci Resolve), .fcpbundle/.fcpxml/.fcpxmld (Final Cut Pro), Avid project folder/.avp/.avb (Avid Media Composer), .kdenlive (Kdenlive), .otio/.otiod/.otioz (OpenTimelineIO), .xml (FCP7 XML), .edl (CMX 3600 EDL), .aaf (AAF)."
         )),
     }
 }
@@ -171,6 +178,12 @@ pub fn run_conversion(
             .map_err(|e| e.to_string())?,
         NleFormat::Aaf => nle_interchange::write_aaf_file(&project, output_path, &options)
             .map_err(|e| e.to_string())?,
+        NleFormat::AvidMediaComposer => {
+            return Err(
+                "Writing native Avid .avp/.avb bins is not supported yet; choose AAF (.aaf) for Avid Media Composer."
+                    .to_string(),
+            );
+        }
     };
 
     report.effect_markers_injected = fx_summary.markers_injected;

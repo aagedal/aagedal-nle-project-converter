@@ -31,6 +31,7 @@ Traditional FCP7 XML and FCPXML round-trips drop critical editorial, color, audi
 | **Adobe Premiere Pro** (`.prproj`) | Yes | Yes | Live-verified on **Premiere Pro 2026** (`Version="45"`). Use `.xml` fallback for older Premiere versions. |
 | **DaVinci Resolve** (`.drp` / `.drt`) | Yes | Yes (`.drp`) | Live-verified on **DaVinci Resolve Studio 21.2** (`DbPrjVer="17"`). Use `.fcpxml`/`.otio` for older Resolve versions. |
 | **Final Cut Pro** (`.fcpbundle`, `.fcpxml`, `.fcpxmld`) | Yes | Yes (`.fcpxml`) | Pure-Rust reader & `.fcpxml` 1.11 writer live-verified on **Final Cut Pro 11**. |
+| **Avid Media Composer** (project folder, `.avp`, `.avb`) | Yes | Via `.aaf` | Pure-Rust `DomainDJBO` / `AObjDoc` reader verified on **Media Composer 26.8** (bins, multi-track video & individually trimmed mono audio, `PVOL` gain/pan & `CTRL` volume keyframes, `Avid Titler+`, tracked `BZFX` Paint/Blur masks, `EFF2_RGB_COLOR_CORRECTION` grades, and video/audio dissolves). |
 | **Kdenlive** (`.kdenlive`) | Yes | Yes | Pure-Rust MLT 7 / Kdenlive 23–26+ reader & writer (multi-track video/audio, multi-mono channels, `timewarp`, `timeremap` speed ramps, `qtblend` transform/opacity/blend, fades, transitions, titles, `.ass`/`.srt` subtitles, groups, guides & bins). |
 | **OpenTimelineIO** (`.otio`, `.otiod`, `.otioz`) | Yes | Yes (`.otio`) | Single & multi-timeline collections; auto-flattens nested/multicam clips on write. |
 | **FCP7 XML** (`.xml`) | Yes | Yes | XMEML v4/v5 (reader auto-detects `<fcpxml>` in `.xml`); auto-flattens nested/multicam clips on write. |
@@ -92,7 +93,7 @@ cargo run -p nle-cli -- plugins
 | `crates/nle-effects` | Cross-NLE effect equivalency catalog, local plugin scanner, interactive `EffectMappingPlan`, & JSON presets |
 | `crates/nle-premiere` | Direct Adobe Premiere Pro `.prproj` reader, native `.prproj` writer, & demo fixture generator |
 | `crates/nle-resolve` | Direct DaVinci Resolve `.drp` / `.drt` native reader & writer |
-| `crates/nle-interchange` | Pure-Rust `.fcpbundle`, FCPXML 1.8–1.15, Kdenlive (`.kdenlive`), OTIO, FCP7 XMEML, CMX 3600 EDL, and AAF readers & writers |
+| `crates/nle-interchange` | Pure-Rust `.fcpbundle`, FCPXML 1.8–1.15, Avid Media Composer (`.avp`/`.avb`), Kdenlive (`.kdenlive`), OTIO, FCP7 XMEML, CMX 3600 EDL, and AAF readers & writers |
 | `crates/nle-cli` | `nle-convert` CLI (`inspect`, `convert`, `plugins`, `demo`) |
 | `crates/nle-gui` | Native GPUI desktop app (`aagedal-nle-converter`) |
 

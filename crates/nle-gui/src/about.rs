@@ -183,7 +183,7 @@ impl Render for AboutWindow {
                                             .text_color(rgb(theme::MUTED))
                                             .text_center()
                                             .child(
-                                                "Direct native project conversion between Adobe Premiere Pro, DaVinci Resolve, Final Cut Pro, OpenTimelineIO, FCP7 XML, CMX 3600 EDL, and AAF — 100% local, zero cloud dependencies.",
+                                                "Direct native project conversion between Adobe Premiere Pro, DaVinci Resolve, Final Cut Pro, Avid Media Composer, Kdenlive, OpenTimelineIO, FCP7 XML, CMX 3600 EDL, and AAF — 100% local, zero cloud dependencies.",
                                             ),
                                     ),
                             )

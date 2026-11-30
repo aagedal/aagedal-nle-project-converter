@@ -15,6 +15,7 @@ pub const SUPPORTED_TARGETS: &[(NleFormat, &str)] = &[
         "Adobe Premiere Pro Native (.prproj)",
     ),
     (NleFormat::FinalCutPro, "Final Cut Pro (.fcpxml)"),
+    (NleFormat::Kdenlive, "Kdenlive (.kdenlive)"),
     (NleFormat::OpenTimelineIo, "OpenTimelineIO (.otio)"),
     (NleFormat::Fcp7Xml, "FCP7 XML (.xml — Premiere / Resolve)"),
     (NleFormat::Edl, "CMX 3600 EDL (.edl)"),
@@ -39,6 +40,7 @@ pub fn load_project_from_disk(path: &Path) -> Result<Project, String> {
         "drp" | "drt" => nle_resolve::read_drp_file(path).map_err(|e| e.to_string()),
         "fcpxml" | "fcpxmld" => nle_interchange::read_fcpxml_file(path).map_err(|e| e.to_string()),
         "fcpbundle" => nle_interchange::read_fcpbundle_file(path).map_err(|e| e.to_string()),
+        "kdenlive" => nle_interchange::read_kdenlive_file(path).map_err(|e| e.to_string()),
         "otio" | "otiod" | "otioz" => {
             nle_interchange::read_otio_file(path).map_err(|e| e.to_string())
         }
@@ -46,7 +48,7 @@ pub fn load_project_from_disk(path: &Path) -> Result<Project, String> {
         "edl" => nle_interchange::read_edl_file(path).map_err(|e| e.to_string()),
         "aaf" => nle_interchange::read_aaf_file(path).map_err(|e| e.to_string()),
         _ => Err(format!(
-            "Unsupported project file '.{ext}'. Supported inputs: .prproj (Premiere Pro), .drp/.drt (DaVinci Resolve), .fcpbundle/.fcpxml/.fcpxmld (Final Cut Pro), .otio/.otiod/.otioz (OpenTimelineIO), .xml (FCP7 XML), .edl (CMX 3600 EDL), .aaf (AAF)."
+            "Unsupported project file '.{ext}'. Supported inputs: .prproj (Premiere Pro), .drp/.drt (DaVinci Resolve), .fcpbundle/.fcpxml/.fcpxmld (Final Cut Pro), .kdenlive (Kdenlive), .otio/.otiod/.otioz (OpenTimelineIO), .xml (FCP7 XML), .edl (CMX 3600 EDL), .aaf (AAF)."
         )),
     }
 }
@@ -155,6 +157,10 @@ pub fn run_conversion(
             nle_interchange::write_fcpxml_file(&project, output_path, &options)
                 .map_err(|e| e.to_string())?
         }
+        NleFormat::Kdenlive => {
+            nle_interchange::write_kdenlive_file(&project, output_path, &options)
+                .map_err(|e| e.to_string())?
+        }
         NleFormat::OpenTimelineIo => {
             nle_interchange::write_otio_file(&project, output_path, &options)
                 .map_err(|e| e.to_string())?
@@ -165,12 +171,6 @@ pub fn run_conversion(
             .map_err(|e| e.to_string())?,
         NleFormat::Aaf => nle_interchange::write_aaf_file(&project, output_path, &options)
             .map_err(|e| e.to_string())?,
-        other => {
-            return Err(format!(
-                "Direct writing to {} is on the roadmap — please select Premiere Pro (.prproj), Resolve (.drp), Final Cut Pro (.fcpxml), OTIO (.otio), FCP7 XML (.xml), EDL (.edl), or AAF (.aaf).",
-                other.display_name()
-            ));
-        }
     };
 
     report.effect_markers_injected = fx_summary.markers_injected;
@@ -408,6 +408,21 @@ mod tests {
             load_and_inspect_project(&aaf_path, NleFormat::Aaf).expect("reload written aaf");
         assert_eq!(reloaded_aaf.inspection.source_format, NleFormat::Aaf);
         assert_eq!(reloaded_aaf.inspection.sequences.len(), 1);
+
+        let kdenlive_path = dir.join("gui_demo.kdenlive");
+        let kdenlive_opts = ConversionOptions {
+            target_format: NleFormat::Kdenlive,
+            ..Default::default()
+        };
+        run_conversion(&loaded.project, &kdenlive_path, kdenlive_opts, &decisions)
+            .expect("convert to kdenlive");
+        let reloaded_kdenlive = load_and_inspect_project(&kdenlive_path, NleFormat::Kdenlive)
+            .expect("reload written kdenlive");
+        assert_eq!(
+            reloaded_kdenlive.inspection.source_format,
+            NleFormat::Kdenlive
+        );
+        assert_eq!(reloaded_kdenlive.inspection.sequences.len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

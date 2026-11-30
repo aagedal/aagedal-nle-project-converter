@@ -451,6 +451,7 @@ impl<'a> AafBuildCtx<'a> {
             mark_out: None,
             video_tracks,
             audio_tracks,
+            subtitle_tracks: Vec::new(),
             audio_buses: Vec::new(),
             markers,
             metadata: BTreeMap::new(),

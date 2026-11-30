@@ -1,5 +1,5 @@
 use nle_core::{
-    Clip, ClipSourceKind, ConversionMessage, ConversionOptions, ConversionReport, MediaAsset,
+    Clip, ConversionMessage, ConversionOptions, ConversionReport, MediaAsset,
     NleError, NleFormat, NleResult, Project, ProjectWriter, Rational, Sequence, SequenceKind,
     Severity, Transition, flatten_nested_and_multicam_clips, frames_to_timecode,
 };
@@ -37,7 +37,7 @@ pub fn write_edl_file(
         s.video_tracks.iter().chain(s.audio_tracks.iter()).any(|t| {
             t.clips
                 .iter()
-                .any(|c| c.source_kind != ClipSourceKind::Media)
+                .any(|c| c.source_kind.is_nested_container())
         })
     });
     let mut messages: Vec<ConversionMessage> = Vec::new();

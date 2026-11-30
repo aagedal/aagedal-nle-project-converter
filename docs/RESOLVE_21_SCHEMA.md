@@ -227,7 +227,26 @@ Color-node OpenFX plugins (built-in Resolve FX and third-party OFX) attach under
 
 ---
 
-## 9. Regenerating the Reference Corpus
+## 9. Titles (`Rich` / Fusion `Text+`), Subtitles (`SubtitleTrackVec`) & Adjustment Clips
+
+Verified directly against live **DaVinci Resolve Studio 21.2** exports (`Titles, Subtitles and Adjustment Layers.drp`):
+
+- **Adjustment Clips (`<Sm2TiVideoClip PrettyType="Adjustment Clip">`)**:
+  - Stored on normal `VideoTrackVec` tracks with empty `<MediaFilePath/>`, no `<MediaRef>`, `<In>` set to sequence start TC, and `<FieldsBlob>` containing `f1.f4 = 1` + `f2 = 0000000000000006ffffffffffffffff`.
+  - Carries full `<pLmVerTable>` Color Page grades AND `<EffectFiltersBA>` (Transform, Opacity/Blend, Video Fade Handles, and Edit-page OpenFX under Filter `50`, Param `109`, e.g. `com.blackmagicdesign.resolvefx.blankingfill`).
+- **Basic Title (`<Sm2TiGenerator PrettyType="Rich">`)**:
+  - Stored in `EffectFiltersBA` **Filter `48` (`0x30`), Param `15` (`0x0F`)** (`f3` current / `f4` default, `c.f1.k.f8` binary struct): `u32le total_len`, 29-byte header (`0b b1 00 00 ... "ba\`"`), `text_block` containing UTF-16LE text (`u32le(byte_len + 4)` prefix), and `style_block` containing UTF-16LE font family, `f32le` font size, UTF-16LE font style, and UTF-16LE `#rrggbb` color.
+- **Fusion `Text+` Title (`<Sm2TiVideoClip PrettyType="Fusion Title">`)**:
+  - `<FieldsBlob>` sets `f1.f1.f4 = "Text+"`, `f1.f1.f9 = "Text+"`, `f1.f4 = 1`.
+  - `<CompositionTable><Sm2TiCompositionTable><CompositionBA>` is Qt `qCompress` (`[u32be][zlib]`) wrapping a version-1 keyed-dict (`count`, `0_name`, `0_mediaIdList`, `0_data`) whose `0_data` contains a Lua `Composition { ..., Compressed = true, }\0` header followed by `[u32le uncompressed_len][zlib]` containing the inner `TextPlus` Lua tool (`StyledText`, `Font`, `Style`, `Size` normalized to 1080p, `Red1`/`Green1`/`Blue1`, `Center` with `+Y` up, `HorizontalJustificationNew`, `Enabled2`/`Offset2` drop shadow, `Enabled4` background).
+- **Subtitles (`<SubtitleTrackVec><Element><Sm2TiTrack>` with `<Type>2</Type>`)**:
+  - Individual cues are `<Sm2TiGenerator PrettyType="Subtitle">` with `<Name>` = cue text, `<Start>`/`<Duration>` in sequence frames, and `<FieldsBlob>` protobuf `f1` holding word tokens (`f14`), word start/end ticks (`f15`/`f16` in `frame * 2`), and cue start frame (`f21`).
+  - **Styled Subtitle Tracks** store a track-level Fusion `Text+` template clip inside `<Sm2TiTrack><FusionCompHolderItems>` (e.g. `Templates/Edit/Titles/Subtitles/Yellow with Solid Shadow`).
+  - Implemented bidirectionally in `crates/nle-resolve/src/titles.rs`.
+
+---
+
+## 10. Regenerating the Reference Corpus
 
 With DaVinci Resolve Studio running (or installed at `/Applications/DaVinci Resolve`):
 

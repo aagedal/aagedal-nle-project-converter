@@ -86,9 +86,10 @@ mod tests {
         assert_eq!(seq.height, 1080);
         assert_eq!(seq.frame_rate, Rational::FPS_25);
         assert_eq!(seq.computed_duration_frames(), 595);
-        assert_eq!(seq.video_tracks.len(), 2);
+        assert_eq!(seq.video_tracks.len(), 3);
         assert_eq!(seq.video_tracks[0].clips.len(), 3);
         assert_eq!(seq.video_tracks[1].clips.len(), 1);
+        assert_eq!(seq.video_tracks[2].clips.len(), 1);
 
         // Clip 1: trimmed by parent <clip duration="3.2s"> = 80 frames (not inner <video> 120 frames!)
         let c0 = &seq.video_tracks[0].clips[0];
@@ -126,11 +127,15 @@ mod tests {
         assert_eq!(v2.source_in_frame, 144); // 2.88s @ 50fps
         assert_eq!(v2.blend_mode, BlendMode::Overlay);
 
-        // Connected Basic Title on lane 2 captured as Cyan marker at frame 160 (dur 251)
-        assert_eq!(seq.markers.len(), 1);
-        assert_eq!(seq.markers[0].frame, 160);
-        assert_eq!(seq.markers[0].duration_frames, 251);
-        assert!(seq.markers[0].comment.contains("Very Basic Title"));
+        // Connected Basic Title on lane 2 captured as native ClipSourceKind::Title on V3 at frame 160..411
+        let v3 = &seq.video_tracks[2].clips[0];
+        assert_eq!(v3.source_kind, ClipSourceKind::Title);
+        assert_eq!(v3.start_frame, 160);
+        assert_eq!(v3.end_frame, 411);
+        assert_eq!(
+            v3.title_data.as_ref().map(|t| t.text.as_str()),
+            Some("Very Basic Title")
+        );
     }
 
     #[test]
@@ -283,6 +288,7 @@ mod tests {
                         },
                     ],
                     audio_tracks: vec![],
+                    subtitle_tracks: Vec::new(),
                     audio_buses: vec![],
                     markers: vec![],
                     metadata: BTreeMap::new(),
@@ -452,6 +458,7 @@ mod tests {
                             markers: vec![],
                         },
                     ],
+                    subtitle_tracks: Vec::new(),
                     audio_buses: vec![],
                     markers: vec![Marker {
                         frame: 50,
@@ -682,6 +689,7 @@ mod tests {
                         markers: vec![],
                     }],
                     audio_tracks: vec![],
+                    subtitle_tracks: Vec::new(),
                     audio_buses: vec![],
                     markers: vec![],
                     metadata: BTreeMap::new(),
@@ -737,6 +745,7 @@ mod tests {
                         },
                     ],
                     audio_tracks: vec![],
+                    subtitle_tracks: Vec::new(),
                     audio_buses: vec![],
                     markers: vec![],
                     metadata: BTreeMap::new(),
@@ -792,6 +801,190 @@ mod tests {
                 .iter()
                 .any(|e| e.display_name == "Gaussian Blur")
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn roundtrips_attached_multichannel_audio_components_jl_cuts_keyframes_and_fades() {
+        let dir = std::env::temp_dir().join(format!("nle_fcpxml_acs_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out_path = dir.join("multich.fcpxml");
+
+        let fps = Rational::FPS_25;
+        let media_path = "/media/interview_4mono.mxf";
+        let mut v1 = make_clip("v1", "interview_4mono", "m1", media_path, 0, 250, 50, 300);
+        v1.link_group_id = Some("link-1".into());
+
+        // Ch 1: starts late (frame 50 -> 275, L-cut extending past video end 250) + volume keyframes
+        let mut a1 = make_clip("a1", "interview_4mono", "m1", media_path, 50, 275, 100, 325);
+        a1.audio_channel = 1;
+        a1.link_group_id = Some("link-1".into());
+        a1.volume_db = 0.0;
+        a1.volume_keyframes = vec![
+            nle_core::ScalarKeyframe {
+                time_sec: 1.0,
+                value: 0.0,
+            },
+            nle_core::ScalarKeyframe {
+                time_sec: 3.0,
+                value: -6.0,
+            },
+            nle_core::ScalarKeyframe {
+                time_sec: 5.0,
+                value: 0.0,
+            },
+        ];
+
+        // Ch 2: starts at frame 25, ends early at 200 + fade in/out
+        let mut a2 = make_clip("a2", "interview_4mono", "m1", media_path, 25, 200, 75, 250);
+        a2.audio_channel = 2;
+        a2.link_group_id = Some("link-1".into());
+        a2.fade_in_frames = 25;
+        a2.fade_out_frames = 15;
+
+        // Ch 3: disabled
+        let mut a3 = make_clip("a3", "interview_4mono", "m1", media_path, 0, 250, 50, 300);
+        a3.audio_channel = 3;
+        a3.link_group_id = Some("link-1".into());
+        a3.enabled = false;
+
+        // Ch 4: full L-cut envelope (0..275) + static boost + fade out
+        let mut a4 = make_clip("a4", "interview_4mono", "m1", media_path, 0, 275, 50, 325);
+        a4.audio_channel = 4;
+        a4.link_group_id = Some("link-1".into());
+        a4.volume_db = 3.0;
+        a4.fade_out_frames = 10;
+
+        let make_atrack = |index: usize, name: &str, clip: Clip| Track {
+            index,
+            kind: TrackKind::Audio,
+            name: name.into(),
+            enabled: true,
+            locked: false,
+            muted: false,
+            solo: false,
+            audio_channels: 1,
+            output_bus_id: None,
+            clips: vec![clip],
+            transitions: vec![],
+            markers: vec![],
+        };
+
+        let project = Project {
+            name: "MultiMonoTest".into(),
+            source_format: NleFormat::FinalCutPro,
+            source_path: None,
+            color_config: ColorConfig::default(),
+            scale_to_frame_size: true,
+            bins: vec![],
+            media_assets: vec![MediaAsset {
+                id: "m1".into(),
+                name: "interview_4mono.mxf".into(),
+                path: media_path.into(),
+                media_kind: MediaKind::Video,
+                width: 1920,
+                height: 1080,
+                frame_rate: fps,
+                duration_frames: 500,
+                source_tc_frame: 1000,
+                source_tc_string: "00:00:40:00".into(),
+                audio_channels: 4,
+                audio_sample_rate: 48_000,
+                color_space: None,
+                video_codec: None,
+                audio_codec: None,
+                alpha_mode: nle_core::AlphaMode::Default,
+                data_levels: nle_core::DataLevels::Auto,
+                pixel_aspect_ratio: None,
+                metadata: BTreeMap::new(),
+                custom_metadata: BTreeMap::new(),
+            }],
+            sequences: vec![Sequence {
+                id: "seq1".into(),
+                name: "Main".into(),
+                kind: SequenceKind::Timeline,
+                width: 1920,
+                height: 1080,
+                frame_rate: fps,
+                duration_frames: 275,
+                start_tc_frame: 0,
+                mark_in: None,
+                mark_out: None,
+                video_tracks: vec![Track {
+                    index: 0,
+                    kind: TrackKind::Video,
+                    name: "V1".into(),
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 0,
+                    output_bus_id: None,
+                    clips: vec![v1],
+                    transitions: vec![],
+                    markers: vec![],
+                }],
+                audio_tracks: vec![
+                    make_atrack(0, "A1", a1),
+                    make_atrack(1, "A2", a2),
+                    make_atrack(2, "A3", a3),
+                    make_atrack(3, "A4", a4),
+                ],
+                subtitle_tracks: vec![],
+                audio_buses: vec![],
+                markers: vec![],
+                metadata: BTreeMap::new(),
+            }],
+            metadata: BTreeMap::new(),
+            custom_metadata_schema: BTreeMap::new(),
+        };
+
+        let opts = ConversionOptions::default();
+        let report = FcpXmlWriter
+            .write_file(&project, &out_path, &opts)
+            .expect("write fcpxml");
+        assert_eq!(report.video_clips_converted, 1);
+        assert_eq!(report.audio_clips_converted, 4);
+
+        let xml = std::fs::read_to_string(&out_path).unwrap();
+        // No detached <audio ... lane="-1"> elements — all 4 channels stay attached inside <asset-clip>
+        assert!(!xml.contains("<audio "), "audio should stay attached: {xml}");
+        assert!(xml.contains("audioSources=\"4\" audioChannels=\"1\""));
+        assert!(xml.contains("audioStart=\"42s\" audioDuration=\"11s\""));
+        assert!(xml.contains("srcCh=\"1\" role=\"dialogue.dialogue-1\" start=\"44s\" duration=\"9s\""));
+        assert!(xml.contains("srcCh=\"2\" role=\"dialogue.dialogue-2\" start=\"43s\" duration=\"7s\""));
+        assert!(xml.contains("srcCh=\"3\" role=\"dialogue.dialogue-3\" active=\"0\""));
+        assert!(xml.contains("srcCh=\"4\" role=\"dialogue.dialogue-4\""));
+
+        // Re-read and verify all 4 audio components round-trip accurately
+        let reread = FcpXmlReader.read_file(&out_path).expect("read fcpxml");
+        let seq = &reread.sequences[0];
+        assert_eq!(seq.video_tracks[0].clips.len(), 1);
+        let all_audio: Vec<&Clip> = seq.audio_tracks.iter().flat_map(|t| &t.clips).collect();
+        assert_eq!(all_audio.len(), 4);
+
+        let ch1 = all_audio.iter().find(|c| c.audio_channel == 1).unwrap();
+        assert!(ch1.enabled);
+        assert_eq!((ch1.start_frame, ch1.end_frame), (50, 275));
+        assert_eq!(ch1.volume_keyframes.len(), 3);
+        assert!((ch1.volume_keyframes[1].time_sec - 3.0).abs() < 0.05);
+        assert!((ch1.volume_keyframes[1].value - (-6.0)).abs() < 0.05);
+
+        let ch2 = all_audio.iter().find(|c| c.audio_channel == 2).unwrap();
+        assert!(ch2.enabled);
+        assert_eq!((ch2.start_frame, ch2.end_frame), (25, 200));
+        assert_eq!(ch2.fade_in_frames, 25);
+        assert_eq!(ch2.fade_out_frames, 15);
+
+        let ch3 = all_audio.iter().find(|c| c.audio_channel == 3).unwrap();
+        assert!(!ch3.enabled);
+
+        let ch4 = all_audio.iter().find(|c| c.audio_channel == 4).unwrap();
+        assert!(ch4.enabled);
+        assert_eq!((ch4.start_frame, ch4.end_frame), (0, 275));
+        assert!((ch4.volume_db - 3.0).abs() < 0.05);
+        assert_eq!(ch4.fade_out_frames, 10);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

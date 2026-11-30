@@ -252,14 +252,51 @@ pub fn decode_wrapper_hex(hex: &str) -> NleResult<Vec<u8>> {
     decode_wrapper_bytes(&raw)
 }
 
-/// Wrap raw protobuf bytes into Resolve's version-2 `0x80` hex envelope.
+/// Wrap bytes in a minimal RFC 8878-compliant Zstandard frame (raw uncompressed block(s)).
+/// Decoded natively by both `libzstd` (DaVinci Resolve 21) and `ruzstd` (our reader).
+pub fn encode_zstd_raw_frame(payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(12 + payload.len());
+    // RFC 8878 §3.1.1: Magic_Number (0xFD2FB528 LE)
+    out.extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD]);
+    // Frame_Header_Descriptor: FCS_Field_Size=2 (4-byte LE u32), Single_Segment_Flag=1
+    out.push(0xA0);
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    const MAX_BLOCK: usize = 128 * 1024;
+    if payload.is_empty() {
+        out.extend_from_slice(&[0x01, 0x00, 0x00]); // Last_Block=1, Block_Type=0 (Raw), Size=0
+    } else {
+        let chunks: Vec<&[u8]> = payload.chunks(MAX_BLOCK).collect();
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let last: u32 = if idx + 1 == chunks.len() { 1 } else { 0 };
+            let hdr: u32 = last | ((chunk.len() as u32) << 3);
+            out.push((hdr & 0xFF) as u8);
+            out.push(((hdr >> 8) & 0xFF) as u8);
+            out.push(((hdr >> 16) & 0xFF) as u8);
+            out.extend_from_slice(chunk);
+        }
+    }
+    out
+}
+
+/// Wrap raw protobuf bytes into Resolve's version-2 hex envelope (`0x80` raw for small payloads
+/// `< 80` bytes, `0x81` Zstandard frame for `>= 80` bytes — matching Resolve 21.2's native format).
 pub fn encode_wrapper_hex(payload: &[u8]) -> String {
-    let mut buf = Vec::with_capacity(9 + payload.len());
-    buf.extend_from_slice(&2u32.to_be_bytes());
-    buf.extend_from_slice(&((payload.len() + 1) as u32).to_be_bytes());
-    buf.push(0x80);
-    buf.extend_from_slice(payload);
-    hex_encode(&buf)
+    if payload.len() < 80 {
+        let mut buf = Vec::with_capacity(9 + payload.len());
+        buf.extend_from_slice(&2u32.to_be_bytes());
+        buf.extend_from_slice(&((payload.len() + 1) as u32).to_be_bytes());
+        buf.push(0x80);
+        buf.extend_from_slice(payload);
+        hex_encode(&buf)
+    } else {
+        let z = encode_zstd_raw_frame(payload);
+        let mut buf = Vec::with_capacity(9 + z.len());
+        buf.extend_from_slice(&2u32.to_be_bytes());
+        buf.extend_from_slice(&((z.len() + 1) as u32).to_be_bytes());
+        buf.push(0x81);
+        buf.extend_from_slice(&z);
+        hex_encode(&buf)
+    }
 }
 
 /// Unwrap Resolve's 1-byte flag-prefixed raw blob (`[0x80][protobuf]` or `[0x81][zstd]`),
@@ -344,14 +381,14 @@ pub fn decode_keyed_fields(data: &[u8]) -> NleResult<Vec<(String, u32, Vec<u8>)>
         let is_null = data[offset + 4];
         offset += 5;
         if is_null != 0 {
-            return Err(NleError::InvalidFormat(
-                "Unsupported null keyed field".into(),
-            ));
+            entries.push((key, kind, Vec::new()));
+            continue;
         }
         let val_len = match kind {
             1 => 1usize,
             2 | 3 => 4,
-            4 | 6 => 8,
+            // 4=LongLong, 6=Double, 135=QMetaType::Float (serialized as 8-byte double in Qt QDataStream)
+            4 | 6 | 135 => 8,
             10 | 12 => {
                 let vl_end = offset
                     .checked_add(4)
@@ -359,9 +396,40 @@ pub fn decode_keyed_fields(data: &[u8]) -> NleResult<Vec<(String, u32, Vec<u8>)>
                     .ok_or_else(|| {
                         NleError::InvalidFormat("Truncated keyed field value length".into())
                     })?;
-                let l = u32::from_be_bytes(data[offset..vl_end].try_into().unwrap()) as usize;
+                let raw_l = u32::from_be_bytes(data[offset..vl_end].try_into().unwrap());
                 offset = vl_end;
-                l
+                if raw_l == u32::MAX { 0 } else { raw_l as usize }
+            }
+            // Qt QVariant::StringList: [u32be count][count × ([u32be byte_len][utf16be bytes])]
+            11 => {
+                let start = offset;
+                let cnt_end = offset
+                    .checked_add(4)
+                    .filter(|&e| e <= data.len())
+                    .ok_or_else(|| {
+                        NleError::InvalidFormat("Truncated QStringList count".into())
+                    })?;
+                let scnt = u32::from_be_bytes(data[offset..cnt_end].try_into().unwrap()) as usize;
+                let mut cur = cnt_end;
+                for _ in 0..scnt {
+                    let sl_end = cur
+                        .checked_add(4)
+                        .filter(|&e| e <= data.len())
+                        .ok_or_else(|| {
+                            NleError::InvalidFormat("Truncated QStringList item length".into())
+                        })?;
+                    let slen = u32::from_be_bytes(data[cur..sl_end].try_into().unwrap());
+                    cur = sl_end;
+                    if slen != u32::MAX {
+                        cur = cur
+                            .checked_add(slen as usize)
+                            .filter(|&e| e <= data.len())
+                            .ok_or_else(|| {
+                                NleError::InvalidFormat("Truncated QStringList item bytes".into())
+                            })?;
+                    }
+                }
+                cur - start
             }
             _ => {
                 return Err(NleError::InvalidFormat(format!(

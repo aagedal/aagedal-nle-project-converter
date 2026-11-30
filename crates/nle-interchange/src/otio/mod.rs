@@ -77,6 +77,7 @@ mod tests {
                 markers: vec![],
             }],
             audio_tracks: Vec::new(),
+            subtitle_tracks: Vec::new(),
             audio_buses: Vec::new(),
             markers: Vec::new(),
             metadata: BTreeMap::new(),
@@ -376,6 +377,7 @@ mod tests {
                     transitions: vec![],
                     markers: vec![],
                 }],
+                subtitle_tracks: Vec::new(),
                 audio_buses: vec![],
                 markers: vec![Marker {
                     frame: 50,
@@ -684,6 +686,7 @@ mod tests {
                 markers: vec![],
             }],
             audio_tracks: vec![],
+            subtitle_tracks: Vec::new(),
             audio_buses: vec![],
             markers: vec![],
             metadata: BTreeMap::new(),

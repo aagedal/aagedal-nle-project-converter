@@ -161,6 +161,7 @@ mod tests {
                     markers: vec![],
                 }],
                 audio_tracks: vec![],
+                subtitle_tracks: Vec::new(),
                 audio_buses: vec![],
                 markers: vec![Marker {
                     frame: 25,

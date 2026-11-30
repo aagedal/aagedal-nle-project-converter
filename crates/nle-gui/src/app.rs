@@ -1874,6 +1874,18 @@ impl ConverterApp {
             if seq.nested_clip_count > 0 {
                 specs_line2.push_str(&format!(" · {} nested", seq.nested_clip_count));
             }
+            if seq.title_clip_count > 0 {
+                specs_line2.push_str(&format!(" · {} titles", seq.title_clip_count));
+            }
+            if seq.adjustment_layer_count > 0 {
+                specs_line2.push_str(&format!(" · {} adj", seq.adjustment_layer_count));
+            }
+            if seq.subtitle_cue_count > 0 {
+                specs_line2.push_str(&format!(
+                    " · ST:{} ({} subs)",
+                    seq.subtitle_track_count, seq.subtitle_cue_count
+                ));
+            }
             let kind_badge = match seq.kind {
                 SequenceKind::CompoundClip => Some(theme::pill("Compound", PillTone::Cyan)),
                 SequenceKind::MulticamClip => Some(theme::pill("Multicam", PillTone::Purple)),

@@ -86,7 +86,7 @@ pub fn flatten_nested_and_multicam_clips(project: &mut Project) -> FlattenSummar
             if seq.kind == SequenceKind::Timeline {
                 for tr in seq.video_tracks.iter().chain(seq.audio_tracks.iter()) {
                     for clip in &tr.clips {
-                        if clip.source_kind != ClipSourceKind::Media && !clip.media_id.is_empty() {
+                        if clip.source_kind.is_nested_container() && !clip.media_id.is_empty() {
                             still_referenced.insert(clip.media_id.clone());
                         }
                     }
@@ -143,7 +143,7 @@ fn flatten_track_set(
         let mut new_clips = Vec::with_capacity(orig_clips.len());
 
         for clip in orig_clips {
-            if clip.source_kind == ClipSourceKind::Media {
+            if !clip.source_kind.is_nested_container() {
                 new_clips.push(clip);
                 continue;
             }
@@ -167,7 +167,9 @@ fn flatten_track_set(
                         ClipSourceKind::MulticamClip => summary.multicam_clips_flattened += 1,
                         ClipSourceKind::CompoundClip => summary.compound_clips_flattened += 1,
                         ClipSourceKind::NestedSequence => summary.nested_clips_flattened += 1,
-                        ClipSourceKind::Media => {}
+                        ClipSourceKind::Media
+                        | ClipSourceKind::Title
+                        | ClipSourceKind::AdjustmentLayer => {}
                     }
                     for (layer_offset, expanded_clip, ch) in layers {
                         if layer_offset == 0 {
@@ -503,7 +505,7 @@ fn expand_container_clip(
             }
 
             // Recursively expand if the inner clip is itself nested/compound/multicam.
-            if flat.source_kind != ClipSourceKind::Media {
+            if flat.source_kind.is_nested_container() {
                 match expand_container_clip(
                     &flat,
                     kind,
@@ -601,6 +603,8 @@ fn source_kind_label(kind: ClipSourceKind) -> &'static str {
         ClipSourceKind::NestedSequence => "nested sequence",
         ClipSourceKind::CompoundClip => "compound clip",
         ClipSourceKind::MulticamClip => "multicam clip",
+        ClipSourceKind::Title => "title clip",
+        ClipSourceKind::AdjustmentLayer => "adjustment layer",
     }
 }
 
@@ -716,6 +720,7 @@ mod tests {
                 ),
             ],
             audio_tracks: Vec::new(),
+            subtitle_tracks: Vec::new(),
             audio_buses: Vec::new(),
             markers: Vec::new(),
             metadata: BTreeMap::new(),
@@ -744,6 +749,7 @@ mod tests {
             mark_out: None,
             video_tracks: vec![make_track(1, "V1", TrackKind::Video, vec![cut1, cut2])],
             audio_tracks: Vec::new(),
+            subtitle_tracks: Vec::new(),
             audio_buses: Vec::new(),
             markers: Vec::new(),
             metadata: BTreeMap::new(),
@@ -823,6 +829,7 @@ mod tests {
                 ),
             ],
             audio_tracks: Vec::new(),
+            subtitle_tracks: Vec::new(),
             audio_buses: Vec::new(),
             markers: Vec::new(),
             metadata: BTreeMap::new(),
@@ -846,6 +853,7 @@ mod tests {
             mark_out: None,
             video_tracks: vec![make_track(1, "V1", TrackKind::Video, vec![comp_clip])],
             audio_tracks: Vec::new(),
+            subtitle_tracks: Vec::new(),
             audio_buses: Vec::new(),
             markers: Vec::new(),
             metadata: BTreeMap::new(),
@@ -893,6 +901,7 @@ mod tests {
             mark_out: None,
             video_tracks: vec![make_track(1, "V1", TrackKind::Video, vec![missing])],
             audio_tracks: Vec::new(),
+            subtitle_tracks: Vec::new(),
             audio_buses: Vec::new(),
             markers: Vec::new(),
             metadata: BTreeMap::new(),

@@ -130,6 +130,8 @@ fn resolve_nska(
                     let rv = resolve_nska(v, objects, seen, depth + 1);
                     if let Some(ks) = rk.as_str() {
                         out.insert(ks.to_string(), rv);
+                    } else if let Some(ki) = rk.as_i64() {
+                        out.insert(ki.to_string(), rv);
                     }
                 }
                 return PlistValue::Dict(out);

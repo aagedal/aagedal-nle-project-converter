@@ -2012,6 +2012,7 @@ fn parse_clip(
     let mut lumetri_effects: Vec<LumetriData> = Vec::new();
     let mut effects: Vec<EffectInstance> = Vec::new();
     let mut title_data: Option<TitleData> = None;
+    let mut geometry2_opacity: Option<(f64, Vec<ScalarKeyframe>)> = None;
 
     let clip_dur_sec = ((end_frame - start_frame).max(1) as f64) / seq_fps.as_f64().max(1.0);
     let kf_ctx = PremiereKeyframeCtx {
@@ -2089,8 +2090,11 @@ fn parse_clip(
                 if source_kind == ClipSourceKind::AdjustmentLayer
                     && (lower == "ae.adbe geometry2" || lower.contains("adbe geometry2"))
                 {
-                    if !is_bypassed {
-                        parse_geometry2_component(component, by_id, &kf_ctx, &mut motion);
+                    if !is_bypassed
+                        && let Some(op) =
+                            parse_geometry2_component(component, by_id, &kf_ctx, &mut motion)
+                    {
+                        geometry2_opacity = Some(op);
                     }
                     continue;
                 }
@@ -2357,6 +2361,20 @@ fn parse_clip(
                     });
                 }
             }
+        }
+    }
+
+    if let Some((geom_op, geom_op_kfs)) = geometry2_opacity {
+        let base_op = opacity;
+        opacity = (base_op * geom_op.clamp(0.0, 100.0) / 100.0).clamp(0.0, 100.0);
+        if !geom_op_kfs.is_empty() && opacity_keyframes.is_empty() {
+            opacity_keyframes = geom_op_kfs
+                .into_iter()
+                .map(|kf| ScalarKeyframe {
+                    time_sec: kf.time_sec,
+                    value: (base_op * kf.value.clamp(0.0, 100.0) / 100.0).clamp(0.0, 100.0),
+                })
+                .collect();
         }
     }
 
@@ -3234,23 +3252,25 @@ fn parse_motion_component(
 }
 
 /// Parse Premiere Pro's Distort -> Transform effect (`AE.ADBE Geometry2`) on Adjustment Layers
-/// into `MotionTransform`:
-/// `1` = Anchor Point, `2` = Position, `3` = Uniform Scale, `4` = Scale Height, `5` = Scale Width,
-/// `8` = Rotation.
+/// into `MotionTransform` (plus optional non-100% / animated Opacity):
+/// `1` = Anchor Point, `2` = Position, `11` = Uniform Scale (displayed at Index 2),
+/// `3` = Scale / Scale Height, `4` = Scale Width, `5` = Skew, `6` = Skew Axis,
+/// `7` = Rotation, `8` = Opacity, `9` = Use Composition's Shutter Angle,
+/// `10` = Shutter Angle, `12` = Sampling.
 fn parse_geometry2_component(
     component: Node<'_, '_>,
     by_id: &HashMap<&str, Node<'_, '_>>,
     ctx: &PremiereKeyframeCtx,
     motion: &mut MotionTransform,
-) {
-    let Some(params_sec) = find_descendant(component, "Params") else {
-        return;
-    };
+) -> Option<(f64, Vec<ScalarKeyframe>)> {
+    let params_sec = find_descendant(component, "Params")?;
     let mut scale_h: Option<f64> = None;
     let mut scale_w: Option<f64> = None;
     let mut uniform_scale: Option<bool> = None;
     let mut scale_h_kfs: Vec<ScalarKeyframe> = Vec::new();
     let mut scale_w_kfs: Vec<ScalarKeyframe> = Vec::new();
+    let mut geom_opacity: Option<f64> = None;
+    let mut geom_opacity_kfs: Vec<ScalarKeyframe> = Vec::new();
 
     for p_ref in params_sec.children().filter(|n| n.has_tag_name("Param")) {
         let Some(oid) = p_ref.attribute("ObjectRef") else {
@@ -3307,7 +3327,7 @@ fn parse_geometry2_component(
                         motion.position_keyframes = kfs;
                     }
                 }
-                "4" => {
+                "3" => {
                     let kfs = parse_premiere_scalar_keyframes(&raw_kf, ctx);
                     if let Some(first) = kfs.first() {
                         scale_h = Some(first.value);
@@ -3317,7 +3337,7 @@ fn parse_geometry2_component(
                         scale_h_kfs = kfs;
                     }
                 }
-                "5" => {
+                "4" => {
                     let kfs = parse_premiere_scalar_keyframes(&raw_kf, ctx);
                     if let Some(first) = kfs.first() {
                         scale_w = Some(first.value);
@@ -3327,7 +3347,7 @@ fn parse_geometry2_component(
                         scale_w_kfs = kfs;
                     }
                 }
-                "8" => {
+                "7" => {
                     let kfs = parse_premiere_scalar_keyframes(&raw_kf, ctx);
                     if let Some(first) = kfs.first() {
                         motion.rotation = first.value;
@@ -3335,6 +3355,16 @@ fn parse_geometry2_component(
                     }
                     if kfs.len() > 1 {
                         motion.rotation_keyframes = kfs;
+                    }
+                }
+                "8" => {
+                    let kfs = parse_premiere_scalar_keyframes(&raw_kf, ctx);
+                    if let Some(first) = kfs.first() {
+                        geom_opacity = Some(first.value.clamp(0.0, 100.0));
+                        parsed_from_kf = true;
+                    }
+                    if kfs.len() > 1 {
+                        geom_opacity_kfs = kfs;
                     }
                 }
                 _ => {}
@@ -3372,30 +3402,37 @@ fn parse_geometry2_component(
                     }
                 }
             }
-            "3" => {
+            "11" => {
                 if let Some(u) = parse_keyframe_bool(&start_raw) {
                     uniform_scale = Some(u);
                 }
             }
-            "4" => {
+            "3" => {
                 if scale_h.is_none()
                     && let Some(s) = parse_keyframe_scalar(&start_raw)
                 {
                     scale_h = Some(s);
                 }
             }
-            "5" => {
+            "4" => {
                 if scale_w.is_none()
                     && let Some(sw) = parse_keyframe_scalar(&start_raw)
                 {
                     scale_w = Some(sw);
                 }
             }
-            "8" => {
+            "7" => {
                 if motion.rotation_keyframes.is_empty()
                     && let Some(r) = parse_keyframe_scalar(&start_raw)
                 {
                     motion.rotation = r;
+                }
+            }
+            "8" => {
+                if geom_opacity.is_none()
+                    && let Some(op) = parse_keyframe_scalar(&start_raw)
+                {
+                    geom_opacity = Some(op.clamp(0.0, 100.0));
                 }
             }
             _ => {}
@@ -3421,6 +3458,12 @@ fn parse_geometry2_component(
         if !scale_h_kfs.is_empty() {
             motion.scale_keyframes = scale_h_kfs;
         }
+    }
+
+    if !geom_opacity_kfs.is_empty() || geom_opacity.is_some_and(|op| op < 99.999) {
+        Some((geom_opacity.unwrap_or(100.0), geom_opacity_kfs))
+    } else {
+        None
     }
 }
 

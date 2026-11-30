@@ -432,9 +432,14 @@ fn serialize_track(
             ext_ref.insert("name".into(), json!(clip.name));
             ext_ref.insert("target_url".into(), json!(target_url));
             if asset_tc > 0 || asset_dur > 0 {
+                let clip_dur_in_src = if rate > 0.0 && (src_rate - rate).abs() > 1e-3 {
+                    ((clip.duration_frames() as f64) * src_rate / rate).round() as i64
+                } else {
+                    clip.duration_frames()
+                };
                 let avail_dur = asset_dur
                     .max(clip.source_out_frame)
-                    .max(clip.duration_frames())
+                    .max(clip_dur_in_src)
                     .max(1);
                 ext_ref.insert(
                     "available_range".into(),

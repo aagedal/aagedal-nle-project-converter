@@ -916,7 +916,7 @@ fn build_transition_node(
     };
 
     let mut og = CfbStorageNode::new(
-        "OperationGroup-1702",
+        "OperationGroup-1801",
         smpte_class_clsid(CLASS_OPERATION_GROUP),
     );
     let mut ogp = PropertyBuilder::default();
@@ -930,7 +930,7 @@ fn build_transition_node(
     tp.add_weak_ref_auid(PID_COMP_DATA_DEF, 0, PID_DEF_IDENTIFICATION, ddef);
     tp.add_i64(PID_COMP_LENGTH, length);
     tp.add_i64(PID_TRANSITION_CUT_POINT, cut_point);
-    tp.add_strong_ref(PID_TRANSITION_OP_GROUP, "OperationGroup-1702");
+    tp.add_strong_ref(PID_TRANSITION_OP_GROUP, "OperationGroup-1801");
     tr.add_stream("properties", tp.finish());
     tr.add_storage(og);
     tr

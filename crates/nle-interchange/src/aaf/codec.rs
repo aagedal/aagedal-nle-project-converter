@@ -67,8 +67,8 @@ pub const PID_TIMECODE_START: u16 = 0x1501;
 pub const PID_TIMECODE_FPS: u16 = 0x1502;
 pub const PID_TIMECODE_DROP: u16 = 0x1503;
 
-pub const PID_TRANSITION_CUT_POINT: u16 = 0x1701;
-pub const PID_TRANSITION_OP_GROUP: u16 = 0x1702;
+pub const PID_TRANSITION_OP_GROUP: u16 = 0x1801;
+pub const PID_TRANSITION_CUT_POINT: u16 = 0x1802;
 
 pub const PID_OP_GROUP_OPERATION: u16 = 0x0b01;
 pub const PID_OP_GROUP_INPUT_SEGMENTS: u16 = 0x0b02;
@@ -89,6 +89,7 @@ pub const PID_FILE_DESC_SAMPLE_RATE: u16 = 0x3001;
 pub const PID_FILE_DESC_LENGTH: u16 = 0x3002;
 pub const PID_IMAGE_DESC_STORED_HEIGHT: u16 = 0x3202;
 pub const PID_IMAGE_DESC_STORED_WIDTH: u16 = 0x3203;
+pub const PID_IMAGE_DESC_ASPECT_RATIO: u16 = 0x320e;
 pub const PID_SOUND_DESC_AUDIO_SAMPLING_RATE: u16 = 0x3d03;
 pub const PID_SOUND_DESC_CHANNEL_COUNT: u16 = 0x3d07;
 pub const PID_MULTI_DESC_FILE_DESCS: u16 = 0x3f01;
@@ -152,6 +153,7 @@ pub const CLASS_SOURCE_CLIP: u16 = 0x1100;
 pub const CLASS_FILLER: u16 = 0x0900;
 pub const CLASS_OPERATION_GROUP: u16 = 0x0a00;
 pub const CLASS_NESTED_SCOPE: u16 = 0x0b00;
+pub const CLASS_SCOPE_REFERENCE: u16 = 0x0d00;
 pub const CLASS_SELECTOR: u16 = 0x0e00;
 pub const CLASS_TIMECODE: u16 = 0x1400;
 pub const CLASS_TRANSITION: u16 = 0x1700;
@@ -188,24 +190,24 @@ pub const DATADEF_TIMECODE: [u8; 16] = auid(
     0x0000,
     [0x06, 0x0e, 0x2b, 0x34, 0x04, 0x01, 0x01, 0x01],
 );
-// Legacy AAF v1.0 DataDef AUIDs (exported by older Avid / Pro Tools)
+// Legacy AAF v1.0 DataDef AUIDs (exported by Avid / Pro Tools / Resolve)
 pub const DATADEF_LEGACY_PICTURE: [u8; 16] = auid(
-    0x80ef_0001,
-    0x0000,
-    0x0000,
-    [0x06, 0x0e, 0x2b, 0x34, 0x04, 0x01, 0x01, 0x01],
+    0x6f3c_8ce1,
+    0x6cef,
+    0x11d2,
+    [0x80, 0x7d, 0x00, 0x60, 0x08, 0x14, 0x3e, 0x6f],
 );
 pub const DATADEF_LEGACY_SOUND: [u8; 16] = auid(
-    0x80ef_0002,
-    0x0000,
-    0x0000,
-    [0x06, 0x0e, 0x2b, 0x34, 0x04, 0x01, 0x01, 0x01],
+    0x78e1_ebe1,
+    0x6cef,
+    0x11d2,
+    [0x80, 0x7d, 0x00, 0x60, 0x08, 0x14, 0x3e, 0x6f],
 );
 pub const DATADEF_LEGACY_TIMECODE: [u8; 16] = auid(
-    0x80ef_0003,
-    0x0000,
-    0x0000,
-    [0x06, 0x0e, 0x2b, 0x34, 0x04, 0x01, 0x01, 0x01],
+    0x7f27_5e81,
+    0x77e5,
+    0x11d2,
+    [0x80, 0x7f, 0x00, 0x60, 0x08, 0x14, 0x3e, 0x6f],
 );
 
 // OperationDefinition AUIDs
@@ -220,6 +222,18 @@ pub const OPDEF_AUDIO_DISSOLVE: [u8; 16] = auid(
     0x0101,
     0x0200,
     [0x06, 0x0e, 0x2b, 0x34, 0x04, 0x01, 0x01, 0x01],
+);
+pub const OPDEF_AVID_AUDIO_DISSOLVE: [u8; 16] = auid(
+    0x0c3b_ea41,
+    0xfc05,
+    0x11d2,
+    [0x8a, 0x29, 0x00, 0x50, 0x04, 0x0e, 0xf7, 0xd2],
+);
+pub const OPDEF_AUDIO_GAIN: [u8; 16] = auid(
+    0x9d2e_a894,
+    0x0968,
+    0x11d3,
+    [0x8a, 0x38, 0x00, 0x50, 0x04, 0x0e, 0xf7, 0xd2],
 );
 pub const OPDEF_VIDEO_SPEED_CONTROL: [u8; 16] = auid(
     0x9d2e_a890,
@@ -539,15 +553,22 @@ pub fn encode_strong_ref_vector_index(count: u32) -> Vec<u8> {
 }
 
 pub fn parse_strong_ref_set_index(bytes: &[u8], le: bool) -> Vec<u32> {
-    if bytes.len() < 11 {
+    // AMWA AAF Stored Format v1.1 Section 7.2.4 StrongObjectReferenceSet index header (15 bytes):
+    //   [0..4]   u32 count
+    //   [4..8]   u32 first_free_key
+    //   [8..12]  u32 last_free_key (0xFFFFFFFF when free list is empty)
+    //   [12..14] u16 key_pid
+    //   [14]     u8  key_size
+    //   [15..]   count entries of (u32 local_key, u32 ref_count, [u8; key_size] key)
+    if bytes.len() < 15 {
         return Vec::new();
     }
     let count = read_u32(bytes, 0, le) as usize;
-    let key_size = bytes[10] as usize;
+    let key_size = bytes[14] as usize;
     let stride = 8 + key_size;
     let mut keys = Vec::with_capacity(count.min(1024));
     for i in 0..count {
-        let off = 11 + i * stride;
+        let off = 15 + i * stride;
         if off + 4 > bytes.len() {
             break;
         }
@@ -559,9 +580,10 @@ pub fn parse_strong_ref_set_index(bytes: &[u8], le: bool) -> Vec<u32> {
 pub fn encode_strong_ref_set_index(key_pid: u16, keys: &[Vec<u8>]) -> Vec<u8> {
     let key_size = keys.first().map(|k| k.len() as u8).unwrap_or(16);
     let count = keys.len() as u32;
-    let mut out = Vec::with_capacity(11 + keys.len() * (8 + key_size as usize));
+    let mut out = Vec::with_capacity(15 + keys.len() * (8 + key_size as usize));
     out.extend_from_slice(&count.to_le_bytes());
-    out.extend_from_slice(&count.to_le_bytes()); // next_free_key
+    out.extend_from_slice(&count.to_le_bytes()); // first_free_key
+    out.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // last_free_key
     out.extend_from_slice(&key_pid.to_le_bytes());
     out.push(key_size);
     for (idx, kbytes) in keys.iter().enumerate() {

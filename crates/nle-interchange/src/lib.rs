@@ -3,6 +3,7 @@ pub mod edl;
 pub mod fcp7xml;
 pub mod fcpbundle;
 pub mod fcpxml;
+pub mod kdenlive;
 pub mod otio;
 
 pub use aaf::{AafReader, AafWriter, parse_aaf_bytes, read_aaf_file, write_aaf_file};
@@ -14,9 +15,12 @@ pub use fcpbundle::{FcpBundleReader, read_fcpbundle_file};
 pub use fcpxml::{
     FcpXmlReader, FcpXmlWriter, parse_fcpxml_str, read_fcpxml_file, write_fcpxml_file,
 };
+pub use kdenlive::{
+    KdenliveReader, KdenliveWriter, parse_kdenlive_str, read_kdenlive_file, write_kdenlive_file,
+};
 pub use otio::{OtioReader, OtioWriter, parse_otio_str, read_otio_file, write_otio_file};
 
-/// Read an `.xml` interchange file, auto-detecting FCP7 XMEML (`<xmeml>`) vs. Final Cut Pro XML (`<fcpxml>`).
+/// Read an `.xml` interchange file, auto-detecting FCP7 XMEML (`<xmeml>`), Final Cut Pro XML (`<fcpxml>`), or Kdenlive MLT (`<mlt>`).
 pub fn read_xml_interchange_file(path: &std::path::Path) -> nle_core::NleResult<nle_core::Project> {
     let raw = std::fs::read_to_string(path)?;
     let default_name = path
@@ -33,9 +37,10 @@ pub fn read_xml_interchange_file(path: &std::path::Path) -> nle_core::NleResult<
     let mut project = match doc.root_element().tag_name().name() {
         "xmeml" => parse_fcp7_xml_str(&raw, default_name)?,
         "fcpxml" => parse_fcpxml_str(&raw, default_name)?,
+        "mlt" => return read_kdenlive_file(path),
         other => {
             return Err(nle_core::NleError::InvalidFormat(format!(
-                "Unsupported XML root element <{other}>. Expected <xmeml> (FCP7 XML) or <fcpxml> (Final Cut Pro XML)."
+                "Unsupported XML root element <{other}>. Expected <xmeml> (FCP7 XML), <fcpxml> (Final Cut Pro XML), or <mlt> (Kdenlive)."
             )));
         }
     };

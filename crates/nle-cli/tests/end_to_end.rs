@@ -2882,3 +2882,236 @@ fn roundtrips_titles_subtitles_and_adjustment_layers_across_resolve_premiere_and
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn kdenlive_to_resolve_premiere_fcpxml_and_roundtrip_pipeline() {
+    use nle_core::{ClipSourceKind, Rational};
+
+    let dir = std::env::temp_dir().join("aagedal_nle_e2e_kdenlive");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Create a realistic Kdenlive 26.x project + companion .ass subtitle sidecar
+    let kdenlive_path = dir.join("Edit.kdenlive");
+    let ass_path = dir.join("Edit.kdenlive.ass");
+    std::fs::write(
+        &ass_path,
+        "[Script Info]\nPlayResX: 1920\nPlayResY: 1080\nScriptType: v4.00+\n\n\
+         [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+         Style: Default,Arial,60.00,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100.00,100.00,0.00,0.00,1,1.00,0.00,2,40,40,40,1\n\n\
+         [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+         Dialogue: 0,00:00:02.00,00:00:06.00,Default,,0,0,0,,Subtitle One\n\
+         Dialogue: 0,00:00:08.00,00:00:12.00,Default,,0,0,0,,Subtitle Two\n",
+    )
+    .unwrap();
+
+    let kdenlive_xml = r#"<?xml version='1.0' encoding='utf-8'?>
+<mlt LC_NUMERIC="en_US.UTF-8" producer="main_bin" root="/tmp" version="7.43.0">
+ <profile colorspace="709" description="HD 1080p 25 fps" display_aspect_den="9" display_aspect_num="16" frame_rate_den="1" frame_rate_num="25" height="1080" progressive="1" sample_aspect_den="1" sample_aspect_num="1" width="1920"/>
+ <producer id="producer0" in="00:00:00.000" out="00:05:00.000">
+  <property name="length">2147483647</property>
+  <property name="resource">black</property>
+  <property name="mlt_service">color</property>
+  <property name="kdenlive:playlistid">black_track</property>
+ </producer>
+ <chain id="chain_a1" out="00:00:20.000">
+  <property name="length">501</property>
+  <property name="resource">/Media/Interview.mxf</property>
+  <property name="mlt_service">avformat-novalidate</property>
+  <property name="audio_index">1</property>
+  <property name="astream">0</property>
+  <property name="kdenlive:id">4</property>
+  <property name="meta.media.nb_streams">2</property>
+  <property name="meta.media.0.stream.type">video</property>
+  <property name="meta.media.1.stream.type">audio</property>
+  <property name="meta.media.1.codec.channels">1</property>
+  <property name="meta.media.1.codec.sample_rate">48000</property>
+  <property name="meta.media.frame_rate_num">25</property>
+  <property name="meta.media.frame_rate_den">1</property>
+ </chain>
+ <playlist id="pl_a1_0">
+  <property name="kdenlive:audio_track">1</property>
+  <entry in="00:00:01.000" out="00:00:08.960" producer="chain_a1">
+   <property name="kdenlive:id">4</property>
+   <filter id="f_fadein" in="00:00:01.000" out="00:00:01.960">
+    <property name="mlt_service">volume</property>
+    <property name="kdenlive_id">fadein</property>
+   </filter>
+   <filter id="f_vol">
+    <property name="level">00:00:01.000=0;00:00:05.000=-6</property>
+    <property name="mlt_service">volume</property>
+    <property name="kdenlive_id">volume</property>
+   </filter>
+  </entry>
+ </playlist>
+ <playlist id="pl_a1_1"/>
+ <tractor id="tr_a1" in="00:00:00.000" out="00:00:07.960">
+  <property name="kdenlive:audio_track">1</property>
+  <track hide="video" producer="pl_a1_0"/>
+  <track hide="video" producer="pl_a1_1"/>
+ </tractor>
+ <chain id="chain_v1" out="00:00:20.000">
+  <property name="length">501</property>
+  <property name="resource">/Media/Interview.mxf</property>
+  <property name="mlt_service">avformat-novalidate</property>
+  <property name="kdenlive:id">4</property>
+  <property name="meta.media.width">1920</property>
+  <property name="meta.media.height">1080</property>
+  <property name="meta.media.frame_rate_num">25</property>
+  <property name="meta.media.frame_rate_den">1</property>
+ </chain>
+ <chain id="chain_v2" out="00:00:12.000">
+  <property name="length">301</property>
+  <property name="resource">/Media/BRoll.mxf</property>
+  <property name="mlt_service">avformat</property>
+  <property name="kdenlive:id">5</property>
+  <property name="meta.media.width">1920</property>
+  <property name="meta.media.height">1080</property>
+  <property name="meta.media.frame_rate_num">25</property>
+  <property name="meta.media.frame_rate_den">1</property>
+  <link id="link0">
+   <property name="mlt_service">timeremap</property>
+   <property name="pitch">0</property>
+   <property name="image_mode">nearest</property>
+   <property name="time_map">00:00:00.000=0;00:00:02.000=4.0;00:00:06.000=6.0</property>
+  </link>
+ </chain>
+ <playlist id="pl_v1_0">
+  <entry in="00:00:01.000" out="00:00:08.960" producer="chain_v1">
+   <property name="kdenlive:id">4</property>
+   <filter id="f_blur">
+    <property name="mlt_service">avfilter.gblur</property>
+    <property name="kdenlive_id">avfilter.gblur</property>
+    <property name="av.sigma">00:00:01.000=20</property>
+   </filter>
+  </entry>
+  <entry in="00:00:00.000" out="00:00:05.960" producer="chain_v2">
+   <property name="kdenlive:id">5</property>
+  </entry>
+ </playlist>
+ <playlist id="pl_v1_1"/>
+ <tractor id="tr_v1" in="00:00:00.000" out="00:00:13.960">
+  <track hide="audio" producer="pl_v1_0"/>
+  <track hide="audio" producer="pl_v1_1"/>
+ </tractor>
+ <producer id="title1" in="00:00:00.000" out="00:00:04.960">
+  <property name="length">125</property>
+  <property name="mlt_service">kdenlivetitle</property>
+  <property name="kdenlive:clipname">Opening Title</property>
+  <property name="xmldata">&lt;kdenlivetitle duration="125" height="1080" out="124" width="1920">&lt;item type="QGraphicsTextItem">&lt;position x="500" y="400"/>&lt;content alignment="4" font="Arial" font-color="255,255,255,255" font-pixel-size="72" font-weight="700">Opening Title&lt;/content>&lt;/item>&lt;background color="0,0,0,0"/>&lt;/kdenlivetitle></property>
+ </producer>
+ <playlist id="pl_v2_0">
+  <blank length="00:00:01.000"/>
+  <entry in="00:00:00.000" out="00:00:04.960" producer="title1"/>
+ </playlist>
+ <playlist id="pl_v2_1"/>
+ <tractor id="tr_v2" in="00:00:00.000" out="00:00:05.960">
+  <track hide="audio" producer="pl_v2_0"/>
+  <track hide="audio" producer="pl_v2_1"/>
+ </tractor>
+ <tractor id="{seq-1}" in="00:00:00.000" out="00:00:13.960">
+  <property name="kdenlive:uuid">{seq-1}</property>
+  <property name="kdenlive:clipname">Main Timeline</property>
+  <property name="kdenlive:producer_type">17</property>
+  <property name="kdenlive:maxduration">350</property>
+  <property name="kdenlive:sequenceproperties.groups">[{"children":[{"data":"1:0:-1","leaf":"clip","type":"Leaf"},{"data":"0:0:-1","leaf":"clip","type":"Leaf"}],"type":"AVSplit"}]</property>
+  <property name="kdenlive:sequenceproperties.guides">[{"comment":"Cut Point","pos":200,"type":3}]</property>
+  <property name="kdenlive:sequenceproperties.subtitlesList">[{"file":"/stale/path/old.ass","id":0,"name":"Subtitles"}]</property>
+  <track producer="producer0"/>
+  <track producer="tr_a1"/>
+  <track producer="tr_v1"/>
+  <track producer="tr_v2"/>
+  <transition id="trans_dissolve" in="00:00:07.520" out="00:00:08.480">
+   <property name="a_track">0</property>
+   <property name="b_track">2</property>
+   <property name="mlt_service">luma</property>
+   <property name="kdenlive_id">dissolve</property>
+  </transition>
+  <filter id="f_sub">
+   <property name="mlt_service">avfilter.subtitles</property>
+   <property name="internal_added">237</property>
+   <property name="av.filename">Edit.kdenlive.ass</property>
+  </filter>
+ </tractor>
+ <playlist id="main_bin">
+  <property name="kdenlive:docproperties.activetimeline">{seq-1}</property>
+  <entry in="00:00:00.000" out="00:00:00.000" producer="{seq-1}"/>
+ </playlist>
+ <tractor id="project_tr" in="00:00:00.000" out="00:00:13.960">
+  <property name="kdenlive:projectTractor">1</property>
+  <track in="00:00:00.000" out="00:00:13.960" producer="{seq-1}"/>
+ </tractor>
+</mlt>"#;
+    std::fs::write(&kdenlive_path, kdenlive_xml).unwrap();
+
+    let src_proj = nle_interchange::read_kdenlive_file(&kdenlive_path).expect("read .kdenlive");
+    assert_eq!(src_proj.source_format, NleFormat::Kdenlive);
+    assert_eq!(src_proj.sequences.len(), 1);
+    let seq = &src_proj.sequences[0];
+    assert_eq!(seq.frame_rate, Rational::FPS_25);
+    assert_eq!(seq.computed_duration_frames(), 350);
+    assert_eq!(seq.subtitle_tracks.len(), 1);
+    assert_eq!(seq.subtitle_tracks[0].cues.len(), 2);
+    assert_eq!(seq.video_tracks[1].clips[0].source_kind, ClipSourceKind::Title);
+
+    // 1. Kdenlive -> Resolve (.drp) with recommended effect mapping
+    let mut for_drp = src_proj.clone();
+    let drp_plan = analyze_project_effects(&for_drp, &[], NleFormat::DaVinciResolve);
+    assert!(
+        drp_plan
+            .effects
+            .iter()
+            .any(|e| e.match_name == "avfilter.gblur"
+                && !e.available_targets.is_empty()),
+        "expected Kdenlive avfilter.gblur rule to suggest Resolve Gaussian Blur"
+    );
+    apply_effect_decisions(&mut for_drp, &drp_plan, &UserEffectDecisions::default(), true);
+    let drp_path = dir.join("from_kdenlive.drp");
+    nle_resolve::write_drp_file(&for_drp, &drp_path, &ConversionOptions::default())
+        .expect("write .drp from kdenlive");
+    let from_drp = nle_resolve::read_drp_file(&drp_path).expect("re-read .drp");
+    assert_eq!(from_drp.sequences[0].video_tracks[0].clips.len(), 2);
+    assert_eq!(from_drp.sequences[0].video_tracks[1].clips[0].source_kind, ClipSourceKind::Title);
+    assert_eq!(from_drp.sequences[0].subtitle_tracks[0].cues.len(), 2);
+
+    // 2. Kdenlive -> Premiere (.prproj)
+    let mut for_pr = src_proj.clone();
+    let pr_plan = analyze_project_effects(&for_pr, &[], NleFormat::PremierePro);
+    apply_effect_decisions(&mut for_pr, &pr_plan, &UserEffectDecisions::default(), true);
+    let pr_path = dir.join("from_kdenlive.prproj");
+    nle_premiere::write_prproj_file(
+        &for_pr,
+        &pr_path,
+        &ConversionOptions {
+            target_format: NleFormat::PremierePro,
+            ..Default::default()
+        },
+    )
+    .expect("write .prproj from kdenlive");
+    let from_pr = nle_premiere::read_prproj_file(&pr_path).expect("re-read .prproj");
+    assert_eq!(from_pr.sequences[0].video_tracks[0].clips.len(), 2);
+    assert_eq!(from_pr.sequences[0].video_tracks[1].clips[0].source_kind, ClipSourceKind::Title);
+    assert_eq!(from_pr.sequences[0].subtitle_tracks[0].cues.len(), 2);
+
+    // 3. Premiere -> Kdenlive (.kdenlive) round-trip
+    let kdenlive_out = dir.join("from_pr.kdenlive");
+    nle_interchange::write_kdenlive_file(
+        &from_pr,
+        &kdenlive_out,
+        &ConversionOptions {
+            target_format: NleFormat::Kdenlive,
+            ..Default::default()
+        },
+    )
+    .expect("write .kdenlive from premiere");
+    let reread_kd = nle_interchange::read_kdenlive_file(&kdenlive_out).expect("re-read .kdenlive");
+    assert_eq!(reread_kd.source_format, NleFormat::Kdenlive);
+    assert_eq!(reread_kd.sequences[0].video_tracks[0].clips.len(), 2);
+    assert_eq!(
+        reread_kd.sequences[0].video_tracks[1].clips[0].source_kind,
+        ClipSourceKind::Title
+    );
+    assert_eq!(reread_kd.sequences[0].subtitle_tracks[0].cues.len(), 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

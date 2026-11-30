@@ -322,11 +322,7 @@ fn parse_kdenlive_str_with_base(
         .into_values()
         .filter(|b| {
             let is_auto_seq_folder = sequence_folder_id.as_deref() == Some(b.id.as_str());
-            if is_auto_seq_folder && b.media_paths.is_empty() && sequences.len() <= 1 {
-                false
-            } else {
-                true
-            }
+            !(is_auto_seq_folder && b.media_paths.is_empty() && sequences.len() <= 1)
         })
         .collect();
 
@@ -2415,11 +2411,11 @@ fn map_qtblend_compositing(code: i64) -> Option<BlendMode> {
     }
 }
 
-fn split_mlt_keyframe_segment<'a>(
-    seg: &'a str,
+fn split_mlt_keyframe_segment(
+    seg: &str,
     entry_in_sec: f64,
     fps: Rational,
-) -> (f64, &'a str) {
+) -> (f64, &str) {
     if let Some(eq_idx) = seg.find('=') {
         let t_raw = seg[..eq_idx].trim().trim_end_matches(['~', '|']);
         let v_raw = seg[eq_idx + 1..].trim();

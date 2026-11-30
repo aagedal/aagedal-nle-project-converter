@@ -174,13 +174,11 @@ pub fn write_kdenlive_file(
     let mut path_to_folder: HashMap<String, String> = HashMap::new();
     let mut bins_created = 0usize;
     if options.include_bins {
-        let mut next_fid = 10usize;
-        for bin in &project.bins {
+        for (next_fid, bin) in (10usize..).zip(project.bins.iter()) {
             folder_id_map.insert(bin.id.clone(), next_fid);
             for mp in &bin.media_paths {
                 path_to_folder.insert(mp.to_ascii_lowercase(), next_fid.to_string());
             }
-            next_fid += 1;
             bins_created += 1;
         }
     }

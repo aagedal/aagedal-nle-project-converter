@@ -38,6 +38,8 @@ mod tests {
                 solo: false,
                 audio_channels: 0,
                 output_bus_id: None,
+                extra_output_bus_ids: Vec::new(),
+                send_bus_ids: Vec::new(),
                 clips: vec![Clip {
                     id: format!("c-{id}"),
                     name: "Shared.mov".into(),
@@ -165,6 +167,8 @@ mod tests {
                 id: "m1".into(),
                 name: "Interview_Søndag.mov".into(),
                 path: "/Volumes/Media/Shoot #1/Interview_Søndag.mov".into(),
+                proxy_path: None,
+                audio_track_mappings: Vec::new(),
                 media_kind: MediaKind::Video,
                 width: 1920,
                 height: 1080,
@@ -204,6 +208,8 @@ mod tests {
                     solo: false,
                     audio_channels: 0,
                     output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
                     clips: vec![
                         Clip {
                             id: "v1".into(),
@@ -308,6 +314,8 @@ mod tests {
                     solo: false,
                     audio_channels: 2,
                     output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
                     clips: vec![Clip {
                         id: "a1".into(),
                         name: "Interview_Søndag.mov".into(),

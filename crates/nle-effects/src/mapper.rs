@@ -1098,6 +1098,8 @@ mod tests {
                 solo: false,
                 audio_channels: 0,
                 output_bus_id: None,
+                extra_output_bus_ids: Vec::new(),
+                send_bus_ids: Vec::new(),
                 clips: vec![Clip {
                     id: "c1".into(),
                     name: "A001.mov".into(),
@@ -1228,6 +1230,8 @@ mod tests {
                 solo: false,
                 audio_channels: 0,
                 output_bus_id: None,
+                extra_output_bus_ids: Vec::new(),
+                send_bus_ids: Vec::new(),
                 clips: vec![Clip {
                     id: "c1".into(),
                     name: "Shot.mov".into(),
@@ -1312,6 +1316,8 @@ mod tests {
                 solo: false,
                 audio_channels: 0,
                 output_bus_id: None,
+                extra_output_bus_ids: Vec::new(),
+                send_bus_ids: Vec::new(),
                 clips: vec![Clip {
                     id: "c1".into(),
                     name: "A.mov".into(),
@@ -1357,6 +1363,8 @@ mod tests {
                 solo: false,
                 audio_channels: 2,
                 output_bus_id: None,
+                extra_output_bus_ids: Vec::new(),
+                send_bus_ids: Vec::new(),
                 clips: vec![Clip {
                     id: "a1".into(),
                     name: "A.mov".into(),
@@ -1406,6 +1414,8 @@ mod tests {
                 solo: false,
                 audio_channels: 0,
                 output_bus_id: None,
+                extra_output_bus_ids: Vec::new(),
+                send_bus_ids: Vec::new(),
                 clips: vec![Clip {
                     id: "c2".into(),
                     name: "B.mov".into(),

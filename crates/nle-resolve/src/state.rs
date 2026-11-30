@@ -363,6 +363,7 @@ pub fn clip_color_lockable_blob_xml(clip_db_id: &str, resolve_color: u32) -> Str
 /// Resolve standard MediaPoolItem metadata enum IDs (verified in Resolve Studio 21.2).
 pub fn resolve_meta_enum_to_name(enum_id: u64) -> Option<&'static str> {
     match enum_id {
+        24 => Some("Date Recorded"),
         64 => Some("Description"),
         65 => Some("Comments"),
         66 => Some("Scene"),
@@ -370,15 +371,25 @@ pub fn resolve_meta_enum_to_name(enum_id: u64) -> Option<&'static str> {
         68 => Some("Take"),
         69 => Some("Angle"),
         74 => Some("Keywords"),
+        77 => Some("Good Take"),
         78 => Some("Shoot Day"),
         80 => Some("Camera #"),
         88 => Some("Location"),
         96 => Some("Camera Manufacturer"),
         97 => Some("Camera Type"),
+        98 => Some("Camera Serial #"),
         100 => Some("Camera Notes"),
+        104 => Some("Camera FPS"),
         107 => Some("ISO"),
+        108 => Some("White Balance Kelvin"),
+        110 => Some("Camera Model"),
+        112 => Some("Camera Firmware"),
+        113 => Some("Color Space"),
         115 => Some("LUT Used"),
         116 => Some("Lens Type"),
+        134 => Some("Shutter Angle"),
+        135 => Some("Shutter"),
+        146 => Some("Aspect Ratio"),
         211 => Some("Audio Notes"),
         304 => Some("Production Name"),
         336 => Some("Director"),
@@ -389,6 +400,7 @@ pub fn resolve_meta_enum_to_name(enum_id: u64) -> Option<&'static str> {
 /// Map canonical clip metadata field name to Resolve's `BtMetadataLockableBlob` enum ID.
 pub fn name_to_resolve_meta_enum(name: &str) -> Option<u64> {
     match name.trim().to_ascii_lowercase().as_str() {
+        "date recorded" => Some(24),
         "description" => Some(64),
         "comments" | "comment" => Some(65),
         "scene" => Some(66),
@@ -396,19 +408,47 @@ pub fn name_to_resolve_meta_enum(name: &str) -> Option<u64> {
         "take" => Some(68),
         "angle" => Some(69),
         "keywords" | "keyword" => Some(74),
+        "good take" | "good" => Some(77),
         "shoot day" => Some(78),
         "camera #" | "camera" => Some(80),
         "location" => Some(88),
         "camera manufacturer" => Some(96),
         "camera type" => Some(97),
+        "camera serial #" => Some(98),
         "camera notes" => Some(100),
+        "camera fps" => Some(104),
         "iso" => Some(107),
+        "white balance kelvin" => Some(108),
+        "camera model" => Some(110),
+        "camera firmware" => Some(112),
+        "color space" => Some(113),
         "lut used" => Some(115),
         "lens type" => Some(116),
+        "shutter angle" => Some(134),
+        "shutter" => Some(135),
+        "aspect ratio" => Some(146),
         "audio notes" => Some(211),
         "production name" => Some(304),
         "director" => Some(336),
         _ => None,
+    }
+}
+
+/// Normalize Resolve `Good Take` (`id=77`) values (`"1"` = true, `"2"` = false) for canonical IR.
+fn normalize_resolve_good_take_read(raw: &str) -> String {
+    match raw.trim() {
+        "1" => "true".to_string(),
+        "2" => "false".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Encode canonical `Good Take` (`"true"`/`"false"`) into Resolve enum `77` (`"1"`/`"2"`).
+fn normalize_resolve_good_take_write(val: &str) -> String {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" => "1".to_string(),
+        "false" | "2" | "0" | "no" => "2".to_string(),
+        _ => val.trim().to_string(),
     }
 }
 
@@ -432,7 +472,12 @@ pub fn media_metadata_lockable_blob_xml(
             continue;
         }
         if let Some(eid) = name_to_resolve_meta_enum(k) {
-            std_by_enum.entry(eid).or_insert_with(|| v.clone());
+            let encoded = if eid == 77 {
+                normalize_resolve_good_take_write(v)
+            } else {
+                v.clone()
+            };
+            std_by_enum.entry(eid).or_insert(encoded);
         } else if k.eq_ignore_ascii_case("log note") && !std_by_enum.contains_key(&65) {
             std_by_enum.insert(65, v.clone());
         } else if k.eq_ignore_ascii_case("tape name") {
@@ -502,6 +547,76 @@ pub fn media_metadata_lockable_blob_xml(
     ))
 }
 
+fn decode_bt_metadata_inner(
+    wrapped: &[u8],
+    std_meta: &mut BTreeMap<String, String>,
+    custom_meta: &mut BTreeMap<String, String>,
+) {
+    if wrapped.len() < 8 {
+        return;
+    }
+    let Ok(inner_fields) = decode_protobuf(&wrapped[8..]) else {
+        return;
+    };
+    for inf in inner_fields {
+        match (inf.number, inf.value) {
+            (2, ProtoValue::Bytes(entry_bytes)) => {
+                if let Ok(sub) = decode_protobuf(&entry_bytes) {
+                    let mut eid: Option<u64> = None;
+                    let mut val: Option<String> = None;
+                    for sf in sub {
+                        match (sf.number, sf.value) {
+                            (1, ProtoValue::Varint(v)) => eid = Some(v),
+                            (2, ProtoValue::Bytes(b)) => {
+                                val = Some(String::from_utf8_lossy(&b).into_owned());
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let (Some(id), Some(v)) = (eid, val)
+                        && !v.is_empty()
+                        && let Some(name) = resolve_meta_enum_to_name(id)
+                    {
+                        let normalized = if id == 77 {
+                            normalize_resolve_good_take_read(&v)
+                        } else {
+                            v
+                        };
+                        std_meta.insert(name.to_string(), normalized);
+                    }
+                }
+            }
+            (4, ProtoValue::Bytes(entry_bytes)) => {
+                if let Ok(sub) = decode_protobuf(&entry_bytes) {
+                    let mut k: Option<String> = None;
+                    let mut v: Option<String> = None;
+                    for sf in sub {
+                        if let ProtoValue::Bytes(b) = sf.value {
+                            match sf.number {
+                                1 => k = Some(String::from_utf8_lossy(&b).into_owned()),
+                                2 => v = Some(String::from_utf8_lossy(&b).into_owned()),
+                                _ => {}
+                            }
+                        }
+                    }
+                    if let (Some(key), Some(val)) = (k, v)
+                        && !key.is_empty()
+                    {
+                        if key == "Column.Intrinsic.TapeName" {
+                            if !val.is_empty() {
+                                std_meta.entry("Tape Name".to_string()).or_insert(val);
+                            }
+                        } else {
+                            custom_meta.insert(key, val);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Decode Resolve `BtMetadataLockableBlob` `FieldsBlob` hex (`0x80` raw or `0x81` zstd)
 /// into `(standard_metadata, third_party_custom_metadata)`.
 pub fn decode_media_metadata_blob(
@@ -537,67 +652,57 @@ pub fn decode_media_metadata_blob(
         let ProtoValue::Bytes(wrapped) = f.value else {
             continue;
         };
-        if wrapped.len() < 8 {
-            continue;
-        }
-        let Ok(inner_fields) = decode_protobuf(&wrapped[8..]) else {
-            continue;
-        };
-        for inf in inner_fields {
-            match (inf.number, inf.value) {
-                (2, ProtoValue::Bytes(entry_bytes)) => {
-                    if let Ok(sub) = decode_protobuf(&entry_bytes) {
-                        let mut eid: Option<u64> = None;
-                        let mut val: Option<String> = None;
-                        for sf in sub {
-                            match (sf.number, sf.value) {
-                                (1, ProtoValue::Varint(v)) => eid = Some(v),
-                                (2, ProtoValue::Bytes(b)) => {
-                                    val = Some(String::from_utf8_lossy(&b).into_owned());
-                                }
-                                _ => {}
-                            }
-                        }
-                        if let (Some(id), Some(v)) = (eid, val)
-                            && !v.is_empty()
-                            && let Some(name) = resolve_meta_enum_to_name(id)
-                        {
-                            std_meta.insert(name.to_string(), v);
-                        }
-                    }
-                }
-                (4, ProtoValue::Bytes(entry_bytes)) => {
-                    if let Ok(sub) = decode_protobuf(&entry_bytes) {
-                        let mut k: Option<String> = None;
-                        let mut v: Option<String> = None;
-                        for sf in sub {
-                            if let ProtoValue::Bytes(b) = sf.value {
-                                match sf.number {
-                                    1 => k = Some(String::from_utf8_lossy(&b).into_owned()),
-                                    2 => v = Some(String::from_utf8_lossy(&b).into_owned()),
-                                    _ => {}
-                                }
-                            }
-                        }
-                        if let (Some(key), Some(val)) = (k, v)
-                            && !key.is_empty()
-                        {
-                            if key == "Column.Intrinsic.TapeName" {
-                                if !val.is_empty() {
-                                    std_meta.entry("Tape Name".to_string()).or_insert(val);
-                                }
-                            } else {
-                                custom_meta.insert(key, val);
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
+        decode_bt_metadata_inner(&wrapped, &mut std_meta, &mut custom_meta);
     }
 
     (std_meta, custom_meta)
+}
+
+/// Decode Resolve `Sm2MpItemLockableBlob` `FieldsBlob` hex (`f3` metadata blob + `f5` clip color)
+/// attached to MediaPool items such as `Sm2MpMulticamClip`, `Sm2MpCompoundClip`, or `Sm2MpVideoClip`.
+pub fn decode_mp_item_lockable_blob(
+    fields_blob_hex: &str,
+) -> (BTreeMap<String, String>, BTreeMap<String, String>, Option<u32>) {
+    let mut std_meta = BTreeMap::new();
+    let mut custom_meta = BTreeMap::new();
+    let mut clip_color: Option<u32> = None;
+
+    let Ok(raw) = hex_decode(fields_blob_hex) else {
+        return (std_meta, custom_meta, clip_color);
+    };
+    let Ok(entries) = decode_keyed_fields(&raw) else {
+        return (std_meta, custom_meta, clip_color);
+    };
+    let Some(blob_data) = entries
+        .into_iter()
+        .find(|(k, _, _)| k == "BlobData")
+        .map(|(_, _, v)| v)
+    else {
+        return (std_meta, custom_meta, clip_color);
+    };
+    let Ok(proto_bytes) = decode_wrapper_bytes(&blob_data) else {
+        return (std_meta, custom_meta, clip_color);
+    };
+    let Ok(top_fields) = decode_protobuf(&proto_bytes) else {
+        return (std_meta, custom_meta, clip_color);
+    };
+
+    for f in top_fields {
+        match (f.number, f.value) {
+            (3, ProtoValue::Bytes(wrapped)) => {
+                decode_bt_metadata_inner(&wrapped, &mut std_meta, &mut custom_meta);
+            }
+            (5, ProtoValue::Varint(v)) => {
+                let c = (v / 2) as u32;
+                if c > 0 {
+                    clip_color = Some(c);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    (std_meta, custom_meta, clip_color)
 }
 
 pub fn append_lockable_blob(project_xml: &str, blob_xml: &str) -> NleResult<String> {

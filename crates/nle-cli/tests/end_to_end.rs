@@ -640,6 +640,8 @@ fn roundtrips_fades_transitions_opacity_and_blend_modes_across_all_three_nles() 
             id: "m1".into(),
             name: "SceneA.mov".into(),
             path: "/Media/SceneA.mov".into(),
+            proxy_path: None,
+            audio_track_mappings: Vec::new(),
             media_kind: MediaKind::Video,
             width: 1920,
             height: 1080,
@@ -680,6 +682,8 @@ fn roundtrips_fades_transitions_opacity_and_blend_modes_across_all_three_nles() 
                     solo: false,
                     audio_channels: 0,
                     output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
                     clips: vec![
                         mk_clip(
                             "v1",
@@ -738,6 +742,8 @@ fn roundtrips_fades_transitions_opacity_and_blend_modes_across_all_three_nles() 
                     solo: false,
                     audio_channels: 0,
                     output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
                     clips: vec![
                         mk_clip(
                             "v3",
@@ -772,6 +778,8 @@ fn roundtrips_fades_transitions_opacity_and_blend_modes_across_all_three_nles() 
                 solo: false,
                 audio_channels: 2,
                 output_bus_id: None,
+                extra_output_bus_ids: Vec::new(),
+                send_bus_ids: Vec::new(),
                 clips: vec![
                     mk_clip(
                         "a1",
@@ -1358,6 +1366,8 @@ fn roundtrips_keyframes_volume_and_fade_handles_across_formats() {
             id: "m1".into(),
             name: "ShotA.mov".into(),
             path: "/Media/ShotA.mov".into(),
+            proxy_path: None,
+            audio_track_mappings: Vec::new(),
             media_kind: MediaKind::Video,
             width: 1920,
             height: 1080,
@@ -1397,6 +1407,8 @@ fn roundtrips_keyframes_volume_and_fade_handles_across_formats() {
                 solo: false,
                 audio_channels: 0,
                 output_bus_id: None,
+                extra_output_bus_ids: Vec::new(),
+                send_bus_ids: Vec::new(),
                 clips: vec![Clip {
                     id: "v1".into(),
                     name: "ShotA.mov".into(),
@@ -1501,6 +1513,8 @@ fn roundtrips_keyframes_volume_and_fade_handles_across_formats() {
                 solo: false,
                 audio_channels: 2,
                 output_bus_id: None,
+                extra_output_bus_ids: Vec::new(),
+                send_bus_ids: Vec::new(),
                 clips: vec![Clip {
                     id: "a1".into(),
                     name: "ShotA.mov".into(),
@@ -1861,6 +1875,8 @@ fn bidirectional_premiere_resolve_time_remapping_flip_pan_and_pitch() {
             id: "m1".into(),
             name: "Hero.mov".into(),
             path: "/Media/Hero.mov".into(),
+            proxy_path: None,
+            audio_track_mappings: Vec::new(),
             media_kind: MediaKind::Video,
             width: 1920,
             height: 1080,
@@ -1900,6 +1916,8 @@ fn bidirectional_premiere_resolve_time_remapping_flip_pan_and_pitch() {
                 solo: false,
                 audio_channels: 0,
                 output_bus_id: None,
+                extra_output_bus_ids: Vec::new(),
+                send_bus_ids: Vec::new(),
                 clips: vec![
                     Clip {
                         id: "v1".into(),
@@ -1959,6 +1977,8 @@ fn bidirectional_premiere_resolve_time_remapping_flip_pan_and_pitch() {
                 solo: false,
                 audio_channels: 2,
                 output_bus_id: None,
+                extra_output_bus_ids: Vec::new(),
+                send_bus_ids: Vec::new(),
                 clips: vec![
                     Clip {
                         id: "a1".into(),
@@ -2129,6 +2149,8 @@ fn roundtrips_tracked_masks_negative_wall_masks_censoring_fx_and_ofx_across_all_
             id: "m1".into(),
             name: "FaceTrack_Sample.MOV".into(),
             path: "/Media/FaceTrack_Sample.MOV".into(),
+            proxy_path: None,
+            audio_track_mappings: Vec::new(),
             media_kind: MediaKind::Video,
             width: 3840,
             height: 2160,
@@ -2168,6 +2190,8 @@ fn roundtrips_tracked_masks_negative_wall_masks_censoring_fx_and_ofx_across_all_
                 solo: false,
                 audio_channels: 0,
                 output_bus_id: None,
+                extra_output_bus_ids: Vec::new(),
+                send_bus_ids: Vec::new(),
                 clips: vec![
                     Clip {
                         id: "c-blur".into(),
@@ -2560,6 +2584,8 @@ fn roundtrips_titles_subtitles_and_adjustment_layers_across_resolve_premiere_and
             id: "m1".into(),
             name: "Interview.mxf".into(),
             path: "/Media/Interview.mxf".into(),
+            proxy_path: None,
+            audio_track_mappings: Vec::new(),
             media_kind: MediaKind::Video,
             width: 1920,
             height: 1080,
@@ -2600,6 +2626,8 @@ fn roundtrips_titles_subtitles_and_adjustment_layers_across_resolve_premiere_and
                     solo: false,
                     audio_channels: 0,
                     output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
                     clips: vec![Clip {
                         id: "c1".into(),
                         name: "Interview.mxf".into(),
@@ -2628,6 +2656,8 @@ fn roundtrips_titles_subtitles_and_adjustment_layers_across_resolve_premiere_and
                     solo: false,
                     audio_channels: 0,
                     output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
                     clips: vec![Clip {
                         id: "adj-1".into(),
                         name: "Adjustment Clip".into(),
@@ -2662,6 +2692,8 @@ fn roundtrips_titles_subtitles_and_adjustment_layers_across_resolve_premiere_and
                     solo: false,
                     audio_channels: 0,
                     output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
                     clips: vec![
                         Clip {
                             id: "t-basic".into(),
@@ -3152,6 +3184,8 @@ fn avid_media_composer_project_folder_converts_to_resolve_premiere_and_fcpxml() 
             id: "avid-mob-1".into(),
             name: "732_1758".into(),
             path: "/Media/732_1758.MXF".into(),
+            proxy_path: None,
+            audio_track_mappings: Vec::new(),
             media_kind: MediaKind::Video,
             width: 1920,
             height: 1080,
@@ -3192,6 +3226,8 @@ fn avid_media_composer_project_folder_converts_to_resolve_premiere_and_fcpxml() 
                     solo: false,
                     audio_channels: 0,
                     output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
                     clips: vec![
                         Clip {
                             id: "avid-v1".into(),
@@ -3309,6 +3345,8 @@ fn avid_media_composer_project_folder_converts_to_resolve_premiere_and_fcpxml() 
                     solo: false,
                     audio_channels: 0,
                     output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
                     clips: vec![Clip {
                         id: "avid-title-1".into(),
                         name: "Hello World æøå".into(),
@@ -3349,6 +3387,8 @@ fn avid_media_composer_project_folder_converts_to_resolve_premiere_and_fcpxml() 
                     solo: false,
                     audio_channels: 1,
                     output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
                     clips: vec![Clip {
                         id: "avid-a1".into(),
                         name: "732_1758".into(),
@@ -3388,6 +3428,8 @@ fn avid_media_composer_project_folder_converts_to_resolve_premiere_and_fcpxml() 
                     solo: false,
                     audio_channels: 1,
                     output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
                     clips: vec![Clip {
                         id: "avid-a2".into(),
                         name: "732_1758".into(),

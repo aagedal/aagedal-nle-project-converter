@@ -2135,11 +2135,164 @@ mod tests {
         assert!((radj.motion.scale - 148.0).abs() < 0.05);
         assert!((radj.motion.scale_y.unwrap() - 141.0).abs() < 0.05);
         assert!((radj.motion.rotation - (-4.0)).abs() < 0.05);
+        assert!((radj.opacity - 100.0).abs() < 0.05);
         assert_eq!(rseq.audio_tracks.len(), 4);
         assert_eq!(rseq.audio_tracks[0].clips[0].audio_channel, 1);
         assert_eq!(rseq.audio_tracks[1].clips[0].audio_channel, 2);
         assert_eq!(rseq.audio_tracks[2].clips[0].audio_channel, 3);
         assert!(!rseq.audio_tracks[2].clips[0].enabled);
         assert_eq!(rseq.audio_tracks[3].clips[0].audio_channel, 4);
+
+        // Verify exact Premiere Pro 2026 AE.ADBE Geometry2 ParameterIDs directly in XML
+        // (prevents symmetric reader/writer drift where Uniform Scale=11 shifts Rotation onto Opacity=8).
+        let doc = roxmltree::Document::parse(&xml).expect("parse generated prproj xml");
+        let root = doc.root_element();
+        let geom2 = root
+            .children()
+            .find(|n| {
+                n.has_tag_name("VideoFilterComponent")
+                    && n.children()
+                        .any(|c| c.has_tag_name("MatchName") && c.text() == Some("AE.ADBE Geometry2"))
+            })
+            .expect("AE.ADBE Geometry2 component");
+        let mut by_id = std::collections::HashMap::new();
+        for node in root.children().filter(|n| n.is_element()) {
+            if let Some(id) = node.attribute("ObjectID") {
+                by_id.insert(id, node);
+            }
+        }
+        let params: Vec<(u32, String, String)> = geom2
+            .descendants()
+            .filter(|n| n.has_tag_name("Param"))
+            .map(|p_ref| {
+                let oref = p_ref.attribute("ObjectRef").unwrap();
+                let p = by_id[oref];
+                let pid: u32 = p
+                    .children()
+                    .find(|c| c.has_tag_name("ParameterID"))
+                    .and_then(|c| c.text())
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let name = p
+                    .children()
+                    .find(|c| c.has_tag_name("Name"))
+                    .and_then(|c| c.text())
+                    .unwrap_or("")
+                    .to_string();
+                let sk = p
+                    .children()
+                    .find(|c| c.has_tag_name("StartKeyframe"))
+                    .and_then(|c| c.text())
+                    .unwrap_or("")
+                    .split(',')
+                    .nth(1)
+                    .unwrap_or("")
+                    .to_string();
+                (pid, name, sk)
+            })
+            .collect();
+        let pids: Vec<u32> = params.iter().map(|(pid, _, _)| *pid).collect();
+        assert_eq!(
+            pids,
+            vec![1, 2, 11, 3, 4, 5, 6, 7, 8, 9, 10, 12],
+            "AE.ADBE Geometry2 ParameterIDs must match Premiere Pro 2026 layout (Uniform Scale=11 at Index 2)"
+        );
+        assert_eq!(params[2].2, "false", "ParameterID 11 = Uniform Scale");
+        assert_eq!(params[3].2, "141", "ParameterID 3 = Scale Height");
+        assert_eq!(params[4].2, "148", "ParameterID 4 = Scale Width");
+        assert_eq!(params[5].2, "0", "ParameterID 5 = Skew");
+        assert_eq!(params[6].2, "0", "ParameterID 6 = Skew Axis");
+        assert_eq!(params[7].2, "-4", "ParameterID 7 = Rotation");
+        assert_eq!(params[8].2, "100", "ParameterID 8 = Opacity");
+        assert_eq!(params[9].2, "true", "ParameterID 9 = Use Composition's Shutter Angle");
+        assert_eq!(params[10].2, "0", "ParameterID 10 = Shutter Angle");
+        assert_eq!(params[11].2, "0", "ParameterID 12 = Sampling");
+    }
+
+    #[test]
+    fn geometry2_reads_native_premiere_2026_uniform_scale_and_opacity() {
+        use nle_core::{
+            Clip, ClipSourceKind, ConversionOptions, MotionTransform, NleFormat, Project, Rational,
+            Sequence, SequenceKind, Track, TrackKind,
+        };
+        use std::collections::BTreeMap;
+
+        // Build a valid adjustment-layer project, then patch its AE.ADBE Geometry2 opacity param
+        // (ParameterID=8) to 65% and verify both uniform scale (ParameterID=11=true, ParameterID=3)
+        // and Geometry2 Opacity (ParameterID=8) parse accurately.
+        let adj = Clip {
+            id: "adj-u".into(),
+            name: "Adjustment Layer".into(),
+            source_kind: ClipSourceKind::AdjustmentLayer,
+            start_frame: 0,
+            end_frame: 100,
+            source_fps: Rational::FPS_25,
+            source_width: 1920,
+            source_height: 1080,
+            motion: MotionTransform {
+                scale: 125.0,
+                rotation: 12.5,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let seq = Sequence {
+            id: "seq-g2".into(),
+            name: "Main".into(),
+            kind: SequenceKind::Timeline,
+            width: 1920,
+            height: 1080,
+            frame_rate: Rational::FPS_25,
+            duration_frames: 100,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![Track {
+                index: 1,
+                name: "V1".into(),
+                kind: TrackKind::Video,
+                clips: vec![adj],
+                enabled: true,
+                locked: false,
+                muted: false,
+                solo: false,
+                audio_channels: 0,
+                output_bus_id: None,
+                transitions: Vec::new(),
+                markers: Vec::new(),
+            }],
+            audio_tracks: Vec::new(),
+            subtitle_tracks: Vec::new(),
+            audio_buses: Vec::new(),
+            markers: Vec::new(),
+            metadata: BTreeMap::new(),
+        };
+        let proj = Project {
+            name: "Geom2Test".into(),
+            source_format: NleFormat::PremierePro,
+            source_path: None,
+            color_config: Default::default(),
+            scale_to_frame_size: false,
+            bins: Vec::new(),
+            media_assets: Vec::new(),
+            sequences: vec![seq],
+            metadata: BTreeMap::new(),
+            custom_metadata_schema: BTreeMap::new(),
+        };
+        let (xml, _) = build_prproj_xml(&proj, &ConversionOptions::default()).expect("build");
+        // Simulate a user lowering AE.ADBE Geometry2 Opacity (ParameterID=8) to 65% in Premiere.
+        let patched = xml.replace(
+            "<Name>Opacity</Name>\n\t\t<ParameterID>8</ParameterID>\n\t\t<StartKeyframe>-91445760000000000,100,0,0,0,0,0,0</StartKeyframe>",
+            "<Name>Opacity</Name>\n\t\t<ParameterID>8</ParameterID>\n\t\t<StartKeyframe>-91445760000000000,65,0,0,0,0,0,0</StartKeyframe>",
+        );
+        assert_ne!(xml, patched, "expected Geometry2 Opacity ParameterID=8 in XML");
+
+        let reread = parse_prproj_xml(&patched, "Geom2RT").expect("parse");
+        let clip = &reread.sequences[0].video_tracks[0].clips[0];
+        assert!((clip.motion.scale - 125.0).abs() < 0.05);
+        assert!(clip.motion.scale_y.is_none());
+        assert!((clip.motion.rotation - 12.5).abs() < 0.05);
+        assert!((clip.opacity - 65.0).abs() < 0.05);
     }
 }

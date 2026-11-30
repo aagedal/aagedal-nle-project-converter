@@ -183,3 +183,18 @@ Verified directly against live **Adobe Premiere Pro 2026** exports (`Title-Subti
 - **Essential Graphics Titles (`AE.ADBE Text`)**:
   - Attached as `<VideoFilterComponent MatchName="AE.ADBE Text">` inside the Graphic clip's `<VideoComponentChain>` with `ParameterID=1` (`Source Text`, `ArbVideoComponentParam`) and `ParameterID=3` (`Position`, `PointComponentParam` normalized `[0..1]`).
   - When `TextDocument` defines a paragraph box (`f2=box_w, f3=box_h`, `Anchor Point = 0:0`), `Position` is the normalized **top-left corner** of that box: centering at `(cx, cy)` sets `Position = (cx - box_w / (2 * seq_w), cy - box_h / (2 * seq_h))`.
+- **Adjustment Layer Spatial Transforms (`AE.ADBE Geometry2` / Distort → Transform)**:
+  - Intrinsic `AE.ADBE Motion` on an Adjustment Layer only transforms the empty synthetic layer itself and does not affect tracks underneath; spatial transforms must be emitted on an applied `<VideoFilterComponent MatchName="AE.ADBE Geometry2">` (with `<DefaultMotion>true</DefaultMotion>`).
+  - **Critical `ParameterID` quirk (verified against live Premiere Pro 2026 auto-save)**: Premiere Pro matches parameters strictly by `<ParameterID>` (ignoring `<Name>` and `<Param Index>`). Because `Uniform Scale` was added in v2 (`Geometry2`), it sits at **`Param Index="2"`** in the UI with **`ParameterID=11`**, while `Scale`/`Scale Height`..`Shutter Angle` occupy `ParameterID=3..10` and `Sampling` is `12`:
+    - `Index="0"` → `ParameterID=1`: `Anchor Point` (`PointComponentParam`, normalized `[0..1]`, center `0.5:0.5`)
+    - `Index="1"` → `ParameterID=2`: `Position` (`PointComponentParam`, normalized `[0..1]`, center `0.5:0.5`)
+    - `Index="2"` → `ParameterID=11`: `Uniform Scale` (`bool` `ClassID="cc12343e-f113-4d3b-ae05-b287db77d461"`)
+    - `Index="3"` → `ParameterID=3`: `Scale` (uniform) / `Scale Height` (non-uniform) (`float`, `LowerBound=-30000`, `UpperBound=30000`, `LowerUIBound=-200`, `UpperUIBound=200`)
+    - `Index="4"` → `ParameterID=4`: ` ` (uniform) / `Scale Width` (non-uniform) (`float`, `LowerBound=-30000`, `UpperBound=30000`, `LowerUIBound=-200`, `UpperUIBound=200`)
+    - `Index="5"` → `ParameterID=5`: `Skew` (`float`, `-70..70`)
+    - `Index="6"` → `ParameterID=6`: `Skew Axis` (`float`, `ParameterControlType=3`, `-32768..32767`)
+    - `Index="7"` → `ParameterID=7`: `Rotation` (`float`, `ParameterControlType=3`, `-32768..32767`)
+    - `Index="8"` → `ParameterID=8`: `Opacity` (`float`, `0..100`)
+    - `Index="9"` → `ParameterID=9`: `Use Composition's Shutter Angle` (`bool`)
+    - `Index="10"` → `ParameterID=10`: `Shutter Angle` (`float`, `0..360`)
+    - `Index="11"` → `ParameterID=12`: `Sampling` (`enum` `ClassID="6e02e8bb-2569-46b2-8ab1-4ab11c43e9c8"`, `0..1`, `DiscontinuousInterpolate=true`)

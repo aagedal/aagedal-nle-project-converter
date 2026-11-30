@@ -3896,6 +3896,7 @@ impl<'a> PrprojBuilder<'a> {
             let dlower = eff.display_name.to_ascii_lowercase();
             if lower.contains("adbe motion")
                 || lower.contains("adbe opacity")
+                || (use_transform_effect && lower.contains("adbe geometry2"))
                 || lower.contains("lumetri")
                 || lower.contains("subspacestabilizer")
                 || lower.contains("time remapping")
@@ -3992,6 +3993,11 @@ impl<'a> PrprojBuilder<'a> {
 
     /// Emit Premiere Pro's Distort -> Transform effect (`AE.ADBE Geometry2`), used on Adjustment
     /// Layers so spatial transforms affect all video tracks underneath.
+    ///
+    /// Verified against live Adobe Premiere Pro 2026 (`AE.ADBE Geometry2`):
+    /// Premiere matches parameters strictly by `ParameterID`, and `Uniform Scale` (added in v2)
+    /// sits at `Param Index="2"` with `ParameterID=11` while `Scale/Scale Height`..`Shutter Angle`
+    /// occupy `ParameterID=3..10` and `Sampling` is `ParameterID=12`.
     fn emit_transform_effect_component(
         &mut self,
         m: &MotionTransform,
@@ -4058,13 +4064,14 @@ impl<'a> PrprojBuilder<'a> {
             speed_factor,
             clip_dur_sec,
         );
-        let p_unif = self.emit_bool_param("Uniform Scale", 3, uniform);
-        let p_scale_h = self.emit_float_param_kf(
-            "Scale Height",
-            4,
+        let p_unif = self.emit_bool_param("Uniform Scale", 11, uniform);
+        let p_scale_h = self.emit_float_param_kf_ui(
+            if uniform { "Scale" } else { "Scale Height" },
+            3,
             scale_h,
-            0.0,
-            10000.0,
+            -30000.0,
+            30000.0,
+            Some(-200.0),
             Some(200.0),
             None,
             scale_h_kfs,
@@ -4072,12 +4079,13 @@ impl<'a> PrprojBuilder<'a> {
             speed_factor,
             clip_dur_sec,
         );
-        let p_scale_w = self.emit_float_param_kf(
-            "Scale Width",
-            5,
+        let p_scale_w = self.emit_float_param_kf_ui(
+            if uniform { " " } else { "Scale Width" },
+            4,
             scale_w,
-            0.0,
-            10000.0,
+            -30000.0,
+            30000.0,
+            Some(-200.0),
             Some(200.0),
             None,
             scale_w_kfs,
@@ -4085,10 +4093,10 @@ impl<'a> PrprojBuilder<'a> {
             speed_factor,
             clip_dur_sec,
         );
-        let p_skew = self.emit_float_param("Skew", 6, 0.0, -70.0, 70.0, None, None);
+        let p_skew = self.emit_float_param("Skew", 5, 0.0, -70.0, 70.0, None, None);
         let p_skew_axis = self.emit_float_param_kf(
             "Skew Axis",
-            7,
+            6,
             0.0,
             -32768.0,
             32767.0,
@@ -4101,7 +4109,7 @@ impl<'a> PrprojBuilder<'a> {
         );
         let p_rot = self.emit_float_param_kf(
             "Rotation",
-            8,
+            7,
             m.rotation,
             -32768.0,
             32767.0,
@@ -4112,9 +4120,9 @@ impl<'a> PrprojBuilder<'a> {
             speed_factor,
             clip_dur_sec,
         );
-        let p_opacity = self.emit_float_param("Opacity", 9, 100.0, 0.0, 100.0, None, None);
-        let p_use_shutter = self.emit_bool_param("Use Composition's Shutter Angle", 10, true);
-        let p_shutter = self.emit_float_param("Shutter Angle", 11, 0.0, 0.0, 360.0, None, None);
+        let p_opacity = self.emit_float_param("Opacity", 8, 100.0, 0.0, 100.0, None, None);
+        let p_use_shutter = self.emit_bool_param("Use Composition's Shutter Angle", 9, true);
+        let p_shutter = self.emit_float_param("Shutter Angle", 10, 0.0, 0.0, 360.0, None, None);
         let p_sampling = self.emit_enum_param("Sampling", 12, 0, 0, 1, None);
 
         let params = [
@@ -5038,13 +5046,14 @@ impl<'a> PrprojBuilder<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn emit_float_param_kf(
+    fn emit_float_param_kf_ui(
         &mut self,
         name: &str,
         param_id: u32,
         val: f64,
         lower: f64,
         upper: f64,
+        lower_ui: Option<f64>,
         upper_ui: Option<f64>,
         control_type: Option<u32>,
         keyframes: &[ScalarKeyframe],
@@ -5055,6 +5064,9 @@ impl<'a> PrprojBuilder<'a> {
         let oid = self.alloc_id();
         let ct = control_type
             .map(|c| format!("\t\t<ParameterControlType>{c}</ParameterControlType>\n"))
+            .unwrap_or_default();
+        let lui = lower_ui
+            .map(|l| format!("\t\t<LowerUIBound>{l}</LowerUIBound>\n"))
             .unwrap_or_default();
         let uui = upper_ui
             .map(|u| format!("\t\t<UpperUIBound>{u}</UpperUIBound>\n"))
@@ -5080,6 +5092,7 @@ impl<'a> PrprojBuilder<'a> {
             "\t<VideoComponentParam ObjectID=\"{oid}\" ClassID=\"fe47129e-6c94-4fc0-95d5-c056a517aaf3\" Version=\"10\">\n\
              \t\t<Name>{}</Name>\n\
              {ct}\
+             {lui}\
              \t\t<ParameterID>{param_id}</ParameterID>\n\
              {uui}\
              {is_tv_xml}\
@@ -5091,6 +5104,37 @@ impl<'a> PrprojBuilder<'a> {
             xml_escape(name)
         ));
         oid
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_float_param_kf(
+        &mut self,
+        name: &str,
+        param_id: u32,
+        val: f64,
+        lower: f64,
+        upper: f64,
+        upper_ui: Option<f64>,
+        control_type: Option<u32>,
+        keyframes: &[ScalarKeyframe],
+        in_ticks: i64,
+        speed_factor: f64,
+        clip_dur_sec: f64,
+    ) -> u64 {
+        self.emit_float_param_kf_ui(
+            name,
+            param_id,
+            val,
+            lower,
+            upper,
+            None,
+            upper_ui,
+            control_type,
+            keyframes,
+            in_ticks,
+            speed_factor,
+            clip_dur_sec,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]

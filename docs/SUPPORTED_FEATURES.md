@@ -42,7 +42,8 @@ Legend: **R/W** = Read & Write · **R** = Read only · **W** = Write only · **P
 
 | Feature | Premiere Pro (`.prproj`) | DaVinci Resolve (`.drp`) | Final Cut Pro (`.fcpbundle` / `.fcpxml`) | FCP7 XML (`.xml`) | OTIO (`.otio`) | EDL (`.edl`) | AAF (`.aaf`) |
 |---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
-| Standard clip metadata (Description, Comments, Scene, Shot, Take, Keywords, Tape Name, etc.) | R/W | R/W | R (`.fcpbundle`) | R/W (`logginginfo`) | — | R/W (`Tape Name` / reel) | Partial |
+| Standard clip metadata (Description, Comments, Scene, Shot, Take, Good Take, Keywords, Tape Name, etc.) | R/W | R/W | R (`.fcpbundle`) | R/W (`logginginfo`) | — | R/W (`Tape Name` / reel) | Partial |
+| Linked proxy media & custom clip display names | R/W (`<IsProxy>`) | R/W (`FieldsBlob` proxy + label) | — | — | — | — | — |
 | Custom / third-party MAM metadata | R/W (`Project.Metadata.Schema`) | R/W (`ThirdPartyMetadata`) | Intentionally omitted | Intentionally omitted | Intentionally omitted | Intentionally omitted | Intentionally omitted |
 | Interpret Footage: FPS override & Start TC override | R/W | R/W | R | R/W | R/W | R/W (TC) | R/W (TC) |
 | Pixel Aspect Ratio (PAR) override | R/W | R/W | R | — | — | — | — |
@@ -94,14 +95,15 @@ Legend: **R/W** = Read & Write · **R** = Read only · **W** = Write only · **P
 | Primary Basic Correction (Exposure, Contrast, Highlights, Shadows, Whites, Blacks, Temp, Tint, Saturation) | R/W (`AE.ADBE Lumetri`) | R/W (DRX Serial Node `Corrector 1`) | Review marker |
 | Creative Vibrance / Sharpen ↔ Color Boost / Mid/Detail | R/W | R/W | Review marker |
 | Color Wheels (Shadows / Midtones / Highlights ↔ Lift / Gamma / Gain + Offset) | R/W (`ParameterID=47`) | R/W (DRX Primary Wheels) | Review marker |
-| Curves, HSL Secondary, LUTs | Detected & flagged for review | Detected & flagged for review | Review marker |
+| Advanced DRX grading (Primary Hue, Custom Curves, HDR Wheels, ColorSlice, Color-page Blur/Sharpen) | Partial *(HDR Global + Sharpen approximated; Curves/ColorSlice flagged)* | R/W (native DRX nodes) | Review marker |
+| LUTs & HSL Secondary | Detected & flagged for review | Detected & flagged for review | Review marker |
 
 ### 7. Audio Mixing & Routing
 
 | Feature | Premiere Pro (`.prproj`) | DaVinci Resolve (`.drp`) | Final Cut Pro (`.fcpbundle` / `.fcpxml`) | FCP7 XML (`.xml`) | OTIO / EDL / AAF |
 |---|:---:|:---:|:---:|:---:|:---:|
-| Stereo vs. Mono & expanded per-channel layouts | R/W (`ChannelType`) | R/W (`SubType` + `FLStudioModelBA`) | R/W (`audioComponentsLayoutMap` + `<audio-channel-source>`, J/L-cuts, per-ch active/vol/fades) | R/W | Partial |
-| Multi-bus / Submix audio routing | R/W (`AudioTrackGroup` / `SubMixTracks`) | R/W (Fairlight FlexBus Section `7`) | — | — | — |
+| Mono, Stereo, 5.1 Surround & expanded per-channel layouts | R/W (`ChannelType`, `LAYOUT_51`) | R/W (`SubType`, `VirtualAudioTracksBA`, `FLStudioModelBA`) | R/W (`audioComponentsLayoutMap` + `<audio-channel-source>`, J/L-cuts, per-ch active/vol/fades) | R/W | Partial |
+| Multi-bus / Submix audio routing (direct outs & sends) | R/W (`AudioTrackGroup` / `SubMixTracks`) | R/W (Fairlight FlexBus Section `7` + sends/multi-outs) | — | — | — |
 | Clip volume (dB, static & keyframed) | R/W (`Internal Volume Stereo/Mono`) | R/W (Filter `124` Param `95`) | R/W (`<adjust-volume>`) | R/W (`Audio Levels`) | Partial |
 | Audio pan / balance (static & keyframed) | R/W (`AE.ADBE Panner`) | R/W (Filter `144` Param `96`) | R/W (`<adjust-panner>`) | — | — |
 | Audio pitch shift (semitones) | R/W (`AE.ADBE PitchShifter`) | R/W (Filter `134` Param `140`) | — | — | — |

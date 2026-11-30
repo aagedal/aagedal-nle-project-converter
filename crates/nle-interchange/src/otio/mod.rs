@@ -39,6 +39,8 @@ mod tests {
                 solo: false,
                 audio_channels: 0,
                 output_bus_id: None,
+                extra_output_bus_ids: Vec::new(),
+                send_bus_ids: Vec::new(),
                 clips: vec![Clip {
                     id: format!("c-{id}"),
                     name: clip_name.into(),
@@ -141,6 +143,8 @@ mod tests {
                     id: "m1".into(),
                     name: "Søndag_A.mov".into(),
                     path: "/Volumes/RAID/Shoot #1/Søndag_A.mov".into(),
+                    proxy_path: None,
+                    audio_track_mappings: Vec::new(),
                     media_kind: MediaKind::Video,
                     width: 3840,
                     height: 2160,
@@ -163,6 +167,8 @@ mod tests {
                     id: "m2".into(),
                     name: "Music.wav".into(),
                     path: "/Volumes/RAID/Audio/Music.wav".into(),
+                    proxy_path: None,
+                    audio_track_mappings: Vec::new(),
                     media_kind: MediaKind::Audio,
                     width: 0,
                     height: 0,
@@ -203,6 +209,8 @@ mod tests {
                     solo: false,
                     audio_channels: 0,
                     output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
                     clips: vec![
                         Clip {
                             id: "c1".into(),
@@ -340,6 +348,8 @@ mod tests {
                     solo: false,
                     audio_channels: 2,
                     output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
                     clips: vec![Clip {
                         id: "a1".into(),
                         name: "Music.wav".into(),
@@ -663,6 +673,8 @@ mod tests {
                 solo: false,
                 audio_channels: 0,
                 output_bus_id: None,
+                extra_output_bus_ids: Vec::new(),
+                send_bus_ids: Vec::new(),
                 clips: vec![Clip {
                     id: "c-after-gap".into(),
                     name: "AfterGap.mov".into(),
@@ -1010,6 +1022,8 @@ mod tests {
                 id: "m25".into(),
                 name: "Clip25.mxf".into(),
                 path: "/Media/Clip25.mxf".into(),
+                proxy_path: None,
+                audio_track_mappings: Vec::new(),
                 media_kind: MediaKind::Video,
                 width: 1920,
                 height: 1080,
@@ -1049,6 +1063,8 @@ mod tests {
                     solo: false,
                     audio_channels: 0,
                     output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
                     clips: vec![Clip {
                         id: "c50".into(),
                         name: "Clip25.mxf".into(),

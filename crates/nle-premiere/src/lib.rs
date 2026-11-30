@@ -345,6 +345,8 @@ mod tests {
                 id: "m1".into(),
                 name: "ÖgonKrålærepø.mov".into(),
                 path: "/Media/ÖgonKrålærepø.mov".into(),
+                proxy_path: None,
+                audio_track_mappings: Vec::new(),
                 media_kind: MediaKind::Video,
                 width: 3840,
                 height: 2160,
@@ -399,6 +401,8 @@ mod tests {
                         solo: false,
                         audio_channels: 0,
                         output_bus_id: None,
+                        extra_output_bus_ids: Vec::new(),
+                        send_bus_ids: Vec::new(),
                         clips: vec![Clip {
                             id: "ang1".into(),
                             name: "ÖgonKrålærepø.mov".into(),
@@ -463,6 +467,8 @@ mod tests {
                         solo: false,
                         audio_channels: 0,
                         output_bus_id: None,
+                        extra_output_bus_ids: Vec::new(),
+                        send_bus_ids: Vec::new(),
                         clips: vec![
                             Clip {
                                 id: "c-v1".into(),
@@ -566,6 +572,8 @@ mod tests {
                         solo: false,
                         audio_channels: 1,
                         output_bus_id: Some("bus-1".into()),
+                        extra_output_bus_ids: Vec::new(),
+                        send_bus_ids: Vec::new(),
                         clips: vec![Clip {
                             id: "c-a1".into(),
                             name: "ÖgonKrålærepø.mov".into(),
@@ -791,6 +799,8 @@ mod tests {
                 id: "m1".into(),
                 name: "CamA.mov".into(),
                 path: "/Media/CamA.mov".into(),
+                proxy_path: None,
+                audio_track_mappings: Vec::new(),
                 media_kind: MediaKind::Video,
                 width: 1920,
                 height: 1080,
@@ -830,6 +840,8 @@ mod tests {
                     solo: false,
                     audio_channels: 0,
                     output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
                     clips: vec![Clip {
                         id: "c1".into(),
                         name: "CamA.mov".into(),
@@ -925,6 +937,8 @@ mod tests {
                 id: "m1".into(),
                 name: "Shot.mov".into(),
                 path: "/Media/Shot.mov".into(),
+                proxy_path: None,
+                audio_track_mappings: Vec::new(),
                 media_kind: MediaKind::Video,
                 width: 1920,
                 height: 1080,
@@ -964,6 +978,8 @@ mod tests {
                     solo: false,
                     audio_channels: 0,
                     output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
                     clips: vec![Clip {
                         id: "c1".into(),
                         name: "Shot.mov".into(),
@@ -1103,6 +1119,8 @@ mod tests {
                 id: "m1".into(),
                 name: "Interview.mov".into(),
                 path: "/Media/Interview.mov".into(),
+                proxy_path: None,
+                audio_track_mappings: Vec::new(),
                 media_kind: MediaKind::Video,
                 width: 1920,
                 height: 1080,
@@ -1142,6 +1160,8 @@ mod tests {
                     solo: false,
                     audio_channels: 0,
                     output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
                     clips: vec![Clip {
                         id: "v1".into(),
                         name: "Interview.mov".into(),
@@ -1246,6 +1266,8 @@ mod tests {
                     solo: false,
                     audio_channels: 2,
                     output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
                     clips: vec![
                         Clip {
                             id: "a1".into(),
@@ -1426,6 +1448,8 @@ mod tests {
                 id: "m1".into(),
                 name: "Action.mov".into(),
                 path: "/Media/Action.mov".into(),
+                proxy_path: None,
+                audio_track_mappings: Vec::new(),
                 media_kind: MediaKind::Video,
                 width: 1920,
                 height: 1080,
@@ -1465,6 +1489,8 @@ mod tests {
                     solo: false,
                     audio_channels: 0,
                     output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
                     clips: vec![
                         Clip {
                             id: "v1".into(),
@@ -1525,6 +1551,8 @@ mod tests {
                     solo: false,
                     audio_channels: 2,
                     output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
                     clips: vec![
                         Clip {
                             id: "a1".into(),
@@ -1879,6 +1907,8 @@ mod tests {
             id: "mxf-1".into(),
             name: "interview_4ch.mxf".into(),
             path: "/media/interview_4ch.mxf".into(),
+            proxy_path: None,
+            audio_track_mappings: Vec::new(),
             media_kind: MediaKind::Video,
             width: 1440,
             height: 1080,
@@ -1986,6 +2016,8 @@ mod tests {
                 solo: false,
                 audio_channels: 1,
                 output_bus_id: None,
+                extra_output_bus_ids: Vec::new(),
+                send_bus_ids: Vec::new(),
                 transitions: Vec::new(),
                 markers: Vec::new(),
             });
@@ -2014,6 +2046,8 @@ mod tests {
                     solo: false,
                     audio_channels: 0,
                     output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
                     transitions: Vec::new(),
                     markers: Vec::new(),
                 },
@@ -2028,6 +2062,8 @@ mod tests {
                     solo: false,
                     audio_channels: 0,
                     output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
                     transitions: Vec::new(),
                     markers: Vec::new(),
                 },
@@ -2259,6 +2295,8 @@ mod tests {
                 solo: false,
                 audio_channels: 0,
                 output_bus_id: None,
+                extra_output_bus_ids: Vec::new(),
+                send_bus_ids: Vec::new(),
                 transitions: Vec::new(),
                 markers: Vec::new(),
             }],
@@ -2294,5 +2332,200 @@ mod tests {
         assert!(clip.motion.scale_y.is_none());
         assert!((clip.motion.rotation - 12.5).abs() < 0.05);
         assert!((clip.opacity - 65.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn round_trips_51_surround_track_bus_good_take_and_lumetri_hdr_blur() {
+        use nle_core::*;
+        use std::collections::BTreeMap;
+        let mut meta = BTreeMap::new();
+        meta.insert("Good Take".into(), "true".into());
+        meta.insert("Comments".into(), "Important comment".into());
+        let asset = MediaAsset {
+            id: "m51".into(),
+            name: "SurroundClip.mkv".into(),
+            path: "/Media/SurroundClip.mkv".into(),
+            proxy_path: None,
+            audio_track_mappings: Vec::new(),
+            media_kind: MediaKind::Video,
+            width: 1920,
+            height: 1080,
+            frame_rate: Rational::FPS_50,
+            duration_frames: 200,
+            source_tc_frame: 0,
+            source_tc_string: "00:00:00:00".into(),
+            audio_channels: 6,
+            audio_sample_rate: 48_000,
+            color_space: None,
+            video_codec: None,
+            audio_codec: None,
+            alpha_mode: nle_core::AlphaMode::Default,
+            data_levels: nle_core::DataLevels::Auto,
+            pixel_aspect_ratio: None,
+            metadata: meta,
+            custom_metadata: BTreeMap::new(),
+        };
+        let lum = LumetriData {
+            display_name: "Resolve Node".into(),
+            order: 0,
+            blur_radius_rgb: Some([-0.02, -0.02, -0.02]),
+            curves: Some(nle_core::ColorCurves {
+                red: vec![
+                    nle_core::ColorCurvePoint { x: 0.0, y: 0.0 },
+                    nle_core::ColorCurvePoint { x: 1.0, y: 0.9 },
+                ],
+                ..Default::default()
+            }),
+            hdr_grade: Some(nle_core::HdrGradeData {
+                zones: vec![nle_core::HdrZoneData {
+                    name: "Global".into(),
+                    exposure: 0.75,
+                    temp: Some(0.1),
+                    tint: None,
+                    saturation: None,
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let seq = Sequence {
+            id: "s51".into(),
+            name: "SurroundPr".into(),
+            kind: SequenceKind::Timeline,
+            width: 1920,
+            height: 1080,
+            frame_rate: Rational::FPS_50,
+            duration_frames: 200,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![Track {
+                index: 1,
+                kind: TrackKind::Video,
+                name: "V1".into(),
+                enabled: true,
+                locked: false,
+                muted: false,
+                solo: false,
+                audio_channels: 0,
+                output_bus_id: None,
+                extra_output_bus_ids: Vec::new(),
+                send_bus_ids: Vec::new(),
+                clips: vec![Clip {
+                    id: "v1".into(),
+                    name: "SurroundClip.mkv".into(),
+                    media_id: "m51".into(),
+                    media_path: "/Media/SurroundClip.mkv".into(),
+                    media_kind: MediaKind::Video,
+                    start_frame: 0,
+                    end_frame: 200,
+                    source_in_frame: 0,
+                    source_out_frame: 200,
+                    source_fps: Rational::FPS_50,
+                    source_width: 1920,
+                    source_height: 1080,
+                    lumetri_effects: vec![lum],
+                    ..Default::default()
+                }],
+                transitions: Vec::new(),
+                markers: Vec::new(),
+            }],
+            audio_tracks: vec![Track {
+                index: 1,
+                kind: TrackKind::Audio,
+                name: "5.1 Bed".into(),
+                enabled: true,
+                locked: false,
+                muted: false,
+                solo: false,
+                audio_channels: 6,
+                output_bus_id: Some("bus-51".into()),
+                extra_output_bus_ids: Vec::new(),
+                send_bus_ids: Vec::new(),
+                clips: vec![Clip {
+                    id: "a1".into(),
+                    name: "SurroundClip.mkv".into(),
+                    media_id: "m51".into(),
+                    media_path: "/Media/SurroundClip.mkv".into(),
+                    media_kind: MediaKind::Audio,
+                    start_frame: 0,
+                    end_frame: 200,
+                    source_in_frame: 0,
+                    source_out_frame: 200,
+                    source_fps: Rational::FPS_50,
+                    audio_channel: 1,
+                    ..Default::default()
+                }],
+                transitions: Vec::new(),
+                markers: Vec::new(),
+            }],
+            subtitle_tracks: Vec::new(),
+            audio_buses: vec![
+                nle_core::AudioBus {
+                    id: "bus-main".into(),
+                    name: "MAIN".into(),
+                    channels: 2,
+                    is_main: true,
+                    parent_bus_id: None,
+                },
+                nle_core::AudioBus {
+                    id: "bus-51".into(),
+                    name: "Surround".into(),
+                    channels: 6,
+                    is_main: false,
+                    parent_bus_id: Some("bus-main".into()),
+                },
+            ],
+            markers: Vec::new(),
+            metadata: BTreeMap::new(),
+        };
+        let proj = Project {
+            name: "Pr51Test".into(),
+            source_format: NleFormat::DaVinciResolve,
+            source_path: None,
+            color_config: Default::default(),
+            scale_to_frame_size: false,
+            bins: Vec::new(),
+            media_assets: vec![asset],
+            sequences: vec![seq],
+            metadata: BTreeMap::new(),
+            custom_metadata_schema: BTreeMap::new(),
+        };
+
+        let (xml, report) = build_prproj_xml(&proj, &ConversionOptions::default()).expect("build");
+        assert!(
+            report
+                .messages
+                .iter()
+                .any(|m| m.code == "COLOR_GRADE_PARTIAL"),
+            "expected partial grade warning for Resolve curves"
+        );
+        let parsed = parse_prproj_xml(&xml, "Pr51Test").expect("parse");
+        let a_back = parsed
+            .media_assets
+            .iter()
+            .find(|a| a.path.contains("SurroundClip"))
+            .expect("asset");
+        assert_eq!(
+            a_back.metadata.get("Good Take").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            a_back.metadata.get("Comments").map(String::as_str),
+            Some("Important comment")
+        );
+
+        let s_back = &parsed.sequences[0];
+        assert_eq!(s_back.audio_tracks[0].audio_channels, 6);
+        let surr_bus = s_back
+            .audio_buses
+            .iter()
+            .find(|b| b.name == "Surround")
+            .expect("Surround submix bus");
+        assert_eq!(surr_bus.channels, 6);
+
+        let l_back = &s_back.video_tracks[0].clips[0].lumetri_effects[0];
+        assert!((l_back.exposure.expect("hdr global exposure") - 0.75).abs() < 0.05);
+        assert!((l_back.sharpen.expect("blur sharpen approximation") - 20.0).abs() < 0.5);
     }
 }

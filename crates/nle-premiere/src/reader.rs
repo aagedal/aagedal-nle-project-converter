@@ -189,17 +189,34 @@ pub fn parse_prproj_xml(xml_text: &str, project_name: &str) -> NleResult<Project
         &mut media_map,
     );
 
-    // Also collect any remaining project-level Media elements not yet referenced (skip proxies & secondary streams)
+    // Also collect any remaining project-level Media elements not yet referenced (skip secondary streams;
+    // link `<IsProxy>true</IsProxy>` media onto their matching full-res MediaAsset.proxy_path).
     let mut known_paths: std::collections::HashSet<String> = media_map
         .values()
         .filter(|a| !a.path.is_empty())
         .map(|a| a.path.clone())
         .collect();
+    let mut proxy_by_stem: HashMap<String, String> = HashMap::new();
     for media_node in root.children().filter(|n| n.has_tag_name("Media")) {
         if child_text(media_node, "IsProxy")
             .map(|s| s.trim().eq_ignore_ascii_case("true"))
             .unwrap_or(false)
         {
+            if let Some(ppath) = child_text(media_node, "FilePath")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                let stem = std::path::Path::new(&ppath)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .trim_end_matches("_Proxy")
+                    .trim_end_matches("-proxy")
+                    .to_ascii_lowercase();
+                if !stem.is_empty() {
+                    proxy_by_stem.entry(stem).or_insert(ppath);
+                }
+            }
             continue;
         }
         if child_text(media_node, "StreamNumber")
@@ -215,6 +232,20 @@ pub fn parse_prproj_xml(xml_text: &str, project_name: &str) -> NleResult<Project
         {
             known_paths.insert(asset.path.clone());
             media_map.insert(asset.id.clone(), asset);
+        }
+    }
+    if !proxy_by_stem.is_empty() {
+        for asset in media_map.values_mut() {
+            if asset.proxy_path.is_none() && !asset.path.is_empty() {
+                let stem = std::path::Path::new(&asset.path)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if let Some(ppath) = proxy_by_stem.get(&stem) {
+                    asset.proxy_path = Some(ppath.clone());
+                }
+            }
         }
     }
 
@@ -789,6 +820,8 @@ fn extract_media_asset(
             id,
             name,
             path,
+            proxy_path: None,
+            audio_track_mappings: Vec::new(),
             media_kind,
             width,
             height,
@@ -1497,6 +1530,8 @@ fn parse_track(
         solo,
         audio_channels: if kind == TrackKind::Audio { 2 } else { 0 },
         output_bus_id: None,
+        extra_output_bus_ids: Vec::new(),
+        send_bus_ids: Vec::new(),
         clips,
         transitions,
         markers: track_markers,
@@ -1967,6 +2002,8 @@ fn parse_clip(
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| name.clone()),
                 path: media_path.clone(),
+                proxy_path: None,
+                audio_track_mappings: Vec::new(),
                 media_kind,
                 width: if kind == TrackKind::Video {
                     source_w

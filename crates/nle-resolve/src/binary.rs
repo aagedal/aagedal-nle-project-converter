@@ -278,16 +278,16 @@ pub fn encode_zstd_raw_frame(payload: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Wrap raw protobuf bytes into Resolve's version-2 hex envelope (`0x80` raw for small payloads
+/// Wrap raw protobuf bytes into Resolve's version-2 envelope bytes (`0x80` raw for small payloads
 /// `< 80` bytes, `0x81` Zstandard frame for `>= 80` bytes — matching Resolve 21.2's native format).
-pub fn encode_wrapper_hex(payload: &[u8]) -> String {
+pub fn encode_wrapper_bytes(payload: &[u8]) -> Vec<u8> {
     if payload.len() < 80 {
         let mut buf = Vec::with_capacity(9 + payload.len());
         buf.extend_from_slice(&2u32.to_be_bytes());
         buf.extend_from_slice(&((payload.len() + 1) as u32).to_be_bytes());
         buf.push(0x80);
         buf.extend_from_slice(payload);
-        hex_encode(&buf)
+        buf
     } else {
         let z = encode_zstd_raw_frame(payload);
         let mut buf = Vec::with_capacity(9 + z.len());
@@ -295,8 +295,13 @@ pub fn encode_wrapper_hex(payload: &[u8]) -> String {
         buf.extend_from_slice(&((z.len() + 1) as u32).to_be_bytes());
         buf.push(0x81);
         buf.extend_from_slice(&z);
-        hex_encode(&buf)
+        buf
     }
+}
+
+/// Wrap raw protobuf bytes into Resolve's version-2 hex envelope.
+pub fn encode_wrapper_hex(payload: &[u8]) -> String {
+    hex_encode(&encode_wrapper_bytes(payload))
 }
 
 /// Unwrap Resolve's 1-byte flag-prefixed raw blob (`[0x80][protobuf]` or `[0x81][zstd]`),

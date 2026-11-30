@@ -571,6 +571,8 @@ impl Fcp7ParseCtx {
             solo: false,
             audio_channels,
             output_bus_id: None,
+            extra_output_bus_ids: Vec::new(),
+            send_bus_ids: Vec::new(),
             clips,
             transitions,
             markers: Vec::new(),
@@ -1317,6 +1319,8 @@ impl Fcp7ParseCtx {
             id: id.clone(),
             name: asset_name,
             path: finfo.path.clone(),
+            proxy_path: None,
+            audio_track_mappings: Vec::new(),
             media_kind: mkind,
             width: if mkind == MediaKind::Audio {
                 0

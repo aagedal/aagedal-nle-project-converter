@@ -1,11 +1,15 @@
-use crate::audio::{FairlightMixerData, decode_fairlight_mixer, decode_virtual_audio_track};
+use crate::audio::{
+    FairlightMixerData, decode_fairlight_mixer, decode_virtual_audio_track,
+    decode_virtual_audio_tracks_map,
+};
 use crate::binary::{
     ProtoValue, decode_flag_prefixed_hex, decode_keyed_fields, decode_protobuf, decode_utf16be,
-    decode_wrapper_hex, hex_decode,
+    decode_wrapper_bytes, decode_wrapper_hex, hex_decode,
 };
 use crate::grade::{has_resolve_stabilization, parse_resolve_grade_nodes};
 use crate::state::{
-    decode_lockable_blob, decode_media_metadata_blob, resolve_color_to_premiere_label,
+    decode_lockable_blob, decode_media_metadata_blob, decode_mp_item_lockable_blob,
+    resolve_color_to_premiere_label,
 };
 use crate::timemap::decode_media_timemap_full;
 use crate::titles::{
@@ -119,6 +123,22 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
                                 let entry = media_meta_by_info_id.entry(owner).or_default();
                                 entry.0.extend(std_m);
                                 entry.1.extend(custom_m);
+                            }
+                        }
+                    }
+                    "Sm2MpItemLockableBlob" => {
+                        if let (Some(owner), Some(hex)) = (
+                            child_text(node, "BlobOwner"),
+                            child_text(node, "FieldsBlob"),
+                        ) {
+                            let (std_m, custom_m, color) = decode_mp_item_lockable_blob(&hex);
+                            if !std_m.is_empty() || !custom_m.is_empty() {
+                                let entry = media_meta_by_info_id.entry(owner.clone()).or_default();
+                                entry.0.extend(std_m);
+                                entry.1.extend(custom_m);
+                            }
+                            if let Some(c) = color {
+                                clip_color_by_id.entry(owner).or_insert(c);
                             }
                         }
                     }
@@ -236,7 +256,13 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
                 }
                 "Sm2MpVideoClip" | "Sm2MpAudioClip" => {
                     let db_id = node.attribute("DbId").unwrap_or("").to_string();
-                    let name = child_text(node, "Name").unwrap_or_default();
+                    let raw_name = child_text(node, "Name").unwrap_or_default();
+                    let (custom_display_name, proxy_path) = child_text(node, "FieldsBlob")
+                        .map(|h| decode_mp_clip_fields_blob(&h))
+                        .unwrap_or((None, None));
+                    let name = custom_display_name
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(raw_name);
                     let full_path = node
                         .descendants()
                         .find(|n| n.has_tag_name("Clip"))
@@ -312,8 +338,36 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
                         }
                     }
 
+                    // Decode Clip Attributes -> Audio channel mapping (`VirtualAudioTracksBA`).
+                    // When present, use the active mapped channel count instead of summing all raw
+                    // container streams (e.g. an MKV with 8×5.1 AC3 tracks where only 1 5.1 stream is active).
+                    let audio_track_mappings = child_text(node, "VirtualAudioTracksBA")
+                        .map(|h| decode_virtual_audio_tracks_map(&h))
+                        .unwrap_or_default();
+                    if !audio_track_mappings.is_empty() {
+                        let active_ch: u32 = audio_track_mappings
+                            .iter()
+                            .filter(|m| m.enabled)
+                            .map(|m| m.channels)
+                            .sum();
+                        let total_mapped_ch: u32 =
+                            audio_track_mappings.iter().map(|m| m.channels).sum();
+                        let mapped_ch = if active_ch > 0 {
+                            active_ch
+                        } else {
+                            total_mapped_ch
+                        };
+                        if mapped_ch > 0 {
+                            audio_channels = mapped_ch;
+                        }
+                    }
+
                     let mut item_std_meta = BTreeMap::new();
                     let mut item_custom_meta = BTreeMap::new();
+                    if let Some((sm, cm)) = media_meta_by_info_id.get(&db_id) {
+                        item_std_meta.extend(sm.clone());
+                        item_custom_meta.extend(cm.clone());
+                    }
                     for info_node in node
                         .descendants()
                         .filter(|n| n.has_tag_name("BtVideoInfo") || n.has_tag_name("BtAudioInfo"))
@@ -333,6 +387,8 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
                                 id: db_id,
                                 name,
                                 path: full_path,
+                                proxy_path,
+                                audio_track_mappings,
                                 media_kind: kind,
                                 width,
                                 height,
@@ -435,6 +491,12 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
                 }
                 if let Some(bus_id) = fl.track_bus_ids.get(&idx) {
                     tr.output_bus_id = Some(bus_id.clone());
+                }
+                if let Some(extras) = fl.track_extra_bus_ids.get(&idx) {
+                    tr.extra_output_bus_ids = extras.clone();
+                }
+                if let Some(sends) = fl.track_send_bus_ids.get(&idx) {
+                    tr.send_bus_ids = sends.clone();
                 }
             }
         }
@@ -837,7 +899,11 @@ fn parse_resolve_tracks(
                     && height > 0
                     && (clip_w != width || clip_h != height)
                 {
-                    let fit = (width as f64 / clip_w as f64).min(height as f64 / clip_h as f64);
+                    let fit = if fx.scaling_mode == Some(3) {
+                        (width as f64 / clip_w as f64).max(height as f64 / clip_h as f64)
+                    } else {
+                        (width as f64 / clip_w as f64).min(height as f64 / clip_h as f64)
+                    };
                     if fit.is_finite() && fit > 1e-6 {
                         fx.motion.scale *= fit;
                         if let Some(sy) = fx.motion.scale_y.as_mut() {
@@ -1025,6 +1091,8 @@ fn parse_resolve_tracks(
             match child_text(track_el, "SubType").and_then(|s| s.trim().parse::<u32>().ok()) {
                 Some(1) => 1,
                 Some(0) => 2,
+                Some(4) => 6,
+                Some(s) if s > 256 => (s - 256).min(32),
                 _ => 2,
             }
         } else {
@@ -1041,6 +1109,8 @@ fn parse_resolve_tracks(
             solo: false,
             audio_channels,
             output_bus_id: None,
+            extra_output_bus_ids: Vec::new(),
+            send_bus_ids: Vec::new(),
             clips,
             transitions,
             markers: Vec::new(),
@@ -1387,9 +1457,8 @@ fn decode_bt_audio_tracks(hex: &str) -> (Option<u32>, Option<u32>, Option<String
     (channels, sample_rate, codec_name)
 }
 
-fn decode_bt_clip_path(hex: &str) -> Option<String> {
-    let raw = decode_wrapper_hex(hex).ok()?;
-    let fields = decode_protobuf(&raw).ok()?;
+fn decode_bt_clip_path_bytes(raw: &[u8]) -> Option<String> {
+    let fields = decode_protobuf(raw).ok()?;
     let mut dir = String::new();
     let mut file = String::new();
     for f in fields {
@@ -1408,6 +1477,76 @@ fn decode_bt_clip_path(hex: &str) -> Option<String> {
     } else {
         Some(format!("{}/{}", dir.trim_end_matches(['/', '\\']), file))
     }
+}
+
+fn decode_bt_clip_path(hex: &str) -> Option<String> {
+    let raw = decode_wrapper_hex(hex).ok()?;
+    decode_bt_clip_path_bytes(&raw)
+}
+
+/// Decode MediaPool `Sm2MpVideoClip/FieldsBlob` (wrapper protobuf) for:
+/// - Custom Media Pool display clip name (`f1.f1.f1.f2`, UTF-8)
+/// - Linked proxy file path (`f2` keyed-dict `"VIDEO_INFO"` -> keyed-dict `"Clip"` wrapper protobuf)
+fn decode_mp_clip_fields_blob(hex: &str) -> (Option<String>, Option<String>) {
+    let Ok(raw) = decode_wrapper_hex(hex) else {
+        return (None, None);
+    };
+    let Ok(outer) = decode_protobuf(&raw) else {
+        return (None, None);
+    };
+    let mut display_name: Option<String> = None;
+    let mut proxy_path: Option<String> = None;
+
+    for f in outer {
+        match (f.number, f.value) {
+            (1, ProtoValue::Bytes(f1_bytes)) => {
+                if let Ok(f1_fields) = decode_protobuf(&f1_bytes) {
+                    for sf in f1_fields {
+                        if sf.number == 1
+                            && let ProtoValue::Bytes(f11_bytes) = sf.value
+                            && let Ok(f11_fields) = decode_protobuf(&f11_bytes)
+                        {
+                            for ssf in f11_fields {
+                                if ssf.number == 1
+                                    && let ProtoValue::Bytes(f111_bytes) = ssf.value
+                                    && let Ok(f111_fields) = decode_protobuf(&f111_bytes)
+                                {
+                                    for leaf in f111_fields {
+                                        if leaf.number == 2
+                                            && let ProtoValue::Bytes(name_bytes) = leaf.value
+                                        {
+                                            let s = String::from_utf8_lossy(&name_bytes)
+                                                .trim()
+                                                .to_string();
+                                            if !s.is_empty() {
+                                                display_name = Some(s);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            (2, ProtoValue::Bytes(f2_bytes)) => {
+                if let Ok(outer_kd) = decode_keyed_fields(&f2_bytes)
+                    && let Some((_, _, vi_bytes)) =
+                        outer_kd.into_iter().find(|(k, _, _)| k == "VIDEO_INFO")
+                    && let Ok(vi_kd) = decode_keyed_fields(&vi_bytes)
+                    && let Some((_, _, clip_bytes)) =
+                        vi_kd.into_iter().find(|(k, _, _)| k == "Clip")
+                    && let Ok(clip_proto) = decode_wrapper_bytes(&clip_bytes)
+                    && let Some(p) = decode_bt_clip_path_bytes(&clip_proto)
+                {
+                    proxy_path = Some(p);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    (display_name, proxy_path)
 }
 
 /// Decode Resolve 21.2 clip `<FieldsBlob>` (supports `0x80` and `0x81` zstd) for:
@@ -1487,6 +1626,8 @@ struct DecodedResolveEffects {
     opacity_keyframes: Vec<ScalarKeyframe>,
     blend_mode: BlendMode,
     retime_interpolation: RetimeInterpolation,
+    /// Filter 44 Param 92 (`Scaling`): `Some(3)` = Fill, `Some(2)` = Fit, `Some(1)` = Crop, `Some(4)` = Stretch.
+    scaling_mode: Option<u64>,
     volume_db: f64,
     volume_keyframes: Vec<ScalarKeyframe>,
     pan: f64,
@@ -1508,6 +1649,7 @@ impl Default for DecodedResolveEffects {
             opacity_keyframes: Vec::new(),
             blend_mode: BlendMode::Normal,
             retime_interpolation: RetimeInterpolation::Default,
+            scaling_mode: None,
             volume_db: 0.0,
             volume_keyframes: Vec::new(),
             pan: 0.0,
@@ -1523,7 +1665,23 @@ impl Default for DecodedResolveEffects {
     }
 }
 
-/// Decode Resolve's compact `param.f10` scalar keyframe array (`flags = 0x000C`, 16 bytes/entry).
+/// Compute trailing payload bytes after the value field in a Resolve `param.f10` keyframe record:
+/// - `flags & 0x0001 != 0`: +48 bytes (6 × `f64le` Bezier tangent handles; e.g. `0x000D`, `0x0035`)
+/// - `flags & 0x0200 != 0`: +8 bytes (`f64le` audio curve tension; e.g. `0x020C`)
+fn resolve_f10_extra_bytes(flags: u16) -> usize {
+    let mut extra = 0usize;
+    if (flags & 0x0001) != 0 {
+        extra += 48;
+    }
+    if (flags & 0x0200) != 0 {
+        extra += 8;
+    }
+    extra
+}
+
+/// Decode Resolve's compact `param.f10` scalar keyframe array.
+/// Supports linear (`0x000C`, 16 B/entry), Bezier eased (`0x000D`, 64 B/entry — e.g. AI Smart Reframe
+/// Pan/Tilt & Dynamic Zoom), and audio curve tension (`0x020C`, 24 B/entry — e.g. Volume keyframes).
 /// Returns `(source_frame, value)` pairs sorted by frame.
 fn decode_resolve_f10_scalar(raw: &[u8]) -> Vec<(i64, f64)> {
     if raw.len() < 4 + 16 {
@@ -1535,21 +1693,26 @@ fn decode_resolve_f10_scalar(raw: &[u8]) -> Vec<(i64, f64)> {
     while pos + 16 <= body.len() {
         let frame = i32::from_le_bytes(body[pos..pos + 4].try_into().unwrap()) as i64;
         let flags = u16::from_le_bytes(body[pos + 6..pos + 8].try_into().unwrap());
-        if flags != 0x000C {
+        if (flags & 0x003C) != 0x000C {
+            break;
+        }
+        let step = 16 + resolve_f10_extra_bytes(flags);
+        if pos + step > body.len() {
             break;
         }
         let val = f64::from_le_bytes(body[pos + 8..pos + 16].try_into().unwrap());
         if val.is_finite() {
             out.push((frame, val));
         }
-        pos += 16;
+        pos += step;
     }
     out.sort_by_key(|(f, _)| *f);
     out
 }
 
-/// Decode Resolve's compact `param.f10` 2D point keyframe array (`flags = 0x0034`, 24 bytes/entry,
-/// used by Filter 4 Param 48 `AnchorPoint`). Returns `(source_frame, x, y)` tuples sorted by frame.
+/// Decode Resolve's compact `param.f10` 2D point keyframe array (`(flags & 0x003C) == 0x0034`,
+/// 24 B/entry linear or 72 B/entry with Bezier handles `0x0035`, used by Filter 4 Param 48
+/// `AnchorPoint` and Filter 118 Param 60). Returns `(source_frame, x, y)` tuples sorted by frame.
 fn decode_resolve_f10_point(raw: &[u8]) -> Vec<(i64, f64, f64)> {
     if raw.len() < 4 + 24 {
         return Vec::new();
@@ -1560,7 +1723,11 @@ fn decode_resolve_f10_point(raw: &[u8]) -> Vec<(i64, f64, f64)> {
     while pos + 24 <= body.len() {
         let frame = i32::from_le_bytes(body[pos..pos + 4].try_into().unwrap()) as i64;
         let flags = u16::from_le_bytes(body[pos + 6..pos + 8].try_into().unwrap());
-        if flags != 0x0034 {
+        if (flags & 0x003C) != 0x0034 {
+            break;
+        }
+        let step = 24 + resolve_f10_extra_bytes(flags);
+        if pos + step > body.len() {
             break;
         }
         let x = f64::from_le_bytes(body[pos + 8..pos + 16].try_into().unwrap());
@@ -1568,7 +1735,7 @@ fn decode_resolve_f10_point(raw: &[u8]) -> Vec<(i64, f64, f64)> {
         if x.is_finite() && y.is_finite() {
             out.push((frame, x, y));
         }
-        pos += 24;
+        pos += step;
     }
     out.sort_by_key(|(f, _, _)| *f);
     out
@@ -2056,7 +2223,8 @@ fn decode_effect_filters(
             // Handle enum-valued parameters:
             // - Filter 2 param 0: CompositeMode (Blend Mode)
             // - Filter 44 param 91: RetimeProcess
-            if (filter_id == 2 && pid == 0) || (filter_id == 44 && pid == 91) {
+            // - Filter 44 param 92: Scaling (0=Project, 1=Crop, 2=Fit, 3=Fill, 4=Stretch)
+            if (filter_id == 2 && pid == 0) || (filter_id == 44 && (pid == 91 || pid == 92)) {
                 let first_enum = curve_fields.iter().find_map(|cf| {
                     if cf.number != 1 {
                         return None;
@@ -2075,6 +2243,8 @@ fn decode_effect_filters(
                         if let Some(bm) = BlendMode::from_resolve_code(ev) {
                             out.blend_mode = bm;
                         }
+                    } else if pid == 92 {
+                        out.scaling_mode = Some(ev);
                     } else {
                         out.retime_interpolation = match ev {
                             1 => RetimeInterpolation::FrameSampling,
@@ -2275,5 +2445,69 @@ mod tests {
         let parsed = decode_effect_filters(&hex, 0, 100, Rational::FPS_50);
         assert!((parsed.motion.anchor_x - (-0.014583333333333332)).abs() < 1e-12);
         assert!((parsed.motion.anchor_y - (-0.025)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn decodes_f10_bezier_ai_reframe_and_audio_tension_keyframes() {
+        // Build Filter 4 Param 40 (Pan) with `flags = 0x000D` (64 B/entry = 16 B scalar + 48 B Bezier handles)
+        let mut pan_body = Vec::new();
+        for &(frame, val) in &[(0i32, -0.25f64), (50i32, 0.125f64), (100i32, 0.30f64)] {
+            pan_body.extend_from_slice(&frame.to_le_bytes());
+            pan_body.extend_from_slice(&0u16.to_le_bytes());
+            pan_body.extend_from_slice(&0x000Du16.to_le_bytes());
+            pan_body.extend_from_slice(&val.to_le_bytes());
+            pan_body.extend_from_slice(&[0u8; 48]); // 6 × f64le Bezier handles
+        }
+        let mut pan_f10 = (-(pan_body.len() as i32) as u32).to_be_bytes().to_vec();
+        pan_f10.extend_from_slice(&pan_body);
+
+        // Build Filter 4 Param 48 (Anchor) with `flags = 0x0035` (72 B/entry = 24 B point + 48 B Bezier handles)
+        let mut anc_body = Vec::new();
+        for &(frame, x, y) in &[(0i32, 0.1f64, 0.2f64), (100i32, -0.15f64, 0.05f64)] {
+            anc_body.extend_from_slice(&frame.to_le_bytes());
+            anc_body.extend_from_slice(&0u16.to_le_bytes());
+            anc_body.extend_from_slice(&0x0035u16.to_le_bytes());
+            anc_body.extend_from_slice(&x.to_le_bytes());
+            anc_body.extend_from_slice(&y.to_le_bytes());
+            anc_body.extend_from_slice(&[0u8; 48]);
+        }
+        let mut anc_f10 = (-(anc_body.len() as i32) as u32).to_be_bytes().to_vec();
+        anc_f10.extend_from_slice(&anc_body);
+
+        // Build Filter 124 Param 95 (Audio Volume) with `flags = 0x020C` (24 B/entry = 16 B scalar + 8 B tension)
+        let mut vol_body = Vec::new();
+        for &(frame, db) in &[(10i32, -3.5f64), (80i32, -12.0f64)] {
+            vol_body.extend_from_slice(&frame.to_le_bytes());
+            vol_body.extend_from_slice(&0u16.to_le_bytes());
+            vol_body.extend_from_slice(&0x020Cu16.to_le_bytes());
+            vol_body.extend_from_slice(&db.to_le_bytes());
+            vol_body.extend_from_slice(&0.333333_f64.to_le_bytes());
+        }
+        let mut vol_f10 = (-(vol_body.len() as i32) as u32).to_be_bytes().to_vec();
+        vol_f10.extend_from_slice(&vol_body);
+
+        let pan_param = encode_protobuf(&[ProtoField::varint(1, 40), ProtoField::bytes(10, pan_f10)]);
+        let anc_param = encode_protobuf(&[ProtoField::varint(1, 48), ProtoField::bytes(10, anc_f10)]);
+        let f4 = encode_protobuf(&[
+            ProtoField::varint(1, 4),
+            ProtoField::bytes(9, pan_param),
+            ProtoField::bytes(9, anc_param),
+        ]);
+        let vol_param = encode_protobuf(&[ProtoField::varint(1, 95), ProtoField::bytes(10, vol_f10)]);
+        let f124 = encode_protobuf(&[ProtoField::varint(1, 124), ProtoField::bytes(9, vol_param)]);
+        let outer = encode_protobuf(&[ProtoField::bytes(1, f4), ProtoField::bytes(1, f124)]);
+        let hex = encode_wrapper_hex(&outer);
+
+        let parsed = decode_effect_filters(&hex, 0, 100, Rational::FPS_25);
+        assert_eq!(parsed.motion.position_keyframes.len(), 3);
+        assert!((parsed.motion.position_keyframes[0].x - (-0.25)).abs() < 1e-6);
+        assert!((parsed.motion.position_keyframes[1].x - 0.125).abs() < 1e-6);
+        assert!((parsed.motion.position_keyframes[2].x - 0.30).abs() < 1e-6);
+        assert_eq!(parsed.motion.anchor_keyframes.len(), 2);
+        assert!((parsed.motion.anchor_keyframes[0].x - 0.1).abs() < 1e-6);
+        assert!((parsed.motion.anchor_keyframes[0].y - (-0.2)).abs() < 1e-6);
+        assert_eq!(parsed.volume_keyframes.len(), 2);
+        assert!((parsed.volume_keyframes[0].value - (-3.5)).abs() < 1e-6);
+        assert!((parsed.volume_keyframes[1].value - (-12.0)).abs() < 1e-6);
     }
 }

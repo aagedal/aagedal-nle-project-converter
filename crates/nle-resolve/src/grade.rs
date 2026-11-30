@@ -1,7 +1,10 @@
 use crate::binary::{
     ProtoField, ProtoValue, decode_protobuf, encode_protobuf, hex_decode, hex_encode,
 };
-use nle_core::{ColorWheel, LumetriData};
+use nle_core::{
+    ColorCurvePoint, ColorCurves, ColorSliceData, ColorSliceEntry, ColorWheel, HdrGradeData,
+    HdrZoneData, LumetriData,
+};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -9,8 +12,7 @@ use uuid::Uuid;
 
 // ── Resolve 21.2 Primary Corrector (Corrector 1) DRX Parameter IDs ────
 // Verified directly against live DaVinci Resolve Studio 21.2 `.drp` exports.
-#[allow(dead_code)]
-const DRX_HUE_ID: u64 = 0x0600_0004; // 100_663_300: (ui - 50.0) / 50.0, neutral 0.0
+const DRX_HUE_ID: u64 = 0x0600_0004; // 100_663_300: (ui - 50.0) / 50.0 = deg / 180.0, neutral 0.0
 const DRX_SATURATION_ID: u64 = 0x0600_0005; // 100_663_301: ui / 50.0, neutral 1.0
 const DRX_LIFT_R_ID: u64 = 0x0600_0018; // 100_663_320: ui * 2.0, neutral 0.0
 const DRX_LIFT_G_ID: u64 = 0x0600_0019; // 100_663_321: ui * 2.0, neutral 0.0
@@ -29,6 +31,20 @@ const DRX_OFFSET_G_ID: u64 = 0x0600_007E; // 100_663_422: (ui - 25.0) / 25.0, ne
 const DRX_OFFSET_B_ID: u64 = 0x0600_007F; // 100_663_423: (ui - 25.0) / 25.0, neutral 0.0
 #[allow(dead_code)]
 const DRX_LUM_MIX_ID: u64 = 0x8600_000B; // 2_248_146_955: ui / 100.0, neutral 1.0
+// Color Page Blur / Sharpen radius deltas from neutral 0.50 (negative = sharpen, positive = blur)
+const DRX_BLUR_R_ID: u64 = 0x8600_0052;
+const DRX_BLUR_G_ID: u64 = 0x8600_0053;
+const DRX_BLUR_B_ID: u64 = 0x8600_0054;
+const DRX_BLUR_EN_ID: u64 = 0x8600_0136; // f2 = varint(2)
+// Custom RGB/Luma Curves enable flags (`f2 = varint(4)`) and control points (`f8` message)
+const DRX_CURVE_R_EN_ID: u64 = 0x8600_00BB;
+const DRX_CURVE_G_EN_ID: u64 = 0x8600_00BD;
+const DRX_CURVE_B_EN_ID: u64 = 0x8600_00BE;
+const DRX_CURVE_Y_EN_ID: u64 = 0x8600_00BF;
+const DRX_CURVE_R_ID: u64 = 0x8600_0506;
+const DRX_CURVE_G_ID: u64 = 0x8600_0507;
+const DRX_CURVE_B_ID: u64 = 0x8600_0508;
+const DRX_CURVE_Y_ID: u64 = 0x8600_0509;
 const DRX_CONTRAST_ID: u64 = 0x8600_00C1; // 2_248_147_137: ui * 1.0, neutral 1.0
 const DRX_HIGHLIGHTS_ID: u64 = 0x8600_0110; // 2_248_147_216: ui * 1.0, neutral 0.0
 const DRX_SHADOWS_ID: u64 = 0x8600_0111; // 2_248_147_217: ui * 1.0, neutral 0.0
@@ -36,6 +52,18 @@ const DRX_COLOR_BOOST_ID: u64 = 0x8600_0112; // 2_248_147_218: ui * 1.0, neutral
 const DRX_MID_DETAIL_ID: u64 = 0x8600_0113; // 2_248_147_219: ui * 1.0, neutral 0.0
 const DRX_TEMP_ID: u64 = 0x8600_0115; // 2_248_147_221: ui * 1.0, neutral 0.0
 const DRX_TINT_ID: u64 = 0x8600_0116; // 2_248_147_222: ui * 1.0, neutral 0.0
+// HDR Color Wheels (Node tool flag `0xC000_00DB: f4 = 1`)
+const DRX_HDR_CONTRAST_ID: u64 = 0x8600_0301;
+const DRX_HDR_PIVOT_ID: u64 = 0x8600_0302;
+const DRX_HDR_SAT_ID: u64 = 0x8600_0303;
+const DRX_HDR_ZONES_ID: u64 = 0x8600_0305; // f16 = repeated f1 zone messages
+const DRX_HDR_EN_ID: u64 = 0x8600_0309; // f2 = varint(4)
+const DRX_TOOL_HDR_WHEELS: u64 = 0xC000_00DB;
+// ColorSlice (Node tool flag `0xC000_00DC: f4 = 1`)
+const DRX_CSLICE_G0_ID: u64 = 0x8600_0600;
+const DRX_CSLICE_SLICES_ID: u64 = 0x8600_0606; // f24 = repeated f1 slice messages
+const DRX_CSLICE_TAIL_ID: u64 = 0x8600_0607; // f12 = { f1: bytes }
+const DRX_TOOL_COLOR_SLICE: u64 = 0xC000_00DC;
 
 // ── Inspector Stabilization (Corrector 10) ────────────────────────────
 const DRX_STAB_CORRECTOR_ID: u64 = 10;
@@ -67,13 +95,249 @@ const CONTRAST_PREMIERE_TO_RESOLVE: f64 = 0.005;
 const SHADOWS_HIGHLIGHTS_SCALE: f64 = 0.5;
 const TEMP_PREMIERE_TO_RESOLVE: f64 = 10.0;
 
-fn grade_parameter(param_id: u64, value: f32) -> ProtoField {
-    let val_msg = encode_protobuf(&[ProtoField::f32_le(1, value)]);
+fn grade_parameter_raw(param_id: u64, val_msg: Vec<u8>) -> ProtoField {
     let entry = encode_protobuf(&[
         ProtoField::varint(1, param_id),
         ProtoField::bytes(2, val_msg),
     ]);
     ProtoField::bytes(3, entry)
+}
+
+fn f32_val_msg(value: f32) -> Vec<u8> {
+    encode_protobuf(&[ProtoField::f32_le(1, value)])
+}
+
+fn varint_val_msg(value: u64) -> Vec<u8> {
+    encode_protobuf(&[ProtoField::varint(2, value)])
+}
+
+fn encode_drx_curve_val(points: &[ColorCurvePoint]) -> Vec<u8> {
+    // Resolve 21.2 curve points live in 0..1023 with a leading (-1024, -1024) sentinel.
+    let mut curve_fields = Vec::with_capacity(points.len() + 1);
+    let sentinel = encode_protobuf(&[
+        ProtoField::f32_le(1, -1024.0),
+        ProtoField::f32_le(2, -1024.0),
+    ]);
+    curve_fields.push(ProtoField::bytes(1, sentinel));
+    for pt in points {
+        let x = (pt.x.clamp(0.0, 1.0) * 1023.0) as f32;
+        let y = (pt.y.clamp(0.0, 1.0) * 1023.0) as f32;
+        let mut pfields = Vec::with_capacity(2);
+        if x.abs() > 1e-6 {
+            pfields.push(ProtoField::f32_le(1, x));
+        }
+        if y.abs() > 1e-6 {
+            pfields.push(ProtoField::f32_le(2, y));
+        }
+        curve_fields.push(ProtoField::bytes(1, encode_protobuf(&pfields)));
+    }
+    encode_protobuf(&[ProtoField::bytes(8, encode_protobuf(&curve_fields))])
+}
+
+fn decode_drx_curve_val(val_msg: &[u8]) -> Vec<ColorCurvePoint> {
+    let Ok(vfields) = decode_protobuf(val_msg) else {
+        return Vec::new();
+    };
+    let Some(f8) = vfields.iter().find_map(|f| match (f.number, &f.value) {
+        (8, ProtoValue::Bytes(b)) => Some(b.as_slice()),
+        _ => None,
+    }) else {
+        return Vec::new();
+    };
+    let Ok(cfields) = decode_protobuf(f8) else {
+        return Vec::new();
+    };
+    let mut pts = Vec::new();
+    for cf in cfields {
+        if cf.number != 1 {
+            continue;
+        }
+        let ProtoValue::Bytes(pb) = cf.value else {
+            continue;
+        };
+        if pb.is_empty() {
+            pts.push(ColorCurvePoint { x: 0.0, y: 0.0 });
+            continue;
+        }
+        let Ok(pfields) = decode_protobuf(&pb) else {
+            continue;
+        };
+        let mut x = 0.0_f64;
+        let mut y = 0.0_f64;
+        for pf in pfields {
+            if let ProtoValue::Fixed32(arr) = pf.value {
+                let v = f32::from_le_bytes(arr) as f64;
+                if pf.number == 1 {
+                    x = v;
+                } else if pf.number == 2 {
+                    y = v;
+                }
+            }
+        }
+        // Skip Resolve's (-1024.0, -1024.0) sentinel entry
+        if x < -500.0 && y < -500.0 {
+            continue;
+        }
+        if x.is_finite() && y.is_finite() {
+            pts.push(ColorCurvePoint {
+                x: (x / 1023.0).clamp(0.0, 1.0),
+                y: (y / 1023.0).clamp(0.0, 1.0),
+            });
+        }
+    }
+    pts
+}
+
+fn encode_drx_hdr_zones_val(zones: &[HdrZoneData]) -> Vec<u8> {
+    let mut zfields = Vec::with_capacity(zones.len());
+    for z in zones {
+        let mut fields = vec![ProtoField::bytes(1, z.name.as_bytes().to_vec())];
+        if z.exposure.is_finite() && z.exposure.abs() > 1e-6 {
+            fields.push(ProtoField::f32_le(2, z.exposure as f32));
+        }
+        if let Some(temp) = z.temp {
+            fields.push(ProtoField::f32_le(5, temp as f32));
+        }
+        if let Some(tint) = z.tint {
+            fields.push(ProtoField::f32_le(6, tint as f32));
+        }
+        if let Some(sat) = z.saturation {
+            fields.push(ProtoField::f32_le(7, sat as f32));
+        }
+        zfields.push(ProtoField::bytes(1, encode_protobuf(&fields)));
+    }
+    encode_protobuf(&[ProtoField::bytes(16, encode_protobuf(&zfields))])
+}
+
+fn decode_drx_hdr_zones_val(val_msg: &[u8]) -> Vec<HdrZoneData> {
+    let Ok(vfields) = decode_protobuf(val_msg) else {
+        return Vec::new();
+    };
+    let Some(f16) = vfields.iter().find_map(|f| match (f.number, &f.value) {
+        (16, ProtoValue::Bytes(b)) => Some(b.as_slice()),
+        _ => None,
+    }) else {
+        return Vec::new();
+    };
+    let Ok(zlist) = decode_protobuf(f16) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for zf in zlist {
+        if zf.number != 1 {
+            continue;
+        }
+        let ProtoValue::Bytes(zb) = zf.value else {
+            continue;
+        };
+        let Ok(fields) = decode_protobuf(&zb) else {
+            continue;
+        };
+        let mut zone = HdrZoneData::default();
+        for f in fields {
+            match (f.number, f.value) {
+                (1, ProtoValue::Bytes(b)) => {
+                    zone.name = String::from_utf8_lossy(&b).into_owned();
+                }
+                (2, ProtoValue::Fixed32(arr)) => {
+                    let v = f32::from_le_bytes(arr) as f64;
+                    if v.is_finite() {
+                        zone.exposure = v;
+                    }
+                }
+                (5, ProtoValue::Fixed32(arr)) => {
+                    let v = f32::from_le_bytes(arr) as f64;
+                    if v.is_finite() {
+                        zone.temp = Some(v);
+                    }
+                }
+                (6, ProtoValue::Fixed32(arr)) => {
+                    let v = f32::from_le_bytes(arr) as f64;
+                    if v.is_finite() {
+                        zone.tint = Some(v);
+                    }
+                }
+                (7, ProtoValue::Fixed32(arr)) => {
+                    let v = f32::from_le_bytes(arr) as f64;
+                    if v.is_finite() {
+                        zone.saturation = Some(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !zone.name.is_empty()
+            || zone.exposure.abs() > 1e-6
+            || zone.temp.is_some()
+            || zone.tint.is_some()
+            || zone.saturation.is_some()
+        {
+            out.push(zone);
+        }
+    }
+    out
+}
+
+fn encode_drx_color_slices_val(slices: &[ColorSliceEntry]) -> Vec<u8> {
+    let mut sfields = Vec::with_capacity(slices.len());
+    for s in slices {
+        let mut fields = vec![ProtoField::varint(1, 1)];
+        if s.density.abs() > 1e-6 {
+            fields.push(ProtoField::f32_le(2, s.density as f32));
+        }
+        if s.saturation.abs() > 1e-6 {
+            fields.push(ProtoField::f32_le(3, s.saturation as f32));
+        }
+        if s.hue.abs() > 1e-6 {
+            fields.push(ProtoField::f32_le(4, s.hue as f32));
+        }
+        sfields.push(ProtoField::bytes(1, encode_protobuf(&fields)));
+    }
+    encode_protobuf(&[ProtoField::bytes(24, encode_protobuf(&sfields))])
+}
+
+fn decode_drx_color_slices_val(val_msg: &[u8]) -> Vec<ColorSliceEntry> {
+    let Ok(vfields) = decode_protobuf(val_msg) else {
+        return Vec::new();
+    };
+    let Some(f24) = vfields.iter().find_map(|f| match (f.number, &f.value) {
+        (24, ProtoValue::Bytes(b)) => Some(b.as_slice()),
+        _ => None,
+    }) else {
+        return Vec::new();
+    };
+    let Ok(slist) = decode_protobuf(f24) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for sf in slist {
+        if sf.number != 1 {
+            continue;
+        }
+        let ProtoValue::Bytes(sb) = sf.value else {
+            continue;
+        };
+        let Ok(fields) = decode_protobuf(&sb) else {
+            continue;
+        };
+        let mut entry = ColorSliceEntry::default();
+        for f in fields {
+            if let ProtoValue::Fixed32(arr) = f.value {
+                let v = f32::from_le_bytes(arr) as f64;
+                if !v.is_finite() {
+                    continue;
+                }
+                match f.number {
+                    2 => entry.density = v,
+                    3 => entry.saturation = v,
+                    4 => entry.hue = v,
+                    _ => {}
+                }
+            }
+        }
+        out.push(entry);
+    }
+    out
 }
 
 /// Pure-hue RGB triplet in `[0.0, 1.0]^3` for standard HSL hue angle (`0°=R, 120°=G, 240°=B`).
@@ -153,7 +417,15 @@ pub fn yrgb_delta_to_wheel(
 
 fn primary_corrector(lumetri: &LumetriData) -> Vec<u8> {
     // Store in BTreeMap so parameters are emitted in canonical ascending Resolve param_id order.
-    let mut params: BTreeMap<u64, f32> = BTreeMap::new();
+    let mut params: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+
+    // 0. Primary Hue (`0x0600_0004`: deg / 180.0, neutral 0.0)
+    if let Some(hue) = lumetri.hue
+        && hue.is_finite()
+        && hue.abs() > 1e-4
+    {
+        params.insert(DRX_HUE_ID, f32_val_msg((hue / 180.0).clamp(-1.0, 1.0) as f32));
+    }
 
     // 1. Saturation (Premiere 0..200 neutral 100 -> Resolve UI 0..100 neutral 50 -> DRX 0.0..2.0 neutral 1.0)
     if let Some(sat) = lumetri.saturation
@@ -161,7 +433,7 @@ fn primary_corrector(lumetri: &LumetriData) -> Vec<u8> {
         && (0.0..=200.0).contains(&sat)
         && (sat - 100.0).abs() > 1e-6
     {
-        params.insert(DRX_SATURATION_ID, (sat / 100.0) as f32);
+        params.insert(DRX_SATURATION_ID, f32_val_msg((sat / 100.0) as f32));
     }
 
     // 2. Lift wheel = Shadows Color Wheel + Basic Correction Blacks (DRX = ui * 2.0, neutral 0.0)
@@ -187,10 +459,10 @@ fn primary_corrector(lumetri: &LumetriData) -> Vec<u8> {
         has_lift = true;
     }
     if has_lift && lift.iter().any(|v| v.abs() > 1e-6) {
-        params.insert(DRX_LIFT_R_ID, (lift[0] * 2.0) as f32);
-        params.insert(DRX_LIFT_G_ID, (lift[1] * 2.0) as f32);
-        params.insert(DRX_LIFT_B_ID, (lift[2] * 2.0) as f32);
-        params.insert(DRX_LIFT_Y_ID, (lift[3] * 2.0) as f32);
+        params.insert(DRX_LIFT_R_ID, f32_val_msg((lift[0] * 2.0) as f32));
+        params.insert(DRX_LIFT_G_ID, f32_val_msg((lift[1] * 2.0) as f32));
+        params.insert(DRX_LIFT_B_ID, f32_val_msg((lift[2] * 2.0) as f32));
+        params.insert(DRX_LIFT_Y_ID, f32_val_msg((lift[3] * 2.0) as f32));
     }
 
     // 3. Gain wheel = Highlights Color Wheel * Exposure (2^stops) * Whites (DRX = ui * 1.0, neutral 1.0)
@@ -227,20 +499,20 @@ fn primary_corrector(lumetri: &LumetriData) -> Vec<u8> {
         has_gain = true;
     }
     if has_gain && gain.iter().any(|v| (v - 1.0).abs() > 1e-6) {
-        params.insert(DRX_GAIN_R_ID, gain[0].clamp(0.01, 16.0) as f32);
-        params.insert(DRX_GAIN_G_ID, gain[1].clamp(0.01, 16.0) as f32);
-        params.insert(DRX_GAIN_B_ID, gain[2].clamp(0.01, 16.0) as f32);
-        params.insert(DRX_GAIN_Y_ID, gain[3].clamp(0.01, 16.0) as f32);
+        params.insert(DRX_GAIN_R_ID, f32_val_msg(gain[0].clamp(0.01, 16.0) as f32));
+        params.insert(DRX_GAIN_G_ID, f32_val_msg(gain[1].clamp(0.01, 16.0) as f32));
+        params.insert(DRX_GAIN_B_ID, f32_val_msg(gain[2].clamp(0.01, 16.0) as f32));
+        params.insert(DRX_GAIN_Y_ID, f32_val_msg(gain[3].clamp(0.01, 16.0) as f32));
     }
 
     // 4. Gamma wheel = Midtones Color Wheel (DRX = ui * 4.0, neutral 0.0)
     if let Some(w) = lumetri.midtones_wheel.filter(|w| !w.is_neutral()) {
         let (dr, dg, db, dy) = wheel_hsl_to_yrgb_delta(w, GAMMA_CHROMA_SCALE, GAMMA_LUMA_SCALE);
         if [dr, dg, db, dy].iter().any(|v| v.abs() > 1e-6) {
-            params.insert(DRX_GAMMA_R_ID, (dr * 4.0) as f32);
-            params.insert(DRX_GAMMA_G_ID, (dg * 4.0) as f32);
-            params.insert(DRX_GAMMA_B_ID, (db * 4.0) as f32);
-            params.insert(DRX_GAMMA_Y_ID, (dy * 4.0) as f32);
+            params.insert(DRX_GAMMA_R_ID, f32_val_msg((dr * 4.0) as f32));
+            params.insert(DRX_GAMMA_G_ID, f32_val_msg((dg * 4.0) as f32));
+            params.insert(DRX_GAMMA_B_ID, f32_val_msg((db * 4.0) as f32));
+            params.insert(DRX_GAMMA_Y_ID, f32_val_msg((dy * 4.0) as f32));
         }
     }
 
@@ -249,9 +521,20 @@ fn primary_corrector(lumetri: &LumetriData) -> Vec<u8> {
         && [or, og, ob].iter().all(|v| v.is_finite())
         && [or, og, ob].iter().any(|v| v.abs() > 1e-6)
     {
-        params.insert(DRX_OFFSET_R_ID, or.clamp(-4.0, 4.0) as f32);
-        params.insert(DRX_OFFSET_G_ID, og.clamp(-4.0, 4.0) as f32);
-        params.insert(DRX_OFFSET_B_ID, ob.clamp(-4.0, 4.0) as f32);
+        params.insert(DRX_OFFSET_R_ID, f32_val_msg(or.clamp(-4.0, 4.0) as f32));
+        params.insert(DRX_OFFSET_G_ID, f32_val_msg(og.clamp(-4.0, 4.0) as f32));
+        params.insert(DRX_OFFSET_B_ID, f32_val_msg(ob.clamp(-4.0, 4.0) as f32));
+    }
+
+    // 5b. Color Page Blur / Sharpen radius deltas (`0x8600_0052..0054` + enable `0x8600_0136 = 2`)
+    if let Some([br, bg, bb]) = lumetri.blur_radius_rgb
+        && [br, bg, bb].iter().all(|v| v.is_finite())
+        && [br, bg, bb].iter().any(|v| v.abs() > 1e-6)
+    {
+        params.insert(DRX_BLUR_R_ID, f32_val_msg(br.clamp(-0.5, 5.0) as f32));
+        params.insert(DRX_BLUR_G_ID, f32_val_msg(bg.clamp(-0.5, 5.0) as f32));
+        params.insert(DRX_BLUR_B_ID, f32_val_msg(bb.clamp(-0.5, 5.0) as f32));
+        params.insert(DRX_BLUR_EN_ID, varint_val_msg(2));
     }
 
     // 6. Contrast (Premiere -100..100 -> Resolve 0.5..1.5 neutral 1.0)
@@ -262,7 +545,7 @@ fn primary_corrector(lumetri: &LumetriData) -> Vec<u8> {
     {
         params.insert(
             DRX_CONTRAST_ID,
-            (1.0 + con * CONTRAST_PREMIERE_TO_RESOLVE).clamp(0.0, 2.0) as f32,
+            f32_val_msg((1.0 + con * CONTRAST_PREMIERE_TO_RESOLVE).clamp(0.0, 2.0) as f32),
         );
     }
 
@@ -273,7 +556,7 @@ fn primary_corrector(lumetri: &LumetriData) -> Vec<u8> {
     {
         params.insert(
             DRX_HIGHLIGHTS_ID,
-            (hi * SHADOWS_HIGHLIGHTS_SCALE).clamp(-100.0, 100.0) as f32,
+            f32_val_msg((hi * SHADOWS_HIGHLIGHTS_SCALE).clamp(-100.0, 100.0) as f32),
         );
     }
     if let Some(sh) = lumetri.shadows
@@ -282,20 +565,20 @@ fn primary_corrector(lumetri: &LumetriData) -> Vec<u8> {
     {
         params.insert(
             DRX_SHADOWS_ID,
-            (sh * SHADOWS_HIGHLIGHTS_SCALE).clamp(-100.0, 100.0) as f32,
+            f32_val_msg((sh * SHADOWS_HIGHLIGHTS_SCALE).clamp(-100.0, 100.0) as f32),
         );
     }
     if let Some(vib) = lumetri.vibrance
         && vib.is_finite()
         && vib.abs() > 1e-6
     {
-        params.insert(DRX_COLOR_BOOST_ID, vib.clamp(-100.0, 100.0) as f32);
+        params.insert(DRX_COLOR_BOOST_ID, f32_val_msg(vib.clamp(-100.0, 100.0) as f32));
     }
     if let Some(sharp) = lumetri.sharpen
         && sharp.is_finite()
         && sharp.abs() > 1e-6
     {
-        params.insert(DRX_MID_DETAIL_ID, sharp.clamp(-100.0, 100.0) as f32);
+        params.insert(DRX_MID_DETAIL_ID, f32_val_msg(sharp.clamp(-100.0, 100.0) as f32));
     }
     if let Some(temp) = lumetri.temperature
         && temp.is_finite()
@@ -303,14 +586,75 @@ fn primary_corrector(lumetri: &LumetriData) -> Vec<u8> {
     {
         params.insert(
             DRX_TEMP_ID,
-            (temp * TEMP_PREMIERE_TO_RESOLVE).clamp(-4000.0, 4000.0) as f32,
+            f32_val_msg((temp * TEMP_PREMIERE_TO_RESOLVE).clamp(-4000.0, 4000.0) as f32),
         );
     }
     if let Some(tint) = lumetri.tint
         && tint.is_finite()
         && tint.abs() > 1e-6
     {
-        params.insert(DRX_TINT_ID, tint.clamp(-100.0, 100.0) as f32);
+        params.insert(DRX_TINT_ID, f32_val_msg(tint.clamp(-100.0, 100.0) as f32));
+    }
+
+    // 8. Custom RGB/Luma Curves (`0x8600_0506..0509` + enable flags `0x8600_00BB/BD/BE/BF = 4`)
+    if let Some(ref curves) = lumetri.curves
+        && !curves.is_empty()
+    {
+        let emit_curve = |params: &mut BTreeMap<u64, Vec<u8>>,
+                          en_id: u64,
+                          curve_id: u64,
+                          pts: &[ColorCurvePoint]| {
+            if !pts.is_empty() {
+                params.insert(en_id, varint_val_msg(4));
+                params.insert(curve_id, encode_drx_curve_val(pts));
+            }
+        };
+        emit_curve(&mut params, DRX_CURVE_R_EN_ID, DRX_CURVE_R_ID, &curves.red);
+        emit_curve(&mut params, DRX_CURVE_G_EN_ID, DRX_CURVE_G_ID, &curves.green);
+        emit_curve(&mut params, DRX_CURVE_B_EN_ID, DRX_CURVE_B_ID, &curves.blue);
+        emit_curve(&mut params, DRX_CURVE_Y_EN_ID, DRX_CURVE_Y_ID, &curves.luma);
+    }
+
+    // 9. HDR Color Wheels (`0x8600_0301..0303`, `0x8600_0305`, `0x8600_0309 = 4`)
+    if let Some(ref hdr) = lumetri.hdr_grade
+        && !hdr.is_empty()
+    {
+        if let Some(c) = hdr.contrast {
+            params.insert(DRX_HDR_CONTRAST_ID, f32_val_msg(c as f32));
+        }
+        if let Some(p) = hdr.pivot {
+            params.insert(DRX_HDR_PIVOT_ID, f32_val_msg(p as f32));
+        }
+        if let Some(s) = hdr.saturation {
+            params.insert(DRX_HDR_SAT_ID, f32_val_msg(s as f32));
+        }
+        if !hdr.zones.is_empty() {
+            params.insert(DRX_HDR_ZONES_ID, encode_drx_hdr_zones_val(&hdr.zones));
+        }
+        params.insert(DRX_HDR_EN_ID, varint_val_msg(4));
+    }
+
+    // 10. ColorSlice (`0x8600_0600..0605`, `0x8600_0606`, `0x8600_0607`)
+    if let Some(ref cs) = lumetri.color_slice
+        && !cs.is_empty()
+    {
+        for (i, &g) in cs.globals.iter().take(6).enumerate() {
+            if g.is_finite() {
+                params.insert(DRX_CSLICE_G0_ID + i as u64, f32_val_msg(g as f32));
+            }
+        }
+        if !cs.slices.is_empty() {
+            params.insert(DRX_CSLICE_SLICES_ID, encode_drx_color_slices_val(&cs.slices));
+        }
+        if !cs.tail_bytes.is_empty() {
+            params.insert(
+                DRX_CSLICE_TAIL_ID,
+                encode_protobuf(&[ProtoField::bytes(
+                    12,
+                    encode_protobuf(&[ProtoField::bytes(1, cs.tail_bytes.clone())]),
+                )]),
+            );
+        }
     }
 
     if params.is_empty() {
@@ -319,8 +663,8 @@ fn primary_corrector(lumetri: &LumetriData) -> Vec<u8> {
 
     let mut container_fields = Vec::with_capacity(1 + params.len());
     container_fields.push(ProtoField::varint(1, 1));
-    for (pid, val) in params {
-        container_fields.push(grade_parameter(pid, val));
+    for (pid, val_msg) in params {
+        container_fields.push(grade_parameter_raw(pid, val_msg));
     }
     let param_container = encode_protobuf(&container_fields);
     let corr_params = encode_protobuf(&[ProtoField::bytes(2, param_container)]);
@@ -381,14 +725,32 @@ fn drx_node(
         fields.push(ProtoField::bytes(9, node_settings));
     }
 
-    let tool = encode_protobuf(&[ProtoField::bytes(
+    let mut tool_entries = vec![ProtoField::bytes(
         1,
         encode_protobuf(&[
             ProtoField::varint(1, 0xC000_0001),
             ProtoField::bytes(2, encode_protobuf(&[ProtoField::varint(2, 2)])),
         ]),
-    )]);
-    fields.push(ProtoField::bytes(10, tool));
+    )];
+    if lumetri.hdr_grade.as_ref().is_some_and(|h| !h.is_empty()) {
+        tool_entries.push(ProtoField::bytes(
+            1,
+            encode_protobuf(&[
+                ProtoField::varint(1, DRX_TOOL_HDR_WHEELS),
+                ProtoField::bytes(2, encode_protobuf(&[ProtoField::varint(4, 1)])),
+            ]),
+        ));
+    }
+    if lumetri.color_slice.as_ref().is_some_and(|c| !c.is_empty()) {
+        tool_entries.push(ProtoField::bytes(
+            1,
+            encode_protobuf(&[
+                ProtoField::varint(1, DRX_TOOL_COLOR_SLICE),
+                ProtoField::bytes(2, encode_protobuf(&[ProtoField::varint(4, 1)])),
+            ]),
+        ));
+    }
+    fields.push(ProtoField::bytes(10, encode_protobuf(&tool_entries)));
     fields.push(ProtoField::varint(12, ts));
     ProtoField::bytes(7, encode_protobuf(&fields))
 }
@@ -691,8 +1053,10 @@ fn parse_drx_primary_node(node_bytes: &[u8]) -> Option<(u64, LumetriData)> {
     }
 
     let settings = f9_bytes?;
-    let params = extract_primary_corrector_params(settings);
-    if params.is_empty() {
+    let extracted = extract_primary_corrector_params(settings);
+    let params = &extracted.scalars;
+    let raw_vals = &extracted.raw_vals;
+    if params.is_empty() && raw_vals.is_empty() {
         return None;
     }
 
@@ -705,6 +1069,12 @@ fn parse_drx_primary_node(node_bytes: &[u8]) -> Option<(u64, LumetriData)> {
         ..Default::default()
     };
 
+    if let Some(&hue) = params.get(&DRX_HUE_ID) {
+        let deg = (hue * 180.0).clamp(-180.0, 180.0);
+        if deg.abs() > 1e-4 {
+            data.hue = Some(deg);
+        }
+    }
     if let Some(&sat) = params.get(&DRX_SATURATION_ID) {
         let pr_sat = (sat * 100.0).clamp(0.0, 200.0);
         if (pr_sat - 100.0).abs() > 1e-4 {
@@ -867,11 +1237,111 @@ fn parse_drx_primary_node(node_bytes: &[u8]) -> Option<(u64, LumetriData)> {
         }
     }
 
+    // Color Page Blur / Sharpen (`0x8600_0052..0054`, delta from neutral 0.50)
+    if [DRX_BLUR_R_ID, DRX_BLUR_G_ID, DRX_BLUR_B_ID]
+        .iter()
+        .any(|id| params.contains_key(id))
+    {
+        let br = params.get(&DRX_BLUR_R_ID).copied().unwrap_or(0.0);
+        let bg = params.get(&DRX_BLUR_G_ID).copied().unwrap_or(0.0);
+        let bb = params.get(&DRX_BLUR_B_ID).copied().unwrap_or(0.0);
+        if br.abs() > 1e-6 || bg.abs() > 1e-6 || bb.abs() > 1e-6 {
+            data.blur_radius_rgb = Some([br, bg, bb]);
+        }
+    }
+
+    // Custom RGB / Luma Curves (`0x8600_0506..0509`)
+    let red_pts = raw_vals
+        .get(&DRX_CURVE_R_ID)
+        .map(|b| decode_drx_curve_val(b))
+        .unwrap_or_default();
+    let green_pts = raw_vals
+        .get(&DRX_CURVE_G_ID)
+        .map(|b| decode_drx_curve_val(b))
+        .unwrap_or_default();
+    let blue_pts = raw_vals
+        .get(&DRX_CURVE_B_ID)
+        .map(|b| decode_drx_curve_val(b))
+        .unwrap_or_default();
+    let luma_pts = raw_vals
+        .get(&DRX_CURVE_Y_ID)
+        .map(|b| decode_drx_curve_val(b))
+        .unwrap_or_default();
+    let curves = ColorCurves {
+        red: red_pts,
+        green: green_pts,
+        blue: blue_pts,
+        luma: luma_pts,
+    };
+    if !curves.is_empty() {
+        data.curves = Some(curves);
+    }
+
+    // HDR Color Wheels (`0x8600_0301..0303`, `0x8600_0305`)
+    let hdr_zones = raw_vals
+        .get(&DRX_HDR_ZONES_ID)
+        .map(|b| decode_drx_hdr_zones_val(b))
+        .unwrap_or_default();
+    let hdr_grade = HdrGradeData {
+        contrast: params.get(&DRX_HDR_CONTRAST_ID).copied(),
+        pivot: params.get(&DRX_HDR_PIVOT_ID).copied(),
+        saturation: params.get(&DRX_HDR_SAT_ID).copied(),
+        zones: hdr_zones,
+    };
+    if !hdr_grade.is_empty() {
+        data.hdr_grade = Some(hdr_grade);
+    }
+
+    // ColorSlice (`0x8600_0600..0605`, `0x8600_0606`, `0x8600_0607`)
+    let cs_slices = raw_vals
+        .get(&DRX_CSLICE_SLICES_ID)
+        .map(|b| decode_drx_color_slices_val(b))
+        .unwrap_or_default();
+    let has_cs_globals = (0..6u64).any(|i| params.contains_key(&(DRX_CSLICE_G0_ID + i)));
+    if !cs_slices.is_empty() || has_cs_globals {
+        let mut globals = [0.0f64; 6];
+        for (i, slot) in globals.iter_mut().enumerate() {
+            *slot = params
+                .get(&(DRX_CSLICE_G0_ID + i as u64))
+                .copied()
+                .unwrap_or(0.0);
+        }
+        let tail_bytes = raw_vals
+            .get(&DRX_CSLICE_TAIL_ID)
+            .and_then(|vb| decode_protobuf(vb).ok())
+            .and_then(|vf| {
+                vf.into_iter().find_map(|f| match (f.number, f.value) {
+                    (12, ProtoValue::Bytes(f12)) => decode_protobuf(&f12).ok().and_then(|sub| {
+                        sub.into_iter().find_map(|sf| match (sf.number, sf.value) {
+                            (1, ProtoValue::Bytes(b)) => Some(b),
+                            _ => None,
+                        })
+                    }),
+                    _ => None,
+                })
+            })
+            .unwrap_or_default();
+        let cs = ColorSliceData {
+            globals,
+            slices: cs_slices,
+            tail_bytes,
+        };
+        if !cs.is_empty() {
+            data.color_slice = Some(cs);
+        }
+    }
+
     data.has_primary_adjustments().then_some((index, data))
 }
 
-fn extract_primary_corrector_params(f9_bytes: &[u8]) -> BTreeMap<u64, f64> {
-    let mut out = BTreeMap::new();
+#[derive(Default)]
+struct ExtractedPrimaryParams {
+    scalars: BTreeMap<u64, f64>,
+    raw_vals: BTreeMap<u64, Vec<u8>>,
+}
+
+fn extract_primary_corrector_params(f9_bytes: &[u8]) -> ExtractedPrimaryParams {
+    let mut out = ExtractedPrimaryParams::default();
     let Ok(f9_fields) = decode_protobuf(f9_bytes) else {
         return out;
     };
@@ -928,7 +1398,8 @@ fn extract_primary_corrector_params(f9_bytes: &[u8]) -> BTreeMap<u64, f64> {
                         continue;
                     };
                     let mut pid = None;
-                    let mut val = None;
+                    let mut val_scalar = None;
+                    let mut val_raw = None;
                     for item in ef {
                         match (item.number, item.value) {
                             (1, ProtoValue::Varint(id)) => pid = Some(id),
@@ -940,17 +1411,23 @@ fn extract_primary_corrector_params(f9_bytes: &[u8]) -> BTreeMap<u64, f64> {
                                         {
                                             let f = f32::from_le_bytes(arr) as f64;
                                             if f.is_finite() {
-                                                val = Some(f);
+                                                val_scalar = Some(f);
                                             }
                                         }
                                     }
                                 }
+                                val_raw = Some(vb);
                             }
                             _ => {}
                         }
                     }
-                    if let (Some(id), Some(v)) = (pid, val) {
-                        out.insert(id, v);
+                    if let Some(id) = pid {
+                        if let Some(v) = val_scalar {
+                            out.scalars.insert(id, v);
+                        }
+                        if let Some(raw) = val_raw {
+                            out.raw_vals.insert(id, raw);
+                        }
                     }
                 }
             }

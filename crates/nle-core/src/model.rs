@@ -1000,11 +1000,27 @@ pub struct ProjectBin {
     pub custom_metadata: BTreeMap<String, String>,
 }
 
+/// Per-track Clip Attributes audio channel mapping on a `MediaAsset`
+/// (e.g. DaVinci Resolve `VirtualAudioTracksBA`: mono/stereo/5.1 layout, stream/channel indices, muted channels).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioTrackMapping {
+    /// Mapped track channel width (`1` = mono, `2` = stereo, `6` = 5.1 surround, etc.).
+    pub channels: u32,
+    /// Ordered source `(stream_index_1based, channel_in_stream_1based)` pairs mapped into this virtual track.
+    pub source_channels: Vec<(u32, u32)>,
+    /// Whether this virtual audio track is enabled (`false` = muted in Clip Attributes).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaAsset {
     pub id: String,
     pub name: String,
     pub path: String,
+    /// Optional linked proxy media file path (e.g. Resolve Media Pool proxy / Premiere Proxy Media).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_path: Option<String>,
     pub media_kind: MediaKind,
     pub width: u32,
     pub height: u32,
@@ -1014,6 +1030,9 @@ pub struct MediaAsset {
     pub source_tc_string: String,
     pub audio_channels: u32,
     pub audio_sample_rate: u32,
+    /// Optional explicit Clip Attributes audio channel mapping (Resolve `VirtualAudioTracksBA`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio_track_mappings: Vec<AudioTrackMapping>,
     pub color_space: Option<String>,
     /// Native video codec identifier (e.g. `"avc1"`, `"hvc1"`, `"apcn"`, `"apch"`), if known.
     #[serde(default)]
@@ -1031,7 +1050,7 @@ pub struct MediaAsset {
     #[serde(default)]
     pub pixel_aspect_ratio: Option<f64>,
     /// Standard file/clip metadata (e.g. Description, Comments, Keywords, Scene, Shot, Take,
-    /// Angle, Camera #, Director, Location, Tape Name, etc.).
+    /// Good Take, Angle, Camera #, Director, Location, Tape Name, etc.).
     #[serde(default)]
     pub metadata: BTreeMap<String, String>,
     /// Custom / third-party plugin metadata (Premiere private project metadata ↔ Resolve
@@ -1131,9 +1150,15 @@ pub struct Track {
     /// Audio track channel count (0 = unspecified, 1 = mono, 2 = stereo, 6 = 5.1). Ignored for video tracks.
     #[serde(default)]
     pub audio_channels: u32,
-    /// Optional ID of the `AudioBus` this audio track routes to (`None` = main/master bus).
+    /// Optional ID of the primary `AudioBus` this audio track routes to (`None` = main/master bus).
     #[serde(default)]
     pub output_bus_id: Option<String>,
+    /// Optional additional direct output `AudioBus` IDs (Resolve Fairlight multi-bus output `0x40C..0x414`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_output_bus_ids: Vec<String>,
+    /// Optional auxiliary/send `AudioBus` IDs (Resolve Fairlight FlexBus sends `0x401..0x40A`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub send_bus_ids: Vec<String>,
     pub clips: Vec<Clip>,
     pub transitions: Vec<Transition>,
     pub markers: Vec<Marker>,
@@ -1406,6 +1431,96 @@ impl ColorWheel {
     }
 }
 
+/// Single control point on a normalized `[0.0..=1.0]` tone/color curve (`x` = input, `y` = output).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ColorCurvePoint {
+    pub x: f64,
+    pub y: f64,
+}
+
+/// Custom RGB + Luma tone curves (Resolve Color Page Custom Curves `0x8600_0506..0509` ↔ Lumetri RGB Curves).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ColorCurves {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub luma: Vec<ColorCurvePoint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub red: Vec<ColorCurvePoint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub green: Vec<ColorCurvePoint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blue: Vec<ColorCurvePoint>,
+}
+
+impl ColorCurves {
+    pub fn is_empty(&self) -> bool {
+        self.luma.is_empty()
+            && self.red.is_empty()
+            && self.green.is_empty()
+            && self.blue.is_empty()
+    }
+}
+
+/// Single zone in Resolve's HDR Color Wheels palette (`Global`, `Light`, `Shadow`, etc.).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct HdrZoneData {
+    pub name: String,
+    #[serde(default)]
+    pub exposure: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temp: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tint: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saturation: Option<f64>,
+}
+
+/// Resolve HDR Color Wheels node settings (`0x8600_0301..0309`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct HdrGradeData {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contrast: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pivot: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saturation: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub zones: Vec<HdrZoneData>,
+}
+
+impl HdrGradeData {
+    pub fn is_empty(&self) -> bool {
+        self.contrast.is_none()
+            && self.pivot.is_none()
+            && self.saturation.is_none()
+            && self.zones.is_empty()
+    }
+}
+
+/// Single hue slice in Resolve's ColorSlice palette (`Skin`, `Red`, `Yellow`, `Green`, `Cyan`, `Blue`, `Magenta`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct ColorSliceEntry {
+    pub density: f64,
+    pub saturation: f64,
+    pub hue: f64,
+}
+
+/// Resolve ColorSlice palette settings (`0x8600_0600..0607`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ColorSliceData {
+    #[serde(default)]
+    pub globals: [f64; 6],
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slices: Vec<ColorSliceEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tail_bytes: Vec<u8>,
+}
+
+impl ColorSliceData {
+    pub fn is_empty(&self) -> bool {
+        self.slices.is_empty() && self.globals.iter().all(|v| v.abs() < 1e-6)
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LumetriData {
     pub order: usize,
@@ -1413,6 +1528,9 @@ pub struct LumetriData {
     pub exposure: Option<f64>,
     pub contrast: Option<f64>,
     pub saturation: Option<f64>,
+    /// Primary Hue rotation in degrees `[-180.0..=180.0]` (`0.0` = neutral, Resolve UI `50.0`).
+    #[serde(default)]
+    pub hue: Option<f64>,
     pub temperature: Option<f64>,
     pub tint: Option<f64>,
     pub highlights: Option<f64>,
@@ -1437,6 +1555,19 @@ pub struct LumetriData {
     /// Optional Resolve Primary Offset RGB `[dR, dG, dB]` in DRX space (`(ui - 25.0) / 25.0`).
     #[serde(default)]
     pub offset_rgb: Option<[f64; 3]>,
+    /// Optional Custom RGB + Luma curves (Resolve Custom Curves `0x8600_0506..0509` ↔ Lumetri RGB Curves).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curves: Option<ColorCurves>,
+    /// Optional Resolve Color Page Blur/Sharpen radius delta `[R, G, B]` from neutral `0.50`
+    /// (negative = Sharpen, e.g. `-0.02` = UI `0.48`; positive = Blur).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blur_radius_rgb: Option<[f64; 3]>,
+    /// Optional Resolve HDR Color Wheels node data (`0x8600_0301..0309`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdr_grade: Option<HdrGradeData>,
+    /// Optional Resolve ColorSlice hue/density/saturation palette (`0x8600_0600..0607`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_slice: Option<ColorSliceData>,
     pub is_animated: bool,
     pub unmapped_controls: Vec<String>,
 }
@@ -1446,6 +1577,7 @@ impl LumetriData {
         self.exposure.is_some_and(|v| v.abs() > 1e-6)
             || self.contrast.is_some_and(|v| v.abs() > 1e-6)
             || self.saturation.is_some_and(|v| (v - 100.0).abs() > 1e-6)
+            || self.hue.is_some_and(|v| v.abs() > 1e-6)
             || self.temperature.is_some_and(|v| v.abs() > 1e-6)
             || self.tint.is_some_and(|v| v.abs() > 1e-6)
             || self.highlights.is_some_and(|v| v.abs() > 1e-6)
@@ -1460,6 +1592,12 @@ impl LumetriData {
             || self
                 .offset_rgb
                 .is_some_and(|rgb| rgb.iter().any(|v| v.abs() > 1e-6))
+            || self.curves.as_ref().is_some_and(|c| !c.is_empty())
+            || self
+                .blur_radius_rgb
+                .is_some_and(|rgb| rgb.iter().any(|v| v.abs() > 1e-6))
+            || self.hdr_grade.as_ref().is_some_and(|h| !h.is_empty())
+            || self.color_slice.as_ref().is_some_and(|cs| !cs.is_empty())
     }
 }
 

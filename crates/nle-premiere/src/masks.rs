@@ -15,11 +15,18 @@ const PREMIERE_STATIC_KF_TIME: i64 = -91_445_760_000_000_000;
 pub fn build_arb_binary_hash_index(root: Node<'_, '_>) -> HashMap<String, Vec<u8>> {
     let mut map = HashMap::new();
     for node in root.children().filter(|n| n.is_element()) {
-        if node.tag_name().name() != "ArbVideoComponentParam" {
+        let tag = node.tag_name().name();
+        if !matches!(
+            tag,
+            "ArbVideoComponentParam" | "Block" | "CaptionDataClipTrack"
+        ) {
             continue;
         }
         for ch in node.children().filter(|n| n.is_element()) {
-            if ch.tag_name().name() != "StartKeyframeValue" {
+            if !matches!(
+                ch.tag_name().name(),
+                "StartKeyframeValue" | "FormattedTextData" | "CaptionDataTemplateStyle"
+            ) {
                 continue;
             }
             let Some(hash) = ch
@@ -29,10 +36,15 @@ pub fn build_arb_binary_hash_index(root: Node<'_, '_>) -> HashMap<String, Vec<u8
             else {
                 continue;
             };
-            let b64 = ch.text().map(str::trim).unwrap_or("");
-            if !b64.is_empty()
+            let compact: String = ch
+                .text()
+                .unwrap_or("")
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            if !compact.is_empty()
                 && !map.contains_key(hash)
-                && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64)
+                && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&compact)
             {
                 map.insert(hash.to_string(), bytes);
             }
@@ -893,7 +905,10 @@ fn emit_arb_mask_param_xml(
     let val_tag = if start_b64.is_empty() {
         "\t\t<StartKeyframeValue Encoding=\"base64\" />\n".to_string()
     } else {
-        format!("\t\t<StartKeyframeValue Encoding=\"base64\">{start_b64}</StartKeyframeValue>\n")
+        let bh = crate::text::premiere_binary_hash_b64(start_b64);
+        format!(
+            "\t\t<StartKeyframeValue Encoding=\"base64\" BinaryHash=\"{bh}\">{start_b64}</StartKeyframeValue>\n"
+        )
     };
     format!(
         "\t<ArbVideoComponentParam ObjectID=\"{oid}\" ClassID=\"d46281c5-5800-445e-96e7-a29f01d03996\" Version=\"10\">\n\

@@ -325,6 +325,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if seq.audio_bus_count > 0 {
                     extras.push_str(&format!(" | {} audio buses", seq.audio_bus_count));
                 }
+                if seq.title_clip_count > 0 {
+                    extras.push_str(&format!(" | {} titles", seq.title_clip_count));
+                }
+                if seq.adjustment_layer_count > 0 {
+                    extras.push_str(&format!(
+                        " | {} adjustment layers",
+                        seq.adjustment_layer_count
+                    ));
+                }
+                if seq.subtitle_cue_count > 0 {
+                    extras.push_str(&format!(
+                        " | ST:{} ({} subtitles)",
+                        seq.subtitle_track_count, seq.subtitle_cue_count
+                    ));
+                }
                 println!(
                     "  • {}{} — {}x{} @ {} fps | {} | V:{} ({} clips) A:{} ({} clips) | {} transitions | {} effects{}",
                     seq.name,

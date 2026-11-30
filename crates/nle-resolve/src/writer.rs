@@ -1,6 +1,6 @@
 use crate::audio::{
-    FairlightBusSpec, FairlightTrackSpec, mono_channel_mapping, rebuild_fairlight_track_model,
-    stereo_channel_mapping,
+    FairlightBusSpec, FairlightTrackSpec, mono_channel_mapping, mono_stream_channel_mapping,
+    rebuild_fairlight_track_model, stereo_channel_mapping,
 };
 use crate::binary::{
     ProtoField, ProtoValue, decode_flag_prefixed_hex, decode_keyed_fields, decode_protobuf,
@@ -17,10 +17,15 @@ use crate::timemap::{
     STILL_SOURCE_IN, build_freeze_timemap, build_media_timemap, build_speed_ramp_timemap,
     build_still_timemap, retimed_source_in,
 };
+use crate::titles::{
+    encode_adjustment_clip_fields_blob, encode_fusion_text_plus_composition,
+    encode_fusion_title_fields_blob, encode_rich_title_filter_bytes, encode_subtitle_fields_blob,
+};
 use nle_core::{
     AlphaMode, Clip, ClipSourceKind, ConversionMessage, ConversionOptions, ConversionReport,
     DataLevels, MediaKind, NleError, NleFormat, NleResult, Project, ProjectWriter,
-    RetimeInterpolation, Sequence, SequenceKind, Severity, flatten_nested_and_multicam_clips,
+    RetimeInterpolation, Sequence, SequenceKind, Severity, SubtitleTrack, TitleData, TitleKind,
+    flatten_nested_and_multicam_clips,
 };
 use regex::Regex;
 use std::borrow::Cow;
@@ -350,13 +355,261 @@ pub fn write_drp_file(
         for (t_idx, track) in seq.video_tracks.iter().enumerate() {
             let mut timed_items: Vec<(i64, u8, String)> = Vec::new();
             for (c_idx, clip) in track.clips.iter().enumerate() {
-                let container_target = if clip.source_kind != ClipSourceKind::Media {
+                let clip_db_id = video_clip_db_ids[t_idx][c_idx].clone();
+                let abs_start = tc_offset + clip.start_frame.max(0);
+                let dur_frames = clip.duration_frames().max(1);
+
+                // Handle synthetic Adjustment Clips & Titles directly without creating MediaPool items
+                if clip.source_kind == ClipSourceKind::AdjustmentLayer {
+                    let mut node = replace_root_db_id(&ti_video_tpl, &clip_db_id);
+                    node = set_child_text(&node, "PrettyType", "Adjustment Clip");
+                    node = set_child_text(
+                        &node,
+                        "Name",
+                        &xml_escape(if clip.name.is_empty() {
+                            "Adjustment Clip"
+                        } else {
+                            &clip.name
+                        }),
+                    );
+                    node = set_child_text(&node, "Start", &abs_start.to_string());
+                    node = set_child_text(&node, "Duration", &dur_frames.to_string());
+                    node = set_child_text(&node, "In", &tc_offset.to_string());
+                    node = remove_tag_block(&node, "MediaRef");
+                    node = set_child_text(&node, "MediaFilePath", "");
+                    node = set_child_text(&node, "MediaStartTime", "0");
+                    node = set_child_text(&node, "CurrentSelectorIdx", "0");
+                    node = set_child_text(&node, "IsForceConformed", "true");
+                    let mut fps_bytes = Vec::with_capacity(16);
+                    fps_bytes.extend_from_slice(&seq_fps.to_le_bytes());
+                    fps_bytes.extend_from_slice(&[0u8; 8]);
+                    node = set_child_text(&node, "MediaFrameRate", &hex_encode(&fps_bytes));
+                    node = set_child_text(
+                        &node,
+                        "MediaTimemapBA",
+                        &build_media_timemap(dur_frames, seq_fps, 100.0, false),
+                    );
+                    node = set_child_text(
+                        &node,
+                        "FieldsBlob",
+                        &encode_adjustment_clip_fields_blob(),
+                    );
+                    let motion_hex = build_video_effects_payload(
+                        clip,
+                        tc_offset,
+                        seq_fps,
+                        (seq.width, seq.height),
+                        (seq.width, seq.height),
+                    );
+                    node = set_child_text(
+                        &node,
+                        "EffectFiltersBA",
+                        motion_hex.as_deref().unwrap_or(""),
+                    );
+                    let lumetri_slice: &[nle_core::LumetriData] = if options.include_lumetri_grades {
+                        &clip.lumetri_effects
+                    } else {
+                        &[]
+                    };
+                    if let Some(body) = build_grade_and_effects_body(
+                        lumetri_slice,
+                        &clip.effects,
+                        false,
+                        tc_offset,
+                        seq_fps,
+                        seq.width,
+                        seq.height,
+                    ) {
+                        let ver_table = build_version_table_xml(&body);
+                        node = replace_or_insert_block(
+                            &node,
+                            "pLmVerTable",
+                            &ver_table,
+                            "</Sm2TiVideoClip>",
+                        );
+                        if !lumetri_slice.is_empty() {
+                            total_grades += 1;
+                        }
+                    }
+                    if !clip.enabled {
+                        let base_flags: u32 = extract_tag_inner(&node, "Flags")
+                            .and_then(|s| s.trim().parse().ok())
+                            .unwrap_or(0);
+                        node = set_child_text(&node, "Flags", &(base_flags | 2).to_string());
+                    }
+                    let resolve_color = if options.include_clip_colors {
+                        clip.label_preset_index
+                            .and_then(premiere_label_to_resolve_color)
+                    } else {
+                        None
+                    };
+                    let clip_markers: &[nle_core::Marker] = if options.include_markers {
+                        &clip.markers
+                    } else {
+                        &[]
+                    };
+                    if let Some(blob) =
+                        clip_item_lockable_blob_xml(&clip_db_id, clip_markers, resolve_color)
+                    {
+                        lockable_blobs.push(blob);
+                        total_markers += clip_markers.len();
+                    }
+                    timed_items.push((abs_start, 0, format!("<Element>{node}</Element>")));
+                    total_video_clips += 1;
+                    continue;
+                }
+
+                if clip.source_kind == ClipSourceKind::Title {
+                    let title = clip.title_data.clone().unwrap_or_else(|| TitleData {
+                        text: clip.name.clone(),
+                        kind: TitleKind::Basic,
+                        style: Default::default(),
+                    });
+                    let use_basic_rich = title.kind == TitleKind::Basic
+                        && title.style.position_x.is_none()
+                        && title.style.position_y.is_none()
+                        && !title.style.shadow_enabled
+                        && !title.style.background_enabled
+                        && !title.style.vertical_text;
+
+                    let node = if use_basic_rich {
+                        let rich_filter = encode_rich_title_filter_bytes(&title);
+                        let mut outer_fields = vec![ProtoField::bytes(1, rich_filter)];
+                        if let Some(extra_hex) = build_video_effects_payload(
+                            clip,
+                            0,
+                            seq_fps,
+                            (seq.width, seq.height),
+                            (seq.width, seq.height),
+                        ) && let Ok(raw) = decode_wrapper_hex(&extra_hex)
+                            && let Ok(extra_pf) = decode_protobuf(&raw)
+                        {
+                            outer_fields.extend(extra_pf);
+                        }
+                        let ef_hex = encode_wrapper_hex(&encode_protobuf(&outer_fields));
+                        let flags = if clip.enabled { 0 } else { 2 };
+                        format!(
+                            "<Sm2TiGenerator DbId=\"{clip_db_id}\">\
+                             <FieldsBlob/>\
+                             <PrettyType>Rich</PrettyType>\
+                             <Name>Rich</Name>\
+                             <Start>{abs_start}</Start>\
+                             <Duration>{dur_frames}</Duration>\
+                             <LinkedItemSync/>\
+                             <WasDisbanded>false</WasDisbanded>\
+                             <MarkersBA/>\
+                             <UiMemento>0</UiMemento>\
+                             <Flags>{flags}</Flags>\
+                             <PriorityIndex>0</PriorityIndex>\
+                             <EffectFiltersBA>{ef_hex}</EffectFiltersBA>\
+                             <ImportExportMetadataBA/>\
+                             <RenderTextEnabled>true</RenderTextEnabled>\
+                             <RenderTextGanged>true</RenderTextGanged>\
+                             <RenderTextPrefixed>true</RenderTextPrefixed>\
+                             <In/>\
+                            </Sm2TiGenerator>"
+                        )
+                    } else {
+                        let mut node = replace_root_db_id(&ti_video_tpl, &clip_db_id);
+                        node = set_child_text(&node, "PrettyType", "Fusion Title");
+                        node = set_child_text(&node, "Name", "Fusion Title");
+                        node = set_child_text(&node, "Start", &abs_start.to_string());
+                        node = set_child_text(&node, "Duration", &dur_frames.to_string());
+                        node = set_child_text(&node, "In", "");
+                        node = remove_tag_block(&node, "MediaRef");
+                        node = set_child_text(&node, "MediaFilePath", "");
+                        node = set_child_text(&node, "MediaStartTime", "0");
+                        node = set_child_text(&node, "CurrentSelectorIdx", "0");
+                        node = set_child_text(&node, "IsForceConformed", "true");
+                        let mut fps_bytes = Vec::with_capacity(16);
+                        fps_bytes.extend_from_slice(&seq_fps.to_le_bytes());
+                        fps_bytes.extend_from_slice(&[0u8; 8]);
+                        node = set_child_text(&node, "MediaFrameRate", &hex_encode(&fps_bytes));
+                        node = set_child_text(
+                            &node,
+                            "MediaTimemapBA",
+                            &build_media_timemap(dur_frames, seq_fps, 100.0, false),
+                        );
+                        let tpl_id = title
+                            .style
+                            .template_name
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("Text+");
+                        node = set_child_text(
+                            &node,
+                            "FieldsBlob",
+                            &encode_fusion_title_fields_blob("Text+", tpl_id),
+                        );
+                        let comp_ba = encode_fusion_text_plus_composition(
+                            &title.text,
+                            &title.style,
+                            dur_frames,
+                            seq.width,
+                            seq.height,
+                            seq_fps,
+                            tpl_id,
+                        );
+                        let comp_tbl_id = Uuid::new_v4();
+                        let comp_xml = format!(
+                            "<CompositionTable><Sm2TiCompositionTable DbId=\"{comp_tbl_id}\"><FieldsBlob/><DbSavedTime>0</DbSavedTime><CompositionBA>{comp_ba}</CompositionBA><ActiveCompositionIdx>0</ActiveCompositionIdx></Sm2TiCompositionTable></CompositionTable>"
+                        );
+                        node = replace_or_insert_block(
+                            &node,
+                            "CompositionTable",
+                            &comp_xml,
+                            "</Sm2TiVideoClip>",
+                        );
+                        let motion_hex = build_video_effects_payload(
+                            clip,
+                            0,
+                            seq_fps,
+                            (seq.width, seq.height),
+                            (seq.width, seq.height),
+                        );
+                        node = set_child_text(
+                            &node,
+                            "EffectFiltersBA",
+                            motion_hex.as_deref().unwrap_or(""),
+                        );
+                        if !clip.enabled {
+                            let base_flags: u32 = extract_tag_inner(&node, "Flags")
+                                .and_then(|s| s.trim().parse().ok())
+                                .unwrap_or(0);
+                            node = set_child_text(&node, "Flags", &(base_flags | 2).to_string());
+                        }
+                        node
+                    };
+
+                    let resolve_color = if options.include_clip_colors {
+                        clip.label_preset_index
+                            .and_then(premiere_label_to_resolve_color)
+                    } else {
+                        None
+                    };
+                    let clip_markers: &[nle_core::Marker] = if options.include_markers {
+                        &clip.markers
+                    } else {
+                        &[]
+                    };
+                    if let Some(blob) =
+                        clip_item_lockable_blob_xml(&clip_db_id, clip_markers, resolve_color)
+                    {
+                        lockable_blobs.push(blob);
+                        total_markers += clip_markers.len();
+                    }
+                    timed_items.push((abs_start, 0, format!("<Element>{node}</Element>")));
+                    total_video_clips += 1;
+                    continue;
+                }
+
+                let container_target = if clip.source_kind.is_nested_container() {
                     seq_resolve_ids.get(clip.media_id.as_str())
                 } else {
                     None
                 };
 
-                let (media_ref_id, effective_media_path, src_fps, asset_dur) =
+                let (media_ref_id, effective_media_path, src_fps, asset_dur, media_start_sec) =
                     if let Some(target) = container_target {
                         (
                             target.mp_clip_id.clone(),
@@ -367,6 +620,7 @@ pub fn write_drp_file(
                                 .max(clip.source_out_frame)
                                 .max(clip.duration_frames())
                                 .max(2),
+                            0.0_f64,
                         )
                     } else {
                         let pkey = path_key(&clip.media_path, &clip.name);
@@ -392,7 +646,15 @@ pub fn write_drp_file(
                             .max(clip.source_out_frame)
                             .max(clip.duration_frames())
                             .max(2);
-                        (mref, clip.media_path.clone(), clip.source_fps.as_f64(), dur)
+                        let afps = matched_asset
+                            .map(|a| a.frame_rate.as_f64())
+                            .filter(|&f| f > 0.0)
+                            .unwrap_or_else(|| clip.source_fps.as_f64().max(1.0));
+                        let mstart = matched_asset
+                            .filter(|a| a.source_tc_frame > 0)
+                            .map(|a| a.source_tc_frame as f64 / afps)
+                            .unwrap_or(0.0);
+                        (mref, clip.media_path.clone(), clip.source_fps.as_f64(), dur, mstart)
                     };
 
                 let chosen_tpl =
@@ -401,16 +663,10 @@ pub fn write_drp_file(
                     } else {
                         &ti_video_tpl
                     };
-                let clip_db_id = video_clip_db_ids[t_idx][c_idx].clone();
                 let mut node = replace_root_db_id(chosen_tpl, &clip_db_id);
-                let abs_start = tc_offset + clip.start_frame.max(0);
                 node = set_child_text(&node, "Name", &xml_escape(&clip.name));
                 node = set_child_text(&node, "Start", &abs_start.to_string());
-                node = set_child_text(
-                    &node,
-                    "Duration",
-                    &clip.duration_frames().max(1).to_string(),
-                );
+                node = set_child_text(&node, "Duration", &dur_frames.to_string());
 
                 let signed_speed = if clip.reversed && clip.speed_percent > 0.0 {
                     -clip.speed_percent
@@ -444,6 +700,17 @@ pub fn write_drp_file(
                 node = set_child_text(&node, "In", &source_in);
                 node = set_child_text(&node, "MediaRef", &media_ref_id);
                 node = set_child_text(&node, "MediaFilePath", &xml_escape(&effective_media_path));
+                if media_start_sec > 0.0 {
+                    node = set_child_text(
+                        &node,
+                        "MediaStartTime",
+                        format!("{:.6}", media_start_sec)
+                            .trim_end_matches('0')
+                            .trim_end_matches('.'),
+                    );
+                } else {
+                    node = set_child_text(&node, "MediaStartTime", "0");
+                }
                 node = set_child_text(&node, "CurrentSelectorIdx", "0");
                 if container_target.is_some() {
                     node = set_child_text(&node, "IsForceConformed", "true");
@@ -476,6 +743,9 @@ pub fn write_drp_file(
                     build_clip_fields_blob(&sibling_ids, clip.active_angle.as_deref())
                 {
                     node = set_child_text(&node, "FieldsBlob", &fb_hex);
+                }
+                if !sibling_ids.is_empty() {
+                    node = set_child_text(&node, "LinkedItemSync", "744");
                 }
 
                 // Motion transform (static + f10 keyframes), Crop, Opacity (static + f10 keyframes),
@@ -616,59 +886,78 @@ pub fn write_drp_file(
         for (t_idx, track) in seq.audio_tracks.iter().enumerate() {
             let mut timed_items: Vec<(i64, u8, String)> = Vec::new();
             for (c_idx, clip) in track.clips.iter().enumerate() {
-                let container_target = if clip.source_kind != ClipSourceKind::Media {
+                if clip.source_kind.is_synthetic() {
+                    continue;
+                }
+                let container_target = if clip.source_kind.is_nested_container() {
                     seq_resolve_ids.get(clip.media_id.as_str())
                 } else {
                     None
                 };
 
-                let (media_ref_id, effective_media_path, is_video_backed, src_fps, asset_dur) =
-                    if let Some(target) = container_target {
-                        (
-                            target.mp_clip_id.clone(),
-                            String::new(),
-                            true,
-                            target.fps,
-                            target
-                                .duration_frames
-                                .max(clip.source_out_frame)
-                                .max(clip.duration_frames())
-                                .max(2),
-                        )
-                    } else {
-                        let pkey = path_key(&clip.media_path, &clip.name);
-                        let matched_asset = asset_by_id
-                            .get(clip.media_id.as_str())
-                            .copied()
-                            .or_else(|| asset_by_path.get(&pkey).copied());
-                        let video_backed = video_clip_paths.contains(&pkey)
-                            || matched_asset.is_some_and(|a| a.media_kind == MediaKind::Video);
-                        let mref = ensure_media_pool_item(
-                            &pkey,
-                            clip,
-                            matched_asset,
-                            video_backed,
-                            &mp_video_tpl,
-                            &mp_still_tpl,
-                            &mp_audio_tpls,
-                            &mut media_pool_ids,
-                            &mut media_pool_entries,
-                            &mut lockable_blobs,
-                        )?;
-                        let dur = matched_asset
-                            .map(|a| a.duration_frames)
-                            .unwrap_or(0)
+                let (
+                    media_ref_id,
+                    effective_media_path,
+                    is_video_backed,
+                    src_fps,
+                    asset_dur,
+                    media_start_sec,
+                ) = if let Some(target) = container_target {
+                    (
+                        target.mp_clip_id.clone(),
+                        String::new(),
+                        true,
+                        target.fps,
+                        target
+                            .duration_frames
                             .max(clip.source_out_frame)
                             .max(clip.duration_frames())
-                            .max(2);
-                        (
-                            mref,
-                            clip.media_path.clone(),
-                            video_backed,
-                            clip.source_fps.as_f64(),
-                            dur,
-                        )
-                    };
+                            .max(2),
+                        0.0_f64,
+                    )
+                } else {
+                    let pkey = path_key(&clip.media_path, &clip.name);
+                    let matched_asset = asset_by_id
+                        .get(clip.media_id.as_str())
+                        .copied()
+                        .or_else(|| asset_by_path.get(&pkey).copied());
+                    let video_backed = video_clip_paths.contains(&pkey)
+                        || matched_asset.is_some_and(|a| a.media_kind == MediaKind::Video);
+                    let mref = ensure_media_pool_item(
+                        &pkey,
+                        clip,
+                        matched_asset,
+                        video_backed,
+                        &mp_video_tpl,
+                        &mp_still_tpl,
+                        &mp_audio_tpls,
+                        &mut media_pool_ids,
+                        &mut media_pool_entries,
+                        &mut lockable_blobs,
+                    )?;
+                    let dur = matched_asset
+                        .map(|a| a.duration_frames)
+                        .unwrap_or(0)
+                        .max(clip.source_out_frame)
+                        .max(clip.duration_frames())
+                        .max(2);
+                    let afps = matched_asset
+                        .map(|a| a.frame_rate.as_f64())
+                        .filter(|&f| f > 0.0)
+                        .unwrap_or_else(|| clip.source_fps.as_f64().max(1.0));
+                    let mstart = matched_asset
+                        .filter(|a| a.source_tc_frame > 0)
+                        .map(|a| a.source_tc_frame as f64 / afps)
+                        .unwrap_or(0.0);
+                    (
+                        mref,
+                        clip.media_path.clone(),
+                        video_backed,
+                        clip.source_fps.as_f64(),
+                        dur,
+                        mstart,
+                    )
+                };
 
                 let chosen_tpl = if is_video_backed {
                     &ti_audio_tpl
@@ -686,8 +975,12 @@ pub fn write_drp_file(
                     &clip.duration_frames().max(1).to_string(),
                 );
                 let is_stereo_track = track.audio_channels != 1;
+                let is_mxf_discrete_mono = !is_stereo_track
+                    && clip.media_path.to_ascii_lowercase().ends_with(".mxf");
                 let vat_hex = if is_stereo_track {
                     stereo_channel_mapping(clip.audio_channel.max(1))
+                } else if is_mxf_discrete_mono {
+                    mono_stream_channel_mapping(clip.audio_channel.max(1))
                 } else {
                     mono_channel_mapping(clip.audio_channel.max(1))
                 };
@@ -720,6 +1013,17 @@ pub fn write_drp_file(
                 node = set_child_text(&node, "In", &source_in);
                 node = set_child_text(&node, "MediaRef", &media_ref_id);
                 node = set_child_text(&node, "MediaFilePath", &xml_escape(&effective_media_path));
+                if media_start_sec > 0.0 {
+                    node = set_child_text(
+                        &node,
+                        "MediaStartTime",
+                        format!("{:.6}", media_start_sec)
+                            .trim_end_matches('0')
+                            .trim_end_matches('.'),
+                    );
+                } else {
+                    node = set_child_text(&node, "MediaStartTime", "0");
+                }
                 if container_target.is_some() {
                     node = set_child_text(&node, "IsForceConformed", "true");
                 }
@@ -759,6 +1063,9 @@ pub fn write_drp_file(
                     build_clip_fields_blob(&sibling_ids, clip.active_angle.as_deref())
                 {
                     node = set_child_text(&node, "FieldsBlob", &fb_hex);
+                }
+                if !sibling_ids.is_empty() {
+                    node = set_child_text(&node, "LinkedItemSync", "744");
                 }
 
                 if !clip.enabled {
@@ -819,10 +1126,34 @@ pub fn write_drp_file(
             audio_tracks_xml.push_str("</Element>");
         }
 
+        // Build subtitle tracks XML (<SubtitleTrackVec>)
+        let mut subtitle_tracks_xml = String::new();
+        for sub_track in &seq.subtitle_tracks {
+            let sub_xml = build_subtitle_track_xml(
+                sub_track,
+                &new_seq_db_id,
+                tc_offset,
+                seq.width,
+                seq.height,
+                seq_fps,
+            );
+            subtitle_tracks_xml.push_str("<Element>");
+            subtitle_tracks_xml.push_str(&sub_xml);
+            subtitle_tracks_xml.push_str("</Element>");
+        }
+
         // Assemble SeqContainer/<new_container_id>.xml
         let mut seq_container_xml = orig_seq_xml.replacen(&orig_container_id, &new_container_id, 1);
         seq_container_xml = set_tag_inner(&seq_container_xml, "VideoTrackVec", &video_tracks_xml);
         seq_container_xml = set_tag_inner(&seq_container_xml, "AudioTrackVec", &audio_tracks_xml);
+        if !subtitle_tracks_xml.is_empty() {
+            seq_container_xml = replace_or_insert_block(
+                &seq_container_xml,
+                "SubtitleTrackVec",
+                &format!("<SubtitleTrackVec>{subtitle_tracks_xml}</SubtitleTrackVec>"),
+                "</Sm2SequenceContainer>",
+            );
+        }
         seq_container_xml = seq_container_xml.replace(&orig_sequence_ref, &new_seq_db_id);
         members.insert(
             format!("SeqContainer/{new_container_id}.xml"),
@@ -1435,7 +1766,8 @@ fn infer_resolve_codecs(
             "braw" => Some("BRAW".to_string()),
             "ari" | "arx" => Some("ARRI".to_string()),
             "crm" => Some("CRM".to_string()),
-            // MXF, MKV, AVI, WebM, etc.: avoid stamping misleading "avc1"
+            "mxf" => sniff_mxf_video_codec(full_path).map(str::to_string),
+            // MKV, AVI, WebM, etc.: avoid stamping misleading "avc1"
             _ => None,
         }
     };
@@ -1461,6 +1793,73 @@ fn infer_resolve_codecs(
     };
 
     (video_codec, audio_codec)
+}
+
+/// Sniff the SMPTE 377M `PictureEssenceCoding` UL (Local Tag `0x3201`, 16-byte UL) from the first
+/// 64 KiB of a local `.mxf` file so DaVinci Resolve receives the exact video codec FourCC (e.g.
+/// `"avci"` for AVC-Intra / H.264 MXF, `"AVdn"` for DNxHD/DNxHR, `"xd5c"` for XDCAM MPEG-2).
+fn sniff_mxf_video_codec(full_path: &str) -> Option<&'static str> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(full_path).ok()?;
+    let mut buf = vec![0u8; 65_536];
+    let n = f.read(&mut buf).ok()?;
+    let hdr = &buf[..n];
+    // SMPTE PictureEssenceCoding UL prefix: 06 0E 2B 34 04 01 01 <ver> 04 01 02 02 ...
+    const UL_HEAD: &[u8] = &[0x06, 0x0E, 0x2B, 0x34, 0x04, 0x01, 0x01];
+    const UL_MID: &[u8] = &[0x04, 0x01, 0x02, 0x02];
+    let mut i = 0usize;
+    while i + 16 <= hdr.len() {
+        if &hdr[i..i + 7] == UL_HEAD && &hdr[i + 8..i + 12] == UL_MID {
+            let b12 = hdr[i + 12];
+            let b13 = hdr[i + 13];
+            if b12 == 0x01 && b13 == 0x32 {
+                return Some("avci");
+            }
+            if b12 == 0x71 {
+                return Some("AVdn");
+            }
+            if b12 == 0x03 && b13 == 0x06 {
+                return Some("apcn");
+            }
+            if b12 == 0x01 && matches!(b13, 0x01 | 0x02 | 0x04) {
+                return Some("xd5c");
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Sniff SMPTE 377M Local Tag `0x320E` (`AspectRatio`, 8 bytes = `u32be num, u32be den`) from a
+/// local `.mxf` header and derive pixel aspect ratio `(dar_num / dar_den) / (width / height)` when
+/// non-square (e.g. 1440×1080 with 16:9 DAR -> PAR 4/3 = 1.333333...).
+fn sniff_mxf_par(full_path: &str, width: u32, height: u32) -> Option<f64> {
+    if width == 0 || height == 0 || !full_path.to_ascii_lowercase().ends_with(".mxf") {
+        return None;
+    }
+    use std::io::Read;
+    let mut f = std::fs::File::open(full_path).ok()?;
+    let mut buf = vec![0u8; 65_536];
+    let n = f.read(&mut buf).ok()?;
+    let hdr = &buf[..n];
+    const TAG: &[u8] = &[0x32, 0x0E, 0x00, 0x08];
+    let pos = hdr.windows(4).position(|w| w == TAG)?;
+    if pos + 12 > hdr.len() {
+        return None;
+    }
+    let num = u32::from_be_bytes(hdr[pos + 4..pos + 8].try_into().ok()?) as f64;
+    let den = u32::from_be_bytes(hdr[pos + 8..pos + 12].try_into().ok()?) as f64;
+    if num <= 0.0 || den <= 0.0 {
+        return None;
+    }
+    let dar = num / den;
+    let sar = (width as f64) / (height as f64);
+    let par = dar / sar;
+    if par.is_finite() && (0.25..=4.0).contains(&par) && (par - 1.0).abs() > 1e-3 {
+        Some(par)
+    } else {
+        None
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1543,6 +1942,7 @@ fn ensure_media_pool_item(
         acodec.as_deref(),
         asset.map(|a| a.alpha_mode).unwrap_or(AlphaMode::Default),
         asset.map(|a| a.data_levels).unwrap_or(DataLevels::Auto),
+        asset.and_then(|a| a.pixel_aspect_ratio),
     )?;
     node = rewritten;
 
@@ -1632,6 +2032,7 @@ fn ensure_media_pool_asset(
         acodec.as_deref(),
         asset.alpha_mode,
         asset.data_levels,
+        asset.pixel_aspect_ratio,
     )?;
     node = rewritten;
 
@@ -1667,6 +2068,7 @@ fn rewrite_media_pool_av_blobs(
     audio_codec: Option<&str>,
     alpha_mode: AlphaMode,
     data_levels: DataLevels,
+    pixel_aspect_ratio: Option<f64>,
 ) -> NleResult<(String, Option<String>)> {
     let mut out = xml.to_string();
     let mut primary_info_id: Option<String> = None;
@@ -1720,15 +2122,17 @@ fn rewrite_media_pool_av_blobs(
                 && let Ok(raw) = decode_wrapper_hex(&clip_hex)
                 && let Ok(mut fields) = decode_protobuf(&raw)
             {
+                let is_mxf = file_name.to_ascii_lowercase().ends_with(".mxf");
                 let desired_codec = if info_tag == "BtVideoInfo" {
                     video_codec
                 } else {
                     audio_codec
                 };
                 let mut saw_codec_field = false;
+                let mut saw_container_field = false;
                 for f in &mut fields {
-                    if let ProtoValue::Bytes(ref mut bytes) = f.value {
-                        match f.number {
+                    match &mut f.value {
+                        ProtoValue::Bytes(bytes) => match f.number {
                             1 => *bytes = parent_dir.as_bytes().to_vec(),
                             2 => *bytes = file_name.as_bytes().to_vec(),
                             5 => {
@@ -1744,8 +2148,21 @@ fn rewrite_media_pool_av_blobs(
                                 *bytes = video_uuid.as_bytes().to_vec()
                             }
                             _ => {}
+                        },
+                        // Field 18 selects Resolve's container demuxer: 16384 (0x4000) = QuickTime/MP4,
+                        // 16396 (0x400C) = MXF. Leaving 16384 on an .mxf clip causes Resolve to show
+                        // "Media Offline" even after manual relinking.
+                        ProtoValue::Varint(v) if f.number == 18 => {
+                            saw_container_field = true;
+                            if is_mxf {
+                                *v = 16396;
+                            }
                         }
+                        _ => {}
                     }
+                }
+                if is_mxf && !saw_container_field {
+                    fields.push(ProtoField::varint(18, 16396));
                 }
                 if desired_codec.is_none() {
                     // Strip placeholder codec (e.g. template "avc1" / "AAC") so Resolve probes accurately
@@ -1763,42 +2180,106 @@ fn rewrite_media_pool_av_blobs(
 
             if info_tag == "BtVideoInfo" {
                 if let Some(time_hex) = extract_tag_inner(&block, "Time")
-                    && let Ok(mut raw) = hex_decode(&time_hex)
+                    && let Ok(raw) = hex_decode(&time_hex)
+                    && let Ok(mut tfields) = decode_keyed_fields(&raw)
                 {
-                    patch_utf16_keyed_bytes(
-                        &mut raw,
-                        "StartFrame",
-                        2,
-                        &(source_start as i32).to_be_bytes(),
-                    );
-                    if duration > 0 {
-                        patch_utf16_keyed_bytes(
-                            &mut raw,
-                            "NumFrames",
-                            2,
-                            &(duration as i32).to_be_bytes(),
-                        );
+                    // Resolve 21.2 keeps `StartFrame = 0` for single video/MXF/MOV/MP4 files
+                    // and stores embedded source timecode in the `Timecode` QString key.
+                    // Writing a large SMPTE TC frame count into `StartFrame` causes Resolve to
+                    // treat the asset as a missing image-sequence offset ("Media Offline").
+                    let mut saw_tc = false;
+                    let tc_str = if source_start > 0 && fps > 0.0 {
+                        Some(nle_core::frames_to_timecode(
+                            source_start,
+                            nle_core::Rational::from_fps_approx(fps),
+                        ))
+                    } else {
+                        None
+                    };
+                    for (k, kind, v) in &mut tfields {
+                        match k.as_str() {
+                            "UniqueId" => {
+                                *kind = 10;
+                                *v = encode_utf16be(&Uuid::new_v4().to_string());
+                            }
+                            "StartFrame" => {
+                                *kind = 2;
+                                *v = 0i32.to_be_bytes().to_vec();
+                            }
+                            "NumFrames" if duration > 0 => {
+                                *kind = 2;
+                                *v = (duration as i32).to_be_bytes().to_vec();
+                            }
+                            "FrameRate" if fps > 0.0 => {
+                                *kind = 12;
+                                let mut fr = Vec::with_capacity(16);
+                                fr.extend_from_slice(&fps.to_le_bytes());
+                                fr.extend_from_slice(&[0u8; 8]);
+                                *v = fr;
+                            }
+                            "Timecode" => {
+                                saw_tc = true;
+                                if let Some(ref tc) = tc_str {
+                                    *kind = 10;
+                                    *v = encode_utf16be(tc);
+                                }
+                            }
+                            _ => {}
+                        }
                     }
-                    if fps > 0.0 {
-                        let mut fr = Vec::with_capacity(20);
-                        fr.extend_from_slice(&16u32.to_be_bytes());
-                        fr.extend_from_slice(&fps.to_le_bytes());
-                        fr.extend_from_slice(&[0u8; 8]);
-                        patch_utf16_keyed_bytes(&mut raw, "FrameRate", 12, &fr);
+                    if let Some(tc) = tc_str {
+                        if !saw_tc {
+                            tfields.push(("Timecode".to_string(), 10, encode_utf16be(&tc)));
+                        }
+                    } else {
+                        tfields.retain(|(k, _, _)| k != "Timecode");
                     }
-                    block = set_child_text(&block, "Time", &hex_encode(&raw));
+                    block = set_child_text(&block, "Time", &hex_encode(&encode_keyed_fields(&tfields)));
                 }
                 if width > 0
                     && height > 0
                     && let Some(geo_hex) = extract_tag_inner(&block, "Geometry")
-                    && let Ok(mut raw) = hex_decode(&geo_hex)
+                    && let Ok(raw) = hex_decode(&geo_hex)
+                    && let Ok(mut gfields) = decode_keyed_fields(&raw)
                 {
-                    let mut res = Vec::with_capacity(20);
-                    res.extend_from_slice(&16u32.to_be_bytes());
+                    let mut res = Vec::with_capacity(16);
                     res.extend_from_slice(&(width as u64).to_be_bytes());
                     res.extend_from_slice(&(height as u64).to_be_bytes());
-                    patch_utf16_keyed_bytes(&mut raw, "Resolution", 12, &res);
-                    block = set_child_text(&block, "Geometry", &hex_encode(&raw));
+                    let effective_par = pixel_aspect_ratio
+                        .filter(|p| p.is_finite() && *p > 0.0 && (*p - 1.0).abs() > 1e-3)
+                        .or_else(|| sniff_mxf_par(full_path, width, height));
+                    let mut saw_par = false;
+                    for (k, kind, v) in &mut gfields {
+                        if k == "UniqueId" {
+                            *kind = 10;
+                            *v = encode_utf16be(&Uuid::new_v4().to_string());
+                        } else if k == "Resolution" {
+                            *kind = 12;
+                            *v = res.clone();
+                        } else if k == "PixelAspectRatio" {
+                            saw_par = true;
+                            if let Some(par) = effective_par {
+                                *kind = 135;
+                                *v = (par as f32 as f64).to_be_bytes().to_vec();
+                            }
+                        }
+                    }
+                    if let Some(par) = effective_par {
+                        if !saw_par {
+                            gfields.push((
+                                "PixelAspectRatio".to_string(),
+                                135,
+                                (par as f32 as f64).to_be_bytes().to_vec(),
+                            ));
+                        }
+                    } else {
+                        gfields.retain(|(k, _, _)| k != "PixelAspectRatio");
+                    }
+                    block = set_child_text(
+                        &block,
+                        "Geometry",
+                        &hex_encode(&encode_keyed_fields(&gfields)),
+                    );
                 }
             } else if info_tag == "BtAudioInfo"
                 && duration > 0
@@ -1807,24 +2288,37 @@ fn rewrite_media_pool_av_blobs(
                 && let Ok(raw) = hex_decode(&tracks_hex)
                 && let Ok(mut phys) = decode_keyed_fields(&raw)
             {
-                for (_, _, track_raw) in &mut phys {
-                    if let Ok(mut tfields) = decode_keyed_fields(track_raw) {
-                        let rate = if sample_rate > 0 { sample_rate } else { 48_000 };
-                        let sample_dur = ((duration as f64 / fps) * rate as f64).round() as i64;
-                        let ch = if audio_channels > 0 {
-                            audio_channels
-                        } else {
-                            2
-                        };
-                        for (k, _, v) in &mut tfields {
-                            if k == "SampleRate" {
+                let rate = if sample_rate > 0 { sample_rate } else { 48_000 };
+                let sample_dur = ((duration as f64 / fps) * rate as f64).round() as i64;
+                let start_sec = if source_start > 0 && fps > 0.0 {
+                    (source_start as f64) / fps
+                } else {
+                    0.0
+                };
+                let ch = if audio_channels > 0 { audio_channels } else { 2 };
+                let is_mxf_multi_mono =
+                    ch > 1 && file_name.to_ascii_lowercase().ends_with(".mxf");
+                if is_mxf_multi_mono
+                    && let Some((_, ttype, template_track_raw)) = phys.first().cloned()
+                    && let Ok(base_fields) = decode_keyed_fields(&template_track_raw)
+                {
+                    let mut new_phys = Vec::with_capacity(ch as usize);
+                    for idx in 0..ch {
+                        let mut tfields = base_fields.clone();
+                        for (k, kind, v) in &mut tfields {
+                            if k == "UniqueId" {
+                                *v = encode_utf16be(&Uuid::new_v4().to_string());
+                            } else if k == "StartTime" {
+                                *kind = 6;
+                                *v = start_sec.to_be_bytes().to_vec();
+                            } else if k == "SampleRate" {
                                 *v = rate.to_be_bytes().to_vec();
                             } else if k == "Duration" {
                                 *v = sample_dur.to_be_bytes().to_vec();
-                            } else if k == "NumChannels"
-                                && (is_standalone_audio || audio_channels > 0)
-                            {
-                                *v = ch.to_be_bytes().to_vec();
+                            } else if k == "NumChannels" {
+                                *v = 1u32.to_be_bytes().to_vec();
+                            } else if k == "IdxTrack" {
+                                *v = idx.to_be_bytes().to_vec();
                             } else if k == "CodecName"
                                 && let Some(ac) = audio_codec
                             {
@@ -1834,7 +2328,37 @@ fn rewrite_media_pool_av_blobs(
                         if audio_codec.is_none() {
                             tfields.retain(|(k, _, _)| k != "CodecName");
                         }
-                        *track_raw = encode_keyed_fields(&tfields);
+                        new_phys.push((idx.to_string(), ttype, encode_keyed_fields(&tfields)));
+                    }
+                    phys = new_phys;
+                } else {
+                    for (_, _, track_raw) in &mut phys {
+                        if let Ok(mut tfields) = decode_keyed_fields(track_raw) {
+                            for (k, kind, v) in &mut tfields {
+                                if k == "UniqueId" {
+                                    *v = encode_utf16be(&Uuid::new_v4().to_string());
+                                } else if k == "StartTime" {
+                                    *kind = 6;
+                                    *v = start_sec.to_be_bytes().to_vec();
+                                } else if k == "SampleRate" {
+                                    *v = rate.to_be_bytes().to_vec();
+                                } else if k == "Duration" {
+                                    *v = sample_dur.to_be_bytes().to_vec();
+                                } else if k == "NumChannels"
+                                    && (is_standalone_audio || audio_channels > 0)
+                                {
+                                    *v = ch.to_be_bytes().to_vec();
+                                } else if k == "CodecName"
+                                    && let Some(ac) = audio_codec
+                                {
+                                    *v = encode_utf16be(ac);
+                                }
+                            }
+                            if audio_codec.is_none() {
+                                tfields.retain(|(k, _, _)| k != "CodecName");
+                            }
+                            *track_raw = encode_keyed_fields(&tfields);
+                        }
                     }
                 }
                 block =
@@ -1868,21 +2392,6 @@ fn rewrite_media_pool_av_blobs(
     }
 
     Ok((out, primary_info_id))
-}
-
-fn patch_utf16_keyed_bytes(raw: &mut [u8], key: &str, value_type: u32, new_val: &[u8]) {
-    let mut marker = encode_utf16be(key);
-    marker.extend_from_slice(&value_type.to_be_bytes());
-    marker.push(0);
-    if let Some(pos) = raw
-        .windows(marker.len())
-        .position(|w| w == marker.as_slice())
-    {
-        let start = pos + marker.len();
-        if start + new_val.len() <= raw.len() {
-            raw[start..start + new_val.len()].copy_from_slice(new_val);
-        }
-    }
 }
 
 /// Patch Resolve 21.2 `BtVideoInfo/Radiometry` protobuf (`0x80` / `0x81`) with
@@ -1943,8 +2452,9 @@ fn build_clip_fields_blob(sibling_ids: &[String], active_angle: Option<&str>) ->
     }
     if let Some(a) = angle {
         f1_fields.push(ProtoField::bytes(3, a.as_bytes().to_vec()));
-        f1_fields.push(ProtoField::varint(4, 1));
     }
+    // Resolve 21.2 sets f1.f4 = 1 on both linked clips and active multicam angles.
+    f1_fields.push(ProtoField::varint(4, 1));
     let outer = encode_protobuf(&[ProtoField::bytes(1, encode_protobuf(&f1_fields))]);
     Some(encode_wrapper_hex(&outer))
 }
@@ -2802,4 +3312,151 @@ fn replace_or_insert_block(
     } else {
         xml.to_string()
     }
+}
+
+fn remove_tag_block(xml: &str, tag: &str) -> String {
+    if let Some((start, _, _, close_end)) = find_paired_tag(xml, tag, 0) {
+        let mut out = String::with_capacity(xml.len());
+        out.push_str(&xml[..start]);
+        out.push_str(&xml[close_end..]);
+        return out;
+    }
+    if let Some((start, open_end)) = find_self_closing_tag(xml, tag, 0) {
+        let mut out = String::with_capacity(xml.len());
+        out.push_str(&xml[..start]);
+        out.push_str(&xml[open_end..]);
+        return out;
+    }
+    xml.to_string()
+}
+
+fn build_subtitle_track_xml(
+    track: &SubtitleTrack,
+    sequence_db_id: &str,
+    tc_offset: i64,
+    width: u32,
+    height: u32,
+    seq_fps: f64,
+) -> String {
+    let track_db_id = Uuid::new_v4();
+    let flags: u32 = (if track.locked { 1 } else { 0 }) | (if !track.enabled { 2 } else { 0 });
+    let mut items_xml = String::new();
+    for cue in &track.cues {
+        let dur = cue.duration_frames();
+        if dur <= 0 || cue.text.trim().is_empty() {
+            continue;
+        }
+        let abs_start = tc_offset + cue.start_frame.max(0);
+        let cue_db_id = Uuid::new_v4();
+        let cue_flags = if cue.enabled { 0 } else { 2 };
+        let fb_hex = encode_subtitle_fields_blob(&cue.text, abs_start, dur);
+        let escaped = xml_escape(&cue.text);
+        items_xml.push_str(&format!(
+            "<Element><Sm2TiGenerator DbId=\"{cue_db_id}\">\
+             <FieldsBlob>{fb_hex}</FieldsBlob>\
+             <PrettyType>Subtitle</PrettyType>\
+             <Name>{escaped}</Name>\
+             <Start>{abs_start}</Start>\
+             <Duration>{dur}</Duration>\
+             <LinkedItemSync/>\
+             <WasDisbanded>false</WasDisbanded>\
+             <MarkersBA/>\
+             <UiMemento>0</UiMemento>\
+             <Flags>{cue_flags}</Flags>\
+             <PriorityIndex>0</PriorityIndex>\
+             <EffectFiltersBA/>\
+             <ImportExportMetadataBA/>\
+             <RenderTextEnabled>true</RenderTextEnabled>\
+             <RenderTextGanged>true</RenderTextGanged>\
+             <RenderTextPrefixed>true</RenderTextPrefixed>\
+             <In/>\
+            </Sm2TiGenerator></Element>"
+        ));
+    }
+
+    // Optional styled subtitle FusionCompHolderItems when track carries styling
+    let holder_xml = if !track.style.is_empty() {
+        let style_clip_id = Uuid::new_v4();
+        let comp_tbl_id = Uuid::new_v4();
+        let tpl_path = track
+            .style
+            .template_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Text+");
+        let display_name = tpl_path.rsplit('/').next().unwrap_or(tpl_path);
+        let fb_hex = encode_fusion_title_fields_blob(display_name, tpl_path);
+        let comp_ba = encode_fusion_text_plus_composition(
+            "Sample",
+            &track.style,
+            250,
+            width,
+            height,
+            seq_fps,
+            tpl_path,
+        );
+        let mut fps_bytes = Vec::with_capacity(16);
+        fps_bytes.extend_from_slice(&seq_fps.to_le_bytes());
+        fps_bytes.extend_from_slice(&[0u8; 8]);
+        let fps_hex = hex_encode(&fps_bytes);
+        let tm_hex = build_media_timemap(250, seq_fps, 100.0, false);
+        format!(
+            "<Element><Sm2TiVideoClip DbId=\"{style_clip_id}\">\
+             <FieldsBlob>{fb_hex}</FieldsBlob>\
+             <PrettyType>Fusion Title</PrettyType>\
+             <Name>Fusion Title</Name>\
+             <Start>0</Start>\
+             <Duration>250</Duration>\
+             <LinkedItemSync/>\
+             <WasDisbanded>false</WasDisbanded>\
+             <MarkersBA/>\
+             <UiMemento>0</UiMemento>\
+             <Flags>0</Flags>\
+             <PriorityIndex>0</PriorityIndex>\
+             <EffectFiltersBA/>\
+             <ImportExportMetadataBA/>\
+             <RenderTextEnabled>true</RenderTextEnabled>\
+             <RenderTextGanged>true</RenderTextGanged>\
+             <RenderTextPrefixed>true</RenderTextPrefixed>\
+             <CompositionTable><Sm2TiCompositionTable DbId=\"{comp_tbl_id}\"><FieldsBlob/><DbSavedTime>0</DbSavedTime><CompositionBA>{comp_ba}</CompositionBA><ActiveCompositionIdx>0</ActiveCompositionIdx></Sm2TiCompositionTable></CompositionTable>\
+             <In/>\
+             <MixedFrameRateAlignment>0</MixedFrameRateAlignment>\
+             <MediaStartTime>0</MediaStartTime>\
+             <MediaFilePath/>\
+             <MediaReelNumber/>\
+             <MediaFrameRate>{fps_hex}</MediaFrameRate>\
+             <MediaTimemapBA>{tm_hex}</MediaTimemapBA>\
+             <LastChangedTime>0</LastChangedTime>\
+             <LastRenderedTime>0</LastRenderedTime>\
+             <IsMarkedForCaching>false</IsMarkedForCaching>\
+             <IsForceConformed>true</IsForceConformed>\
+             <MatchConflictState>0</MatchConflictState>\
+             <UseOppositeSrcForLeftEye>false</UseOppositeSrcForLeftEye>\
+             <UseOppositeSrcForRightEye>false</UseOppositeSrcForRightEye>\
+             <RenderCacheBA/>\
+             <CurrentSelectorIdx>0</CurrentSelectorIdx>\
+             <IsPreConformed>false</IsPreConformed>\
+             <PreConformMediaExtents>00000100000030c20000010000003042</PreConformMediaExtents>\
+             <MediaMetadata/>\
+             <ThumbnailDirtyFlag>true</ThumbnailDirtyFlag>\
+            </Sm2TiVideoClip></Element>"
+        )
+    } else {
+        String::new()
+    };
+
+    let track_name = xml_escape(&track.name);
+    format!(
+        "<Sm2TiTrack DbId=\"{track_db_id}\">\
+         <FieldsBlob>000000010000000100000012004e0075006d004c00610079006500720073000000020000000000</FieldsBlob>\
+         <Type>2</Type>\
+         <SubType>0</SubType>\
+         <Flags>{flags}</Flags>\
+         <Sequence>{sequence_db_id}</Sequence>\
+         <Items>{items_xml}</Items>\
+         <FusionCompHolderItems>{holder_xml}</FusionCompHolderItems>\
+         <UserDefinedName>{track_name}</UserDefinedName>\
+         <LayersVec/>\
+        </Sm2TiTrack>"
+    )
 }

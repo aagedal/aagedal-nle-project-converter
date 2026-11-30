@@ -2,7 +2,7 @@ use super::cfb::{CfbStorageNode, write_cfb_v3};
 use super::codec::*;
 use crate::fcpxml::time::path_to_file_url;
 use nle_core::{
-    Clip, ClipSourceKind, ConversionMessage, ConversionOptions, ConversionReport, MediaKind,
+    Clip, ConversionMessage, ConversionOptions, ConversionReport, MediaKind,
     NleError, NleFormat, NleResult, Project, ProjectWriter, Rational, Sequence, SequenceKind,
     Track, TrackKind, Transition, flatten_nested_and_multicam_clips,
 };
@@ -69,7 +69,7 @@ pub fn write_aaf_file(
     for seq in &selected {
         for track in seq.video_tracks.iter().chain(seq.audio_tracks.iter()) {
             for clip in &track.clips {
-                if clip.source_kind != ClipSourceKind::Media
+                if clip.source_kind.is_nested_container()
                     && !seq_ids_present.contains(clip.media_id.as_str())
                     && let Some(helper) = project.sequences.iter().find(|s| s.id == clip.media_id)
                 {
@@ -121,7 +121,7 @@ pub fn write_aaf_file(
     for seq in &export_seqs {
         for track in seq.video_tracks.iter().chain(seq.audio_tracks.iter()) {
             for clip in &track.clips {
-                if clip.source_kind != ClipSourceKind::Media {
+                if clip.source_kind.is_nested_container() {
                     continue;
                 }
                 let key = if !clip.media_path.is_empty() {
@@ -790,7 +790,7 @@ fn build_clip_component(
     let dur = (clip.duration_frames().max(1)) + head_overlap;
     let src_in = (clip.source_in_frame - head_overlap).max(0);
 
-    let (target_mob_id, target_slot_id) = if clip.source_kind != ClipSourceKind::Media
+    let (target_mob_id, target_slot_id) = if clip.source_kind.is_nested_container()
         && let Some(&nested_mob_id) = seq_mob_ids.get(clip.media_id.as_str())
     {
         (nested_mob_id, 2u32)

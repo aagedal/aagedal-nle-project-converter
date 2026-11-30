@@ -243,6 +243,7 @@ mod tests {
                     transitions: vec![],
                     markers: vec![],
                 }],
+                subtitle_tracks: Vec::new(),
                 audio_buses: vec![],
                 markers: vec![Marker {
                     frame: 60,

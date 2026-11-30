@@ -4,7 +4,8 @@ use nle_core::{
     EffectInstance, EffectParameter, Marker, MarkerScope, MaskBlendMode, MaskGeometry,
     MaskKeyframe, MaskLayer, MediaAsset, MediaKind, MotionTransform, NleError, NleFormat,
     NleResult, PointKeyframe, Project, ProjectBin, ProjectReader, Rational, RetimeInterpolation,
-    ScalarKeyframe, Sequence, SequenceKind, SpeedKeyframe, Track, TrackKind, Transition,
+    ScalarKeyframe, Sequence, SequenceKind, SpeedKeyframe, SubtitleCue, SubtitleTrack,
+    TextAlignment, TextStyle, TitleData, TitleKind, Track, TrackKind, Transition,
     frames_to_timecode,
 };
 use roxmltree::{Document, Node, ParsingOptions};
@@ -618,7 +619,7 @@ impl ParseContext {
 
             let mut tb = TrackBuilder::new(fmt.width, fmt.height, fmt.fps, tc_start);
             self.walk_spine_children(angle_node, tc_start, 0, &mut tb, &mut markers);
-            let (mut v_tracks, mut a_tracks) = tb.finish();
+            let (mut v_tracks, mut a_tracks, _) = tb.finish();
 
             let v_clips = if !v_tracks.is_empty() {
                 v_tracks.remove(0).clips
@@ -661,6 +662,7 @@ impl ParseContext {
             mark_out: None,
             video_tracks,
             audio_tracks,
+            subtitle_tracks: Vec::new(),
             audio_buses: Vec::new(),
             markers,
             metadata: BTreeMap::new(),
@@ -820,7 +822,7 @@ impl ParseContext {
             self.walk_spine_children(spine, tc_start, 0, &mut tb, &mut markers);
         }
 
-        let (video_tracks, audio_tracks) = tb.finish();
+        let (video_tracks, audio_tracks, subtitle_tracks) = tb.finish();
         let mut seq = Sequence {
             id: id.to_string(),
             name: name.to_string(),
@@ -834,6 +836,7 @@ impl ParseContext {
             mark_out: None,
             video_tracks,
             audio_tracks,
+            subtitle_tracks,
             audio_buses: Vec::new(),
             markers,
             metadata: BTreeMap::new(),
@@ -957,7 +960,10 @@ impl ParseContext {
                 self.parse_mc_clip(node, timeline_offset, lane, tb, markers);
             }
             "title" => {
-                self.parse_title_item(node, timeline_offset, tb, markers);
+                self.parse_title_item(node, timeline_offset, lane, tb, markers);
+            }
+            "caption" => {
+                self.parse_caption_item(node, timeline_offset, lane, tb);
             }
             _ => {}
         }
@@ -1127,60 +1133,296 @@ impl ParseContext {
                 lumetri_effects: Vec::new(),
                 effects: video_effects,
                 markers: Vec::new(),
+                title_data: None,
             };
             let pref_v = lane.max(0) as usize;
             tb.place_video_clip(pref_v, v_clip);
         }
 
         if emit_audio {
-            let a_clip = Clip {
-                id: self.alloc_id("clip"),
-                name: clip_name,
-                media_id: asset.id.clone(),
-                media_path: asset.path.clone(),
-                media_kind: if emit_video {
-                    asset.media_kind
-                } else {
-                    MediaKind::Audio
-                },
-                source_kind: ClipSourceKind::Media,
-                active_angle: None,
-                start_frame,
-                end_frame,
-                source_in_frame: src_in_frame,
-                source_out_frame: src_out_frame,
-                source_in_ticks: None,
-                source_out_ticks: None,
-                source_fps: asset_fmt.fps,
-                source_width: asset_fmt.width,
-                source_height: asset_fmt.height,
-                speed_percent,
-                reversed,
-                speed_keyframes: speed_keyframes.clone(),
-                retime_interpolation: RetimeInterpolation::Default,
-                maintain_audio_pitch: None,
-                enabled,
-                audio_channel: 1,
-                link_group_id,
-                label_name: None,
-                label_preset_index: None,
-                motion: MotionTransform::default(),
-                opacity: 100.0,
-                opacity_keyframes: Vec::new(),
-                blend_mode: BlendMode::Normal,
-                volume_db: adj.volume_db,
-                volume_keyframes: adj.volume_keyframes,
-                pan: adj.pan,
-                pan_keyframes: adj.pan_keyframes,
-                pitch_semitones: 0.0,
-                fade_in_frames: adj.audio_fade_in_frames,
-                fade_out_frames: adj.audio_fade_out_frames,
-                lumetri_effects: Vec::new(),
-                effects: audio_effects,
-                markers: Vec::new(),
-            };
             let pref_a = if lane < 0 { ((-lane) - 1) as usize } else { 0 };
-            tb.place_audio_clip(pref_a, a_clip, asset.audio_channels.max(1));
+            let audio_env_start = node
+                .attribute("audioStart")
+                .and_then(FcpTime::parse)
+                .unwrap_or(local_start);
+            let audio_env_dur = node
+                .attribute("audioDuration")
+                .and_then(FcpTime::parse)
+                .unwrap_or(dur_time);
+            let speed = if speed_percent.abs() > 1e-3 {
+                speed_percent / 100.0
+            } else {
+                1.0
+            };
+
+            if !audio_channel_sources.is_empty() {
+                let mut parent_audio_fx = Some(audio_effects);
+                for (idx, acs_node) in audio_channel_sources.iter().enumerate() {
+                    let channels: Vec<u32> = acs_node
+                        .attribute("srcCh")
+                        .map(|s| {
+                            s.split(',')
+                                .filter_map(|tok| tok.trim().parse::<u32>().ok())
+                                .filter(|&c| c > 0)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let first_ch = channels.first().copied().unwrap_or((idx as u32) + 1);
+                    let ch_width = (channels.len() as u32).max(1);
+                    let acs_active = acs_node
+                        .attribute("active")
+                        .map(|s| s != "0")
+                        .unwrap_or(true);
+                    let acs_enabled = acs_node
+                        .attribute("enabled")
+                        .map(|s| s != "0")
+                        .unwrap_or(true);
+                    let comp_enabled = enabled && acs_active && acs_enabled;
+
+                    let comp_start = acs_node
+                        .attribute("start")
+                        .and_then(FcpTime::parse)
+                        .unwrap_or(audio_env_start);
+                    let comp_dur = acs_node
+                        .attribute("duration")
+                        .and_then(FcpTime::parse)
+                        .unwrap_or(audio_env_dur);
+                    let comp_tl_offset_sec = timeline_offset.as_seconds()
+                        + (comp_start.as_seconds() - local_start.as_seconds()) / speed;
+                    let comp_tl_dur_sec = (comp_dur.as_seconds() / speed).max(0.0);
+                    let comp_start_frame = ((comp_tl_offset_sec - tb.tc_start.as_seconds())
+                        * tb.seq_fps.as_f64())
+                    .round()
+                    .max(0.0) as i64;
+                    let comp_end_frame = ((comp_tl_offset_sec + comp_tl_dur_sec
+                        - tb.tc_start.as_seconds())
+                        * tb.seq_fps.as_f64())
+                    .round()
+                    .max((comp_start_frame + 1) as f64)
+                        as i64;
+                    let (_, _, comp_src_in, comp_src_out, _) = parse_retiming_and_source_range(
+                        node,
+                        comp_start,
+                        comp_dur,
+                        asset.start,
+                        asset_fmt.fps,
+                    );
+
+                    let comp_adj = self.parse_clip_adjustments_and_effects(
+                        *acs_node,
+                        comp_start,
+                        comp_dur,
+                        tb.seq_fps,
+                        tb.seq_width,
+                        tb.seq_height,
+                        TrackKind::Audio,
+                    );
+                    let has_own_vol = acs_node
+                        .children()
+                        .any(|n| n.is_element() && n.has_tag_name("adjust-volume"));
+                    let has_own_pan = acs_node
+                        .children()
+                        .any(|n| n.is_element() && n.has_tag_name("adjust-panner"));
+
+                    let (vol_db, vol_kfs, fade_in, fade_out) = if has_own_vol {
+                        (
+                            comp_adj.volume_db,
+                            comp_adj.volume_keyframes,
+                            comp_adj.audio_fade_in_frames,
+                            comp_adj.audio_fade_out_frames,
+                        )
+                    } else {
+                        let shift = (local_start - comp_start).as_seconds();
+                        let kfs = adj
+                            .volume_keyframes
+                            .iter()
+                            .map(|kf| ScalarKeyframe {
+                                time_sec: kf.time_sec + shift,
+                                value: kf.value,
+                            })
+                            .collect();
+                        (
+                            adj.volume_db,
+                            kfs,
+                            adj.audio_fade_in_frames,
+                            adj.audio_fade_out_frames,
+                        )
+                    };
+                    let (pan, pan_kfs) = if has_own_pan {
+                        (comp_adj.pan, comp_adj.pan_keyframes)
+                    } else {
+                        let shift = (local_start - comp_start).as_seconds();
+                        let kfs = adj
+                            .pan_keyframes
+                            .iter()
+                            .map(|kf| ScalarKeyframe {
+                                time_sec: kf.time_sec + shift,
+                                value: kf.value,
+                            })
+                            .collect();
+                        (adj.pan, kfs)
+                    };
+
+                    let mut comp_fx = comp_adj.effects;
+                    if comp_enabled
+                        && let Some(pf) = parent_audio_fx.take()
+                    {
+                        comp_fx.extend(pf);
+                    }
+
+                    let a_clip = Clip {
+                        id: self.alloc_id("clip"),
+                        name: clip_name.clone(),
+                        media_id: asset.id.clone(),
+                        media_path: asset.path.clone(),
+                        media_kind: if emit_video {
+                            asset.media_kind
+                        } else {
+                            MediaKind::Audio
+                        },
+                        source_kind: ClipSourceKind::Media,
+                        active_angle: None,
+                        start_frame: comp_start_frame,
+                        end_frame: comp_end_frame,
+                        source_in_frame: comp_src_in,
+                        source_out_frame: comp_src_out,
+                        source_in_ticks: None,
+                        source_out_ticks: None,
+                        source_fps: asset_fmt.fps,
+                        source_width: asset_fmt.width,
+                        source_height: asset_fmt.height,
+                        speed_percent,
+                        reversed,
+                        speed_keyframes: speed_keyframes.clone(),
+                        retime_interpolation: RetimeInterpolation::Default,
+                        maintain_audio_pitch: None,
+                        enabled: comp_enabled,
+                        audio_channel: first_ch,
+                        link_group_id: link_group_id.clone(),
+                        label_name: None,
+                        label_preset_index: None,
+                        motion: MotionTransform::default(),
+                        opacity: 100.0,
+                        opacity_keyframes: Vec::new(),
+                        blend_mode: BlendMode::Normal,
+                        volume_db: vol_db,
+                        volume_keyframes: vol_kfs,
+                        pan,
+                        pan_keyframes: pan_kfs,
+                        pitch_semitones: 0.0,
+                        fade_in_frames: fade_in,
+                        fade_out_frames: fade_out,
+                        lumetri_effects: Vec::new(),
+                        effects: comp_fx,
+                        markers: Vec::new(),
+                        title_data: None,
+                    };
+                    tb.place_audio_clip(pref_a + idx, a_clip, ch_width);
+                }
+            } else {
+                let a_tl_offset_sec = timeline_offset.as_seconds()
+                    + (audio_env_start.as_seconds() - local_start.as_seconds()) / speed;
+                let a_tl_dur_sec = (audio_env_dur.as_seconds() / speed).max(0.0);
+                let a_start_frame = if audio_env_start == local_start {
+                    start_frame
+                } else {
+                    ((a_tl_offset_sec - tb.tc_start.as_seconds()) * tb.seq_fps.as_f64())
+                        .round()
+                        .max(0.0) as i64
+                };
+                let a_end_frame = if audio_env_start == local_start && audio_env_dur == dur_time {
+                    end_frame
+                } else {
+                    ((a_tl_offset_sec + a_tl_dur_sec - tb.tc_start.as_seconds())
+                        * tb.seq_fps.as_f64())
+                    .round()
+                    .max((a_start_frame + 1) as f64) as i64
+                };
+                let (a_src_in, a_src_out) =
+                    if audio_env_start == local_start && audio_env_dur == dur_time {
+                        (src_in_frame, src_out_frame)
+                    } else {
+                        let (_, _, si, so, _) = parse_retiming_and_source_range(
+                            node,
+                            audio_env_start,
+                            audio_env_dur,
+                            asset.start,
+                            asset_fmt.fps,
+                        );
+                        (si, so)
+                    };
+                let kf_shift = (local_start - audio_env_start).as_seconds();
+                let vol_kfs = if kf_shift.abs() > 1e-6 {
+                    adj.volume_keyframes
+                        .into_iter()
+                        .map(|kf| ScalarKeyframe {
+                            time_sec: kf.time_sec + kf_shift,
+                            value: kf.value,
+                        })
+                        .collect()
+                } else {
+                    adj.volume_keyframes
+                };
+                let pan_kfs = if kf_shift.abs() > 1e-6 {
+                    adj.pan_keyframes
+                        .into_iter()
+                        .map(|kf| ScalarKeyframe {
+                            time_sec: kf.time_sec + kf_shift,
+                            value: kf.value,
+                        })
+                        .collect()
+                } else {
+                    adj.pan_keyframes
+                };
+                let a_clip = Clip {
+                    id: self.alloc_id("clip"),
+                    name: clip_name,
+                    media_id: asset.id.clone(),
+                    media_path: asset.path.clone(),
+                    media_kind: if emit_video {
+                        asset.media_kind
+                    } else {
+                        MediaKind::Audio
+                    },
+                    source_kind: ClipSourceKind::Media,
+                    active_angle: None,
+                    start_frame: a_start_frame,
+                    end_frame: a_end_frame,
+                    source_in_frame: a_src_in,
+                    source_out_frame: a_src_out,
+                    source_in_ticks: None,
+                    source_out_ticks: None,
+                    source_fps: asset_fmt.fps,
+                    source_width: asset_fmt.width,
+                    source_height: asset_fmt.height,
+                    speed_percent,
+                    reversed,
+                    speed_keyframes: speed_keyframes.clone(),
+                    retime_interpolation: RetimeInterpolation::Default,
+                    maintain_audio_pitch: None,
+                    enabled,
+                    audio_channel: 1,
+                    link_group_id,
+                    label_name: None,
+                    label_preset_index: None,
+                    motion: MotionTransform::default(),
+                    opacity: 100.0,
+                    opacity_keyframes: Vec::new(),
+                    blend_mode: BlendMode::Normal,
+                    volume_db: adj.volume_db,
+                    volume_keyframes: vol_kfs,
+                    pan: adj.pan,
+                    pan_keyframes: pan_kfs,
+                    pitch_semitones: 0.0,
+                    fade_in_frames: adj.audio_fade_in_frames,
+                    fade_out_frames: adj.audio_fade_out_frames,
+                    lumetri_effects: Vec::new(),
+                    effects: audio_effects,
+                    markers: Vec::new(),
+                    title_data: None,
+                };
+                tb.place_audio_clip(pref_a, a_clip, asset.audio_channels.max(1));
+            }
         }
 
         self.collect_item_markers(node, timeline_offset, local_start, tb, markers);
@@ -1332,11 +1574,73 @@ impl ParseContext {
             return;
         };
         let Some(asset) = self.assets.get(ref_id).cloned() else {
-            // Could be a generator <video ref="r_effect"> — walk its connected children/markers anyway
+            // Native FCP 11 Adjustment Clip generator: <video ref="r_effect"> where effect uid="FFAdjustmentEffect"
             let local_start = node
                 .attribute("start")
                 .and_then(FcpTime::parse)
                 .unwrap_or(FcpTime::ZERO);
+            if is_video
+                && let Some(eff) = self.effects.get(ref_id).cloned()
+                && (eff.uid == "FFAdjustmentEffect"
+                    || eff.name.to_ascii_lowercase().contains("adjustment")
+                    || node
+                        .attribute("name")
+                        .is_some_and(|n| n.to_ascii_lowercase().contains("adjustment")))
+            {
+                let dur = node
+                    .attribute("duration")
+                    .and_then(FcpTime::parse)
+                    .unwrap_or(FcpTime::ZERO);
+                let start_frame = (timeline_offset - tb.tc_start).to_frames(tb.seq_fps).max(0);
+                let dur_frames = dur.to_frames(tb.seq_fps).max(1);
+                let clip_name = node
+                    .attribute("name")
+                    .filter(|s| !s.trim().is_empty())
+                    .or(fallback_name)
+                    .unwrap_or(&eff.name)
+                    .to_string();
+                let enabled =
+                    parent_enabled && node.attribute("enabled").map(|s| s != "0").unwrap_or(true);
+                let adj = self.parse_clip_adjustments_and_effects(
+                    node,
+                    local_start,
+                    dur,
+                    tb.seq_fps,
+                    tb.seq_width,
+                    tb.seq_height,
+                    TrackKind::Video,
+                );
+                let preferred_track = if lane > 0 { lane as usize } else { 0 };
+                tb.place_video_clip(
+                    preferred_track,
+                    Clip {
+                        id: self.alloc_id("adj"),
+                        name: clip_name,
+                        media_kind: MediaKind::Video,
+                        source_kind: ClipSourceKind::AdjustmentLayer,
+                        start_frame,
+                        end_frame: start_frame + dur_frames,
+                        source_in_frame: 0,
+                        source_out_frame: dur_frames,
+                        source_fps: tb.seq_fps,
+                        source_width: tb.seq_width,
+                        source_height: tb.seq_height,
+                        enabled,
+                        motion: adj.motion,
+                        opacity: adj.opacity,
+                        opacity_keyframes: adj.opacity_keyframes,
+                        blend_mode: adj.blend_mode,
+                        fade_in_frames: adj.video_fade_in_frames,
+                        fade_out_frames: adj.video_fade_out_frames,
+                        effects: adj.effects,
+                        ..Default::default()
+                    },
+                );
+                self.collect_item_markers(node, timeline_offset, local_start, tb, markers);
+                self.walk_connected_children(node, timeline_offset, local_start, tb, markers);
+                return;
+            }
+            // Other generator <video ref="r_effect"> — walk its connected children/markers anyway
             self.collect_item_markers(node, timeline_offset, local_start, tb, markers);
             self.walk_connected_children(node, timeline_offset, local_start, tb, markers);
             return;
@@ -1552,6 +1856,7 @@ impl ParseContext {
             lumetri_effects: Vec::new(),
             effects: own.effects,
             markers: Vec::new(),
+            title_data: None,
         };
 
         if is_video {
@@ -1715,6 +2020,7 @@ impl ParseContext {
             lumetri_effects: Vec::new(),
             effects: adj.effects,
             markers: Vec::new(),
+            title_data: None,
         };
         tb.place_video_clip(lane.max(0) as usize, v_clip);
 
@@ -1760,6 +2066,7 @@ impl ParseContext {
                 lumetri_effects: Vec::new(),
                 effects: Vec::new(),
                 markers: Vec::new(),
+                title_data: None,
             };
             tb.place_audio_clip(0, a_clip, 2);
         }
@@ -1935,6 +2242,7 @@ impl ParseContext {
             lumetri_effects: Vec::new(),
             effects: adj.effects,
             markers: Vec::new(),
+            title_data: None,
         };
         tb.place_video_clip(lane.max(0) as usize, v_clip);
 
@@ -1980,6 +2288,7 @@ impl ParseContext {
                 lumetri_effects: Vec::new(),
                 effects: Vec::new(),
                 markers: Vec::new(),
+                title_data: None,
             };
             tb.place_audio_clip(0, a_clip, 2);
         }
@@ -1992,6 +2301,7 @@ impl ParseContext {
         &mut self,
         node: Node<'_, '_>,
         timeline_offset: FcpTime,
+        lane: i32,
         tb: &mut TrackBuilder,
         markers: &mut Vec<Marker>,
     ) {
@@ -2005,48 +2315,150 @@ impl ParseContext {
             .unwrap_or(FcpTime::ZERO);
         let start_frame = (timeline_offset - tb.tc_start).to_frames(tb.seq_fps).max(0);
         let dur_frames = dur_time.to_frames(tb.seq_fps).max(1);
+        let enabled = node.attribute("enabled").map(|s| s != "0").unwrap_or(true);
 
-        let title_name = node
+        let effect_name: Option<String> = node
+            .attribute("ref")
+            .and_then(|rid| self.effects.get(rid))
+            .map(|e| e.name.clone());
+        let title_name: String = node
             .attribute("name")
             .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                node.attribute("ref")
-                    .and_then(|rid| self.effects.get(rid))
-                    .map(|e| e.name.as_str())
-            })
-            .unwrap_or("Title");
+            .map(str::to_string)
+            .or_else(|| effect_name.clone())
+            .unwrap_or_else(|| "Title".to_string());
 
         // Extract visible text inside <text><text-style>...</text-style></text>
-        let text_body: String = node
-            .descendants()
-            .filter(|n| {
-                n.is_element()
-                    && n.has_tag_name("text-style")
-                    && n.parent().is_some_and(|p| p.has_tag_name("text"))
-            })
-            .filter_map(|n| n.text())
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
+        let (text_body, style) = extract_fcpxml_text_and_style(node);
 
-        let comment = if text_body.is_empty() {
-            format!("Final Cut Pro Title: {title_name}")
+        let lower_name = title_name.to_ascii_lowercase();
+        let lower_fx = effect_name.as_deref().unwrap_or("").to_ascii_lowercase();
+        let is_adjustment = text_body.is_empty()
+            && (lower_name.contains("adjustment") || lower_fx.contains("adjustment"));
+
+        let adj = self.parse_clip_adjustments_and_effects(
+            node,
+            local_start,
+            dur_time,
+            tb.seq_fps,
+            tb.seq_width,
+            tb.seq_height,
+            TrackKind::Video,
+        );
+
+        let preferred_track = if lane > 0 { lane as usize } else { 0 };
+        if is_adjustment {
+            tb.place_video_clip(
+                preferred_track,
+                Clip {
+                    id: self.alloc_id("adj"),
+                    name: title_name.to_string(),
+                    media_kind: MediaKind::Video,
+                    source_kind: ClipSourceKind::AdjustmentLayer,
+                    start_frame,
+                    end_frame: start_frame + dur_frames,
+                    source_in_frame: 0,
+                    source_out_frame: dur_frames,
+                    source_fps: tb.seq_fps,
+                    source_width: tb.seq_width,
+                    source_height: tb.seq_height,
+                    enabled,
+                    motion: adj.motion,
+                    opacity: adj.opacity,
+                    opacity_keyframes: adj.opacity_keyframes,
+                    blend_mode: adj.blend_mode,
+                    effects: adj.effects,
+                    ..Default::default()
+                },
+            );
         } else {
-            format!("Final Cut Pro Title ({title_name}): \"{text_body}\"")
-        };
-
-        markers.push(Marker {
-            frame: start_frame,
-            duration_frames: dur_frames,
-            name: format!("Title: {title_name}"),
-            comment,
-            color: "Cyan".to_string(),
-            scope: MarkerScope::Sequence,
-        });
+            let final_text = if text_body.is_empty() {
+                title_name.to_string()
+            } else {
+                text_body.clone()
+            };
+            let display_name = final_text
+                .lines()
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(title_name.as_str())
+                .to_string();
+            tb.place_video_clip(
+                preferred_track,
+                Clip {
+                    id: self.alloc_id("title"),
+                    name: display_name,
+                    media_kind: MediaKind::Video,
+                    source_kind: ClipSourceKind::Title,
+                    start_frame,
+                    end_frame: start_frame + dur_frames,
+                    source_in_frame: 0,
+                    source_out_frame: dur_frames,
+                    source_fps: tb.seq_fps,
+                    source_width: tb.seq_width,
+                    source_height: tb.seq_height,
+                    enabled,
+                    motion: adj.motion,
+                    opacity: adj.opacity,
+                    opacity_keyframes: adj.opacity_keyframes,
+                    blend_mode: adj.blend_mode,
+                    effects: adj.effects,
+                    title_data: Some(TitleData {
+                        text: final_text,
+                        kind: TitleKind::Basic,
+                        style,
+                    }),
+                    ..Default::default()
+                },
+            );
+        }
 
         self.collect_item_markers(node, timeline_offset, local_start, tb, markers);
         self.walk_connected_children(node, timeline_offset, local_start, tb, markers);
+    }
+
+    fn parse_caption_item(
+        &mut self,
+        node: Node<'_, '_>,
+        timeline_offset: FcpTime,
+        lane: i32,
+        tb: &mut TrackBuilder,
+    ) {
+        let dur_time = node
+            .attribute("duration")
+            .and_then(FcpTime::parse)
+            .unwrap_or(FcpTime::ZERO);
+        let start_frame = (timeline_offset - tb.tc_start).to_frames(tb.seq_fps).max(0);
+        let dur_frames = dur_time.to_frames(tb.seq_fps).max(1);
+        let enabled = node.attribute("enabled").map(|s| s != "0").unwrap_or(true);
+        let role = node.attribute("role").unwrap_or("iTT");
+        let (text_body, style) = extract_fcpxml_text_and_style(node);
+        let text = if text_body.is_empty() {
+            node.attribute("name").unwrap_or("").trim().to_string()
+        } else {
+            text_body
+        };
+        if text.is_empty() {
+            return;
+        }
+        let language = role
+            .split("captionFormat=")
+            .nth(1)
+            .and_then(|rest| rest.split('.').nth(1))
+            .map(|s| s.split('&').next().unwrap_or(s).to_string())
+            .filter(|s| !s.is_empty());
+        let track_key = format!("{role}#{lane}");
+        let track_name = role.split('?').next().unwrap_or("Subtitles").to_string();
+        let cue = SubtitleCue {
+            id: self.alloc_id("cap"),
+            start_frame,
+            end_frame: start_frame + dur_frames,
+            text,
+            enabled,
+            style_override: None,
+        };
+        tb.add_caption(track_key, track_name, language, style, cue);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2849,6 +3261,7 @@ struct TrackBuilder {
     tc_start: FcpTime,
     video_tracks: Vec<Track>,
     audio_tracks: Vec<Track>,
+    subtitle_tracks: BTreeMap<String, SubtitleTrack>,
 }
 
 impl TrackBuilder {
@@ -2860,7 +3273,34 @@ impl TrackBuilder {
             tc_start,
             video_tracks: Vec::new(),
             audio_tracks: Vec::new(),
+            subtitle_tracks: BTreeMap::new(),
         }
+    }
+
+    fn add_caption(
+        &mut self,
+        track_key: String,
+        track_name: String,
+        language: Option<String>,
+        style: TextStyle,
+        cue: SubtitleCue,
+    ) {
+        let entry = self
+            .subtitle_tracks
+            .entry(track_key)
+            .or_insert_with(|| SubtitleTrack {
+                index: 1,
+                name: track_name,
+                language,
+                enabled: true,
+                locked: false,
+                style: style.clone(),
+                cues: Vec::new(),
+            });
+        if entry.style.is_empty() && !style.is_empty() {
+            entry.style = style;
+        }
+        entry.cues.push(cue);
     }
 
     fn ensure_video_track(&mut self, idx: usize) {
@@ -2948,7 +3388,7 @@ impl TrackBuilder {
         self.audio_tracks[track_idx].transitions.push(tr);
     }
 
-    fn finish(mut self) -> (Vec<Track>, Vec<Track>) {
+    fn finish(mut self) -> (Vec<Track>, Vec<Track>, Vec<SubtitleTrack>) {
         if self.video_tracks.is_empty() {
             self.ensure_video_track(0);
         }
@@ -2964,8 +3404,96 @@ impl TrackBuilder {
             t.clips.sort_by_key(|c| c.start_frame);
             t.transitions.sort_by_key(|tr| tr.start_frame);
         }
-        (self.video_tracks, self.audio_tracks)
+        let mut subs: Vec<SubtitleTrack> = self.subtitle_tracks.into_values().collect();
+        for (i, st) in subs.iter_mut().enumerate() {
+            st.index = i + 1;
+            st.cues.sort_by_key(|c| c.start_frame);
+        }
+        (self.video_tracks, self.audio_tracks, subs)
     }
+}
+
+/// Extract text content and `<text-style-def>` typography from an FCPXML `<title>` or `<caption>`.
+fn extract_fcpxml_text_and_style(node: Node<'_, '_>) -> (String, TextStyle) {
+    let mut style = TextStyle::default();
+    let mut style_defs: HashMap<&str, Node<'_, '_>> = HashMap::new();
+    for def in node
+        .descendants()
+        .filter(|n| n.is_element() && n.has_tag_name("text-style-def"))
+    {
+        if let Some(id) = def.attribute("id")
+            && let Some(ts) = def
+                .children()
+                .find(|c| c.is_element() && c.has_tag_name("text-style"))
+        {
+            style_defs.insert(id, ts);
+        }
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut first_ref: Option<&str> = None;
+    for text_el in node
+        .children()
+        .filter(|n| n.is_element() && n.has_tag_name("text"))
+    {
+        let mut line = String::new();
+        for ts in text_el
+            .children()
+            .filter(|n| n.is_element() && n.has_tag_name("text-style"))
+        {
+            if first_ref.is_none() {
+                first_ref = ts.attribute("ref");
+            }
+            if let Some(t) = ts.text() {
+                line.push_str(t);
+            }
+        }
+        let normalized = line.replace("\r\n", "\n").replace('\r', "\n");
+        if !normalized.trim().is_empty() {
+            lines.push(normalized);
+        }
+    }
+
+    let style_node = first_ref
+        .and_then(|r| style_defs.get(r).copied())
+        .or_else(|| style_defs.values().next().copied());
+    if let Some(sn) = style_node {
+        if let Some(f) = sn.attribute("font").filter(|s| !s.is_empty()) {
+            style.font_family = Some(f.to_string());
+        }
+        if let Some(fs) = sn.attribute("fontFace").filter(|s| !s.is_empty()) {
+            style.font_style = Some(fs.to_string());
+        }
+        if let Some(sz) = sn
+            .attribute("fontSize")
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+        {
+            style.font_size = Some(sz);
+        }
+        if let Some(fc) = sn.attribute("fontColor") {
+            let comps: Vec<f64> = fc
+                .split_whitespace()
+                .filter_map(|p| p.parse::<f64>().ok())
+                .collect();
+            if comps.len() >= 3 {
+                let to_u8 = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+                style.color_rgb = Some([to_u8(comps[0]), to_u8(comps[1]), to_u8(comps[2])]);
+            }
+        }
+        if let Some(al) = sn.attribute("alignment") {
+            style.alignment = match al.trim().to_ascii_lowercase().as_str() {
+                "left" => TextAlignment::Left,
+                "right" => TextAlignment::Right,
+                _ => TextAlignment::Center,
+            };
+        }
+        if sn.attribute("shadowColor").is_some() {
+            style.shadow_enabled = true;
+        }
+    }
+
+    (lines.join("\n"), style)
 }
 
 // ── Helper Parsers ──────────────────────────────────────────────────────

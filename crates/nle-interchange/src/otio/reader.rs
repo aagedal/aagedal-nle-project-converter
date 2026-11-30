@@ -308,6 +308,7 @@ impl<'a> OtioParseCtx<'a> {
                 mark_out: None,
                 video_tracks: Vec::new(),
                 audio_tracks: Vec::new(),
+                subtitle_tracks: Vec::new(),
                 audio_buses: Vec::new(),
                 markers: Vec::new(),
                 metadata: BTreeMap::new(),
@@ -397,6 +398,7 @@ impl<'a> OtioParseCtx<'a> {
             mark_out: None,
             video_tracks,
             audio_tracks,
+            subtitle_tracks: Vec::new(),
             audio_buses: Vec::new(),
             markers,
             metadata: BTreeMap::new(),
@@ -575,6 +577,7 @@ impl<'a> OtioParseCtx<'a> {
                             lumetri_effects: Vec::new(),
                             effects: Vec::new(),
                             markers: Vec::new(),
+                            title_data: None,
                         };
                         clips.push(clip);
                         cursor += dur_frames;
@@ -828,6 +831,7 @@ impl<'a> OtioParseCtx<'a> {
             lumetri_effects: Vec::new(),
             effects,
             markers: clip_markers,
+            title_data: None,
         };
 
         Some((clip, tl_dur_frames))

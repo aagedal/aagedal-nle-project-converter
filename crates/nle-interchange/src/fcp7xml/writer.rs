@@ -1,6 +1,6 @@
 use crate::fcpxml::time::{path_to_file_url, xml_escape};
 use nle_core::{
-    BlendMode, Clip, ClipSourceKind, ConversionMessage, ConversionOptions, ConversionReport,
+    BlendMode, Clip, ConversionMessage, ConversionOptions, ConversionReport,
     MediaAsset, NleError, NleFormat, NleResult, Project, ProjectBin, ProjectWriter, Rational,
     RetimeInterpolation, Sequence, SequenceKind, Transition, db_to_linear,
     flatten_nested_and_multicam_clips,
@@ -39,7 +39,7 @@ pub fn write_fcp7_xml_file(
         s.video_tracks.iter().chain(s.audio_tracks.iter()).any(|t| {
             t.clips
                 .iter()
-                .any(|c| c.source_kind != ClipSourceKind::Media)
+                .any(|c| c.source_kind.is_nested_container())
         })
     });
     let mut messages: Vec<ConversionMessage> = Vec::new();

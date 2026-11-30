@@ -2,7 +2,8 @@ use super::time::{FcpTime, path_to_file_url, xml_escape};
 use nle_core::{
     Clip, ClipSourceKind, ConversionMessage, ConversionOptions, ConversionReport, Marker,
     MediaAsset, MediaKind, NleError, NleFormat, NleResult, Project, ProjectWriter, Rational,
-    Sequence, SequenceKind, Transition, flatten_nested_and_multicam_clips,
+    Sequence, SequenceKind, SubtitleCue, SubtitleTrack, TextAlignment, TextStyle, Transition,
+    flatten_nested_and_multicam_clips,
 };
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -12,6 +13,9 @@ use std::path::Path;
 const FCP_CROSS_DISSOLVE_UID: &str = "FxPlug:4731E73A-8DAC-4113-9A30-AE85B1761265";
 const FCP_FADE_TO_COLOR_UID: &str = "FxPlug:641A7C1D-3932-4989-9997-2854B4445779";
 const FCP_AUDIO_CROSSFADE_UID: &str = "FFAudioTransition";
+const FCP_BASIC_TITLE_UID: &str =
+    ".../Titles.localized/Bumper:Opener.localized/Basic Title.localized/Basic Title.moti";
+const FCP_ADJUSTMENT_CLIP_UID: &str = "FFAdjustmentEffect";
 
 pub struct FcpXmlWriter;
 
@@ -71,14 +75,14 @@ pub fn write_fcpxml_file(
         for track in &seq.video_tracks {
             for clip in &track.clips {
                 if clip.source_kind == ClipSourceKind::Media {
-                    res.note_clip_usage(clip, true);
+                    res.note_clip_usage(clip, true, 0);
                 }
             }
         }
         for track in &seq.audio_tracks {
             for clip in &track.clips {
                 if clip.source_kind == ClipSourceKind::Media {
-                    res.note_clip_usage(clip, false);
+                    res.note_clip_usage(clip, false, track.audio_channels);
                 }
             }
         }
@@ -88,8 +92,17 @@ pub fn write_fcpxml_file(
     for seq in &selected {
         for track in seq.video_tracks.iter().chain(seq.audio_tracks.iter()) {
             for clip in &track.clips {
-                if clip.source_kind == ClipSourceKind::Media {
-                    res.ensure_asset_for_clip(clip);
+                match clip.source_kind {
+                    ClipSourceKind::Media => {
+                        res.ensure_asset_for_clip(clip);
+                    }
+                    ClipSourceKind::Title => {
+                        res.ensure_basic_title_effect();
+                    }
+                    ClipSourceKind::AdjustmentLayer => {
+                        res.ensure_adjustment_layer_effect();
+                    }
+                    _ => {}
                 }
                 for eff in &clip.effects {
                     res.ensure_clip_filter_effect(eff);
@@ -118,7 +131,7 @@ pub fn write_fcpxml_file(
     for seq in &selected {
         for track in seq.video_tracks.iter().chain(seq.audio_tracks.iter()) {
             for clip in &track.clips {
-                if clip.source_kind != ClipSourceKind::Media && !clip.media_id.is_empty() {
+                if clip.source_kind.is_nested_container() && !clip.media_id.is_empty() {
                     referenced_seq_ids.insert(clip.media_id.as_str());
                 }
             }
@@ -265,7 +278,7 @@ fn collect_target_sequences<'a>(
         if let Some(seq) = by_id.get(sid) {
             for track in seq.video_tracks.iter().chain(seq.audio_tracks.iter()) {
                 for clip in &track.clips {
-                    if clip.source_kind != ClipSourceKind::Media
+                    if clip.source_kind.is_nested_container()
                         && !clip.media_id.is_empty()
                         && by_id.contains_key(clip.media_id.as_str())
                         && chosen.insert(clip.media_id.as_str())
@@ -306,6 +319,7 @@ struct RegisteredAsset {
     has_video: bool,
     has_audio: bool,
     audio_channels: u32,
+    mono_audio_sources: bool,
     audio_sample_rate: u32,
     standard_metadata: BTreeMap<String, String>,
 }
@@ -326,6 +340,9 @@ struct ResourceRegistry<'a> {
     asset_order: Vec<String>,
     used_as_video: HashSet<String>,
     used_as_audio: HashSet<String>,
+    used_as_mono_audio: HashSet<String>,
+    seen_audio_channels: HashMap<String, HashSet<u32>>,
+    max_audio_channel: HashMap<String, u32>,
     effects: BTreeMap<String, RegisteredEffect>,
     media_seq_ids: HashMap<String, String>,
     /// `seq_id -> Vec<(angle_name, angle_id)>`
@@ -355,6 +372,9 @@ impl<'a> ResourceRegistry<'a> {
             asset_order: Vec::new(),
             used_as_video: HashSet::new(),
             used_as_audio: HashSet::new(),
+            used_as_mono_audio: HashSet::new(),
+            seen_audio_channels: HashMap::new(),
+            max_audio_channel: HashMap::new(),
             effects: BTreeMap::new(),
             media_seq_ids: HashMap::new(),
             multicam_angles: HashMap::new(),
@@ -385,11 +405,22 @@ impl<'a> ResourceRegistry<'a> {
         id
     }
 
-    fn note_clip_usage(&mut self, clip: &Clip, is_video: bool) {
+    fn note_clip_usage(&mut self, clip: &Clip, is_video: bool, track_audio_channels: u32) {
         let key = asset_key(&clip.media_path, &clip.name);
         if is_video {
             self.used_as_video.insert(key);
         } else {
+            if track_audio_channels == 1 {
+                self.used_as_mono_audio.insert(key.clone());
+            }
+            if clip.audio_channel > 0 {
+                self.seen_audio_channels
+                    .entry(key.clone())
+                    .or_default()
+                    .insert(clip.audio_channel);
+                let entry = self.max_audio_channel.entry(key.clone()).or_insert(0);
+                *entry = (*entry).max(clip.audio_channel);
+            }
             self.used_as_audio.insert(key);
         }
     }
@@ -410,7 +441,8 @@ impl<'a> ResourceRegistry<'a> {
     fn ensure_asset_for_clip(&mut self, clip: &Clip) -> String {
         let key = asset_key(&clip.media_path, &clip.name);
         if let Some(existing) = self.assets.get_mut(&key) {
-            let needed_dur = clip.source_out_frame.max(clip.duration_frames()).max(1);
+            // Only compare source_out_frame (which is in asset FPS, not timeline FPS)
+            let needed_dur = clip.source_out_frame.max(1);
             if existing.media_kind != MediaKind::Image && needed_dur > existing.duration_frames {
                 existing.duration_frames = needed_dur;
             }
@@ -426,7 +458,7 @@ impl<'a> ResourceRegistry<'a> {
         if let Some(ma) = matched {
             let rid = self.ensure_asset_from_media_asset(ma);
             if let Some(existing) = self.assets.get_mut(&key) {
-                let needed_dur = clip.source_out_frame.max(clip.duration_frames()).max(1);
+                let needed_dur = clip.source_out_frame.max(1);
                 if existing.media_kind != MediaKind::Image && needed_dur > existing.duration_frames
                 {
                     existing.duration_frames = needed_dur;
@@ -449,6 +481,20 @@ impl<'a> ResourceRegistry<'a> {
         } else {
             clip.source_out_frame.max(clip.duration_frames()).max(1)
         };
+        let observed_max_ch = self.max_audio_channel.get(&key).copied().unwrap_or(0);
+        let has_discrete_channels = self
+            .seen_audio_channels
+            .get(&key)
+            .map(|s| s.len() > 1)
+            .unwrap_or(false);
+        let audio_channels = if is_audio {
+            observed_max_ch.max(2)
+        } else {
+            0
+        };
+        let mono_audio_sources = is_audio
+            && audio_channels > 1
+            && (self.used_as_mono_audio.contains(&key) || has_discrete_channels);
         let reg = RegisteredAsset {
             res_id: rid.clone(),
             name: clip.name.clone(),
@@ -464,7 +510,8 @@ impl<'a> ResourceRegistry<'a> {
             duration_frames: dur_frames,
             has_video: is_video,
             has_audio: is_audio,
-            audio_channels: if is_audio { 2 } else { 0 },
+            audio_channels,
+            mono_audio_sources,
             audio_sample_rate: if is_audio { 48_000 } else { 0 },
             standard_metadata: BTreeMap::new(),
         };
@@ -499,6 +546,20 @@ impl<'a> ResourceRegistry<'a> {
         } else {
             ma.duration_frames.max(1)
         };
+        let observed_max_ch = self.max_audio_channel.get(&key).copied().unwrap_or(0);
+        let has_discrete_channels = self
+            .seen_audio_channels
+            .get(&key)
+            .map(|s| s.len() > 1)
+            .unwrap_or(false);
+        let audio_channels = if has_audio {
+            ma.audio_channels.max(observed_max_ch).max(1)
+        } else {
+            0
+        };
+        let mono_audio_sources = has_audio
+            && audio_channels > 1
+            && (self.used_as_mono_audio.contains(&key) || has_discrete_channels);
         let reg = RegisteredAsset {
             res_id: rid.clone(),
             name: ma.name.clone(),
@@ -514,11 +575,8 @@ impl<'a> ResourceRegistry<'a> {
             duration_frames: dur_frames,
             has_video,
             has_audio,
-            audio_channels: if has_audio {
-                ma.audio_channels.max(1)
-            } else {
-                0
-            },
+            audio_channels,
+            mono_audio_sources,
             audio_sample_rate: if has_audio {
                 if ma.audio_sample_rate > 0 {
                     ma.audio_sample_rate
@@ -615,6 +673,50 @@ impl<'a> ResourceRegistry<'a> {
         rid
     }
 
+    fn ensure_basic_title_effect(&mut self) -> String {
+        let key = format!("Basic Title|{FCP_BASIC_TITLE_UID}");
+        if let Some(e) = self.effects.get(&key) {
+            return e.res_id.clone();
+        }
+        let rid = self.alloc_res_id();
+        self.effects.insert(
+            key,
+            RegisteredEffect {
+                res_id: rid.clone(),
+                name: "Basic Title".to_string(),
+                uid: FCP_BASIC_TITLE_UID.to_string(),
+            },
+        );
+        rid
+    }
+
+    fn basic_title_effect_id(&self) -> Option<&str> {
+        let key = format!("Basic Title|{FCP_BASIC_TITLE_UID}");
+        self.effects.get(&key).map(|e| e.res_id.as_str())
+    }
+
+    fn ensure_adjustment_layer_effect(&mut self) -> String {
+        let key = format!("Adjustment Clip|{FCP_ADJUSTMENT_CLIP_UID}");
+        if let Some(e) = self.effects.get(&key) {
+            return e.res_id.clone();
+        }
+        let rid = self.alloc_res_id();
+        self.effects.insert(
+            key,
+            RegisteredEffect {
+                res_id: rid.clone(),
+                name: "Adjustment Clip".to_string(),
+                uid: FCP_ADJUSTMENT_CLIP_UID.to_string(),
+            },
+        );
+        rid
+    }
+
+    fn adjustment_layer_effect_id(&self) -> Option<&str> {
+        let key = format!("Adjustment Clip|{FCP_ADJUSTMENT_CLIP_UID}");
+        self.effects.get(&key).map(|e| e.res_id.as_str())
+    }
+
     fn audio_transition_effect_id(&self) -> Option<(&str, &str)> {
         let key = format!("Audio Crossfade|{FCP_AUDIO_CROSSFADE_UID}");
         self.effects
@@ -707,10 +809,17 @@ impl<'a> ResourceRegistry<'a> {
                 } else {
                     48_000
                 };
-                xml.push_str(&format!(
-                    " audioSources=\"1\" audioChannels=\"{}\" audioRate=\"{sample_rate}\"",
-                    a.audio_channels.max(1)
-                ));
+                if a.mono_audio_sources {
+                    xml.push_str(&format!(
+                        " audioSources=\"{}\" audioChannels=\"1\" audioRate=\"{sample_rate}\"",
+                        a.audio_channels.max(1)
+                    ));
+                } else {
+                    xml.push_str(&format!(
+                        " audioSources=\"1\" audioChannels=\"{}\" audioRate=\"{sample_rate}\"",
+                        a.audio_channels.max(1)
+                    ));
+                }
             }
             xml.push_str(">\n");
             let src_url = path_to_file_url(&a.path);
@@ -786,7 +895,20 @@ struct SpineSlot<'a> {
     local_start: FcpTime,
     kind: SpineSlotKind<'a>,
     connected: Vec<ConnectedItem<'a>>,
+    captions: Vec<ConnectedCaption<'a>>,
     markers: Vec<&'a Marker>,
+}
+
+struct ConnectedCaption<'a> {
+    lane: i32,
+    track: &'a SubtitleTrack,
+    cue: &'a SubtitleCue,
+}
+
+#[derive(Clone, Copy)]
+struct EmbeddedAudioChannel<'a> {
+    clip: &'a Clip,
+    track_channels: u32,
 }
 
 enum SpineSlotKind<'a> {
@@ -794,7 +916,7 @@ enum SpineSlotKind<'a> {
     Clip {
         clip: &'a Clip,
         has_embedded_audio: bool,
-        embedded_audio_clip: Option<&'a Clip>,
+        embedded_audio: Vec<EmbeddedAudioChannel<'a>>,
     },
 }
 
@@ -803,7 +925,7 @@ struct ConnectedItem<'a> {
     clip: &'a Clip,
     is_audio_only: bool,
     has_embedded_audio: bool,
-    embedded_audio_clip: Option<&'a Clip>,
+    embedded_audio: Vec<EmbeddedAudioChannel<'a>>,
 }
 
 fn write_multicam_media_resource(
@@ -856,10 +978,11 @@ fn write_multicam_media_resource(
                 None,
                 false,
                 true,
-                None,
+                &[],
                 seq,
                 res,
                 options,
+                &[],
                 &[],
                 &[],
                 10,
@@ -896,12 +1019,35 @@ fn write_sequence_element(
     ));
     xml.push_str(&format!("{pad}  <spine>\n"));
 
-    // Match video clips to paired audio clips so embedded audio isn't duplicated as detached lanes
+    // Match video clips to paired in-sync audio clips so embedded audio stays natively attached
+    // to the video <asset-clip> on the magnetic timeline (using audioStart/audioDuration +
+    // per-channel <audio-channel-source> for J/L-cuts, disabled channels, and per-channel
+    // volume/fades) instead of detaching onto separate <audio> lanes.
     let mut embedded_audio_ids: HashSet<(usize, usize)> = HashSet::new();
-    let mut video_embedded_audio: HashMap<(usize, usize), &Clip> = HashMap::new();
+    let mut video_embedded_audio: HashMap<(usize, usize), Vec<EmbeddedAudioChannel<'_>>> =
+        HashMap::new();
 
     for (vt_idx, vtrack) in seq.video_tracks.iter().enumerate() {
         for (vc_idx, vclip) in vtrack.clips.iter().enumerate() {
+            if !matches!(
+                vclip.source_kind,
+                ClipSourceKind::Media
+                    | ClipSourceKind::CompoundClip
+                    | ClipSourceKind::MulticamClip
+                    | ClipSourceKind::NestedSequence
+            ) {
+                continue;
+            }
+            let mut matching_audio: Vec<(usize, usize, &Clip, u32)> = Vec::new();
+            let mut claimed_channels: HashSet<u32> = HashSet::new();
+            let speed = if vclip.speed_percent.abs() > 1e-3 {
+                vclip.speed_percent / 100.0
+            } else {
+                1.0
+            };
+            let sync_tol_sec = (2.0 / seq.frame_rate.as_f64().max(1.0))
+                .max(2.0 / vclip.source_fps.as_f64().max(1.0));
+
             for (at_idx, atrack) in seq.audio_tracks.iter().enumerate() {
                 for (ac_idx, aclip) in atrack.clips.iter().enumerate() {
                     if embedded_audio_ids.contains(&(at_idx, ac_idx)) {
@@ -913,20 +1059,70 @@ fn write_sequence_element(
                         && ((vclip.source_kind == ClipSourceKind::Media
                             && asset_key(&vclip.media_path, &vclip.name)
                                 == asset_key(&aclip.media_path, &aclip.name))
-                            || (vclip.source_kind != ClipSourceKind::Media
+                            || (vclip.source_kind.is_nested_container()
                                 && vclip.media_id == aclip.media_id));
-                    let same_timing = vclip.start_frame == aclip.start_frame
-                        && vclip.end_frame == aclip.end_frame
-                        && vclip.source_in_frame == aclip.source_in_frame
-                        && (vclip.speed_percent - aclip.speed_percent).abs() < 0.01
-                        && vclip.reversed == aclip.reversed;
-                    if same_media && same_timing && (same_link || vclip.link_group_id.is_none()) {
-                        embedded_audio_ids.insert((at_idx, ac_idx));
-                        video_embedded_audio.insert((vt_idx, vc_idx), aclip);
-                        stats.audio_clips_converted += 1;
-                        break;
+                    if !same_media {
+                        continue;
+                    }
+                    let same_speed = (vclip.speed_percent - aclip.speed_percent).abs() < 0.01
+                        && vclip.reversed == aclip.reversed
+                        && vclip.speed_keyframes.len() == aclip.speed_keyframes.len();
+                    if !same_speed {
+                        continue;
+                    }
+
+                    let can_attach = if vclip.source_kind == ClipSourceKind::Media {
+                        let overlaps_video = aclip.start_frame < vclip.end_frame
+                            && aclip.end_frame > vclip.start_frame;
+                        if !same_link && !overlaps_video {
+                            false
+                        } else {
+                            let tl_delta_sec = (aclip.start_frame - vclip.start_frame) as f64
+                                / seq.frame_rate.as_f64().max(1.0);
+                            let v_src_sec =
+                                vclip.source_in_frame as f64 / vclip.source_fps.as_f64().max(1.0);
+                            let a_src_sec =
+                                aclip.source_in_frame as f64 / aclip.source_fps.as_f64().max(1.0);
+                            let in_sync =
+                                ((a_src_sec - v_src_sec) - tl_delta_sec * speed).abs() <= sync_tol_sec;
+                            in_sync
+                                && (same_link
+                                    || vclip.link_group_id.is_none()
+                                    || aclip.link_group_id.is_none())
+                        }
+                    } else {
+                        // Nested containers (<ref-clip>/<mc-clip>): require matching clip bounds
+                        vclip.start_frame == aclip.start_frame
+                            && vclip.end_frame == aclip.end_frame
+                            && vclip.source_in_frame == aclip.source_in_frame
+                            && (same_link || vclip.link_group_id.is_none())
+                    };
+
+                    if can_attach {
+                        let ch = aclip.audio_channel.max(1);
+                        if claimed_channels.insert(ch) {
+                            matching_audio.push((
+                                at_idx,
+                                ac_idx,
+                                aclip,
+                                atrack.audio_channels.max(1),
+                            ));
+                        }
                     }
                 }
+            }
+            if !matching_audio.is_empty() {
+                matching_audio.sort_by_key(|(_, _, c, _)| c.audio_channel.max(1));
+                let mut channels = Vec::with_capacity(matching_audio.len());
+                for (at_idx, ac_idx, aclip, track_channels) in matching_audio {
+                    embedded_audio_ids.insert((at_idx, ac_idx));
+                    stats.audio_clips_converted += 1;
+                    channels.push(EmbeddedAudioChannel {
+                        clip: aclip,
+                        track_channels,
+                    });
+                }
+                video_embedded_audio.insert((vt_idx, vc_idx), channels);
             }
         }
     }
@@ -948,21 +1144,25 @@ fn write_sequence_element(
                     local_start: FcpTime::ZERO,
                     kind: SpineSlotKind::Gap,
                     connected: Vec::new(),
+                    captions: Vec::new(),
                     markers: Vec::new(),
                 });
             }
             let local_start = clip_local_start_time(clip, res);
-            let emb_audio = video_embedded_audio.get(&(0, vc_idx)).copied();
+            let emb_audio = video_embedded_audio
+                .remove(&(0, vc_idx))
+                .unwrap_or_default();
             slots.push(SpineSlot {
                 start_frame: clip_start,
                 end_frame: clip_end,
                 local_start,
                 kind: SpineSlotKind::Clip {
                     clip,
-                    has_embedded_audio: emb_audio.is_some(),
-                    embedded_audio_clip: emb_audio,
+                    has_embedded_audio: !emb_audio.is_empty(),
+                    embedded_audio: emb_audio,
                 },
                 connected: Vec::new(),
+                captions: Vec::new(),
                 markers: Vec::new(),
             });
             cursor = clip_end.max(cursor);
@@ -976,6 +1176,7 @@ fn write_sequence_element(
             local_start: FcpTime::ZERO,
             kind: SpineSlotKind::Gap,
             connected: Vec::new(),
+            captions: Vec::new(),
             markers: Vec::new(),
         });
     }
@@ -985,13 +1186,15 @@ fn write_sequence_element(
         let lane = vt_idx as i32;
         for (vc_idx, clip) in vtrack.clips.iter().enumerate() {
             let slot_idx = find_anchor_slot(&slots, clip.start_frame.max(0));
-            let emb_audio = video_embedded_audio.get(&(vt_idx, vc_idx)).copied();
+            let emb_audio = video_embedded_audio
+                .remove(&(vt_idx, vc_idx))
+                .unwrap_or_default();
             slots[slot_idx].connected.push(ConnectedItem {
                 lane,
                 clip,
                 is_audio_only: false,
-                has_embedded_audio: emb_audio.is_some(),
-                embedded_audio_clip: emb_audio,
+                has_embedded_audio: !emb_audio.is_empty(),
+                embedded_audio: emb_audio,
             });
             stats.video_clips_converted += 1;
         }
@@ -1010,9 +1213,26 @@ fn write_sequence_element(
                 clip,
                 is_audio_only: true,
                 has_embedded_audio: true,
-                embedded_audio_clip: None,
+                embedded_audio: Vec::new(),
             });
             stats.audio_clips_converted += 1;
+        }
+    }
+
+    // Anchor subtitle / caption cues onto high positive lanes above video tracks
+    let caption_base_lane = (seq.video_tracks.len().max(1) as i32) + 1;
+    for (st_idx, strack) in seq.subtitle_tracks.iter().enumerate() {
+        let lane = caption_base_lane + (st_idx as i32);
+        for cue in &strack.cues {
+            if cue.duration_frames() <= 0 || cue.text.trim().is_empty() {
+                continue;
+            }
+            let slot_idx = find_anchor_slot(&slots, cue.start_frame.max(0));
+            slots[slot_idx].captions.push(ConnectedCaption {
+                lane,
+                track: strack,
+                cue,
+            });
         }
     }
 
@@ -1022,6 +1242,19 @@ fn write_sequence_element(
             let slot_idx = find_anchor_slot(&slots, m.frame.max(0));
             slots[slot_idx].markers.push(m);
         }
+    }
+
+    // Drop an empty trailing gap when connected clips/audio extend past V1's last clip —
+    // in Final Cut Pro connected items can overhang the end of the primary spine without
+    // a trailing <gap> (and an extraneous gap after a tail transition triggers FCP warnings).
+    if slots.len() > 1
+        && let Some(last) = slots.last()
+        && matches!(last.kind, SpineSlotKind::Gap)
+        && last.connected.is_empty()
+        && last.captions.is_empty()
+        && last.markers.is_empty()
+    {
+        slots.pop();
     }
 
     // Index V1 and A1 transitions by cut point (including head fade-ins at s_idx == 0 and tail fade-outs!)
@@ -1109,7 +1342,8 @@ fn write_sequence_element(
                     (slot.end_frame - slot.start_frame).max(1),
                     seq.frame_rate,
                 );
-                if slot.connected.is_empty() && slot.markers.is_empty() {
+                if slot.connected.is_empty() && slot.captions.is_empty() && slot.markers.is_empty()
+                {
                     xml.push_str(&format!(
                         "{pad}    <gap name=\"Gap\" offset=\"{}\" start=\"0s\" duration=\"{}\"/>\n",
                         slot_offset.to_fcpxml_string(),
@@ -1133,16 +1367,25 @@ fn write_sequence_element(
                             Some(conn.lane),
                             conn.is_audio_only,
                             conn.has_embedded_audio,
-                            conn.embedded_audio_clip,
+                            &conn.embedded_audio,
                             seq,
                             res,
                             options,
+                            &[],
                             &[],
                             &[],
                             indent + 6,
                             xml,
                             stats,
                         );
+                    }
+                    for cap in &slot.captions {
+                        let rel_off = slot.local_start
+                            + FcpTime::from_frames(
+                                cap.cue.start_frame - slot.start_frame,
+                                seq.frame_rate,
+                            );
+                        write_caption_element(cap, rel_off, seq.frame_rate, indent + 6, xml);
                     }
                     for m in &slot.markers {
                         let m_start = slot.local_start
@@ -1156,7 +1399,7 @@ fn write_sequence_element(
             SpineSlotKind::Clip {
                 clip,
                 has_embedded_audio,
-                embedded_audio_clip,
+                embedded_audio,
             } => {
                 write_clip_element(
                     clip,
@@ -1164,11 +1407,12 @@ fn write_sequence_element(
                     None,
                     false,
                     *has_embedded_audio,
-                    *embedded_audio_clip,
+                    embedded_audio,
                     seq,
                     res,
                     options,
                     &slot.connected,
+                    &slot.captions,
                     &slot.markers,
                     indent + 4,
                     xml,
@@ -1231,11 +1475,12 @@ fn write_clip_element(
     lane: Option<i32>,
     is_audio_only: bool,
     has_embedded_audio: bool,
-    embedded_audio_clip: Option<&Clip>,
+    embedded_audio: &[EmbeddedAudioChannel<'_>],
     seq: &Sequence,
     res: &ResourceRegistry<'_>,
     options: &ConversionOptions,
     connected: &[ConnectedItem<'_>],
+    captions: &[ConnectedCaption<'_>],
     seq_markers: &[&Marker],
     indent: usize,
     xml: &mut String,
@@ -1248,6 +1493,18 @@ fn write_clip_element(
     let enabled_attr = if clip.enabled { "" } else { " enabled=\"0\"" };
 
     let (tag, ref_id, mc_angle_id, disable_audio_on_av_asset) = match clip.source_kind {
+        ClipSourceKind::Title => {
+            let Some(eid) = res.basic_title_effect_id() else {
+                return;
+            };
+            ("title", eid, None, false)
+        }
+        ClipSourceKind::AdjustmentLayer => {
+            let Some(eid) = res.adjustment_layer_effect_id() else {
+                return;
+            };
+            ("video", eid, None, false)
+        }
         ClipSourceKind::CompoundClip | ClipSourceKind::NestedSequence => {
             if let Some(mid) = res.media_seq_ids.get(&clip.media_id) {
                 ("ref-clip", mid.as_str(), None, false)
@@ -1281,30 +1538,119 @@ fn write_clip_element(
             let Some(reg) = res.lookup_asset_for_clip(clip) else {
                 return;
             };
-            let mute_av_audio =
-                !is_audio_only && !has_embedded_audio && reg.has_video && reg.has_audio;
-            ("asset-clip", reg.res_id.as_str(), None, mute_av_audio)
+            if is_audio_only {
+                // FCPXML 1.11: audio-only reference to an A/V (or audio) asset MUST use <audio>,
+                // because <asset-clip> does not support srcEnable="audio" and would import video.
+                ("audio", reg.res_id.as_str(), None, false)
+            } else {
+                let mute_av_audio = !has_embedded_audio && reg.has_video && reg.has_audio;
+                ("asset-clip", reg.res_id.as_str(), None, mute_av_audio)
+            }
         }
     };
 
-    let src_enable_attr = if tag == "asset-clip" && is_audio_only {
-        if res
-            .lookup_asset_for_clip(clip)
-            .map(|a| a.has_video)
-            .unwrap_or(false)
-        {
-            " srcEnable=\"audio\""
+    let asset_reg = res.lookup_asset_for_clip(clip);
+    let total_asset_ch = asset_reg.map(|a| a.audio_channels).unwrap_or(2).max(1);
+    let asset_start = asset_reg
+        .map(|a| FcpTime::from_frames(a.start_tc_frame, a.fps))
+        .unwrap_or(FcpTime::ZERO);
+    let asset_end = asset_reg.and_then(|a| {
+        if a.media_kind == MediaKind::Image || a.duration_frames <= 0 {
+            None
         } else {
-            ""
+            Some(asset_start + FcpTime::from_frames(a.duration_frames, a.fps))
         }
-    } else if tag == "asset-clip" && disable_audio_on_av_asset {
-        " srcEnable=\"video\""
+    });
+
+    // Compute clamped per-channel source ranges and overall audio envelope for attached audio
+    // on <asset-clip> (supports J/L-cut split edits via audioStart/audioDuration + per-channel
+    // <audio-channel-source>).
+    let mut channel_ranges: Vec<(EmbeddedAudioChannel<'_>, FcpTime, FcpTime)> =
+        Vec::with_capacity(embedded_audio.len());
+    if tag == "asset-clip" && !embedded_audio.is_empty() {
+        for &emb in embedded_audio {
+            let raw_start = local_start
+                + FcpTime::from_frames(emb.clip.start_frame - clip.start_frame, seq.frame_rate);
+            let raw_end =
+                raw_start + FcpTime::from_frames(emb.clip.duration_frames().max(1), seq.frame_rate);
+            let c_start = if raw_start.as_seconds() < asset_start.as_seconds() {
+                asset_start
+            } else {
+                raw_start
+            };
+            let mut c_end = if let Some(ae) = asset_end {
+                if raw_end.as_seconds() > ae.as_seconds() {
+                    ae
+                } else {
+                    raw_end
+                }
+            } else {
+                raw_end
+            };
+            if c_end.as_seconds() <= c_start.as_seconds() {
+                c_end = c_start + FcpTime::from_frames(1, seq.frame_rate);
+            }
+            channel_ranges.push((emb, c_start, c_end - c_start));
+        }
+    }
+
+    let use_channel_sources = tag == "asset-clip"
+        && !channel_ranges.is_empty()
+        && (channel_ranges.len() > 1
+            || channel_ranges.iter().any(|(e, _, _)| !e.clip.enabled)
+            || (total_asset_ch > 1 && channel_ranges[0].0.track_channels < total_asset_ch));
+
+    let mut audio_env_start = local_start;
+    let mut audio_env_dur = dur;
+    let mut audio_timing_attrs = String::new();
+    if tag == "asset-clip" && !channel_ranges.is_empty() {
+        let mut min_start: Option<FcpTime> = None;
+        let mut max_end: Option<FcpTime> = None;
+        for (emb, c_start, c_dur) in &channel_ranges {
+            if !emb.clip.enabled {
+                continue;
+            }
+            let c_end = *c_start + *c_dur;
+            min_start = Some(match min_start {
+                Some(prev) if prev.as_seconds() <= c_start.as_seconds() => prev,
+                _ => *c_start,
+            });
+            max_end = Some(match max_end {
+                Some(prev) if prev.as_seconds() >= c_end.as_seconds() => prev,
+                _ => c_end,
+            });
+        }
+        if let (Some(ms), Some(me)) = (min_start, max_end)
+            && me.as_seconds() > ms.as_seconds()
+        {
+            audio_env_start = ms;
+            audio_env_dur = me - ms;
+            if audio_env_start != local_start || audio_env_dur != dur {
+                audio_timing_attrs = format!(
+                    " audioStart=\"{}\" audioDuration=\"{}\"",
+                    audio_env_start.to_fcpxml_string(),
+                    audio_env_dur.to_fcpxml_string()
+                );
+            }
+        }
+    }
+
+    let src_ch_attr = if tag == "audio" {
+        let max_ch = total_asset_ch;
+        let ch = clip.audio_channel.clamp(1, max_ch);
+        if max_ch == 1 {
+            " srcCh=\"1\"".to_string()
+        } else if clip.audio_channel > 0 {
+            format!(" srcCh=\"{ch}\"")
+        } else {
+            String::new()
+        }
     } else {
-        ""
+        String::new()
     };
 
     xml.push_str(&format!(
-        "{pad}<{tag} ref=\"{ref_id}\"{lane_attr} offset=\"{}\" name=\"{}\" start=\"{}\" duration=\"{}\"{src_enable_attr}{enabled_attr}>\n",
+        "{pad}<{tag} ref=\"{ref_id}\"{lane_attr} offset=\"{}\" name=\"{}\" start=\"{}\" duration=\"{}\"{audio_timing_attrs}{src_ch_attr}{enabled_attr}>\n",
         offset.to_fcpxml_string(),
         xml_escape(&clip.name),
         local_start.to_fcpxml_string(),
@@ -1312,6 +1658,15 @@ fn write_clip_element(
     ));
 
     let cpad = " ".repeat(indent + 2);
+    // Per FCPXML 1.11 DTD, <title> requires (param*, text*, text-style-def*, note?, adjust-*, ...)
+    if clip.source_kind == ClipSourceKind::Title {
+        let td = clip.title_data.as_ref();
+        let text = td.map(|t| t.text.as_str()).unwrap_or(&clip.name);
+        let default_style = TextStyle::default();
+        let style = td.map(|t| &t.style).unwrap_or(&default_style);
+        let ts_id = format!("ts_{}", sanitize_xml_id(&clip.id));
+        write_fcpxml_text_and_style_def(text, style, &ts_id, &cpad, xml);
+    }
     let is_mc_clip = tag == "mc-clip";
     // Per FCPXML 1.11 DTD, <mc-clip> places video intrinsic params and <filter-video> inside <mc-source>,
     // whereas <asset-clip> and <ref-clip> place them directly under the clip element.
@@ -1559,76 +1914,24 @@ fn write_clip_element(
         }
     }
 
-    // 4b. Audio Volume & Fade Handles (<adjust-volume>) — follows video intrinsic params per FCPXML DTD
-    let audio_src = if is_audio_only {
-        Some(clip)
-    } else {
-        embedded_audio_clip
-    };
-    if let Some(ac) = audio_src {
-        let has_vol = ac.volume_db.abs() > 1e-3;
-        let has_vol_kfs = ac.volume_keyframes.len() > 1;
-        let has_fades = ac.fade_in_frames > 0 || ac.fade_out_frames > 0;
-        if has_vol || has_vol_kfs || has_fades {
-            let amt_str = format_fcpxml_db(ac.volume_db);
-            if !has_vol_kfs && !has_fades {
-                xml.push_str(&format!("{cpad}<adjust-volume amount=\"{amt_str}\"/>\n"));
-            } else {
-                xml.push_str(&format!("{cpad}<adjust-volume amount=\"{amt_str}\">\n"));
-                xml.push_str(&format!("{cpad}  <param name=\"amount\">\n"));
-                if ac.fade_in_frames > 0 {
-                    let fd = FcpTime::from_frames(ac.fade_in_frames, seq.frame_rate);
-                    xml.push_str(&format!(
-                        "{cpad}    <fadeIn type=\"easeIn\" duration=\"{}\"/>\n",
-                        fd.to_fcpxml_string()
-                    ));
-                }
-                if ac.fade_out_frames > 0 {
-                    let fd = FcpTime::from_frames(ac.fade_out_frames, seq.frame_rate);
-                    xml.push_str(&format!(
-                        "{cpad}    <fadeOut type=\"easeOut\" duration=\"{}\"/>\n",
-                        fd.to_fcpxml_string()
-                    ));
-                }
-                if has_vol_kfs {
-                    xml.push_str(&format!("{cpad}    <keyframeAnimation>\n"));
-                    for kf in &ac.volume_keyframes {
-                        let t = fcpxml_kf_time(local_start, kf.time_sec, seq.frame_rate);
-                        xml.push_str(&format!(
-                            "{cpad}      <keyframe time=\"{}\" value=\"{}\"/>\n",
-                            t.to_fcpxml_string(),
-                            format_fcpxml_db(kf.value)
-                        ));
-                    }
-                    xml.push_str(&format!("{cpad}    </keyframeAnimation>\n"));
-                }
-                xml.push_str(&format!("{cpad}  </param>\n"));
-                xml.push_str(&format!("{cpad}</adjust-volume>\n"));
-            }
-        }
-        let has_pan = ac.pan.abs() > 1e-3;
-        let has_pan_kfs = ac.pan_keyframes.len() > 1;
-        if has_pan || has_pan_kfs {
-            let pan_val = ac.pan.clamp(-100.0, 100.0);
-            if !has_pan_kfs {
-                xml.push_str(&format!("{cpad}<adjust-panner amount=\"{pan_val:.2}\"/>\n"));
-            } else {
-                xml.push_str(&format!("{cpad}<adjust-panner amount=\"{pan_val:.2}\">\n"));
-                xml.push_str(&format!(
-                    "{cpad}  <param name=\"amount\">\n{cpad}    <keyframeAnimation>\n"
-                ));
-                for kf in &ac.pan_keyframes {
-                    let t = fcpxml_kf_time(local_start, kf.time_sec, seq.frame_rate);
-                    xml.push_str(&format!(
-                        "{cpad}      <keyframe time=\"{}\" value=\"{:.2}\"/>\n",
-                        t.to_fcpxml_string(),
-                        kf.value.clamp(-100.0, 100.0)
-                    ));
-                }
-                xml.push_str(&format!(
-                    "{cpad}    </keyframeAnimation>\n{cpad}  </param>\n{cpad}</adjust-panner>\n"
-                ));
-            }
+    // 4b. Audio Volume & Fade Handles (<adjust-volume>) — follows video intrinsic params per FCPXML DTD.
+    // When multi-channel <audio-channel-source> elements are emitted below, each channel carries its own
+    // <adjust-volume>/<adjust-panner> instead of duplicating them on the parent <asset-clip>.
+    if !use_channel_sources {
+        let (audio_src, audio_ref_start) = if is_audio_only {
+            (Some(clip), local_start)
+        } else {
+            (
+                embedded_audio.first().map(|e| e.clip),
+                if tag == "asset-clip" {
+                    audio_env_start
+                } else {
+                    local_start
+                },
+            )
+        };
+        if let Some(ac) = audio_src {
+            write_audio_adjustments_xml(ac, audio_ref_start, seq.frame_rate, &cpad, xml);
         }
     }
 
@@ -1671,7 +1974,7 @@ fn write_clip_element(
         }
     }
 
-    // 6. Connected clips anchored to this clip
+    // 6. Connected clips & captions anchored to this clip
     for conn in connected {
         let rel_off = local_start
             + FcpTime::from_frames(conn.clip.start_frame - clip.start_frame, seq.frame_rate);
@@ -1681,16 +1984,22 @@ fn write_clip_element(
             Some(conn.lane),
             conn.is_audio_only,
             conn.has_embedded_audio,
-            conn.embedded_audio_clip,
+            &conn.embedded_audio,
             seq,
             res,
             options,
+            &[],
             &[],
             &[],
             indent + 2,
             xml,
             stats,
         );
+    }
+    for cap in captions {
+        let rel_off = local_start
+            + FcpTime::from_frames(cap.cue.start_frame - clip.start_frame, seq.frame_rate);
+        write_caption_element(cap, rel_off, seq.frame_rate, indent + 2, xml);
     }
 
     // 7. Sequence markers falling within this clip + clip-level markers
@@ -1705,6 +2014,98 @@ fn write_clip_element(
             let m_start = local_start + FcpTime::from_frames(m.frame, seq.frame_rate);
             write_marker_element(m, m_start, seq.frame_rate, indent + 2, xml);
             stats.markers_written += 1;
+        }
+    }
+
+    // 7b. Attached per-channel <audio-channel-source> components (or mute all channels on video-only clips).
+    // Per FCPXML 1.11 DTD, <audio-channel-source> follows anchored clips & markers and precedes <filter-video>.
+    if tag == "asset-clip" && use_channel_sources {
+        let mut by_ch: BTreeMap<u32, (EmbeddedAudioChannel<'_>, FcpTime, FcpTime)> =
+            BTreeMap::new();
+        for &(emb, c_start, c_dur) in &channel_ranges {
+            let ch = emb.clip.audio_channel.clamp(1, total_asset_ch);
+            by_ch.entry(ch).or_insert((emb, c_start, c_dur));
+        }
+        let inner_pad = format!("{cpad}  ");
+        let mut ch = 1u32;
+        while ch <= total_asset_ch {
+            let role = if total_asset_ch > 1 {
+                format!("dialogue.dialogue-{ch}")
+            } else {
+                "dialogue".to_string()
+            };
+            if let Some(&(emb, c_start, c_dur)) = by_ch.get(&ch) {
+                // Only span multiple channels (e.g. "1, 2") when no subsequent channel inside that
+                // span has its own discrete audio clip (Premiere Standard tracks report width=2
+                // even when holding discrete mono MXF channels on A1..A4).
+                let span_clear = emb.track_channels > 1
+                    && ch + emb.track_channels - 1 <= total_asset_ch
+                    && ((ch + 1)..(ch + emb.track_channels)).all(|c| !by_ch.contains_key(&c));
+                let width = if span_clear { emb.track_channels } else { 1 };
+                let src_ch = if width == 1 {
+                    ch.to_string()
+                } else {
+                    (ch..ch + width)
+                        .map(|c| c.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                if !emb.clip.enabled {
+                    xml.push_str(&format!(
+                        "{cpad}<audio-channel-source srcCh=\"{src_ch}\" role=\"{role}\" active=\"0\"/>\n"
+                    ));
+                } else {
+                    let timing = if c_start != audio_env_start || c_dur != audio_env_dur {
+                        format!(
+                            " start=\"{}\" duration=\"{}\"",
+                            c_start.to_fcpxml_string(),
+                            c_dur.to_fcpxml_string()
+                        )
+                    } else {
+                        String::new()
+                    };
+                    let mut inner = String::new();
+                    write_audio_adjustments_xml(
+                        emb.clip,
+                        c_start,
+                        seq.frame_rate,
+                        &inner_pad,
+                        &mut inner,
+                    );
+                    if inner.is_empty() {
+                        xml.push_str(&format!(
+                            "{cpad}<audio-channel-source srcCh=\"{src_ch}\" role=\"{role}\"{timing}/>\n"
+                        ));
+                    } else {
+                        xml.push_str(&format!(
+                            "{cpad}<audio-channel-source srcCh=\"{src_ch}\" role=\"{role}\"{timing}>\n{inner}{cpad}</audio-channel-source>\n"
+                        ));
+                    }
+                }
+                ch += width;
+            } else {
+                xml.push_str(&format!(
+                    "{cpad}<audio-channel-source srcCh=\"{ch}\" role=\"{role}\" active=\"0\"/>\n"
+                ));
+                ch += 1;
+            }
+        }
+    } else if tag == "asset-clip" && disable_audio_on_av_asset {
+        let is_mono_sources = asset_reg.map(|a| a.mono_audio_sources).unwrap_or(false);
+        if total_asset_ch == 2 && !is_mono_sources {
+            xml.push_str(&format!(
+                "{cpad}<audio-channel-source srcCh=\"1, 2\" role=\"dialogue\" active=\"0\"/>\n"
+            ));
+        } else if total_asset_ch == 1 {
+            xml.push_str(&format!(
+                "{cpad}<audio-channel-source srcCh=\"1\" role=\"dialogue\" active=\"0\"/>\n"
+            ));
+        } else {
+            for i in 1..=total_asset_ch {
+                xml.push_str(&format!(
+                    "{cpad}<audio-channel-source srcCh=\"{i}\" role=\"dialogue.dialogue-{i}\" active=\"0\"/>\n"
+                ));
+            }
         }
     }
 
@@ -1730,6 +2131,185 @@ fn write_clip_element(
     }
 
     xml.push_str(&format!("{pad}</{tag}>\n"));
+}
+
+fn write_audio_adjustments_xml(
+    ac: &Clip,
+    ref_start: FcpTime,
+    seq_fps: Rational,
+    cpad: &str,
+    xml: &mut String,
+) {
+    let has_vol = ac.volume_db.abs() > 1e-3;
+    let has_vol_kfs = ac.volume_keyframes.len() > 1;
+    let has_fades = ac.fade_in_frames > 0 || ac.fade_out_frames > 0;
+    if has_vol || has_vol_kfs || has_fades {
+        let amt_str = format_fcpxml_db(ac.volume_db);
+        if !has_vol_kfs && !has_fades {
+            xml.push_str(&format!("{cpad}<adjust-volume amount=\"{amt_str}\"/>\n"));
+        } else {
+            xml.push_str(&format!("{cpad}<adjust-volume amount=\"{amt_str}\">\n"));
+            xml.push_str(&format!("{cpad}  <param name=\"amount\">\n"));
+            if ac.fade_in_frames > 0 {
+                let fd = FcpTime::from_frames(ac.fade_in_frames, seq_fps);
+                xml.push_str(&format!(
+                    "{cpad}    <fadeIn type=\"easeIn\" duration=\"{}\"/>\n",
+                    fd.to_fcpxml_string()
+                ));
+            }
+            if ac.fade_out_frames > 0 {
+                let fd = FcpTime::from_frames(ac.fade_out_frames, seq_fps);
+                xml.push_str(&format!(
+                    "{cpad}    <fadeOut type=\"easeOut\" duration=\"{}\"/>\n",
+                    fd.to_fcpxml_string()
+                ));
+            }
+            if has_vol_kfs {
+                xml.push_str(&format!("{cpad}    <keyframeAnimation>\n"));
+                for kf in &ac.volume_keyframes {
+                    let t = fcpxml_kf_time(ref_start, kf.time_sec, seq_fps);
+                    xml.push_str(&format!(
+                        "{cpad}      <keyframe time=\"{}\" value=\"{}\"/>\n",
+                        t.to_fcpxml_string(),
+                        format_fcpxml_db(kf.value)
+                    ));
+                }
+                xml.push_str(&format!("{cpad}    </keyframeAnimation>\n"));
+            }
+            xml.push_str(&format!("{cpad}  </param>\n"));
+            xml.push_str(&format!("{cpad}</adjust-volume>\n"));
+        }
+    }
+    let has_pan = ac.pan.abs() > 1e-3;
+    let has_pan_kfs = ac.pan_keyframes.len() > 1;
+    if has_pan || has_pan_kfs {
+        let pan_val = ac.pan.clamp(-100.0, 100.0);
+        if !has_pan_kfs {
+            xml.push_str(&format!("{cpad}<adjust-panner amount=\"{pan_val:.2}\"/>\n"));
+        } else {
+            xml.push_str(&format!("{cpad}<adjust-panner amount=\"{pan_val:.2}\">\n"));
+            xml.push_str(&format!(
+                "{cpad}  <param name=\"amount\">\n{cpad}    <keyframeAnimation>\n"
+            ));
+            for kf in &ac.pan_keyframes {
+                let t = fcpxml_kf_time(ref_start, kf.time_sec, seq_fps);
+                xml.push_str(&format!(
+                    "{cpad}      <keyframe time=\"{}\" value=\"{:.2}\"/>\n",
+                    t.to_fcpxml_string(),
+                    kf.value.clamp(-100.0, 100.0)
+                ));
+            }
+            xml.push_str(&format!(
+                "{cpad}    </keyframeAnimation>\n{cpad}  </param>\n{cpad}</adjust-panner>\n"
+            ));
+        }
+    }
+}
+
+fn sanitize_xml_id(raw: &str) -> String {
+    let s: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    if s.is_empty() { "1".to_string() } else { s }
+}
+
+fn write_fcpxml_text_and_style_def(
+    text: &str,
+    style: &TextStyle,
+    ts_id: &str,
+    pad: &str,
+    xml: &mut String,
+) {
+    xml.push_str(&format!(
+        "{pad}<text>\n{pad}  <text-style ref=\"{ts_id}\">{}</text-style>\n{pad}</text>\n",
+        xml_escape(text)
+    ));
+    let mut attrs = String::new();
+    // DaVinci Resolve bundles "Open Sans" privately inside Resolve.app; on macOS without it
+    // installed, Final Cut Pro drops the font descriptor and falls back to microscopic 12pt text.
+    let (mapped_font, mapped_face) = match style.font_family.as_deref() {
+        Some(f) if f.eq_ignore_ascii_case("Open Sans") => {
+            let face = match style.font_style.as_deref() {
+                Some(fs) if fs.eq_ignore_ascii_case("Semibold") => Some("Medium"),
+                other => other,
+            };
+            (Some("Helvetica Neue"), face)
+        }
+        other => (other, style.font_style.as_deref()),
+    };
+    if let Some(f) = mapped_font {
+        attrs.push_str(&format!(" font=\"{}\"", xml_escape(f)));
+    }
+    if let Some(fs) = mapped_face {
+        attrs.push_str(&format!(" fontFace=\"{}\"", xml_escape(fs)));
+    }
+    if let Some(sz) = style.font_size {
+        if (sz - sz.round()).abs() < 0.05 {
+            attrs.push_str(&format!(" fontSize=\"{}\"", sz.round() as i64));
+        } else {
+            attrs.push_str(&format!(" fontSize=\"{sz:.1}\""));
+        }
+    }
+    if let Some([r, g, b]) = style.color_rgb {
+        attrs.push_str(&format!(
+            " fontColor=\"{:.4} {:.4} {:.4} 1\"",
+            r as f64 / 255.0,
+            g as f64 / 255.0,
+            b as f64 / 255.0
+        ));
+    }
+    let align_str = match style.alignment {
+        TextAlignment::Left => "left",
+        TextAlignment::Center => "center",
+        TextAlignment::Right => "right",
+    };
+    attrs.push_str(&format!(" alignment=\"{align_str}\""));
+    if style.shadow_enabled {
+        attrs.push_str(" shadowColor=\"0 0 0 0.75\" shadowOffset=\"2 315\"");
+    }
+    xml.push_str(&format!(
+        "{pad}<text-style-def id=\"{ts_id}\">\n{pad}  <text-style{attrs}/>\n{pad}</text-style-def>\n"
+    ));
+}
+
+fn write_caption_element(
+    cap: &ConnectedCaption<'_>,
+    offset: FcpTime,
+    seq_fps: Rational,
+    indent: usize,
+    xml: &mut String,
+) {
+    let pad = " ".repeat(indent);
+    let cpad = " ".repeat(indent + 2);
+    let dur = FcpTime::from_frames(cap.cue.duration_frames().max(1), seq_fps);
+    let enabled_attr = if cap.cue.enabled { "" } else { " enabled=\"0\"" };
+    let lang = cap
+        .track
+        .language
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("en");
+    let role = format!("iTT?captionFormat=ITT.{lang}");
+    let title = cap
+        .cue
+        .text
+        .lines()
+        .next()
+        .unwrap_or("Caption")
+        .trim();
+    xml.push_str(&format!(
+        "{pad}<caption lane=\"{}\" offset=\"{}\" name=\"{}\" start=\"0s\" duration=\"{}\" role=\"{}\"{enabled_attr}>\n",
+        cap.lane,
+        offset.to_fcpxml_string(),
+        xml_escape(title),
+        dur.to_fcpxml_string(),
+        xml_escape(&role),
+    ));
+    let style = cap.cue.style_override.as_ref().unwrap_or(&cap.track.style);
+    let ts_id = format!("cap_{}", sanitize_xml_id(&cap.cue.id));
+    write_fcpxml_text_and_style_def(&cap.cue.text, style, &ts_id, &cpad, xml);
+    xml.push_str(&format!("{pad}</caption>\n"));
 }
 
 fn write_timemap_element(

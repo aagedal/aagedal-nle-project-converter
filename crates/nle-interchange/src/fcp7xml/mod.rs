@@ -618,4 +618,127 @@ mod tests {
         assert_eq!(main.markers[0].frame, 50);
         assert_eq!(main.markers[0].duration_frames, 1);
     }
+
+    #[test]
+    fn parses_resolve_fcp7_generator_title_slug_adjustment_center_offset_pan_and_mono_tracks() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<xmeml version="5">
+  <sequence>
+    <name>Resolve_Edit</name>
+    <duration>200</duration>
+    <rate><timebase>50</timebase><ntsc>FALSE</ntsc></rate>
+    <media>
+      <video>
+        <format><samplecharacteristics><width>1920</width><height>1080</height></samplecharacteristics></format>
+        <track>
+          <clipitem id="adj-0">
+            <name>Adjustment Clip</name>
+            <rate><timebase>50</timebase><ntsc>FALSE</ntsc></rate>
+            <start>10</start><end>110</end><in>0</in><out>100</out>
+            <file id="slug-1">
+              <name>Slug</name>
+              <mediaSource>Slug</mediaSource>
+            </file>
+            <compositemode>difference</compositemode>
+            <filter>
+              <enabled>TRUE</enabled>
+              <effect>
+                <name>Basic Motion</name><effectid>basic</effectid>
+                <parameter><parameterid>scale</parameterid><value>118</value></parameter>
+                <parameter><parameterid>centerOffset</parameterid><value><horiz>-0.0145833</horiz><vert>0.02</vert></value></parameter>
+              </effect>
+            </filter>
+          </clipitem>
+        </track>
+        <track>
+          <generatoritem id="Rich 0">
+            <name>Rich</name>
+            <rate><timebase>50</timebase><ntsc>FALSE</ntsc></rate>
+            <start>0</start><end>75</end><in>0</in><out>75</out>
+            <effect>
+              <name>Text</name><effectid>Text</effectid><effecttype>generator</effecttype>
+              <parameter><parameterid>str</parameterid><value>Basic Title Text</value></parameter>
+              <parameter><parameterid>fontname</parameterid><value>Open Sans</value></parameter>
+              <parameter><parameterid>fontsize</parameterid><value>96</value></parameter>
+            </effect>
+          </generatoritem>
+          <clipitem id="fusion-0">
+            <name>Fusion Title</name>
+            <rate><timebase>50</timebase><ntsc>FALSE</ntsc></rate>
+            <start>100</start><end>180</end><in>0</in><out>80</out>
+            <file id="slug-1"/>
+          </clipitem>
+        </track>
+      </video>
+      <audio>
+        <track>
+          <clipitem id="aud-1">
+            <name>Interview.mxf</name>
+            <rate><timebase>50</timebase><ntsc>FALSE</ntsc></rate>
+            <start>0</start><end>100</end><in>0</in><out>100</out>
+            <file id="file-mxf">
+              <name>Interview.mxf</name>
+              <pathurl>file:///Media/Interview.mxf</pathurl>
+              <media><audio><channelcount>2</channelcount></audio></media>
+            </file>
+            <sourcetrack><mediatype>audio</mediatype><trackindex>1</trackindex></sourcetrack>
+            <filter>
+              <enabled>TRUE</enabled>
+              <effect>
+                <name>Audio Pan</name><effectid>audiopan</effectid>
+                <parameter><parameterid>pan</parameterid><value>-0.5</value></parameter>
+              </effect>
+            </filter>
+          </clipitem>
+        </track>
+        <track>
+          <clipitem id="aud-2">
+            <name>Interview.mxf</name>
+            <rate><timebase>50</timebase><ntsc>FALSE</ntsc></rate>
+            <start>0</start><end>100</end><in>0</in><out>100</out>
+            <file id="file-mxf"/>
+            <sourcetrack><mediatype>audio</mediatype><trackindex>2</trackindex></sourcetrack>
+          </clipitem>
+        </track>
+      </audio>
+    </media>
+  </sequence>
+</xmeml>"#;
+
+        let proj = parse_fcp7_xml_str(xml, "Fallback").expect("parse Resolve FCP7 XML");
+        // No bogus "Slug" media asset
+        assert_eq!(proj.media_assets.len(), 1);
+        assert_eq!(proj.media_assets[0].name, "Interview.mxf");
+
+        let seq = &proj.sequences[0];
+        let adj = &seq.video_tracks[0].clips[0];
+        assert_eq!(adj.source_kind, ClipSourceKind::AdjustmentLayer);
+        assert_eq!(adj.blend_mode, BlendMode::Difference);
+        assert!((adj.motion.scale - 118.0).abs() < 1e-3);
+        assert!((adj.motion.anchor_x - (-0.0145833)).abs() < 1e-5);
+        assert!((adj.motion.anchor_y - 0.02).abs() < 1e-5);
+
+        let rich = &seq.video_tracks[1].clips[0];
+        assert_eq!(rich.source_kind, ClipSourceKind::Title);
+        assert_eq!(rich.start_frame, 0);
+        assert_eq!(rich.end_frame, 75);
+        let td = rich.title_data.as_ref().expect("generatoritem title");
+        assert_eq!(td.text, "Basic Title Text");
+        assert_eq!(td.style.font_family.as_deref(), Some("Open Sans"));
+        assert_eq!(td.style.font_size, Some(96.0));
+
+        let fusion = &seq.video_tracks[1].clips[1];
+        assert_eq!(fusion.source_kind, ClipSourceKind::Title);
+        assert_eq!(
+            fusion.title_data.as_ref().map(|t| t.kind),
+            Some(TitleKind::FusionTextPlus)
+        );
+
+        assert_eq!(seq.audio_tracks.len(), 2);
+        assert_eq!(seq.audio_tracks[0].audio_channels, 1);
+        assert_eq!(seq.audio_tracks[1].audio_channels, 1);
+        assert!((seq.audio_tracks[0].clips[0].pan - (-50.0)).abs() < 1e-3);
+        assert_eq!(seq.audio_tracks[0].clips[0].audio_channel, 1);
+        assert_eq!(seq.audio_tracks[1].clips[0].audio_channel, 2);
+    }
 }

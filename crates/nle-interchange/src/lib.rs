@@ -22,7 +22,9 @@ pub use fcpxml::{
 pub use kdenlive::{
     KdenliveReader, KdenliveWriter, parse_kdenlive_str, read_kdenlive_file, write_kdenlive_file,
 };
-pub use otio::{OtioReader, OtioWriter, parse_otio_str, read_otio_file, write_otio_file};
+pub use otio::{
+    OtioReader, OtioWriter, extract_otioz_media, parse_otio_str, read_otio_file, write_otio_file,
+};
 
 /// Read an `.xml` interchange file, auto-detecting FCP7 XMEML (`<xmeml>`), Final Cut Pro XML (`<fcpxml>`), or Kdenlive MLT (`<mlt>`).
 pub fn read_xml_interchange_file(path: &std::path::Path) -> nle_core::NleResult<nle_core::Project> {

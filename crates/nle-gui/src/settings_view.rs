@@ -19,6 +19,7 @@ use gpui_kit::{
     *,
 };
 use nle_core::NleFormat;
+use nle_effects::{CrossNlePluginSummary, InstalledPluginRegistry};
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -27,6 +28,7 @@ pub enum SettingsSection {
     General,
     ConversionDefaults,
     MediaRelinking,
+    Plugins,
     Shortcuts,
 }
 
@@ -49,6 +51,12 @@ impl SettingsSection {
             "Media Relinking",
             "Default drive or folder prefix rewrites across workstations",
             IconName::HardDrive,
+        ),
+        (
+            Self::Plugins,
+            "Installed Plugins",
+            "Locally detected third-party plugins for direct cross-NLE attachment",
+            IconName::Settings,
         ),
         (
             Self::Shortcuts,
@@ -79,6 +87,7 @@ impl SettingsSection {
 pub enum SettingsViewEvent {
     Changed,
     ApplyDefaultsToProject,
+    PluginsRescanned(Vec<CrossNlePluginSummary>),
     BackToConverter,
 }
 
@@ -137,6 +146,12 @@ pub struct SettingsView {
     has_loaded_project: bool,
     save_feedback: Option<String>,
     save_error: Option<String>,
+
+    // Installed Plugins state
+    plugins_scanning: bool,
+    show_all_plugins: bool,
+    all_plugins: Option<Vec<CrossNlePluginSummary>>,
+    total_plugin_installations: usize,
 
     default_target_select: Entity<SelectState<Vec<TargetOption>>>,
     default_policy_select: Entity<SelectState<Vec<PolicyOption>>>,
@@ -213,22 +228,32 @@ impl SettingsView {
         let from_sub = cx.subscribe_in(
             &relink_from_input,
             window,
-            |this, input, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::Change | InputEvent::Blur) {
+            |this, input, event: &InputEvent, _, cx| match event {
+                InputEvent::Change => {
+                    let val = input.read(cx).value().to_string();
+                    this.mutate_settings_in_memory(cx, |s| s.default_relink_from = val);
+                }
+                InputEvent::Blur => {
                     let val = input.read(cx).value().to_string();
                     this.mutate_settings(cx, |s| s.default_relink_from = val);
                 }
+                _ => {}
             },
         );
 
         let to_sub = cx.subscribe_in(
             &relink_to_input,
             window,
-            |this, input, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::Change | InputEvent::Blur) {
+            |this, input, event: &InputEvent, _, cx| match event {
+                InputEvent::Change => {
+                    let val = input.read(cx).value().to_string();
+                    this.mutate_settings_in_memory(cx, |s| s.default_relink_to = val);
+                }
+                InputEvent::Blur => {
                     let val = input.read(cx).value().to_string();
                     this.mutate_settings(cx, |s| s.default_relink_to = val);
                 }
+                _ => {}
             },
         );
 
@@ -237,6 +262,10 @@ impl SettingsView {
             has_loaded_project: false,
             save_feedback: None,
             save_error: None,
+            plugins_scanning: false,
+            show_all_plugins: false,
+            all_plugins: None,
+            total_plugin_installations: 0,
             default_target_select,
             default_policy_select,
             relink_from_input,
@@ -248,7 +277,50 @@ impl SettingsView {
     pub fn set_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
         self.active_section = section;
         self.save_feedback = None;
+        if section == SettingsSection::Plugins && self.all_plugins.is_none() && !self.plugins_scanning
+        {
+            self.load_plugins_snapshot(false, cx);
+        }
         cx.notify();
+    }
+
+    fn load_plugins_snapshot(&mut self, force_refresh: bool, cx: &mut Context<Self>) {
+        if self.plugins_scanning {
+            return;
+        }
+        self.plugins_scanning = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let (all_groups, cross_groups, total_insts) = cx
+                .background_executor()
+                .spawn(async move {
+                    let reg = if force_refresh {
+                        InstalledPluginRegistry::refresh_system()
+                    } else {
+                        InstalledPluginRegistry::system()
+                    };
+                    let total = reg.plugins().len();
+                    let all = reg.grouped_plugins(1);
+                    let cross = reg.grouped_plugins(2);
+                    (all, cross, total)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.plugins_scanning = false;
+                this.all_plugins = Some(all_groups);
+                this.total_plugin_installations = total_insts;
+                if force_refresh {
+                    this.save_feedback = Some(format!(
+                        "Rescanned plugin folders ({} cross-NLE, {} total installations).",
+                        cross_groups.len(),
+                        total_insts
+                    ));
+                    cx.emit(SettingsViewEvent::PluginsRescanned(cross_groups));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn set_has_loaded_project(&mut self, has_loaded: bool, cx: &mut Context<Self>) {
@@ -256,6 +328,13 @@ impl SettingsView {
             self.has_loaded_project = has_loaded;
             cx.notify();
         }
+    }
+
+    fn mutate_settings_in_memory(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut AppSettings)) {
+        let global = cx.global_mut::<AppSettingsGlobal>();
+        f(&mut global.0);
+        cx.emit(SettingsViewEvent::Changed);
+        cx.notify();
     }
 
     fn mutate_settings(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut AppSettings)) {
@@ -553,6 +632,16 @@ impl SettingsView {
                         let val = *checked;
                         this.mutate_settings(cx, |s| s.default_flatten_nested = val);
                     })),
+            ))
+            .child(self.render_setting_row(
+                "Extract Embedded .otioz Bundle Media",
+                "Unpack media embedded inside .otioz bundles next to the converted project and link to it.",
+                Switch::new("set-def-extract-otioz")
+                    .checked(settings.default_extract_bundle_media)
+                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                        let val = *checked;
+                        this.mutate_settings(cx, |s| s.default_extract_bundle_media = val);
+                    })),
             )),
         )
     }
@@ -628,6 +717,183 @@ impl SettingsView {
                         },
                     ),
             ),
+        )
+    }
+
+    fn render_plugins_section(&self, cx: &mut Context<Self>) -> Div {
+        let mono = cx.theme().mono_font_family.clone();
+        let all_plugins = self.all_plugins.as_deref().unwrap_or(&[]);
+        let cross_count = all_plugins
+            .iter()
+            .filter(|g| g.installations.len() >= 2)
+            .count();
+        let visible: Vec<&CrossNlePluginSummary> = all_plugins
+            .iter()
+            .filter(|g| self.show_all_plugins || g.installations.len() >= 2)
+            .collect();
+
+        let header_controls = h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .flex_wrap()
+            .gap(px(8.))
+            .py(px(8.))
+            .child(
+                h_flex()
+                    .gap(px(6.))
+                    .child(
+                        Button::new("plugins-filter-cross")
+                            .small()
+                            .primary()
+                            .when(self.show_all_plugins, |b| b.ghost())
+                            .label(format!("Cross-NLE ({cross_count})"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_all_plugins = false;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("plugins-filter-all")
+                            .small()
+                            .when(self.show_all_plugins, |b| b.primary())
+                            .label(format!("All Installed ({})", all_plugins.len()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_all_plugins = true;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                Button::new("plugins-rescan")
+                    .small()
+                    .icon(IconName::RotateCw)
+                    .label(if self.plugins_scanning {
+                        "Scanning..."
+                    } else {
+                        "Rescan Plugins"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.load_plugins_snapshot(true, cx);
+                    })),
+            );
+
+        let body: AnyElement = if self.plugins_scanning && self.all_plugins.is_none() {
+            div()
+                .w_full()
+                .py(px(24.))
+                .text_center()
+                .text_xs()
+                .text_color(rgb(theme::MUTED))
+                .child("Scanning local MediaCore, OpenFX, FxPlug, AU, and VST3 directories...")
+                .into_any_element()
+        } else if visible.is_empty() {
+            div()
+                .w_full()
+                .py(px(24.))
+                .text_center()
+                .text_xs()
+                .text_color(rgb(theme::MUTED))
+                .child(if self.show_all_plugins {
+                    "No third-party NLE plugins detected in standard system plugin directories."
+                } else {
+                    "No cross-NLE third-party plugins (installed in 2+ NLEs) detected. Click \"All Installed\" above to view single-NLE plugins."
+                })
+                .into_any_element()
+        } else {
+            let cards = visible.iter().enumerate().map(|(idx, g)| {
+                let host_rows = g.installations.iter().enumerate().map(|(i, inst)| {
+                    let ver = inst
+                        .version
+                        .as_deref()
+                        .filter(|v| !v.is_empty())
+                        .map(|v| format!(" v{v}"))
+                        .unwrap_or_default();
+                    h_flex()
+                        .id(("plugin-inst", idx * 16 + i))
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap(px(8.))
+                        .child(theme::pill(
+                            format!(
+                                "{} · {}{ver}",
+                                inst.target_nle.short_name(),
+                                inst.format.short_label()
+                            ),
+                            if inst.format.supports_direct_attachment(inst.target_nle) {
+                                PillTone::Cyan
+                            } else {
+                                PillTone::Neutral
+                            },
+                        ))
+                        .child(
+                            div()
+                                .font_family(mono.clone())
+                                .text_xs()
+                                .text_color(rgb(theme::MUTED))
+                                .child(inst.native_id.clone()),
+                        )
+                });
+
+                v_flex()
+                    .id(("plugin-card", idx))
+                    .w_full()
+                    .p(px(12.))
+                    .rounded(px(9.))
+                    .bg(rgb(theme::SURFACE_2))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER))
+                    .gap(px(6.))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::TEXT))
+                                    .child(g.name.clone()),
+                            )
+                            .child(theme::pill(
+                                format!("{:?}", g.media_kind),
+                                PillTone::Purple,
+                            )),
+                    )
+                    .child(v_flex().gap(px(4.)).children(host_rows))
+            });
+
+            v_flex()
+                .w_full()
+                .gap(px(8.))
+                .children(cards)
+                .into_any_element()
+        };
+
+        v_flex().w_full().gap(px(16.)).child(
+            self.render_card(
+                "Detected Local Third-Party Plugins",
+                Some(
+                    "Plugins installed in both the source and target NLEs are matched automatically and attached directly where supported.",
+                ),
+            )
+            .child(header_controls)
+            .when(self.total_plugin_installations > 0, |card| {
+                card.child(
+                    div()
+                        .pb(px(6.))
+                        .text_xs()
+                        .text_color(rgb(theme::MUTED))
+                        .child(format!(
+                            "Scanned {} total plugin installations across Premiere MediaCore, Resolve OFX, FCP FxPlug/Motion, AU, and VST3.",
+                            self.total_plugin_installations
+                        )),
+                )
+            })
+            .child(body),
         )
     }
 
@@ -781,6 +1047,7 @@ impl Render for SettingsView {
                 self.render_conversion_defaults_section(&settings, cx)
             }
             SettingsSection::MediaRelinking => self.render_relinking_section(&settings, cx),
+            SettingsSection::Plugins => self.render_plugins_section(cx),
             SettingsSection::Shortcuts => self.render_shortcuts_section(),
         };
 
@@ -833,17 +1100,23 @@ impl Render for SettingsView {
                                 })),
                         )
                     })
-                    .when(self.active_section != SettingsSection::Shortcuts, |row| {
-                        row.child(
-                            Button::new("settings-reset-defaults")
-                                .small()
-                                .icon(IconName::RotateCw)
-                                .label("Reset Defaults")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.reset_all_to_defaults(window, cx);
-                                })),
-                        )
-                    })
+                    .when(
+                        !matches!(
+                            self.active_section,
+                            SettingsSection::Shortcuts | SettingsSection::Plugins
+                        ),
+                        |row| {
+                            row.child(
+                                Button::new("settings-reset-defaults")
+                                    .small()
+                                    .icon(IconName::RotateCw)
+                                    .label("Reset Defaults")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.reset_all_to_defaults(window, cx);
+                                    })),
+                            )
+                        },
+                    )
                     .child(
                         Button::new("settings-back-btn")
                             .small()

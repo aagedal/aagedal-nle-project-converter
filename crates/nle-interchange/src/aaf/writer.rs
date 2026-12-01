@@ -47,37 +47,11 @@ pub fn write_aaf_file(
     };
     let project = project_cow.as_ref();
 
-    let selected: Vec<&Sequence> = if options.selected_sequence_ids.is_empty() {
-        project.sequences.iter().collect()
-    } else {
-        project
-            .sequences
-            .iter()
-            .filter(|s| options.selected_sequence_ids.contains(&s.id))
-            .collect()
-    };
-    if selected.is_empty() {
+    let export_seqs = nle_core::collect_target_sequences(project, &options.selected_sequence_ids);
+    if export_seqs.is_empty() {
         return Err(NleError::InvalidFormat(
             "No sequences selected for AAF export".into(),
         ));
-    }
-
-    // Include any nested/compound sequences referenced by selected sequences
-    let mut export_seqs: Vec<&Sequence> = selected.clone();
-    let mut seq_ids_present: std::collections::HashSet<&str> =
-        export_seqs.iter().map(|s| s.id.as_str()).collect();
-    for seq in &selected {
-        for track in seq.video_tracks.iter().chain(seq.audio_tracks.iter()) {
-            for clip in &track.clips {
-                if clip.source_kind.is_nested_container()
-                    && !seq_ids_present.contains(clip.media_id.as_str())
-                    && let Some(helper) = project.sequences.iter().find(|s| s.id == clip.media_id)
-                {
-                    seq_ids_present.insert(helper.id.as_str());
-                    export_seqs.push(helper);
-                }
-            }
-        }
     }
 
     // Assign MobIDs to every Sequence (CompositionMob)

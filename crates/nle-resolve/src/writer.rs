@@ -11,7 +11,7 @@ use crate::binary::{
 };
 use crate::grade::{build_grade_and_effects_body, build_version_table_xml};
 use crate::state::{
-    append_lockable_blob, build_sequence_setup_blob, clip_item_lockable_blob_xml,
+    append_lockable_blobs, build_sequence_setup_blob, clip_item_lockable_blob_xml,
     configure_project_color_blob, media_metadata_lockable_blob_xml, patch_project_setup_defaults,
     premiere_label_to_resolve_color, sequence_lockable_blob_xml,
 };
@@ -27,13 +27,12 @@ use nle_core::{
     AlphaMode, Clip, ClipSourceKind, ConversionMessage, ConversionOptions, ConversionReport,
     DataLevels, MediaKind, NleError, NleFormat, NleResult, Project, ProjectWriter,
     RetimeInterpolation, Sequence, SequenceKind, Severity, SubtitleTrack, TitleData, TitleKind,
-    flatten_nested_and_multicam_clips,
+    collect_target_sequences, flatten_nested_and_multicam_clips, xml_escape,
 };
-use regex::Regex;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
-use std::io::{Cursor, Read, Write};
+use std::io::{BufWriter, Cursor, Read, Write};
 use std::path::Path;
 use std::sync::OnceLock;
 use uuid::Uuid;
@@ -76,46 +75,11 @@ pub fn write_drp_file(
     };
     let project = project_cow.as_ref();
 
-    let mut selected_sequences: Vec<&Sequence> = if options.selected_sequence_ids.is_empty() {
-        project.sequences.iter().collect()
-    } else {
-        project
-            .sequences
-            .iter()
-            .filter(|s| options.selected_sequence_ids.contains(&s.id))
-            .collect()
-    };
-
+    let selected_sequences = collect_target_sequences(project, &options.selected_sequence_ids);
     if selected_sequences.is_empty() {
         return Err(NleError::InvalidFormat(
             "No sequences selected to convert into DaVinci Resolve .drp".into(),
         ));
-    }
-
-    // Automatically include any nested, compound, or multicam sequences referenced by selected sequences
-    // so MediaRef links are never dangling.
-    let mut selected_ids: std::collections::HashSet<&str> =
-        selected_sequences.iter().map(|s| s.id.as_str()).collect();
-    let seq_by_id: HashMap<&str, &Sequence> = project
-        .sequences
-        .iter()
-        .map(|s| (s.id.as_str(), s))
-        .collect();
-    let mut scan_idx = 0usize;
-    while scan_idx < selected_sequences.len() {
-        let seq = selected_sequences[scan_idx];
-        scan_idx += 1;
-        for track in seq.video_tracks.iter().chain(seq.audio_tracks.iter()) {
-            for clip in &track.clips {
-                if clip.source_kind != ClipSourceKind::Media
-                    && !clip.media_id.is_empty()
-                    && let Some(&dep_seq) = seq_by_id.get(clip.media_id.as_str())
-                    && selected_ids.insert(dep_seq.id.as_str())
-                {
-                    selected_sequences.push(dep_seq);
-                }
-            }
-        }
     }
 
     let mut members = load_template_members()?;
@@ -134,8 +98,11 @@ pub fn write_drp_file(
     )
     .map_err(|e| NleError::InvalidFormat(e.to_string()))?;
 
-    let orig_seq_xml = String::from_utf8(members.remove(&orig_seq_key).unwrap())
-        .map_err(|e| NleError::InvalidFormat(e.to_string()))?;
+    let orig_seq_bytes = members
+        .remove(&orig_seq_key)
+        .ok_or_else(|| NleError::InvalidFormat("Template DRP missing SeqContainer XML".into()))?;
+    let orig_seq_xml =
+        String::from_utf8(orig_seq_bytes).map_err(|e| NleError::InvalidFormat(e.to_string()))?;
 
     // Extract reusable node templates from the Resolve 21 scaffold
     let mp_video_templates = extract_elements_by_tag(&orig_pool_xml, "Sm2MpVideoClip");
@@ -1353,26 +1320,16 @@ pub fn write_drp_file(
             tl_block = set_child_text(&tl_block, "UniqueSequenceId", &new_unique_seq_id);
             tl_block = set_child_text(&tl_block, "Parent", &new_timeline_id);
 
-            // Update sequence names (closure avoids regex `$` expansion on names containing `$`)
+            // Update sequence names
             let escaped_seq_name = xml_escape(&seq.name);
-            static RE_TL_NAME: OnceLock<Regex> = OnceLock::new();
-            let re_tl_name = RE_TL_NAME.get_or_init(|| {
-                Regex::new(r"(?s)(<Sm2Timeline\b[^>]*>.*?<Name>).*?(</Name>)").unwrap()
-            });
-            tl_block = re_tl_name
-                .replace(&tl_block, |caps: &regex::Captures| {
-                    format!("{}{escaped_seq_name}{}", &caps[1], &caps[2])
-                })
-                .into_owned();
-            static RE_MP_NAME: OnceLock<Regex> = OnceLock::new();
-            let re_mp_name = RE_MP_NAME.get_or_init(|| {
-                Regex::new(r"(?s)(<Sm2MpTimelineClip\b[^>]*>.*?<Name>).*?(</Name>)").unwrap()
-            });
-            tl_block = re_mp_name
-                .replace(&tl_block, |caps: &regex::Captures| {
-                    format!("{}{escaped_seq_name}{}", &caps[1], &caps[2])
-                })
-                .into_owned();
+            tl_block =
+                replace_first_child_in_tag(&tl_block, "Sm2Timeline", "Name", &escaped_seq_name);
+            tl_block = replace_first_child_in_tag(
+                &tl_block,
+                "Sm2MpTimelineClip",
+                "Name",
+                &escaped_seq_name,
+            );
 
             // Update UTF-16LE hex container UUID inside Sm2Sequence FieldsBlob / SequenceContainer ref
             let old_hex = hex_encode(&encode_utf16le(&orig_container_id));
@@ -1414,16 +1371,11 @@ pub fn write_drp_file(
             let seq_fps_int = seq.frame_rate.timebase().max(1) as u32;
             let needs_custom_setup =
                 seq.width != default_w || seq.height != default_h || seq_fps_int != default_fps_int;
-            if !seq.audio_tracks.is_empty() || !seq.audio_buses.is_empty() || needs_custom_setup {
-                static RE_SEQ_BLOB: OnceLock<Regex> = OnceLock::new();
-                let re_seq_blob = RE_SEQ_BLOB.get_or_init(|| {
-                    Regex::new(
-                        r"(?s)(<Sm2Sequence\b[^>]*>.*?<FieldsBlob>)([0-9a-fA-F]+)(</FieldsBlob>)",
-                    )
-                    .unwrap()
-                });
-                if let Some(caps) = re_seq_blob.captures(&tl_block) {
-                    let mut blob_bytes = hex_decode(&caps[2])?;
+            if (!seq.audio_tracks.is_empty() || !seq.audio_buses.is_empty() || needs_custom_setup)
+                && let Some((blob_start, blob_end)) =
+                    find_first_hex_fields_blob_after_tag(&tl_block, "Sm2Sequence")
+            {
+                let mut blob_bytes = hex_decode(&tl_block[blob_start..blob_end])?;
                     if !seq.audio_tracks.is_empty() || !seq.audio_buses.is_empty() {
                         // Order buses so main/root bus is index 0, followed by submixes
                         let mut ordered_buses: Vec<&nle_core::AudioBus> = Vec::new();
@@ -1514,13 +1466,13 @@ pub fn write_drp_file(
                         kfields.insert(insert_pos, ("SequenceSetup".into(), 12, setup_blob));
                         blob_bytes = encode_keyed_fields(&kfields);
                     }
-                    let m = caps.get(2).unwrap();
-                    let mut updated = String::with_capacity(tl_block.len());
-                    updated.push_str(&tl_block[..m.start()]);
-                    updated.push_str(&hex_encode(&blob_bytes));
-                    updated.push_str(&tl_block[m.end()..]);
-                    tl_block = updated;
-                }
+                let encoded = hex_encode(&blob_bytes);
+                let mut updated =
+                    String::with_capacity(tl_block.len() - (blob_end - blob_start) + encoded.len());
+                updated.push_str(&tl_block[..blob_start]);
+                updated.push_str(&encoded);
+                updated.push_str(&tl_block[blob_end..]);
+                tl_block = updated;
             }
 
             timeline_handles.push(new_timeline_id);
@@ -1566,11 +1518,7 @@ pub fn write_drp_file(
 
     // Build Master MpFolder.xml + optional nested bins
     let mut bins_created = 0usize;
-    let re_strip_items = Regex::new(
-        r"(?s)<Element>\s*<(?:Sm2MpVideoClip|Sm2MpAudioClip|Sm2MpTimelineClip)\b.*?</(?:Sm2MpVideoClip|Sm2MpAudioClip|Sm2MpTimelineClip)>\s*</Element>",
-    )
-    .unwrap();
-    let mut base_pool = re_strip_items.replace_all(&orig_pool_xml, "").into_owned();
+    let mut base_pool = strip_mp_clip_elements(&orig_pool_xml);
 
     let mut master_items: Vec<String> = Vec::new();
     if options.include_bins && !project.bins.is_empty() {
@@ -1697,8 +1645,12 @@ pub fn write_drp_file(
 
     // Configure project.xml (color science, SetupBA resolution/fps, TimelineHandleVec, lockable blobs, ProjectName)
     configure_project_color_blob(&mut members, &project.color_config)?;
-    let mut project_xml = String::from_utf8(members.get("project.xml").cloned().unwrap())
-        .map_err(|e| NleError::InvalidFormat(e.to_string()))?;
+    let project_xml_bytes = members
+        .get("project.xml")
+        .cloned()
+        .ok_or_else(|| NleError::InvalidFormat("Template DRP missing project.xml".into()))?;
+    let mut project_xml =
+        String::from_utf8(project_xml_bytes).map_err(|e| NleError::InvalidFormat(e.to_string()))?;
 
     let handles_inner: String = timeline_handles
         .iter()
@@ -1706,9 +1658,7 @@ pub fn write_drp_file(
         .collect();
     project_xml = set_tag_inner(&project_xml, "TimelineHandleVec", &handles_inner);
 
-    for blob in &lockable_blobs {
-        project_xml = append_lockable_blob(&project_xml, blob)?;
-    }
+    project_xml = append_lockable_blobs(&project_xml, &lockable_blobs)?;
 
     project_xml = patch_project_setup_defaults(
         &project_xml,
@@ -1737,7 +1687,7 @@ pub fn write_drp_file(
     {
         std::fs::create_dir_all(parent)?;
     }
-    let file = File::create(output_path)?;
+    let file = BufWriter::new(File::create(output_path)?);
     let mut zip = ZipWriter::new(file);
     let zip_opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
     for (name, data) in &members {
@@ -1764,18 +1714,20 @@ pub fn write_drp_file(
 }
 
 fn load_template_members() -> NleResult<BTreeMap<String, Vec<u8>>> {
-    let cursor = Cursor::new(RESOLVE_TEMPLATE_BYTES);
-    let mut archive = ZipArchive::new(cursor).map_err(|e| NleError::Archive(e.to_string()))?;
-    let mut map = BTreeMap::new();
-    for i in 0..archive.len() {
-        let mut entry = archive
-            .by_index(i)
-            .map_err(|e| NleError::Archive(e.to_string()))?;
-        let mut buf = Vec::new();
-        entry.read_to_end(&mut buf)?;
-        map.insert(entry.name().to_string(), buf);
-    }
-    Ok(map)
+    static TEMPLATE_CACHE: OnceLock<Result<BTreeMap<String, Vec<u8>>, String>> = OnceLock::new();
+    let cached = TEMPLATE_CACHE.get_or_init(|| {
+        let cursor = Cursor::new(RESOLVE_TEMPLATE_BYTES);
+        let mut archive = ZipArchive::new(cursor).map_err(|e| e.to_string())?;
+        let mut map = BTreeMap::new();
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+            let mut buf = Vec::with_capacity(entry.size() as usize);
+            entry.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+            map.insert(entry.name().to_string(), buf);
+        }
+        Ok(map)
+    });
+    cached.clone().map_err(NleError::Archive)
 }
 
 struct AudioPoolTemplates<'a> {
@@ -2175,15 +2127,10 @@ fn apply_mp_asset_extras(
         return node;
     }
 
-    static RE_MP_FIELDS_BLOB: OnceLock<Regex> = OnceLock::new();
-    let re = RE_MP_FIELDS_BLOB.get_or_init(|| {
-        Regex::new(r"(?s)(<Sm2Mp(?:Video|Audio)Clip\b[^>]*>\s*<FieldsBlob>)([0-9a-fA-F]+)(</FieldsBlob>)")
-            .unwrap()
-    });
-    let Some(caps) = re.captures(&node) else {
+    let Some((blob_start, blob_end)) = find_immediate_mp_clip_fields_blob(&node) else {
         return node;
     };
-    let Ok(raw) = decode_wrapper_hex(&caps[2]) else {
+    let Ok(raw) = decode_wrapper_hex(&node[blob_start..blob_end]) else {
         return node;
     };
     let Ok(mut top_fields) = decode_protobuf(&raw) else {
@@ -2260,11 +2207,10 @@ fn apply_mp_asset_extras(
     }
 
     let new_hex = encode_wrapper_hex(&encode_protobuf(&top_fields));
-    let m = caps.get(2).unwrap();
-    let mut next = String::with_capacity(node.len() + new_hex.len());
-    next.push_str(&node[..m.start()]);
+    let mut next = String::with_capacity(node.len() - (blob_end - blob_start) + new_hex.len());
+    next.push_str(&node[..blob_start]);
     next.push_str(&new_hex);
-    next.push_str(&node[m.end()..]);
+    next.push_str(&node[blob_end..]);
     next
 }
 
@@ -2299,11 +2245,7 @@ fn rewrite_media_pool_av_blobs(
     let video_uuid = Uuid::new_v4().to_string();
 
     for info_tag in ["BtVideoInfo", "BtAudioInfo"] {
-        let re_info = Regex::new(&format!(r"(?s)<{info_tag}\b[^>]*>.*?</{info_tag}>")).unwrap();
-        let blocks: Vec<String> = re_info
-            .find_iter(&out)
-            .map(|m| m.as_str().to_string())
-            .collect();
+        let blocks = extract_elements_by_tag(&out, info_tag);
 
         for orig_block in blocks {
             let mut block = orig_block.clone();
@@ -2586,25 +2528,20 @@ fn rewrite_media_pool_av_blobs(
             out = out.replacen(&orig_block, &block, 1);
 
             // Rewrite UTF-16LE MediaRef DbId inside the root clip's <FieldsBlob>
-            if !old_info_id.is_empty() {
-                static RE_ROOT_BLOB: OnceLock<Regex> = OnceLock::new();
-                let re_root_blob = RE_ROOT_BLOB.get_or_init(|| {
-                    Regex::new(r"(?s)(<Sm2Mp(?:Video|Audio)Clip\b[^>]*>\s*<FieldsBlob>)([0-9a-fA-F]+)(</FieldsBlob>)")
-                        .unwrap()
-                });
-                if let Some(caps) = re_root_blob.captures(&out)
-                    && let Ok(raw) = decode_wrapper_hex(&caps[2])
-                {
-                    let old_u16 = encode_utf16le(&old_info_id);
-                    let new_u16 = encode_utf16le(&new_info_id);
-                    let updated_raw = replace_subslice(&raw, &old_u16, &new_u16);
-                    let m = caps.get(2).unwrap();
-                    let mut next = String::with_capacity(out.len());
-                    next.push_str(&out[..m.start()]);
-                    next.push_str(&encode_wrapper_hex(&updated_raw));
-                    next.push_str(&out[m.end()..]);
-                    out = next;
-                }
+            if !old_info_id.is_empty()
+                && let Some((blob_start, blob_end)) = find_immediate_mp_clip_fields_blob(&out)
+                && let Ok(raw) = decode_wrapper_hex(&out[blob_start..blob_end])
+            {
+                let old_u16 = encode_utf16le(&old_info_id);
+                let new_u16 = encode_utf16le(&new_info_id);
+                let updated_raw = replace_subslice(&raw, &old_u16, &new_u16);
+                let new_hex = encode_wrapper_hex(&updated_raw);
+                let mut next =
+                    String::with_capacity(out.len() - (blob_end - blob_start) + new_hex.len());
+                next.push_str(&out[..blob_start]);
+                next.push_str(&new_hex);
+                next.push_str(&out[blob_end..]);
+                out = next;
             }
         }
     }
@@ -3475,19 +3412,112 @@ fn path_key(path: &str, fallback_name: &str) -> String {
     raw.replace('\\', "/").to_ascii_lowercase()
 }
 
-fn xml_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            c if (c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r') => {}
-            c => out.push(c),
-        }
+fn replace_first_child_in_tag(
+    xml: &str,
+    container_tag: &str,
+    child_tag: &str,
+    new_inner: &str,
+) -> String {
+    let Some((_, container_open_end, _)) = find_open_tag(xml, container_tag, 0) else {
+        return xml.to_string();
+    };
+    let Some((_, open_end, close_start, _)) = find_paired_tag(xml, child_tag, container_open_end)
+    else {
+        return xml.to_string();
+    };
+    let mut out = String::with_capacity(xml.len() - (close_start - open_end) + new_inner.len());
+    out.push_str(&xml[..open_end]);
+    out.push_str(new_inner);
+    out.push_str(&xml[close_start..]);
+    out
+}
+
+fn find_first_hex_fields_blob_after_tag(xml: &str, container_tag: &str) -> Option<(usize, usize)> {
+    let (_, container_open_end, _) = find_open_tag(xml, container_tag, 0)?;
+    let (_, open_end, close_start, _) = find_paired_tag(xml, "FieldsBlob", container_open_end)?;
+    if open_end < close_start
+        && xml[open_end..close_start]
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit())
+    {
+        Some((open_end, close_start))
+    } else {
+        None
     }
+}
+
+fn find_immediate_mp_clip_fields_blob(xml: &str) -> Option<(usize, usize)> {
+    let v = find_open_tag(xml, "Sm2MpVideoClip", 0);
+    let a = find_open_tag(xml, "Sm2MpAudioClip", 0);
+    let (_, open_end, _) = match (v, a) {
+        (Some(v), Some(a)) => {
+            if v.0 <= a.0 {
+                v
+            } else {
+                a
+            }
+        }
+        (Some(v), None) => v,
+        (None, Some(a)) => a,
+        (None, None) => return None,
+    };
+    let after_ws = open_end + (xml[open_end..].len() - xml[open_end..].trim_start().len());
+    if !xml[after_ws..].starts_with("<FieldsBlob>") {
+        return None;
+    }
+    let val_start = after_ws + "<FieldsBlob>".len();
+    let val_end = val_start + xml[val_start..].find("</FieldsBlob>")?;
+    if val_start < val_end
+        && xml[val_start..val_end]
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit())
+    {
+        Some((val_start, val_end))
+    } else {
+        None
+    }
+}
+
+fn strip_mp_clip_elements(xml: &str) -> String {
+    let mut out = String::with_capacity(xml.len());
+    let mut pos = 0;
+    while let Some(rel) = xml[pos..].find("<Element>") {
+        let start = pos + rel;
+        let after_open = start + "<Element>".len();
+        let ws_len = xml[after_open..].len() - xml[after_open..].trim_start().len();
+        let inner_start = after_open + ws_len;
+        let matched_tag = ["Sm2MpVideoClip", "Sm2MpAudioClip", "Sm2MpTimelineClip"]
+            .iter()
+            .copied()
+            .find(|tag| {
+                xml[inner_start..]
+                    .strip_prefix('<')
+                    .and_then(|s| s.strip_prefix(tag))
+                    .is_some_and(|rest| {
+                        matches!(
+                            rest.as_bytes().first().copied(),
+                            Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')
+                        )
+                    })
+            });
+        if let Some(tag) = matched_tag {
+            let close_tag = format!("</{tag}>");
+            if let Some(close_rel) = xml[inner_start..].find(&close_tag) {
+                let after_close_tag = inner_start + close_rel + close_tag.len();
+                let ws2_len =
+                    xml[after_close_tag..].len() - xml[after_close_tag..].trim_start().len();
+                let end_elem_start = after_close_tag + ws2_len;
+                if xml[end_elem_start..].starts_with("</Element>") {
+                    out.push_str(&xml[pos..start]);
+                    pos = end_elem_start + "</Element>".len();
+                    continue;
+                }
+            }
+        }
+        out.push_str(&xml[pos..after_open]);
+        pos = after_open;
+    }
+    out.push_str(&xml[pos..]);
     out
 }
 

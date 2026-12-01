@@ -3,7 +3,6 @@ use crate::binary::{
     encode_protobuf, encode_utf16be, hex_decode, hex_encode, read_varint, write_varint,
 };
 use nle_core::{ColorConfig, Marker, MarkerScope, NleError, NleResult};
-use regex::Regex;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
@@ -705,6 +704,28 @@ pub fn decode_mp_item_lockable_blob(
     (std_meta, custom_meta, clip_color)
 }
 
+/// Locate the byte range of the inner hex content of the first `<FieldsBlob>...</FieldsBlob>`
+/// following `<SM_Config...>` in `project_xml` (without regex compilation).
+fn find_sm_config_fields_blob_range(project_xml: &str) -> Option<(usize, usize)> {
+    let sm_pos = project_xml.find("<SM_Config")?;
+    let after_sm = sm_pos + "<SM_Config".len();
+    let next_byte = project_xml.as_bytes().get(after_sm).copied()?;
+    if !matches!(next_byte, b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n') {
+        return None;
+    }
+    let open_rel = project_xml[after_sm..].find("<FieldsBlob>")?;
+    let val_start = after_sm + open_rel + "<FieldsBlob>".len();
+    let close_rel = project_xml[val_start..].find("</FieldsBlob>")?;
+    let val_end = val_start + close_rel;
+    if !project_xml[val_start..val_end]
+        .bytes()
+        .all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    Some((val_start, val_end))
+}
+
 pub fn append_lockable_blob(project_xml: &str, blob_xml: &str) -> NleResult<String> {
     let Some(pos) = project_xml.find("</LocableBlobSet>") else {
         return Err(NleError::InvalidFormat(
@@ -714,6 +735,26 @@ pub fn append_lockable_blob(project_xml: &str, blob_xml: &str) -> NleResult<Stri
     let mut out = String::with_capacity(project_xml.len() + blob_xml.len());
     out.push_str(&project_xml[..pos]);
     out.push_str(blob_xml);
+    out.push_str(&project_xml[pos..]);
+    Ok(out)
+}
+
+/// Insert all `blobs` immediately before `</LocableBlobSet>` in a single pre-sized allocation (`O(N)`).
+pub fn append_lockable_blobs(project_xml: &str, blobs: &[String]) -> NleResult<String> {
+    if blobs.is_empty() {
+        return Ok(project_xml.to_string());
+    }
+    let Some(pos) = project_xml.find("</LocableBlobSet>") else {
+        return Err(NleError::InvalidFormat(
+            "project.xml missing </LocableBlobSet>".into(),
+        ));
+    };
+    let extra: usize = blobs.iter().map(|b| b.len()).sum();
+    let mut out = String::with_capacity(project_xml.len() + extra);
+    out.push_str(&project_xml[..pos]);
+    for blob in blobs {
+        out.push_str(blob);
+    }
     out.push_str(&project_xml[pos..]);
     Ok(out)
 }
@@ -757,11 +798,14 @@ pub fn configure_project_color_blob(
         )
         .map_err(|e| NleError::InvalidFormat(e.to_string()))?;
 
-        let re =
-            Regex::new(r"(?s)(<SM_Config\b.*?<FieldsBlob>)[0-9a-fA-F]*(</FieldsBlob>)").unwrap();
-        let hex = hex_encode(&blob);
-        let updated = re.replace(&project_xml, format!("${{1}}{hex}${{2}}"));
-        members.insert("project.xml".into(), updated.into_owned().into_bytes());
+        if let Some((start, end)) = find_sm_config_fields_blob_range(&project_xml) {
+            let hex = hex_encode(&blob);
+            let mut updated = String::with_capacity(project_xml.len() - (end - start) + hex.len());
+            updated.push_str(&project_xml[..start]);
+            updated.push_str(&hex);
+            updated.push_str(&project_xml[end..]);
+            members.insert("project.xml".into(), updated.into_bytes());
+        }
     }
     Ok(())
 }
@@ -790,11 +834,13 @@ pub fn patch_project_setup_defaults(
     fps_int: u32,
     color_config: &ColorConfig,
 ) -> NleResult<String> {
-    let re = Regex::new(r"(?s)(<SM_Config\b.*?<FieldsBlob>)([0-9a-fA-F]+)(</FieldsBlob>)").unwrap();
-    let Some(caps) = re.captures(project_xml) else {
+    let Some((blob_start, blob_end)) = find_sm_config_fields_blob_range(project_xml) else {
         return Ok(project_xml.to_string());
     };
-    let fields = hex_decode(&caps[2])?;
+    if blob_start == blob_end {
+        return Ok(project_xml.to_string());
+    }
+    let fields = hex_decode(&project_xml[blob_start..blob_end])?;
     let key = encode_utf16be("SetupBA");
     let mut first_field = Vec::new();
     first_field.extend_from_slice(&(key.len() as u32).to_be_bytes());
@@ -876,11 +922,11 @@ pub fn patch_project_setup_defaults(
     new_fields.extend_from_slice(&wrapped);
     new_fields.extend_from_slice(&fields[value_end..]);
 
-    let m = caps.get(2).unwrap();
-    let mut out = String::with_capacity(project_xml.len());
-    out.push_str(&project_xml[..m.start()]);
-    out.push_str(&hex_encode(&new_fields));
-    out.push_str(&project_xml[m.end()..]);
+    let hex = hex_encode(&new_fields);
+    let mut out = String::with_capacity(project_xml.len() - (blob_end - blob_start) + hex.len());
+    out.push_str(&project_xml[..blob_start]);
+    out.push_str(&hex);
+    out.push_str(&project_xml[blob_end..]);
     Ok(out)
 }
 

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, RwLock};
 
 /// Native plugin host format discovered on the local workstation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -114,12 +114,33 @@ pub struct InstalledPluginRegistry {
     plugins: Vec<InstalledPlugin>,
 }
 
-static SYSTEM_REGISTRY: OnceLock<InstalledPluginRegistry> = OnceLock::new();
+static SYSTEM_REGISTRY: RwLock<Option<Arc<InstalledPluginRegistry>>> = RwLock::new(None);
 
 impl InstalledPluginRegistry {
     /// Cached system-wide scan of locally installed NLE plugins.
-    pub fn system() -> &'static Self {
-        SYSTEM_REGISTRY.get_or_init(Self::scan_system)
+    pub fn system() -> Arc<Self> {
+        if let Ok(guard) = SYSTEM_REGISTRY.read()
+            && let Some(reg) = guard.as_ref()
+        {
+            return Arc::clone(reg);
+        }
+        let scanned = Arc::new(Self::scan_system());
+        if let Ok(mut guard) = SYSTEM_REGISTRY.write() {
+            if let Some(existing) = guard.as_ref() {
+                return Arc::clone(existing);
+            }
+            *guard = Some(Arc::clone(&scanned));
+        }
+        scanned
+    }
+
+    /// Force a fresh scan of standard OS plugin directories and update the cached system registry.
+    pub fn refresh_system() -> Arc<Self> {
+        let scanned = Arc::new(Self::scan_system());
+        if let Ok(mut guard) = SYSTEM_REGISTRY.write() {
+            *guard = Some(Arc::clone(&scanned));
+        }
+        scanned
     }
 
     /// Perform a fresh scan of standard OS plugin directories.

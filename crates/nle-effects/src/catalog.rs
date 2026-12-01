@@ -1,5 +1,6 @@
 use nle_core::{EffectCategory, NleFormat};
 use serde::{Deserialize, Serialize};
+use std::sync::OnceLock;
 
 /// How well an effect can be translated into the target NLE.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,8 +37,19 @@ pub struct EffectRule {
     pub targets: Vec<TargetEffectOption>,
 }
 
+static BUILTIN_EFFECT_CATALOG: OnceLock<Vec<EffectRule>> = OnceLock::new();
+
+/// Returns a cached static reference to the built-in cross-NLE effect equivalency catalog.
+pub fn builtin_effect_catalog_ref() -> &'static [EffectRule] {
+    BUILTIN_EFFECT_CATALOG.get_or_init(build_builtin_effect_catalog)
+}
+
 /// Returns the built-in cross-NLE effect equivalency catalog.
 pub fn builtin_effect_catalog() -> Vec<EffectRule> {
+    builtin_effect_catalog_ref().to_vec()
+}
+
+fn build_builtin_effect_catalog() -> Vec<EffectRule> {
     vec![
         // ── Native Automatic ──────────────────────────────────────────
         EffectRule {
@@ -1377,5 +1389,11 @@ pub fn find_catalog_rule_for_source<'a>(
                     .iter()
                     .any(|pat| m_lower.contains(pat) || d_lower.contains(pat))
         })
-        .or_else(|| find_catalog_rule(catalog, match_name, display_name))
+        .or_else(|| {
+            catalog.iter().find(|rule| {
+                rule.match_patterns
+                    .iter()
+                    .any(|pat| m_lower.contains(pat) || d_lower.contains(pat))
+            })
+        })
 }

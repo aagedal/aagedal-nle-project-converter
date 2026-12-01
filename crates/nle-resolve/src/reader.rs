@@ -7,7 +7,8 @@ use crate::binary::{
     decode_wrapper_bytes, decode_wrapper_hex, hex_decode,
 };
 use crate::grade::{
-    decode_drx_body_top, has_resolve_stabilization_from_top, parse_resolve_grade_nodes_from_top,
+    decode_drx_body_top, has_resolve_stabilization_from_top,
+    parse_resolve_grade_nodes_with_context_from_top,
 };
 use crate::state::{
     decode_lockable_blob, decode_media_metadata_blob, decode_mp_item_lockable_blob,
@@ -297,6 +298,7 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
                     let mut audio_sample_rate = 48_000u32;
                     let mut alpha_mode = AlphaMode::Default;
                     let mut data_levels = DataLevels::Auto;
+                    let mut rotation_deg: Option<u16> = None;
 
                     if let Some(bvi) = node.descendants().find(|n| n.has_tag_name("BtVideoInfo")) {
                         if let Some(clip_hex) = child_text(bvi, "Clip") {
@@ -323,9 +325,10 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
                             }
                         }
                         if let Some(rad_hex) = child_text(bvi, "Radiometry") {
-                            let (am, dl) = decode_bt_radiometry(&rad_hex);
+                            let (am, dl, rot) = decode_bt_radiometry(&rad_hex);
                             alpha_mode = am;
                             data_levels = dl;
+                            rotation_deg = rot;
                         }
                     }
 
@@ -413,6 +416,7 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
                                 alpha_mode,
                                 data_levels,
                                 pixel_aspect_ratio,
+                                rotation_deg,
                                 metadata: item_std_meta,
                                 custom_metadata: item_custom_meta,
                             },
@@ -989,7 +993,13 @@ fn parse_resolve_tracks(
                     if let Some(body) = active_body
                         && let Some(top) = decode_drx_body_top(body)
                     {
-                        lumetri_effects = parse_resolve_grade_nodes_from_top(&top);
+                        lumetri_effects = parse_resolve_grade_nodes_with_context_from_top(
+                            &top,
+                            effective_in_frame,
+                            clip_fps.as_f64(),
+                            width,
+                            height,
+                        );
                         let ofx_and_windows = parse_resolve_ofx_and_windows_from_top(
                             &top,
                             effective_in_frame,
@@ -1405,15 +1415,18 @@ fn decode_bt_clip_codec(hex: &str) -> Option<String> {
 /// Decode Resolve 21.2 `BtVideoInfo/Radiometry` protobuf (`0x80` raw or `0x81` zstd) for:
 /// - `f6` (`Alpha mode`): `1` = Premultiplied, `3` = Straight, `0` = None, omitted = Default/None
 /// - `f13` (`Data Level`): `1` = Video, `2` = Full, `0` / omitted = Auto
-fn decode_bt_radiometry(hex: &str) -> (AlphaMode, DataLevels) {
+/// - `f19` / `f27` (`Display rotation`): clockwise degrees × 2 (`0` = 0°, `180` = 90°, `360` = 180°, `540` = 270°)
+fn decode_bt_radiometry(hex: &str) -> (AlphaMode, DataLevels, Option<u16>) {
     let Ok(raw) = decode_flag_prefixed_hex(hex) else {
-        return (AlphaMode::Default, DataLevels::Auto);
+        return (AlphaMode::Default, DataLevels::Auto, None);
     };
     let Ok(fields) = decode_protobuf(&raw) else {
-        return (AlphaMode::Default, DataLevels::Auto);
+        return (AlphaMode::Default, DataLevels::Auto, None);
     };
     let mut alpha_mode = AlphaMode::Default;
     let mut data_levels = DataLevels::Auto;
+    let mut rot_f19: Option<u64> = None;
+    let mut rot_f27: Option<u64> = None;
     for f in fields {
         if let ProtoValue::Varint(v) = f.value {
             match f.number {
@@ -1432,11 +1445,16 @@ fn decode_bt_radiometry(hex: &str) -> (AlphaMode, DataLevels) {
                         _ => DataLevels::Auto,
                     };
                 }
+                19 => rot_f19 = Some(v),
+                27 => rot_f27 = Some(v),
                 _ => {}
             }
         }
     }
-    (alpha_mode, data_levels)
+    let rotation_deg = rot_f19
+        .or(rot_f27)
+        .map(|v| nle_core::normalize_rotation_deg((v / 2) as i32));
+    (alpha_mode, data_levels, rotation_deg)
 }
 
 fn decode_bt_audio_tracks(hex: &str) -> (Option<u32>, Option<u32>, Option<String>) {

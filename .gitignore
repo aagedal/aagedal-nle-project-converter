@@ -1,4 +1,5 @@
 /target
 /dist
+/test-timelines/
 *.drp.tmp
 .DS_Store

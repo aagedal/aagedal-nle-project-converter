@@ -1049,6 +1049,12 @@ pub struct MediaAsset {
     /// Optional overridden pixel aspect ratio (`1.0` = square, `1.3333` = anamorphic, etc.).
     #[serde(default)]
     pub pixel_aspect_ratio: Option<f64>,
+    /// Container display rotation in clockwise degrees (`0`, `90`, `180`, `270`), when known
+    /// (QuickTime/MP4 `tkhd` matrix, Premiere `OriginalImageOrientationType`, Resolve
+    /// `BtVideoInfo/Radiometry` `f19`/`f27`). `width` and `height` always store post-rotation
+    /// display dimensions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation_deg: Option<u16>,
     /// Standard file/clip metadata (e.g. Description, Comments, Keywords, Scene, Shot, Take,
     /// Good Take, Angle, Camera #, Director, Location, Tape Name, etc.).
     #[serde(default)]
@@ -1460,6 +1466,36 @@ impl ColorCurves {
     }
 }
 
+/// Hue / Saturation / Luma secondary curves (Premiere Lumetri `PID=42, 106, 108, 110, 112`,
+/// Resolve Color Page Hue vs Hue / Hue vs Sat / Hue vs Lum / Lum vs Sat / Sat vs Sat,
+/// FCP Hue/Saturation Curves).
+///
+/// Control points store `x ∈ [0.0, 1.0]` along the horizontal axis and `y ∈ [-1.0, 1.0]`
+/// as the signed vertical delta from neutral (`0.0`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct HueSatCurves {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hue_vs_sat: Vec<ColorCurvePoint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hue_vs_hue: Vec<ColorCurvePoint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hue_vs_luma: Vec<ColorCurvePoint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub luma_vs_sat: Vec<ColorCurvePoint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sat_vs_sat: Vec<ColorCurvePoint>,
+}
+
+impl HueSatCurves {
+    pub fn is_empty(&self) -> bool {
+        self.hue_vs_sat.is_empty()
+            && self.hue_vs_hue.is_empty()
+            && self.hue_vs_luma.is_empty()
+            && self.luma_vs_sat.is_empty()
+            && self.sat_vs_sat.is_empty()
+    }
+}
+
 /// Single zone in Resolve's HDR Color Wheels palette (`Global`, `Light`, `Shadow`, etc.).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct HdrZoneData {
@@ -1555,9 +1591,12 @@ pub struct LumetriData {
     /// Optional Resolve Primary Offset RGB `[dR, dG, dB]` in DRX space (`(ui - 25.0) / 25.0`).
     #[serde(default)]
     pub offset_rgb: Option<[f64; 3]>,
-    /// Optional Custom RGB + Luma curves (Resolve Custom Curves `0x8600_0506..0509` ↔ Lumetri RGB Curves).
+    /// Optional Custom RGB + Luma curves (Resolve Custom Curves `0x8600_0506..0509` ↔ Lumetri RGB Curves `PID=39`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub curves: Option<ColorCurves>,
+    /// Optional Hue/Saturation/Luma curves (Premiere Lumetri `PID=42/106/108/110/112` ↔ Resolve/FCP Hue/Sat curves).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hue_sat_curves: Option<HueSatCurves>,
     /// Optional Resolve Color Page Blur/Sharpen radius delta `[R, G, B]` from neutral `0.50`
     /// (negative = Sharpen, e.g. `-0.02` = UI `0.48`; positive = Blur).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1568,6 +1607,10 @@ pub struct LumetriData {
     /// Optional Resolve ColorSlice hue/density/saturation palette (`0x8600_0600..0607`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color_slice: Option<ColorSliceData>,
+    /// Optional masks (Resolve Color Page Power Windows ↔ Premiere Lumetri `AE.ADBE AEMask2`
+    /// effect masks, including tracked keyframes and negative/occlusion subtraction masks).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub masks: Vec<crate::mask::MaskLayer>,
     pub is_animated: bool,
     pub unmapped_controls: Vec<String>,
 }
@@ -1593,6 +1636,7 @@ impl LumetriData {
                 .offset_rgb
                 .is_some_and(|rgb| rgb.iter().any(|v| v.abs() > 1e-6))
             || self.curves.as_ref().is_some_and(|c| !c.is_empty())
+            || self.hue_sat_curves.as_ref().is_some_and(|c| !c.is_empty())
             || self
                 .blur_radius_rgb
                 .is_some_and(|rgb| rgb.iter().any(|v| v.abs() > 1e-6))

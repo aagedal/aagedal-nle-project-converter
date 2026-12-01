@@ -1,7 +1,7 @@
 use super::time::{FcpTime, file_url_to_path, parse_frame_duration_to_fps};
 use nle_core::{
     AlphaMode, BlendMode, Clip, ClipSourceKind, ColorConfig, DataLevels, EffectCategory,
-    EffectInstance, EffectParameter, Marker, MarkerScope, MaskBlendMode, MaskGeometry,
+    EffectInstance, EffectParameter, LumetriData, Marker, MarkerScope, MaskBlendMode, MaskGeometry,
     MaskKeyframe, MaskLayer, MediaAsset, MediaKind, MotionTransform, NleError, NleFormat,
     NleResult, PointKeyframe, Project, ProjectBin, ProjectReader, Rational, RetimeInterpolation,
     ScalarKeyframe, Sequence, SequenceKind, SpeedKeyframe, SubtitleCue, SubtitleTrack,
@@ -322,6 +322,11 @@ impl AssetInfo {
             alpha_mode: AlphaMode::Default,
             data_levels: DataLevels::Auto,
             pixel_aspect_ratio: None,
+            rotation_deg: if self.has_video {
+                nle_core::probe_mov_mp4_rotation(&self.path)
+            } else {
+                None
+            },
             metadata: self.metadata.clone(),
             custom_metadata: BTreeMap::new(),
         }
@@ -1116,6 +1121,15 @@ impl ParseContext {
         };
 
         if emit_video {
+            let mut v_motion = adj.motion;
+            apply_fcp_spatial_conform(
+                &mut v_motion,
+                adj.conform_mode,
+                asset_fmt.width,
+                asset_fmt.height,
+                tb.seq_width,
+                tb.seq_height,
+            );
             let v_clip = Clip {
                 id: self.alloc_id("clip"),
                 name: clip_name.clone(),
@@ -1143,7 +1157,7 @@ impl ParseContext {
                 link_group_id: link_group_id.clone(),
                 label_name: None,
                 label_preset_index: None,
-                motion: adj.motion,
+                motion: v_motion,
                 opacity: adj.opacity,
                 opacity_keyframes: adj.opacity_keyframes,
                 blend_mode: adj.blend_mode,
@@ -1154,7 +1168,7 @@ impl ParseContext {
                 pitch_semitones: 0.0,
                 fade_in_frames: adj.video_fade_in_frames,
                 fade_out_frames: adj.video_fade_out_frames,
-                lumetri_effects: Vec::new(),
+                lumetri_effects: adj.lumetri_effects,
                 effects: video_effects,
                 markers: Vec::new(),
                 title_data: None,
@@ -1656,6 +1670,7 @@ impl ParseContext {
                         blend_mode: adj.blend_mode,
                         fade_in_frames: adj.video_fade_in_frames,
                         fade_out_frames: adj.video_fade_out_frames,
+                        lumetri_effects: adj.lumetri_effects,
                         effects: adj.effects,
                         ..Default::default()
                     },
@@ -1732,13 +1747,30 @@ impl ParseContext {
                 TrackKind::Audio
             },
         );
-        let motion = if !is_video {
+        let mut motion = if !is_video {
             MotionTransform::default()
         } else if !own.motion.is_identity() {
             own.motion
         } else {
             parent_adj.map(|p| p.motion.clone()).unwrap_or_default()
         };
+        if is_video {
+            let eff_conform = if own.explicit_conform {
+                own.conform_mode
+            } else {
+                parent_adj
+                    .map(|p| p.conform_mode)
+                    .unwrap_or(own.conform_mode)
+            };
+            apply_fcp_spatial_conform(
+                &mut motion,
+                eff_conform,
+                asset_fmt.width,
+                asset_fmt.height,
+                tb.seq_width,
+                tb.seq_height,
+            );
+        }
         let opacity = if !is_video {
             100.0
         } else if (own.opacity - 100.0).abs() > 1e-3 || own.opacity_keyframes.len() > 1 {
@@ -1877,7 +1909,15 @@ impl ParseContext {
             pitch_semitones: 0.0,
             fade_in_frames,
             fade_out_frames,
-            lumetri_effects: Vec::new(),
+            lumetri_effects: if is_video {
+                let mut lums = own.lumetri_effects;
+                if let Some(p) = parent_adj {
+                    lums.extend(p.lumetri_effects.iter().cloned());
+                }
+                lums
+            } else {
+                Vec::new()
+            },
             effects: own.effects,
             markers: Vec::new(),
             title_data: None,
@@ -2003,6 +2043,15 @@ impl ParseContext {
             None
         };
 
+        let mut comp_motion = adj.motion;
+        apply_fcp_spatial_conform(
+            &mut comp_motion,
+            adj.conform_mode,
+            comp_seq.width,
+            comp_seq.height,
+            tb.seq_width,
+            tb.seq_height,
+        );
         let v_clip = Clip {
             id: self.alloc_id("clip"),
             name: clip_name.clone(),
@@ -2030,7 +2079,7 @@ impl ParseContext {
             link_group_id: link_group_id.clone(),
             label_name: None,
             label_preset_index: None,
-            motion: adj.motion,
+            motion: comp_motion,
             opacity: adj.opacity,
             opacity_keyframes: adj.opacity_keyframes,
             blend_mode: adj.blend_mode,
@@ -2041,7 +2090,7 @@ impl ParseContext {
             pitch_semitones: 0.0,
             fade_in_frames: adj.video_fade_in_frames,
             fade_out_frames: adj.video_fade_out_frames,
-            lumetri_effects: Vec::new(),
+            lumetri_effects: adj.lumetri_effects,
             effects: adj.effects,
             markers: Vec::new(),
             title_data: None,
@@ -2208,6 +2257,10 @@ impl ParseContext {
             if !src_adj.motion.is_identity() {
                 adj.motion = src_adj.motion;
             }
+            if src_adj.explicit_conform {
+                adj.conform_mode = src_adj.conform_mode;
+                adj.explicit_conform = true;
+            }
             if (src_adj.opacity - 100.0).abs() > 1e-4 || !src_adj.opacity_keyframes.is_empty() {
                 adj.opacity = src_adj.opacity;
                 adj.opacity_keyframes = src_adj.opacity_keyframes;
@@ -2215,8 +2268,19 @@ impl ParseContext {
             if !src_adj.blend_mode.is_normal() {
                 adj.blend_mode = src_adj.blend_mode;
             }
+            adj.lumetri_effects.extend(src_adj.lumetri_effects);
             adj.effects.extend(src_adj.effects);
         }
+
+        let mut mc_motion = adj.motion;
+        apply_fcp_spatial_conform(
+            &mut mc_motion,
+            adj.conform_mode,
+            mc_seq.width,
+            mc_seq.height,
+            tb.seq_width,
+            tb.seq_height,
+        );
 
         let emit_audio = has_audio_source && !mc_seq.audio_tracks.is_empty();
         let link_group_id = if emit_audio {
@@ -2252,7 +2316,7 @@ impl ParseContext {
             link_group_id: link_group_id.clone(),
             label_name: None,
             label_preset_index: None,
-            motion: adj.motion,
+            motion: mc_motion,
             opacity: adj.opacity,
             opacity_keyframes: adj.opacity_keyframes,
             blend_mode: adj.blend_mode,
@@ -2263,7 +2327,7 @@ impl ParseContext {
             pitch_semitones: 0.0,
             fade_in_frames: adj.video_fade_in_frames,
             fade_out_frames: adj.video_fade_out_frames,
-            lumetri_effects: Vec::new(),
+            lumetri_effects: adj.lumetri_effects,
             effects: adj.effects,
             markers: Vec::new(),
             title_data: None,
@@ -2391,6 +2455,7 @@ impl ParseContext {
                     opacity: adj.opacity,
                     opacity_keyframes: adj.opacity_keyframes,
                     blend_mode: adj.blend_mode,
+                    lumetri_effects: adj.lumetri_effects,
                     effects: adj.effects,
                     ..Default::default()
                 },
@@ -2610,6 +2675,8 @@ impl ParseContext {
         default_kind: TrackKind,
     ) -> ClipAdjustments {
         let mut motion = MotionTransform::default();
+        let mut conform_mode = FcpConformMode::Fit;
+        let mut explicit_conform = false;
         let mut opacity = 100.0_f64;
         let mut opacity_keyframes: Vec<ScalarKeyframe> = Vec::new();
         let mut blend_mode = BlendMode::Normal;
@@ -2621,16 +2688,58 @@ impl ParseContext {
         let mut video_fade_out_frames = 0i64;
         let mut audio_fade_in_frames = 0i64;
         let mut audio_fade_out_frames = 0i64;
+        let mut lumetri_effects: Vec<LumetriData> = Vec::new();
         let mut effects = Vec::new();
+        // Resolve the clip's own media pixel dimensions for <mask-shape> coordinates
+        // (FCP expresses Shape Mask Radius/Position in the clip's native pixel space,
+        // falling back to sequence dimensions for Adjustment Clips / generators).
+        let (mask_w, mask_h) = {
+            let clip_fmt_id = node.attribute("format").or_else(|| {
+                node.attribute("ref")
+                    .and_then(|rid| self.assets.get(rid))
+                    .and_then(|a| a.format_id.as_deref())
+            });
+            if let Some(fid) = clip_fmt_id
+                && let Some(fmt) = self.formats.get(fid)
+                && fmt.width > 0
+                && fmt.height > 0
+            {
+                (fmt.width as f64, fmt.height as f64)
+            } else {
+                (seq_width.max(1) as f64, seq_height.max(1) as f64)
+            }
+        };
         let aspect = if seq_height > 0 {
             seq_width as f64 / seq_height as f64
         } else {
             16.0 / 9.0
         };
         let clip_dur_sec = clip_dur.as_seconds().max(1e-3);
+        // When FCP conforms a clip's frame rate (`<conform-rate srcFrameRate="24"/>` without
+        // `scaleEnabled="0"`), effect & mask `<keyframe time="...">` values are stored in
+        // conformed-rate time (`start * src_fps / seq_fps`).
+        let kf_local_start = node
+            .children()
+            .find(|n| n.is_element() && n.has_tag_name("conform-rate"))
+            .filter(|cr| cr.attribute("scaleEnabled") != Some("0"))
+            .and_then(|cr| cr.attribute("srcFrameRate").and_then(|s| s.parse::<f64>().ok()))
+            .filter(|&sf| sf > 0.0 && seq_fps.as_f64() > 0.0)
+            .map(|src_fps| {
+                let scaled_sec = clip_local_start.as_seconds() * (src_fps / seq_fps.as_f64());
+                FcpTime::new((scaled_sec * 10_000.0).round() as i128, 10_000)
+            })
+            .unwrap_or(clip_local_start);
 
         for child in node.children().filter(|n| n.is_element()) {
             match child.tag_name().name() {
+                "adjust-conform" => {
+                    explicit_conform = true;
+                    conform_mode = match child.attribute("type").unwrap_or("fit") {
+                        "fill" => FcpConformMode::Fill,
+                        "none" => FcpConformMode::None,
+                        _ => FcpConformMode::Fit,
+                    };
+                }
                 "adjust-transform" => {
                     if let Some(pos) = child.attribute("position") {
                         let vals = parse_f64_pair(pos);
@@ -3090,8 +3199,6 @@ impl ParseContext {
                 "filter-video-mask" => {
                     let mut mask_names = Vec::new();
                     let mut parsed_masks = Vec::new();
-                    let w = seq_width.max(1) as f64;
-                    let h = seq_height.max(1) as f64;
                     for mnode in child
                         .children()
                         .filter(|n| n.is_element() && n.tag_name().name().starts_with("mask-"))
@@ -3105,13 +3212,40 @@ impl ParseContext {
                             && let Some(layer) = parse_fcpxml_mask_shape(
                                 mnode,
                                 &mname,
-                                w,
-                                h,
-                                clip_local_start,
+                                mask_w,
+                                mask_h,
+                                kf_local_start,
                                 clip_dur_sec,
                             )
                         {
                             parsed_masks.push(layer);
+                        } else if mnode.has_tag_name("mask-semantic") {
+                            let label = mnode.attribute("type").unwrap_or("").to_string();
+                            let blend_mode = match mnode
+                                .attribute("blendMode")
+                                .unwrap_or("add")
+                                .to_ascii_lowercase()
+                                .as_str()
+                            {
+                                "subtract" => MaskBlendMode::Subtract,
+                                "intersect" => MaskBlendMode::Intersect,
+                                _ => MaskBlendMode::Add,
+                            };
+                            parsed_masks.push(MaskLayer {
+                                name: mname,
+                                enabled: mnode.attribute("enabled").map(|v| v != "0").unwrap_or(true),
+                                blend_mode,
+                                inverted: false,
+                                opacity: 1.0,
+                                feather: 0.0,
+                                expansion: 0.0,
+                                geometry: MaskGeometry::AiMask {
+                                    ai_kind: nle_core::AiMaskKind::AutoMask,
+                                    prompts: Vec::new(),
+                                    subject_hint: (!label.is_empty()).then_some(label),
+                                },
+                                keyframes: Vec::new(),
+                            });
                         }
                     }
                     let is_inverted = child
@@ -3121,10 +3255,40 @@ impl ParseContext {
                     if is_inverted && parsed_masks.len() == 1 {
                         parsed_masks[0].inverted = !parsed_masks[0].inverted;
                     }
-                    for inner in child
+                    let inner_filters: Vec<Node<'_, '_>> = child
                         .children()
                         .filter(|n| n.is_element() && n.has_tag_name("filter-video"))
-                    {
+                        .collect();
+                    let is_dual_color_pair = inner_filters.len() == 2
+                        && inner_filters.iter().all(|f| {
+                            f.attribute("ref")
+                                .and_then(|rid| self.effects.get(rid))
+                                .is_some_and(|e| {
+                                    e.uid == super::color::FCP_COLOR_ADJUSTMENTS_UID
+                                        || e.uid == super::color::FCP_MATCH_COLOR_UID
+                                })
+                        });
+                    for (fidx, inner) in inner_filters.into_iter().enumerate() {
+                        let uid = inner
+                            .attribute("ref")
+                            .and_then(|rid| self.effects.get(rid))
+                            .map(|e| e.uid.clone())
+                            .unwrap_or_default();
+                        if super::color::is_fcp_color_effect_uid(&uid) {
+                            let masks_for_grade = if is_dual_color_pair && fidx == 1 {
+                                super::color::invert_masks_for_outside_grade(&parsed_masks)
+                            } else {
+                                parsed_masks.clone()
+                            };
+                            if let Some(lum) = super::color::parse_fcpxml_color_filter(
+                                inner,
+                                &uid,
+                                &masks_for_grade,
+                            ) {
+                                lumetri_effects.push(lum);
+                            }
+                            continue;
+                        }
                         let mut fx = self.parse_filter_node(inner, TrackKind::Video);
                         if !mask_names.is_empty() {
                             fx.parameters.push(EffectParameter {
@@ -3144,6 +3308,21 @@ impl ParseContext {
                     }
                 }
                 "filter-video" | "filter-audio" => {
+                    if child.has_tag_name("filter-video") {
+                        let uid = child
+                            .attribute("ref")
+                            .and_then(|rid| self.effects.get(rid))
+                            .map(|e| e.uid.clone())
+                            .unwrap_or_default();
+                        if super::color::is_fcp_color_effect_uid(&uid) {
+                            if let Some(lum) =
+                                super::color::parse_fcpxml_color_filter(child, &uid, &[])
+                            {
+                                lumetri_effects.push(lum);
+                            }
+                            continue;
+                        }
+                    }
                     let kind = if child.has_tag_name("filter-audio") {
                         TrackKind::Audio
                     } else {
@@ -3157,6 +3336,8 @@ impl ParseContext {
 
         ClipAdjustments {
             motion,
+            conform_mode,
+            explicit_conform,
             opacity,
             opacity_keyframes,
             blend_mode,
@@ -3168,6 +3349,7 @@ impl ParseContext {
             video_fade_out_frames,
             audio_fade_in_frames,
             audio_fade_out_frames,
+            lumetri_effects,
             effects,
         }
     }
@@ -3627,8 +3809,60 @@ fn parse_f64_pair(raw: &str) -> Option<(f64, f64)> {
     Some((a, b))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum FcpConformMode {
+    #[default]
+    Fit,
+    Fill,
+    None,
+}
+
+/// Convert Final Cut Pro's Spatial Conform-relative `<adjust-transform scale="...">`
+/// into canonical pixel-native `MotionTransform.scale` (Premiere convention: 100% = 1:1
+/// source pixels; 200% = 4K fitted into 8K; 50% = 4K fitted into 1080p).
+fn apply_fcp_spatial_conform(
+    motion: &mut MotionTransform,
+    mode: FcpConformMode,
+    src_w: u32,
+    src_h: u32,
+    seq_w: u32,
+    seq_h: u32,
+) {
+    if mode == FcpConformMode::None
+        || src_w == 0
+        || src_h == 0
+        || seq_w == 0
+        || seq_h == 0
+        || (src_w == seq_w && src_h == seq_h)
+    {
+        return;
+    }
+    let rx = seq_w as f64 / src_w as f64;
+    let ry = seq_h as f64 / src_h as f64;
+    let factor = match mode {
+        FcpConformMode::Fit => rx.min(ry),
+        FcpConformMode::Fill => rx.max(ry),
+        FcpConformMode::None => 1.0,
+    };
+    if !factor.is_finite() || factor <= 1e-6 || (factor - 1.0).abs() <= 1e-6 {
+        return;
+    }
+    motion.scale *= factor;
+    if let Some(sy) = motion.scale_y.as_mut() {
+        *sy *= factor;
+    }
+    for kf in &mut motion.scale_keyframes {
+        kf.value *= factor;
+    }
+    for kf in &mut motion.scale_y_keyframes {
+        kf.value *= factor;
+    }
+}
+
 struct ClipAdjustments {
     motion: MotionTransform,
+    conform_mode: FcpConformMode,
+    explicit_conform: bool,
     opacity: f64,
     opacity_keyframes: Vec<ScalarKeyframe>,
     blend_mode: BlendMode,
@@ -3640,6 +3874,7 @@ struct ClipAdjustments {
     video_fade_out_frames: i64,
     audio_fade_in_frames: i64,
     audio_fade_out_frames: i64,
+    lumetri_effects: Vec<LumetriData>,
     effects: Vec<EffectInstance>,
 }
 
@@ -3703,7 +3938,7 @@ where
     else {
         return Vec::new();
     };
-    let mut out: Vec<ScalarKeyframe> = Vec::new();
+    let mut raw_kfs: Vec<(f64, f64)> = Vec::new();
     for kf in kfa
         .children()
         .filter(|n| n.is_element() && n.has_tag_name("keyframe"))
@@ -3717,14 +3952,48 @@ where
         if !v.is_finite() {
             continue;
         }
-        let rel_sec = (t - clip_local_start).as_seconds().clamp(0.0, clip_dur_sec);
-        out.push(ScalarKeyframe {
-            time_sec: rel_sec,
-            value: v,
-        });
+        raw_kfs.push((t.as_seconds(), v));
     }
+    let origin = resolve_kf_origin_sec(
+        raw_kfs.iter().map(|(t, _)| *t),
+        clip_local_start.as_seconds(),
+        clip_dur_sec,
+    );
+    let mut out: Vec<ScalarKeyframe> = raw_kfs
+        .into_iter()
+        .map(|(t, value)| ScalarKeyframe {
+            time_sec: (t - origin).clamp(0.0, clip_dur_sec),
+            value,
+        })
+        .collect();
     out.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
     out
+}
+
+fn resolve_kf_origin_sec(
+    times: impl Iterator<Item = f64>,
+    expected_origin: f64,
+    clip_dur_sec: f64,
+) -> f64 {
+    let mut min_t = f64::INFINITY;
+    let mut max_t = f64::NEG_INFINITY;
+    for t in times {
+        min_t = min_t.min(t);
+        max_t = max_t.max(t);
+    }
+    if !min_t.is_finite() {
+        return expected_origin;
+    }
+    // If every keyframe falls well outside [expected_origin, expected_origin + clip_dur_sec]
+    // (e.g. due to rate conforming or compound/media TC offset), anchor to min_t so we never
+    // collapse an animated track to a single clamped endpoint.
+    if (max_t < expected_origin - 0.5 || min_t > expected_origin + clip_dur_sec + 0.5)
+        && (max_t - min_t) > 1e-4
+    {
+        min_t
+    } else {
+        expected_origin
+    }
 }
 
 fn parse_fcpxml_point_keyframes<F>(
@@ -3742,7 +4011,7 @@ where
     else {
         return Vec::new();
     };
-    let mut out: Vec<PointKeyframe> = Vec::new();
+    let mut raw_kfs: Vec<(f64, f64, f64)> = Vec::new();
     for kf in kfa
         .children()
         .filter(|n| n.is_element() && n.has_tag_name("keyframe"))
@@ -3757,13 +4026,21 @@ where
         if !x.is_finite() || !y.is_finite() {
             continue;
         }
-        let rel_sec = (t - clip_local_start).as_seconds().clamp(0.0, clip_dur_sec);
-        out.push(PointKeyframe {
-            time_sec: rel_sec,
+        raw_kfs.push((t.as_seconds(), x, y));
+    }
+    let origin = resolve_kf_origin_sec(
+        raw_kfs.iter().map(|(t, _, _)| *t),
+        clip_local_start.as_seconds(),
+        clip_dur_sec,
+    );
+    let mut out: Vec<PointKeyframe> = raw_kfs
+        .into_iter()
+        .map(|(t, x, y)| PointKeyframe {
+            time_sec: (t - origin).clamp(0.0, clip_dur_sec),
             x,
             y,
-        });
-    }
+        })
+        .collect();
     out.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
     out
 }
@@ -3884,15 +4161,27 @@ fn parse_fcpxml_mask_shape(
         .filter(|n| n.is_element() && n.has_tag_name("param"))
     {
         let pname = p.attribute("name").unwrap_or("").to_ascii_lowercase();
-        let val = p.attribute("value").unwrap_or("").trim();
-        match pname.as_str() {
-            "radius" => {
+        let pkey = p.attribute("key").unwrap_or("").trim();
+        // FCP 11 omits `value="..."` on `<param>` when `<keyframeAnimation>` is present
+        // (even for a single static keyframe), so fall back to the first `<keyframe>` value.
+        let val = p
+            .attribute("value")
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                p.descendants()
+                    .find(|n| n.is_element() && n.has_tag_name("keyframe"))
+                    .and_then(|kf| kf.attribute("value"))
+            })
+            .unwrap_or("")
+            .trim();
+        match (pname.as_str(), pkey) {
+            ("radius", _) | (_, "160") => {
                 if let Some((rx, ry)) = parse_f64_pair(val) {
                     rad_x = rx.abs().max(1.0);
                     rad_y = ry.abs().max(1.0);
                 }
             }
-            "curvature" => {
+            ("curvature", _) | (_, "159") => {
                 if let Ok(c) = val.trim_end_matches('%').parse::<f64>() {
                     curvature = if val.ends_with('%') || c > 1.0 {
                         (c / 100.0).clamp(0.0, 1.0)
@@ -3901,15 +4190,15 @@ fn parse_fcpxml_mask_shape(
                     };
                 }
             }
-            "feather" => {
+            ("feather", _) | (_, "102") => {
                 if let Ok(f) = val.parse::<f64>() {
                     feather_px = f.max(0.0);
                 }
             }
-            "invert mask" | "invert" => {
+            ("invert mask" | "invert", _) => {
                 invert = val == "1" || val.eq_ignore_ascii_case("true");
             }
-            "position" => {
+            ("position", _) | (_, "201") => {
                 if let Some((x, y)) = parse_f64_pair(val) {
                     pos_x = x;
                     pos_y = y;
@@ -3920,7 +4209,7 @@ fn parse_fcpxml_mask_shape(
                     pos_kfs = kfs;
                 }
             }
-            "scale" => {
+            ("scale", _) | (_, "203") => {
                 if let Some((sx, sy)) = parse_f64_pair(val) {
                     scale_x = sx.abs().max(1e-4);
                     scale_y = sy.abs().max(1e-4);
@@ -3931,7 +4220,7 @@ fn parse_fcpxml_mask_shape(
                     scale_kfs = kfs;
                 }
             }
-            "rotation" => {
+            ("rotation", _) | (_, "202") => {
                 if let Ok(r) = val.parse::<f64>() {
                     rot_deg = -r;
                 }

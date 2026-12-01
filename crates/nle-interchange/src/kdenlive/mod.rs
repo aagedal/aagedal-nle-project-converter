@@ -400,6 +400,7 @@ mod tests {
                 alpha_mode: AlphaMode::Default,
                 data_levels: DataLevels::Video,
                 pixel_aspect_ratio: None,
+                rotation_deg: None,
                 metadata: BTreeMap::new(),
                 custom_metadata: BTreeMap::new(),
             }],

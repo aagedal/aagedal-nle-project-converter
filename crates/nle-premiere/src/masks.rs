@@ -92,10 +92,12 @@ pub fn decode_aemask2_path(raw: &[u8]) -> Option<(Vec<BezierVertex>, bool)> {
 
 /// Encode vertices into Premiere Pro 2026 `AE.ADBE AEMask2` `Path` (`ParameterID = 7`) binary format.
 pub fn encode_aemask2_path(verts: &[BezierVertex], closed: bool) -> Vec<u8> {
+    let subpath_len = (8 + verts.len() * 28 + 1) as u32;
     let mut out = Vec::with_capacity(21 + verts.len() * 28 + 1);
     out.extend_from_slice(&2u32.to_le_bytes()); // version = 2
     out.extend_from_slice(&1u32.to_le_bytes()); // num_paths = 1
-    out.extend_from_slice(&[0x56, 0x79, 0x00, 0x00, 0x00]); // verified Premiere 2026 subpath tag
+    out.push(0x56); // 'V' subpath header marker
+    out.extend_from_slice(&subpath_len.to_le_bytes()); // subpath byte length (subver + nverts + verts + closed)
     out.extend_from_slice(&2u32.to_le_bytes()); // subpath version = 2
     out.extend_from_slice(&(verts.len() as u32).to_le_bytes());
     for v in verts {
@@ -828,6 +830,7 @@ fn fmt_f64(v: f64) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_scalar_param_xml(
     oid: u64,
     pid: u32,
@@ -835,27 +838,48 @@ fn emit_scalar_param_xml(
     class_id: &str,
     val_str: &str,
     kfs_str: Option<&str>,
+    control_type: Option<u32>,
+    discontinuous: bool,
+    lower_bound: Option<&str>,
+    upper_bound: Option<&str>,
+    lower_ui_bound: Option<&str>,
+    upper_ui_bound: Option<&str>,
 ) -> String {
-    let name_tag = if name.is_empty() {
-        String::new()
-    } else {
-        format!("\t\t<Name>{name}</Name>\n")
-    };
-    let (tv_tag, kf_tag) = if let Some(kfs) = kfs_str {
-        (
-            "\t\t<IsTimeVarying>true</IsTimeVarying>\n".to_string(),
-            format!("\t\t<Keyframes>{kfs}</Keyframes>\n"),
-        )
-    } else {
-        (String::new(), String::new())
-    };
+    let mut body = String::new();
+    if !name.is_empty() {
+        body.push_str(&format!("\t\t<Name>{name}</Name>\n"));
+    }
+    if discontinuous {
+        body.push_str("\t\t<DiscontinuousInterpolate>true</DiscontinuousInterpolate>\n");
+    }
+    if let Some(lo_ui) = lower_ui_bound {
+        body.push_str(&format!("\t\t<LowerUIBound>{lo_ui}</LowerUIBound>\n"));
+    }
+    if let Some(ct) = control_type {
+        body.push_str(&format!("\t\t<ParameterControlType>{ct}</ParameterControlType>\n"));
+    }
+    if kfs_str.is_some() {
+        body.push_str("\t\t<IsTimeVarying>true</IsTimeVarying>\n");
+    }
+    body.push_str(&format!("\t\t<ParameterID>{pid}</ParameterID>\n"));
+    if let Some(hi_ui) = upper_ui_bound {
+        body.push_str(&format!("\t\t<UpperUIBound>{hi_ui}</UpperUIBound>\n"));
+    }
+    body.push_str(&format!(
+        "\t\t<StartKeyframe>{PREMIERE_STATIC_KF_TIME},{val_str},0,0,0,0,0,0</StartKeyframe>\n"
+    ));
+    if let Some(kfs) = kfs_str {
+        body.push_str(&format!("\t\t<Keyframes>{kfs}</Keyframes>\n"));
+    }
+    if let Some(lo) = lower_bound {
+        body.push_str(&format!("\t\t<LowerBound>{lo}</LowerBound>\n"));
+    }
+    if let Some(hi) = upper_bound {
+        body.push_str(&format!("\t\t<UpperBound>{hi}</UpperBound>\n"));
+    }
     format!(
         "\t<VideoComponentParam ObjectID=\"{oid}\" ClassID=\"{class_id}\" Version=\"10\">\n\
-         {name_tag}\
-         {tv_tag}\
-         \t\t<ParameterID>{pid}</ParameterID>\n\
-         {kf_tag}\
-         \t\t<StartKeyframe>{PREMIERE_STATIC_KF_TIME},{val_str},0,0,0,0,0,0</StartKeyframe>\n\
+         {body}\
          \t</VideoComponentParam>"
     )
 }
@@ -877,12 +901,12 @@ fn emit_point_param_xml(
         (String::new(), String::new())
     };
     format!(
-        "\t<PointComponentParam ObjectID=\"{oid}\" ClassID=\"675f5f5a-39f9-4695-9348-3416216552f5\" Version=\"10\">\n\
+        "\t<PointComponentParam ObjectID=\"{oid}\" ClassID=\"ca81d347-309b-44d2-acc7-1c572efb973c\" Version=\"4\">\n\
          \t\t<Name>{name}</Name>\n\
          {tv_tag}\
          \t\t<ParameterID>{pid}</ParameterID>\n\
-         {kf_tag}\
          \t\t<StartKeyframe>{PREMIERE_STATIC_KF_TIME},{x:.6}:{y:.6},0,0,0,0,0,0,5,4,0,0,0,0</StartKeyframe>\n\
+         {kf_tag}\
          \t</PointComponentParam>"
     )
 }
@@ -911,9 +935,9 @@ fn emit_arb_mask_param_xml(
         )
     };
     format!(
-        "\t<ArbVideoComponentParam ObjectID=\"{oid}\" ClassID=\"d46281c5-5800-445e-96e7-a29f01d03996\" Version=\"10\">\n\
+        "\t<ArbVideoComponentParam ObjectID=\"{oid}\" ClassID=\"313e54d4-6903-49ad-b0bf-8262cdd10f4e\" Version=\"3\">\n\
          \t\t<Name>{name}</Name>\n\
-         \t\t<ParameterControlType>2</ParameterControlType>\n\
+         \t\t<ParameterControlType>22</ParameterControlType>\n\
          {tv_tag}\
          \t\t<ParameterID>{pid}</ParameterID>\n\
          \t\t<StartKeyframePosition>{PREMIERE_STATIC_KF_TIME}</StartKeyframePosition>\n\
@@ -927,6 +951,15 @@ const BOOL_CID: &str = "cc12343e-f113-4d3b-ae05-b287db77d461";
 const FLOAT_CID: &str = "a4ff2d6e-7ac2-44f8-9d52-17d9ca50e542";
 const ANGLE_CID: &str = "fe47129e-6c94-4fc0-95d5-c056a517aaf3";
 const ENUM_CID: &str = "6e02e8bb-2569-46b2-8ab1-4ab11c43e9c8";
+
+/// Verified Premiere Pro 2026 `AE.ADBE AEMask2` 112-byte `kcin` `PremiereFilterPrivateData`.
+const AEMASK2_PRIVATE_DATA_B64: &str = "a2NpbgEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIDl+f//////AQAAAAAAAACA5fn//////wEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+/// Verified Premiere Pro 2026 default 104-byte identity `Tracker` (`ParameterID = 6`) payload.
+const AEMASK2_DEFAULT_TRACKER6_B64: &str = "AQAAAAAAgD8AAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAAAAAACAPwAAgD8AAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAAAAAAIA/AACAPwAAAAA=";
+/// Verified Premiere Pro 2026 default 100-byte Object Mask `Tracker` (`ParameterID = 24`) FlatBuffer.
+const AEMASK2_DEFAULT_TRACKER24_B64: &str = "DAAAAAgADAAEAAgACAAAABgAAABMAAAAEAAMAAAAAAAAAAcAAAAIABAAAAAAAAAABAAAACQAAABmMWFjNWIxOC1lN2IyLTQxNjQtOThlNi1iNzU5OTJiNjBkYTQAAAAAAAAAAA==";
+/// Verified Premiere Pro 2026 default 40-byte empty `User Interactions` (`ParameterID = 23`) FlatBuffer.
+const AEMASK2_DEFAULT_USER_INTERACTIONS_B64: &str = "EAAAAAAACgAMAAAABAAIAAoAAAAIAAAADAAAAAAAAAAAAAAAAAAAAA==";
 
 /// Emit a Premiere Pro 2026 `AE.ADBE AEMask2` `<VideoFilterComponent>` subcomponent for one
 /// non-AI `MaskLayer` (static, manually keyframed, or 3×3 homography tracked).
@@ -948,7 +981,7 @@ pub fn build_aemask2_subcomponent(
     let mask_type_code = match mask.geometry {
         MaskGeometry::Ellipse { .. } => 1,
         MaskGeometry::Quad { .. } => 2,
-        MaskGeometry::Bezier { .. } => 0,
+        MaskGeometry::Bezier { .. } => 3,
         MaskGeometry::AiMask { .. } => return None,
     };
     let (blend_mode, inverted) = mask.normalized_blend_and_invert();
@@ -993,7 +1026,7 @@ pub fn build_aemask2_subcomponent(
         for kf in &mask.keyframes {
             let t = sec_to_ticks(kf.time_sec);
             pk.push_str(&format!(
-                "{t},{:.6}:{:.6},0,0,0,0.16666666666666666,0,0.16666666666666666,0,4,0,0,0,0;",
+                "{t},{:.6}:{:.6},0,0,0,0.16666666666666666,0,0.16666666666666666,5,4,0,0,0,0;",
                 kf.center_x, kf.center_y
             ));
             let sw = if rx0 > 1e-6 {
@@ -1034,32 +1067,72 @@ pub fn build_aemask2_subcomponent(
         objs.push(xml);
     };
 
+    // Exact 35-parameter layout verified against live Premiere Pro 2026 `Lumetri_Masks.prproj`.
+    // 0..6: Mask tracking group / toggle booleans
+    let p1 = alloc_id();
+    push_p(
+        p1,
+        emit_scalar_param_xml(p1, 1, "", BOOL_CID, "false", None, Some(11), false, None, Some("false"), None, None),
+    );
+    let p2 = alloc_id();
+    push_p(
+        p2,
+        emit_scalar_param_xml(p2, 2, "", BOOL_CID, "false", None, Some(16), false, None, None, None, None),
+    );
+    let p3 = alloc_id();
+    push_p(
+        p3,
+        emit_scalar_param_xml(p3, 3, "", BOOL_CID, "false", None, Some(16), false, None, None, None, None),
+    );
     let p4 = alloc_id();
     push_p(
         p4,
-        emit_scalar_param_xml(p4, 4, "", BOOL_CID, tracked_flag, None),
+        emit_scalar_param_xml(p4, 4, "", BOOL_CID, tracked_flag, None, Some(16), false, None, None, None, None),
+    );
+    let p19 = alloc_id();
+    push_p(
+        p19,
+        emit_scalar_param_xml(p19, 19, "", BOOL_CID, "false", None, Some(16), false, None, None, None, None),
     );
     let p20 = alloc_id();
     push_p(
         p20,
-        emit_scalar_param_xml(p20, 20, "", BOOL_CID, tracked_flag, None),
+        emit_scalar_param_xml(p20, 20, "", BOOL_CID, tracked_flag, None, Some(16), false, None, None, None, None),
     );
+    let p5 = alloc_id();
+    push_p(
+        p5,
+        emit_scalar_param_xml(p5, 5, "", BOOL_CID, "false", None, Some(12), false, None, Some("false"), None, None),
+    );
+    // 7..9: Tracker (6), Object Tracker (24), Path (7)
     let p6 = alloc_id();
     push_p(
         p6,
-        emit_arb_mask_param_xml(p6, 6, "Tracker", "", tracker_kfs_str.as_deref()),
+        emit_arb_mask_param_xml(
+            p6,
+            6,
+            "Tracker",
+            AEMASK2_DEFAULT_TRACKER6_B64,
+            tracker_kfs_str.as_deref(),
+        ),
+    );
+    let p24 = alloc_id();
+    push_p(
+        p24,
+        emit_arb_mask_param_xml(p24, 24, "Tracker", AEMASK2_DEFAULT_TRACKER24_B64, None),
     );
     let p7 = alloc_id();
     push_p(p7, emit_arb_mask_param_xml(p7, 7, "Path", &path_b64, None));
+    // 10..18: Transform group (8, 9, 11, 26, 27, 28, 12, 10, 13)
+    let p8 = alloc_id();
+    push_p(
+        p8,
+        emit_scalar_param_xml(p8, 8, "Transform", BOOL_CID, "false", None, Some(11), false, None, Some("false"), None, None),
+    );
     let p9 = alloc_id();
     push_p(
         p9,
         emit_point_param_xml(p9, 9, "Position", cx0, cy0, pos_kfs_str.as_deref()),
-    );
-    let p10 = alloc_id();
-    push_p(
-        p10,
-        emit_point_param_xml(p10, 10, "Anchor Point", cx0, cy0, None),
     );
     let p11 = alloc_id();
     push_p(p11, emit_point_param_xml(p11, 11, "Scale", 1.0, 1.0, None));
@@ -1073,6 +1146,12 @@ pub fn build_aemask2_subcomponent(
             FLOAT_CID,
             "100.",
             sh_kfs_str.as_deref(),
+            None,
+            false,
+            Some("-5000"),
+            Some("5000"),
+            Some("0"),
+            Some("200"),
         ),
     );
     let p27 = alloc_id();
@@ -1085,27 +1164,124 @@ pub fn build_aemask2_subcomponent(
             FLOAT_CID,
             "100.",
             sw_kfs_str.as_deref(),
+            None,
+            false,
+            Some("-5000"),
+            Some("5000"),
+            Some("0"),
+            Some("200"),
         ),
     );
     let p28 = alloc_id();
     push_p(
         p28,
-        emit_scalar_param_xml(p28, 28, "Uniform Scale", BOOL_CID, "false", None),
+        emit_scalar_param_xml(p28, 28, "Uniform Scale", BOOL_CID, "false", None, None, false, None, None, None, None),
     );
     let p12 = alloc_id();
     push_p(
         p12,
-        emit_scalar_param_xml(p12, 12, "Rotation", ANGLE_CID, "0.", rot_kfs_str.as_deref()),
+        emit_scalar_param_xml(
+            p12,
+            12,
+            "Rotation",
+            ANGLE_CID,
+            "0.",
+            rot_kfs_str.as_deref(),
+            Some(3),
+            false,
+            Some("-32768"),
+            Some("32767"),
+            None,
+            None,
+        ),
     );
+    let p10 = alloc_id();
+    push_p(
+        p10,
+        emit_point_param_xml(p10, 10, "Anchor Point", cx0, cy0, None),
+    );
+    let p13 = alloc_id();
+    push_p(
+        p13,
+        emit_scalar_param_xml(p13, 13, "", BOOL_CID, "false", None, Some(12), false, None, Some("false"), None, None),
+    );
+    // 19..26: Sharpness group (30..37)
+    let p30 = alloc_id();
+    push_p(
+        p30,
+        emit_scalar_param_xml(p30, 30, "Sharpness", BOOL_CID, "false", None, Some(11), false, None, Some("false"), None, None),
+    );
+    let p31 = alloc_id();
+    push_p(
+        p31,
+        emit_scalar_param_xml(p31, 31, "Sharpness Method", ENUM_CID, "0", None, None, true, Some("0"), Some("1"), None, None),
+    );
+    let p32 = alloc_id();
+    push_p(
+        p32,
+        emit_scalar_param_xml(p32, 32, "Contrast", FLOAT_CID, "0.", None, None, false, Some("0"), Some("100"), None, None),
+    );
+    let p33 = alloc_id();
+    push_p(
+        p33,
+        emit_scalar_param_xml(p33, 33, "Midpoint", FLOAT_CID, "50.", None, None, false, Some("0"), Some("100"), None, None),
+    );
+    let p34 = alloc_id();
+    push_p(
+        p34,
+        emit_scalar_param_xml(p34, 34, "Input Black", FLOAT_CID, "0.", None, None, false, Some("0"), Some("255"), None, None),
+    );
+    let p35 = alloc_id();
+    push_p(
+        p35,
+        emit_scalar_param_xml(p35, 35, "Input White", FLOAT_CID, "255.", None, None, false, Some("0"), Some("255"), None, None),
+    );
+    let p36 = alloc_id();
+    push_p(
+        p36,
+        emit_scalar_param_xml(p36, 36, "Gamma", FLOAT_CID, "1.", None, None, false, Some("0.10000000149011612"), Some("4"), None, None),
+    );
+    let p37 = alloc_id();
+    push_p(
+        p37,
+        emit_scalar_param_xml(p37, 37, "", BOOL_CID, "false", None, Some(12), false, None, Some("false"), None, None),
+    );
+    // 27..34: Feather (14), Opacity (15), Expansion (16), Inverted (17), 25, Blend Mode (21), Type (22), User Interactions (23)
     let p14 = alloc_id();
     push_p(
         p14,
-        emit_scalar_param_xml(p14, 14, "Feather", FLOAT_CID, &fmt_f64(feather_px), None),
+        emit_scalar_param_xml(
+            p14,
+            14,
+            "Feather",
+            FLOAT_CID,
+            &fmt_f64(feather_px),
+            None,
+            None,
+            false,
+            Some("0"),
+            Some("5000"),
+            None,
+            Some("300"),
+        ),
     );
     let p15 = alloc_id();
     push_p(
         p15,
-        emit_scalar_param_xml(p15, 15, "Opacity", FLOAT_CID, &fmt_f64(mask.opacity), None),
+        emit_scalar_param_xml(
+            p15,
+            15,
+            "Opacity",
+            FLOAT_CID,
+            &fmt_f64(mask.opacity),
+            None,
+            None,
+            false,
+            Some("0"),
+            Some("100"),
+            None,
+            None,
+        ),
     );
     let p16 = alloc_id();
     push_p(
@@ -1117,6 +1293,12 @@ pub fn build_aemask2_subcomponent(
             FLOAT_CID,
             &fmt_f64(expansion_px),
             None,
+            None,
+            false,
+            Some("-5000"),
+            Some("5000"),
+            Some("-300"),
+            Some("300"),
         ),
     );
     let p17 = alloc_id();
@@ -1129,7 +1311,18 @@ pub fn build_aemask2_subcomponent(
             BOOL_CID,
             if inverted { "true" } else { "false" },
             None,
+            None,
+            false,
+            None,
+            None,
+            None,
+            None,
         ),
+    );
+    let p25 = alloc_id();
+    push_p(
+        p25,
+        emit_scalar_param_xml(p25, 25, "", FLOAT_CID, "32.", None, None, false, Some("0"), Some("192"), None, None),
     );
     let p21 = alloc_id();
     push_p(
@@ -1141,12 +1334,42 @@ pub fn build_aemask2_subcomponent(
             ENUM_CID,
             &blend_code.to_string(),
             None,
+            None,
+            true,
+            Some("0"),
+            Some("2"),
+            None,
+            None,
         ),
     );
     let p22 = alloc_id();
     push_p(
         p22,
-        emit_scalar_param_xml(p22, 22, "Type", ENUM_CID, &mask_type_code.to_string(), None),
+        emit_scalar_param_xml(
+            p22,
+            22,
+            "Type",
+            ENUM_CID,
+            &mask_type_code.to_string(),
+            None,
+            Some(10),
+            true,
+            Some("0"),
+            Some("4"),
+            None,
+            None,
+        ),
+    );
+    let p23 = alloc_id();
+    push_p(
+        p23,
+        emit_arb_mask_param_xml(
+            p23,
+            23,
+            "User Interactions",
+            AEMASK2_DEFAULT_USER_INTERACTIONS_B64,
+            None,
+        ),
     );
 
     let mut params_refs = String::new();
@@ -1156,6 +1379,7 @@ pub fn build_aemask2_subcomponent(
         ));
     }
 
+    let priv_hash = crate::text::premiere_binary_hash_b64(AEMASK2_PRIVATE_DATA_B64);
     let sub_cid = alloc_id();
     objs.push(format!(
         "\t<VideoFilterComponent ObjectID=\"{sub_cid}\" ClassID=\"d10da199-beea-4dd1-b941-ed3a78766d50\" Version=\"9\">\n\
@@ -1168,9 +1392,10 @@ pub fn build_aemask2_subcomponent(
          \t\t\t<Params Version=\"1\">\n\
          {params_refs}\
          \t\t\t</Params>\n\
-         \t\t\t<ID>{subcomp_id_num}</ID>\n\
          \t\t\t<DisplayName>Mask2</DisplayName>\n\
+         \t\t\t<InstanceName>{subcomp_id_num:02}</InstanceName>\n\
          \t\t</Component>\n\
+         \t\t<PremiereFilterPrivateData Encoding=\"base64\" BinaryHash=\"{priv_hash}\">{AEMASK2_PRIVATE_DATA_B64}</PremiereFilterPrivateData>\n\
          \t\t<VideoFilterType>2</VideoFilterType>\n\
          \t\t<MatchName>AE.ADBE AEMask2</MatchName>\n\
          \t</VideoFilterComponent>"

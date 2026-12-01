@@ -407,6 +407,7 @@ pub fn parse_edl_str(raw: &str, default_name: &str) -> NleResult<Project> {
                 alpha_mode: AlphaMode::Default,
                 data_levels: DataLevels::Auto,
                 pixel_aspect_ratio: None,
+                rotation_deg: None,
                 metadata: meta,
                 custom_metadata: BTreeMap::new(),
             };

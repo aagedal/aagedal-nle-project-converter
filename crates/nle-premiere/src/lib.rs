@@ -2528,4 +2528,107 @@ mod tests {
         assert!((l_back.exposure.expect("hdr global exposure") - 0.75).abs() < 0.05);
         assert!((l_back.sharpen.expect("blur sharpen approximation") - 20.0).abs() < 0.5);
     }
+
+    #[test]
+    fn inherits_nested_sequence_resolution_fps_fader_mute_and_mono_standard_tracks() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<PremiereData Version="3">
+  <Project ObjectID="1"/>
+  <Sequence ObjectID="2" ObjectUID="seq-parent">
+    <Name>Parent1080p</Name>
+    <TrackGroups>
+      <TrackGroup><Second ObjectRef="10"/></TrackGroup>
+      <TrackGroup><Second ObjectRef="11"/></TrackGroup>
+    </TrackGroups>
+  </Sequence>
+  <VideoTrackGroup ObjectID="10">
+    <FrameRect>0,0,1920,1080</FrameRect>
+    <TrackGroup><FrameRate>5080320000</FrameRate><Tracks><Track ObjectRef="20"/></Tracks></TrackGroup>
+  </VideoTrackGroup>
+  <AudioTrackGroup ObjectID="11">
+    <TrackGroup><Tracks><Track ObjectRef="21"/><Track ObjectRef="22"/></Tracks></TrackGroup>
+  </AudioTrackGroup>
+  <VideoClipTrack ObjectID="20">
+    <ClipTrack><ClipItems><TrackItems><TrackItem ObjectRef="30"/></TrackItems></ClipItems></ClipTrack>
+  </VideoClipTrack>
+  <AudioClipTrack ObjectID="21">
+    <ClipTrack><ClipItems><TrackItems><TrackItem ObjectRef="31"/></TrackItems></ClipItems></ClipTrack>
+    <AudioTrack><ComponentOwner><Components ObjectRef="40"/></ComponentOwner></AudioTrack>
+  </AudioClipTrack>
+  <AudioClipTrack ObjectID="22">
+    <ClipTrack><ClipItems><TrackItems><TrackItem ObjectRef="32"/></TrackItems></ClipItems></ClipTrack>
+    <AudioTrack><ComponentOwner><Components ObjectRef="41"/></ComponentOwner></AudioTrack>
+  </AudioClipTrack>
+  <AudioComponentChain ObjectID="40">
+    <ComponentChain><Components><Component ObjectRef="42"/></Components></ComponentChain>
+  </AudioComponentChain>
+  <AudioFader ObjectID="42">
+    <AudioComponent><Component><Params><Param ObjectRef="43"/></Params></Component></AudioComponent>
+  </AudioFader>
+  <AudioComponentParam ObjectID="43">
+    <Name>Mute</Name>
+    <StartKeyframe>-91445760000000000,true,0,0,0,0,0,0</StartKeyframe>
+  </AudioComponentParam>
+  <AudioComponentChain ObjectID="41"><ComponentChain><Components/></ComponentChain></AudioComponentChain>
+  <VideoClipTrackItem ObjectID="30">
+    <ClipTrackItem>
+      <TrackItem><Start>0</Start><End>508032000000</End></TrackItem>
+      <SubClip ObjectRef="50"/>
+    </ClipTrackItem>
+  </VideoClipTrackItem>
+  <SubClip ObjectID="50"><Name>Child4K</Name><Clip ObjectRef="51"/></SubClip>
+  <VideoClip ObjectID="51">
+    <Clip><Source ObjectRef="52"/><InPoint>0</InPoint><OutPoint>508032000000</OutPoint></Clip>
+  </VideoClip>
+  <VideoSequenceSource ObjectID="52">
+    <SequenceSource><Sequence ObjectURef="seq-child-4k"/></SequenceSource>
+    <OriginalDuration>5320189340510</OriginalDuration>
+  </VideoSequenceSource>
+  <AudioClipTrackItem ObjectID="31">
+    <ClipTrackItem>
+      <TrackItem><Start>0</Start><End>508032000000</End></TrackItem>
+      <SubClip ObjectRef="60"/>
+    </ClipTrackItem>
+  </AudioClipTrackItem>
+  <SubClip ObjectID="60"><Name>MonoClip</Name><Clip ObjectRef="61"/></SubClip>
+  <AudioClip ObjectID="61">
+    <Clip><Source ObjectRef="52"/><InPoint>0</InPoint><OutPoint>508032000000</OutPoint></Clip>
+    <AudioChannelLayout>[{"channellabel":0}]</AudioChannelLayout>
+  </AudioClip>
+  <AudioClipTrackItem ObjectID="32">
+    <ClipTrackItem>
+      <TrackItem><Start>0</Start><End>508032000000</End></TrackItem>
+      <SubClip ObjectRef="62"/>
+    </ClipTrackItem>
+  </AudioClipTrackItem>
+  <SubClip ObjectID="62"><Name>StereoClip</Name><Clip ObjectRef="63"/></SubClip>
+  <AudioClip ObjectID="63">
+    <Clip><Source ObjectRef="52"/><InPoint>0</InPoint><OutPoint>508032000000</OutPoint></Clip>
+    <AudioChannelLayout>[{"channellabel":100},{"channellabel":101}]</AudioChannelLayout>
+  </AudioClip>
+  <Sequence ObjectID="3" ObjectUID="seq-child-4k">
+    <Name>Child4K</Name>
+    <TrackGroups><TrackGroup><Second ObjectRef="70"/></TrackGroup></TrackGroups>
+  </Sequence>
+  <VideoTrackGroup ObjectID="70">
+    <FrameRect>0,0,3840,2160</FrameRect>
+    <TrackGroup><FrameRate>5091090278</FrameRate><Tracks/></TrackGroup>
+  </VideoTrackGroup>
+</PremiereData>"#;
+
+        let proj = parse_prproj_xml(xml, "NestedGeoTest").expect("parse");
+        let parent = proj
+            .sequences
+            .iter()
+            .find(|s| s.name == "Parent1080p")
+            .expect("parent seq");
+        let v_clip = &parent.video_tracks[0].clips[0];
+        assert_eq!(v_clip.source_width, 3840);
+        assert_eq!(v_clip.source_height, 2160);
+        assert!((v_clip.source_fps.as_f64() - 49.894).abs() < 0.01);
+        assert_eq!(parent.audio_tracks[0].audio_channels, 1);
+        assert!(parent.audio_tracks[0].muted);
+        assert_eq!(parent.audio_tracks[1].audio_channels, 2);
+        assert!(!parent.audio_tracks[1].muted);
+    }
 }

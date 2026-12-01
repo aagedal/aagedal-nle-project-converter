@@ -128,6 +128,14 @@ pub fn builtin_effect_catalog() -> Vec<EffectRule> {
                     studio_only: false,
                     notes: "Built-in Final Cut Pro stabilizer.".into(),
                 },
+                TargetEffectOption {
+                    id: "premiere.warp_stabilizer".into(),
+                    display_name: "Warp Stabilizer (AE.ADBE SubspaceStabilizer)".into(),
+                    target_nle: NleFormat::PremierePro,
+                    category: EffectCategory::Stabilization,
+                    studio_only: false,
+                    notes: "Attaches Premiere Warp Stabilizer (unanalyzed; click Analyze in Premiere Pro).".into(),
+                },
             ],
         },
         EffectRule {

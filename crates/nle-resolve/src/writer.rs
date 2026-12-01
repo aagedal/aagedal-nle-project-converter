@@ -1,7 +1,7 @@
 use crate::audio::{
-    FairlightBusSpec, FairlightTrackSpec, encode_virtual_audio_tracks_map, mono_channel_mapping,
-    mono_stream_channel_mapping, rebuild_fairlight_track_model, stereo_channel_mapping,
-    surround_51_channel_mapping,
+    FairlightBusSpec, FairlightTrackSpec, adaptive_channel_mapping,
+    encode_virtual_audio_tracks_map, mono_channel_mapping, mono_stream_channel_mapping,
+    rebuild_fairlight_track_model, stereo_channel_mapping, surround_51_channel_mapping,
 };
 use crate::binary::{
     ProtoField, ProtoValue, decode_flag_prefixed_hex, decode_keyed_fields, decode_protobuf,
@@ -263,9 +263,16 @@ pub fn write_drp_file(
         unique_mp_id: String,
         duration_frames: i64,
         fps: f64,
+        is_multicam: bool,
+        default_audio_angle: Option<String>,
     }
     let mut seq_resolve_ids: HashMap<&str, SeqResolveIds> = HashMap::new();
     for seq in &selected_sequences {
+        let default_audio_angle = if seq.kind == SequenceKind::MulticamClip {
+            Some(infer_multicam_default_audio_angle(seq))
+        } else {
+            None
+        };
         seq_resolve_ids.insert(
             seq.id.as_str(),
             SeqResolveIds {
@@ -277,6 +284,8 @@ pub fn write_drp_file(
                 unique_mp_id: Uuid::new_v4().to_string(),
                 duration_frames: seq.computed_duration_frames().max(2),
                 fps: seq.frame_rate.as_f64(),
+                is_multicam: seq.kind == SequenceKind::MulticamClip,
+                default_audio_angle,
             },
         );
     }
@@ -318,11 +327,27 @@ pub fn write_drp_file(
         let seq_fps = seq.frame_rate.as_f64();
         let tc_offset = seq.start_tc_frame.max(0);
 
+        // DaVinci Resolve Sm2MpMulticamClip expects 1 Adaptive AudioTrackVec per camera angle
+        // (e.g. Angle 1 = SubType 264 8ch Adaptive, Angle 2 = SubType 258 2ch Adaptive), whereas
+        // Premiere Pro stores discrete mono audio channels across separate tracks A1..AN.
+        // Consolidate multi-track multicam audio into per-angle Adaptive tracks when needed.
+        let effective_audio_tracks: std::borrow::Cow<'_, [nle_core::Track]> =
+            if seq.kind == SequenceKind::MulticamClip
+                && !seq.video_tracks.is_empty()
+                && seq.audio_tracks.len() > seq.video_tracks.len()
+            {
+                std::borrow::Cow::Owned(consolidate_multicam_audio_tracks(seq))
+            } else {
+                std::borrow::Cow::Borrowed(&seq.audio_tracks)
+            };
+
         // Pre-assign Resolve DbIds to every clip in this sequence so linked clips (Premiere <Link> groups)
         // can reference each other's DbIds inside FieldsBlob f1.f1.f1.
         let mut video_clip_db_ids: Vec<Vec<String>> = Vec::with_capacity(seq.video_tracks.len());
-        let mut audio_clip_db_ids: Vec<Vec<String>> = Vec::with_capacity(seq.audio_tracks.len());
+        let mut audio_clip_db_ids: Vec<Vec<String>> =
+            Vec::with_capacity(effective_audio_tracks.len());
         let mut link_groups: HashMap<String, Vec<String>> = HashMap::new();
+        let mut mc_audio_group_counts: HashMap<(String, String), usize> = HashMap::new();
         for track in &seq.video_tracks {
             let mut ids = Vec::with_capacity(track.clips.len());
             for clip in &track.clips {
@@ -337,7 +362,7 @@ pub fn write_drp_file(
             }
             video_clip_db_ids.push(ids);
         }
-        for track in &seq.audio_tracks {
+        for track in effective_audio_tracks.iter() {
             let mut ids = Vec::with_capacity(track.clips.len());
             for clip in &track.clips {
                 let db_id = Uuid::new_v4().to_string();
@@ -346,6 +371,12 @@ pub fn write_drp_file(
                         .entry(lg.clone())
                         .or_default()
                         .push(db_id.clone());
+                    if clip.source_kind == ClipSourceKind::MulticamClip && !clip.media_id.is_empty()
+                    {
+                        *mc_audio_group_counts
+                            .entry((lg.clone(), clip.media_id.clone()))
+                            .or_insert(0) += 1;
+                    }
                 }
                 ids.push(db_id);
             }
@@ -877,7 +908,8 @@ pub fn write_drp_file(
             timed_items.sort_by_key(|(s, ord, _)| (*s, *ord));
             let items_xml: String = timed_items.into_iter().map(|(_, _, x)| x).collect();
 
-            let track_xml = build_track_xml(&vtrack_tpl, track, &items_xml, false);
+            let is_multicam_seq = seq.kind == SequenceKind::MulticamClip;
+            let track_xml = build_track_xml(&vtrack_tpl, track, &items_xml, false, is_multicam_seq);
             video_tracks_xml.push_str("<Element>");
             video_tracks_xml.push_str(&track_xml);
             video_tracks_xml.push_str("</Element>");
@@ -885,7 +917,7 @@ pub fn write_drp_file(
 
         // Build audio tracks XML
         let mut audio_tracks_xml = String::new();
-        for (t_idx, track) in seq.audio_tracks.iter().enumerate() {
+        for (t_idx, track) in effective_audio_tracks.iter().enumerate() {
             let mut timed_items: Vec<(i64, u8, String)> = Vec::new();
             for (c_idx, clip) in track.clips.iter().enumerate() {
                 if clip.source_kind.is_synthetic() {
@@ -976,12 +1008,33 @@ pub fn write_drp_file(
                     "Duration",
                     &clip.duration_frames().max(1).to_string(),
                 );
-                let is_51_track = track.audio_channels == 6;
-                let is_stereo_track = track.audio_channels != 1 && !is_51_track;
+                let is_multicam_inner = seq.kind == SequenceKind::MulticamClip;
+                let is_multicam_ref = container_target.is_some_and(|t| t.is_multicam);
+                let mc_has_split_channels = is_multicam_ref
+                    && clip.link_group_id.as_ref().is_some_and(|lg| {
+                        mc_audio_group_counts
+                            .get(&(lg.clone(), clip.media_id.clone()))
+                            .copied()
+                            .unwrap_or(0)
+                            > 1
+                    });
+                let is_51_track = !is_multicam_inner && track.audio_channels == 6;
+                let is_stereo_track =
+                    !is_multicam_inner && track.audio_channels != 1 && !is_51_track;
                 let is_mxf_discrete_mono = !is_stereo_track
                     && !is_51_track
+                    && !is_multicam_ref
                     && clip.media_path.to_ascii_lowercase().ends_with(".mxf");
-                let vat_hex = if is_51_track {
+                let vat_hex = if is_multicam_inner {
+                    let ch = track.audio_channels.max(1);
+                    let discrete_mxf =
+                        ch > 2 && clip.media_path.to_ascii_lowercase().ends_with(".mxf");
+                    adaptive_channel_mapping(ch, discrete_mxf)
+                } else if is_multicam_ref
+                    && (track.audio_channels == 1 || clip.audio_channel > 1 || mc_has_split_channels)
+                {
+                    mono_channel_mapping(clip.audio_channel.max(1))
+                } else if is_51_track {
                     let pkey = path_key(&clip.media_path, &clip.name);
                     let matched_asset = asset_by_id
                         .get(clip.media_id.as_str())
@@ -1078,9 +1131,12 @@ pub fn write_drp_file(
                     .and_then(|lg| link_groups.get(lg))
                     .map(|g| g.iter().filter(|id| **id != clip_db_id).cloned().collect())
                     .unwrap_or_default();
-                if let Some(fb_hex) =
-                    build_clip_fields_blob(&sibling_ids, clip.active_angle.as_deref())
-                {
+                let effective_audio_angle = clip.active_angle.as_deref().or_else(|| {
+                    container_target
+                        .filter(|t| t.is_multicam)
+                        .and_then(|t| t.default_audio_angle.as_deref())
+                });
+                if let Some(fb_hex) = build_clip_fields_blob(&sibling_ids, effective_audio_angle) {
                     node = set_child_text(&node, "FieldsBlob", &fb_hex);
                 }
                 if !sibling_ids.is_empty() {
@@ -1139,7 +1195,8 @@ pub fn write_drp_file(
             timed_items.sort_by_key(|(s, ord, _)| (*s, *ord));
             let items_xml: String = timed_items.into_iter().map(|(_, _, x)| x).collect();
 
-            let track_xml = build_track_xml(&atrack_tpl, track, &items_xml, true);
+            let is_multicam_seq = seq.kind == SequenceKind::MulticamClip;
+            let track_xml = build_track_xml(&atrack_tpl, track, &items_xml, true, is_multicam_seq);
             audio_tracks_xml.push_str("<Element>");
             audio_tracks_xml.push_str(&track_xml);
             audio_tracks_xml.push_str("</Element>");
@@ -1236,7 +1293,16 @@ pub fn write_drp_file(
             ];
             let vm_hex = hex_encode(&encode_keyed_fields(&vm_entries));
             let ptzr_id = Uuid::new_v4().to_string();
-            let num_audio_ch = (seq.audio_tracks.len().max(2) as u32).min(16);
+            let num_audio_ch = if seq.kind == SequenceKind::MulticamClip {
+                effective_audio_tracks
+                    .iter()
+                    .map(|t| t.audio_channels)
+                    .max()
+                    .unwrap_or(2)
+                    .clamp(2, 16)
+            } else {
+                (effective_audio_tracks.len().max(2) as u32).min(16)
+            };
 
             format!(
                 "<{tag} DbId=\"{new_timeline_clip_id}\">\
@@ -3168,20 +3234,35 @@ fn build_track_xml(
     track: &nle_core::Track,
     items_xml: &str,
     is_audio: bool,
+    is_multicam_seq: bool,
 ) -> String {
     let mut node = replace_root_db_id(track_tpl, &Uuid::new_v4().to_string());
     node = set_tag_inner(&node, "Items", items_xml);
     node = set_child_text(&node, "FusionCompHolderItems", "");
     node = set_child_text(&node, "LayersVec", "");
     if is_audio {
-        let sub_type = match track.audio_channels {
-            1 => "1",
-            6 => "4",
-            _ => "0",
+        let sub_type = if is_multicam_seq {
+            (256 + track.audio_channels.clamp(1, 32)).to_string()
+        } else {
+            match track.audio_channels {
+                1 => "1".to_string(),
+                6 => "4".to_string(),
+                n if n > 2 => (256 + n.min(32)).to_string(),
+                _ => "0".to_string(),
+            }
         };
-        node = set_child_text(&node, "SubType", sub_type);
+        node = set_child_text(&node, "SubType", &sub_type);
     }
-    node = set_child_text(&node, "UserDefinedName", &xml_escape(&track.name));
+    let track_name = if is_multicam_seq
+        && (track.name.is_empty()
+            || track.name == format!("V{}", track.index)
+            || track.name == format!("A{}", track.index))
+    {
+        format!("Angle {}", track.index)
+    } else {
+        track.name.clone()
+    };
+    node = set_child_text(&node, "UserDefinedName", &xml_escape(&track_name));
     let base_flags: u32 = extract_tag_inner(&node, "Flags")
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(0);
@@ -3190,6 +3271,141 @@ fn build_track_xml(
         | if !track.enabled || track.muted { 2 } else { 0 };
     node = set_child_text(&node, "Flags", &flags.to_string());
     node
+}
+
+/// Infer the default active audio angle (e.g. `"Camera 1"`) for a `SequenceKind::MulticamClip`
+/// sequence when referencing audio clips do not specify `active_angle` (Premiere Pro fixed-camera
+/// multicam audio). Picks the first angle whose audio tracks are not muted.
+fn infer_multicam_default_audio_angle(seq: &Sequence) -> String {
+    let angle_count = seq.video_tracks.len().max(1);
+    if seq.audio_tracks.len() > seq.video_tracks.len() && !seq.video_tracks.is_empty() {
+        let consolidated = consolidate_multicam_audio_tracks(seq);
+        if let Some((idx, _)) = consolidated
+            .iter()
+            .enumerate()
+            .find(|(_, t)| !t.muted && !t.clips.is_empty())
+        {
+            return format!("Camera {}", idx + 1);
+        }
+    } else if let Some((idx, _)) = seq
+        .audio_tracks
+        .iter()
+        .enumerate()
+        .take(angle_count)
+        .find(|(_, t)| !t.muted && !t.clips.is_empty())
+    {
+        return format!("Camera {}", idx + 1);
+    }
+    "Camera 1".to_string()
+}
+
+/// Consolidate Premiere-style multi-track multicam audio (e.g. 8 discrete mono tracks for
+/// Camera 1 + 1 stereo track for Camera 2) into DaVinci Resolve's 1 Adaptive `AudioTrackVec`
+/// per video camera angle (`Angle 1` = Adaptive 8ch, `Angle 2` = Adaptive 2ch).
+fn consolidate_multicam_audio_tracks(seq: &Sequence) -> Vec<nle_core::Track> {
+    let num_angles = seq.video_tracks.len();
+    let mut link_to_angle: HashMap<&str, usize> = HashMap::new();
+    let mut media_to_angle: HashMap<String, usize> = HashMap::new();
+    for (angle_idx, vt) in seq.video_tracks.iter().enumerate() {
+        for clip in &vt.clips {
+            if let Some(lg) = clip.link_group_id.as_deref() {
+                link_to_angle.entry(lg).or_insert(angle_idx);
+            }
+            if !clip.media_id.is_empty() {
+                media_to_angle
+                    .entry(clip.media_id.clone())
+                    .or_insert(angle_idx);
+            }
+            if !clip.media_path.is_empty() {
+                media_to_angle
+                    .entry(path_key(&clip.media_path, &clip.name))
+                    .or_insert(angle_idx);
+            }
+        }
+    }
+
+    type AngleClipGroup = ((String, i64, i64), Clip, u32);
+    // Per angle: grouped clips keyed by (media_key, start_frame, end_frame) -> (representative_clip, channel_count)
+    let mut angle_clips: Vec<Vec<AngleClipGroup>> = vec![Vec::new(); num_angles];
+    let mut angle_unmuted_count: Vec<usize> = vec![0; num_angles];
+    let mut angle_total_count: Vec<usize> = vec![0; num_angles];
+
+    for at in &seq.audio_tracks {
+        for clip in &at.clips {
+            let angle_idx = clip
+                .link_group_id
+                .as_deref()
+                .and_then(|lg| link_to_angle.get(lg).copied())
+                .or_else(|| {
+                    (!clip.media_id.is_empty())
+                        .then(|| media_to_angle.get(&clip.media_id).copied())
+                        .flatten()
+                })
+                .or_else(|| {
+                    media_to_angle
+                        .get(&path_key(&clip.media_path, &clip.name))
+                        .copied()
+                })
+                .unwrap_or(0)
+                .min(num_angles.saturating_sub(1));
+
+            angle_total_count[angle_idx] += 1;
+            if !at.muted && at.enabled {
+                angle_unmuted_count[angle_idx] += 1;
+            }
+
+            let mkey = if !clip.media_id.is_empty() {
+                clip.media_id.clone()
+            } else {
+                path_key(&clip.media_path, &clip.name)
+            };
+            let group_key = (mkey, clip.start_frame, clip.end_frame);
+            let contrib_ch = at.audio_channels.max(1);
+            if let Some((_, existing_clip, ch_count)) = angle_clips[angle_idx]
+                .iter_mut()
+                .find(|(k, _, _)| *k == group_key)
+            {
+                *ch_count = (*ch_count + contrib_ch).max(clip.audio_channel);
+                if clip.audio_channel < existing_clip.audio_channel {
+                    existing_clip.audio_channel = clip.audio_channel;
+                }
+            } else {
+                let mut rep = clip.clone();
+                rep.audio_channel = 1;
+                angle_clips[angle_idx].push((group_key, rep, contrib_ch.max(clip.audio_channel)));
+            }
+        }
+    }
+
+    (0..num_angles)
+        .map(|angle_idx| {
+            let mut max_ch = 2u32;
+            let mut clips: Vec<Clip> = Vec::new();
+            for (_, clip, ch) in angle_clips[angle_idx].drain(..) {
+                max_ch = max_ch.max(ch);
+                clips.push(clip);
+            }
+            clips.sort_by_key(|c| c.start_frame);
+            let all_muted =
+                angle_total_count[angle_idx] > 0 && angle_unmuted_count[angle_idx] == 0;
+            nle_core::Track {
+                index: angle_idx + 1,
+                kind: nle_core::TrackKind::Audio,
+                name: format!("Angle {}", angle_idx + 1),
+                enabled: !all_muted,
+                locked: false,
+                muted: all_muted,
+                solo: false,
+                audio_channels: max_ch.clamp(1, 32),
+                output_bus_id: None,
+                extra_output_bus_ids: Vec::new(),
+                send_bus_ids: Vec::new(),
+                clips,
+                transitions: Vec::new(),
+                markers: Vec::new(),
+            }
+        })
+        .collect()
 }
 
 /// Inject Resolve 21's child subfolder registry (protobuf field 2 keyed-dict `"0" -> childDbId`, ...)

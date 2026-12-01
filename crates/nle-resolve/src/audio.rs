@@ -235,6 +235,38 @@ pub fn mono_stream_channel_mapping(source_stream: u32) -> String {
     hex_encode(&encode_keyed_fields(&entries))
 }
 
+/// Encode an Adaptive (multi-channel) audio angle clip in Resolve 21's `VirtualAudioTrackBA`
+/// (verified against Resolve 21.2 `Sm2MpMulticamClip` tracks with `SubType = 256 + channels`).
+/// When `discrete_streams` is true (e.g. MXF with N 1-ch PCM streams), packs `(st << 14) | 1`
+/// for `st = 1..=channels` with `AudioType = 3` (Adaptive). When false (interleaved stereo/multi-ch),
+/// packs `(1 << 14) | ch` with `AudioType = 0` (Stereo) for 2ch or `3` (Adaptive) for >2ch.
+pub fn adaptive_channel_mapping(channels: u32, discrete_streams: bool) -> String {
+    let count = channels.clamp(1, 32);
+    let audio_type: u32 = if count == 1 {
+        1
+    } else if count == 2 && !discrete_streams {
+        0
+    } else {
+        3
+    };
+    let mut channels_ba = Vec::with_capacity(8 + (count as usize) * 4);
+    channels_ba.extend_from_slice(&2u32.to_be_bytes());
+    channels_ba.extend_from_slice(&count.to_be_bytes());
+    for i in 1..=count {
+        let word = if discrete_streams {
+            pack_resolve_channel_word(i, 1)
+        } else {
+            pack_resolve_channel_word(1, i)
+        };
+        channels_ba.extend_from_slice(&word.to_be_bytes());
+    }
+    let entries = vec![
+        ("ChannelsBA".to_string(), 12u32, channels_ba),
+        ("AudioType".to_string(), 2u32, audio_type.to_be_bytes().to_vec()),
+    ];
+    hex_encode(&encode_keyed_fields(&entries))
+}
+
 /// Encode a 1-based audio source channel in Resolve 21's version-2 `VirtualAudioTrackBA` (Mono).
 pub fn mono_channel_mapping(source_channel: u32) -> String {
     let ch = source_channel.clamp(1, 0x3FFF);

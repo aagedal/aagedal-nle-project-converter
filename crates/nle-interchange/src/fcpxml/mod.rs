@@ -1139,4 +1139,272 @@ mod tests {
         assert_eq!(td.style.font_size, Some(96.0));
         assert_eq!(td.style.alignment, TextAlignment::Center);
     }
+
+    #[test]
+    fn fcpxml_writer_resolves_camera_n_angles_split_audio_and_4k_fit_scale() {
+        let mc_seq = Sequence {
+            id: "seq-mc".into(),
+            name: "TwoCam_MC".into(),
+            kind: SequenceKind::MulticamClip,
+            width: 3840,
+            height: 2160,
+            frame_rate: Rational::FPS_50,
+            duration_frames: 200,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![
+                Track {
+                    index: 1,
+                    kind: TrackKind::Video,
+                    name: "V1".into(),
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 0,
+                    output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
+                    clips: vec![Clip {
+                        id: "v1".into(),
+                        name: "Cam1.MXF".into(),
+                        media_id: "m1".into(),
+                        media_path: "/Media/Cam1.MXF".into(),
+                        media_kind: MediaKind::Video,
+                        start_frame: 0,
+                        end_frame: 200,
+                        source_in_frame: 0,
+                        source_out_frame: 200,
+                        source_fps: Rational::FPS_50,
+                        source_width: 3840,
+                        source_height: 2160,
+                        ..Default::default()
+                    }],
+                    transitions: Vec::new(),
+                    markers: Vec::new(),
+                },
+                Track {
+                    index: 2,
+                    kind: TrackKind::Video,
+                    name: "V2".into(),
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 0,
+                    output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
+                    clips: vec![Clip {
+                        id: "v2".into(),
+                        name: "Cam2.MP4".into(),
+                        media_id: "m2".into(),
+                        media_path: "/Media/Cam2.MP4".into(),
+                        media_kind: MediaKind::Video,
+                        start_frame: 0,
+                        end_frame: 200,
+                        source_in_frame: 0,
+                        source_out_frame: 200,
+                        source_fps: Rational::FPS_50,
+                        source_width: 3840,
+                        source_height: 2160,
+                        ..Default::default()
+                    }],
+                    transitions: Vec::new(),
+                    markers: Vec::new(),
+                },
+            ],
+            audio_tracks: vec![Track {
+                index: 1,
+                kind: TrackKind::Audio,
+                name: "A1".into(),
+                enabled: true,
+                locked: false,
+                muted: false,
+                solo: false,
+                audio_channels: 1,
+                output_bus_id: None,
+                extra_output_bus_ids: Vec::new(),
+                send_bus_ids: Vec::new(),
+                clips: vec![Clip {
+                    id: "a1".into(),
+                    name: "Cam1.MXF".into(),
+                    media_id: "m1".into(),
+                    media_path: "/Media/Cam1.MXF".into(),
+                    media_kind: MediaKind::Audio,
+                    start_frame: 0,
+                    end_frame: 200,
+                    source_in_frame: 0,
+                    source_out_frame: 200,
+                    source_fps: Rational::FPS_50,
+                    ..Default::default()
+                }],
+                transitions: Vec::new(),
+                markers: Vec::new(),
+            }],
+            subtitle_tracks: Vec::new(),
+            audio_buses: Vec::new(),
+            markers: Vec::new(),
+            metadata: BTreeMap::new(),
+        };
+
+        let mut cut = Clip {
+            id: "cut1".into(),
+            name: "TwoCam_MC".into(),
+            media_id: "seq-mc".into(),
+            media_kind: MediaKind::Video,
+            source_kind: ClipSourceKind::MulticamClip,
+            active_angle: Some("Camera 2".into()),
+            start_frame: 0,
+            end_frame: 100,
+            source_in_frame: 0,
+            source_out_frame: 100,
+            source_fps: Rational::FPS_50,
+            source_width: 3840,
+            source_height: 2160,
+            link_group_id: Some("lg1".into()),
+            ..Default::default()
+        };
+        cut.motion.scale = 50.0; // Premiere 4K-fit in 1080p
+
+        let cut_a = Clip {
+            id: "cut1-a".into(),
+            name: "TwoCam_MC".into(),
+            media_id: "seq-mc".into(),
+            media_kind: MediaKind::Audio,
+            source_kind: ClipSourceKind::MulticamClip,
+            active_angle: None,
+            start_frame: 0,
+            end_frame: 100,
+            source_in_frame: 0,
+            source_out_frame: 100,
+            source_fps: Rational::FPS_50,
+            link_group_id: Some("lg1".into()),
+            ..Default::default()
+        };
+
+        let main_seq = Sequence {
+            id: "seq-main".into(),
+            name: "Main".into(),
+            kind: SequenceKind::Timeline,
+            width: 1920,
+            height: 1080,
+            frame_rate: Rational::FPS_50,
+            duration_frames: 100,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![Track {
+                index: 1,
+                kind: TrackKind::Video,
+                name: "V1".into(),
+                enabled: true,
+                locked: false,
+                muted: false,
+                solo: false,
+                audio_channels: 0,
+                output_bus_id: None,
+                extra_output_bus_ids: Vec::new(),
+                send_bus_ids: Vec::new(),
+                clips: vec![cut],
+                transitions: Vec::new(),
+                markers: Vec::new(),
+            }],
+            audio_tracks: vec![Track {
+                index: 1,
+                kind: TrackKind::Audio,
+                name: "A1".into(),
+                enabled: true,
+                locked: false,
+                muted: false,
+                solo: false,
+                audio_channels: 2,
+                output_bus_id: None,
+                extra_output_bus_ids: Vec::new(),
+                send_bus_ids: Vec::new(),
+                clips: vec![cut_a],
+                transitions: Vec::new(),
+                markers: Vec::new(),
+            }],
+            subtitle_tracks: Vec::new(),
+            audio_buses: Vec::new(),
+            markers: Vec::new(),
+            metadata: BTreeMap::new(),
+        };
+
+        let proj = Project {
+            name: "FcpMcTest".into(),
+            source_format: NleFormat::PremierePro,
+            media_assets: vec![
+                MediaAsset {
+                    id: "m1".into(),
+                    name: "Cam1.MXF".into(),
+                    path: "/Media/Cam1.MXF".into(),
+                    proxy_path: None,
+                    audio_track_mappings: Vec::new(),
+                    media_kind: MediaKind::Video,
+                    width: 3840,
+                    height: 2160,
+                    frame_rate: Rational::FPS_50,
+                    duration_frames: 200,
+                    source_tc_frame: 0,
+                    source_tc_string: "00:00:00:00".into(),
+                    audio_channels: 1,
+                    audio_sample_rate: 48_000,
+                    color_space: None,
+                    video_codec: None,
+                    audio_codec: None,
+                    alpha_mode: AlphaMode::Default,
+                    data_levels: DataLevels::Auto,
+                    pixel_aspect_ratio: None,
+                    metadata: BTreeMap::new(),
+                    custom_metadata: BTreeMap::new(),
+                },
+                MediaAsset {
+                    id: "m2".into(),
+                    name: "Cam2.MP4".into(),
+                    path: "/Media/Cam2.MP4".into(),
+                    proxy_path: None,
+                    audio_track_mappings: Vec::new(),
+                    media_kind: MediaKind::Video,
+                    width: 3840,
+                    height: 2160,
+                    frame_rate: Rational::FPS_50,
+                    duration_frames: 200,
+                    source_tc_frame: 0,
+                    source_tc_string: "00:00:00:00".into(),
+                    audio_channels: 2,
+                    audio_sample_rate: 48_000,
+                    color_space: None,
+                    video_codec: None,
+                    audio_codec: None,
+                    alpha_mode: AlphaMode::Default,
+                    data_levels: DataLevels::Auto,
+                    pixel_aspect_ratio: None,
+                    metadata: BTreeMap::new(),
+                    custom_metadata: BTreeMap::new(),
+                },
+            ],
+            sequences: vec![mc_seq, main_seq],
+            ..Default::default()
+        };
+
+        let out_path = std::env::temp_dir().join("aagedal_nle_fcp_mc_camera_n_test.fcpxml");
+        write_fcpxml_file(&proj, &out_path, &ConversionOptions::default()).expect("write fcpxml");
+        let xml = std::fs::read_to_string(&out_path).expect("read fcpxml");
+        let _ = std::fs::remove_file(&out_path);
+        assert!(
+            xml.contains(r#"<mc-source angleID="angle-2" srcEnable="video"/>"#),
+            "expected Camera 2 -> angle-2 video source, got:\n{xml}"
+        );
+        assert!(
+            xml.contains(r#"<mc-source angleID="angle-1" srcEnable="audio"/>"#),
+            "expected split audio source on angle-1, got:\n{xml}"
+        );
+        assert!(
+            !xml.contains(r#"scale="0.5000 0.5000""#),
+            "4K-fitted-to-1080p clip must not double-shrink in FCPXML:\n{xml}"
+        );
+    }
 }

@@ -429,6 +429,11 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
         }
     }
 
+    let seq_dims_by_id: HashMap<String, (u32, u32)> = seq_meta_by_id
+        .iter()
+        .map(|(id, m)| (id.clone(), (m.width, m.height)))
+        .collect();
+
     let mut sequences = Vec::new();
     for (member_name, xml) in &members {
         if !member_name.starts_with("SeqContainer/") {
@@ -464,6 +469,7 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
             fps,
             start_tc_frame,
             &mp_container_by_id,
+            &seq_dims_by_id,
             &clip_markers_by_id,
             &clip_color_by_id,
             &mut media_assets,
@@ -477,6 +483,7 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
             fps,
             start_tc_frame,
             &mp_container_by_id,
+            &seq_dims_by_id,
             &clip_markers_by_id,
             &clip_color_by_id,
             &mut media_assets,
@@ -572,6 +579,7 @@ fn parse_resolve_tracks(
     seq_fps: Rational,
     start_tc_frame: i64,
     mp_container_by_id: &HashMap<String, (ClipSourceKind, String)>,
+    seq_dims_by_id: &HashMap<String, (u32, u32)>,
     clip_markers_by_id: &HashMap<String, Vec<Marker>>,
     clip_color_by_id: &HashMap<String, u32>,
     media_assets: &mut BTreeMap<String, MediaAsset>,
@@ -877,7 +885,15 @@ fn parse_resolve_tracks(
                 // could not be unpacked directly from MpFolder.xml.
                 let mut clip_w = width;
                 let mut clip_h = height;
-                if let Some(asset) = media_assets.get_mut(&media_id) {
+                if source_kind.is_nested_container() {
+                    if let Some(&(sw, sh)) = seq_dims_by_id.get(&resolved_media_id)
+                        && sw > 0
+                        && sh > 0
+                    {
+                        clip_w = sw;
+                        clip_h = sh;
+                    }
+                } else if let Some(asset) = media_assets.get_mut(&media_id) {
                     if !media_path.is_empty() && (asset.path.is_empty() || asset.path == asset.name)
                     {
                         asset.path = media_path.clone();
@@ -892,7 +908,7 @@ fn parse_resolve_tracks(
                 // whereas our canonical MotionTransform.scale (and Premiere's Motion Scale) is relative
                 // to the clip's native source pixel dimensions. Convert fitted zoom -> native pixel scale.
                 if kind == TrackKind::Video
-                    && source_kind == ClipSourceKind::Media
+                    && (source_kind == ClipSourceKind::Media || source_kind.is_nested_container())
                     && clip_w > 0
                     && clip_h > 0
                     && width > 0

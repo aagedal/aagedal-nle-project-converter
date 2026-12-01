@@ -2704,7 +2704,9 @@ impl<'a> PrprojBuilder<'a> {
         }
 
         let label_xml = self.clip_label_xml(clip, seq_is_container(clip.source_kind));
-        let multicam_xml = if clip.source_kind == ClipSourceKind::MulticamClip {
+        let multicam_xml = if clip.source_kind == ClipSourceKind::MulticamClip
+            && clip.active_angle.is_some()
+        {
             let idx = mc_selected_idx.unwrap_or(0);
             format!(
                 "\t\t\t<SelectedTrackIndex>{idx}</SelectedTrackIndex>\n\t\t\t<IsMulticam>true</IsMulticam>\n"

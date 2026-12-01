@@ -42,7 +42,9 @@ Premiere represents a Multicam Source Sequence as a normal `<Sequence>` where ea
 
 - `<IsMulticam>true</IsMulticam>` marks the clip (and its target `<Sequence>`) as multicam.
 - `<SelectedTrackIndex>` is the **0-based** track index of the active camera angle (`0` → `Camera 1`, `1` → `Camera 2`, `2` → `Camera 3`).
-- Linked `<AudioClip>` instances reference `<AudioSequenceSource>` pointing to the same target `<Sequence ObjectURef="...">`.
+- Linked `<AudioClip>` instances reference `<AudioSequenceSource>` pointing to the same target `<Sequence ObjectURef="...">`. For Premiere's default fixed-camera / adaptive-bus multicam audio (`<AudioTrackGroup><NumAdaptiveChannels>8</NumAdaptiveChannels>`), `<AudioClip>` omits `<IsMulticam>` and selects discrete 1-based source channels via `<SecondaryContents><SecondaryContentItem>` → `<ChannelIndex>` (plus `<SecondaryIndex>`), while muted camera audio tracks inside the multicam source sequence store mute state on `<AudioTrack><ComponentOwner>` → `<AudioFader>` → `Param(Name="Mute")` (`StartKeyframe` `,true,`).
+- Both nested sequences and multicam clips inherit their source resolution (`FrameRect`) and frame rate (`FrameRate`) from the referenced `<Sequence>`'s `<VideoTrackGroup>`, which is required to normalize Premiere pixel-native `Motion` scale (e.g. `50%` for a 4K multicam or nested sequence inside a 1080p timeline) against DaVinci Resolve and Final Cut Pro's Fit-relative scaling.
+- Premiere "Standard" `<AudioClipTrack>`s omit `<AudioTrack><ChannelType>` and can hold mono or stereo clips; mono clips declare `<AudioChannelLayout>[{"channellabel":0}]</AudioChannelLayout>` (1 entry) vs. stereo `[{"channellabel":100},{"channellabel":101}]` (2 entries).
 
 ---
 

@@ -703,6 +703,170 @@ fn find_sequence_uid_for_clip(
     seq.attribute("ObjectUID").map(|s| s.to_string())
 }
 
+/// Extract `(width, height, frame_rate)` from a referenced Premiere `<Sequence>` node so
+/// nested sequences and multicam clips inherit their true source resolution and frame rate
+/// rather than the parent sequence's dimensions/FPS.
+fn extract_sequence_geometry_and_fps(
+    seq_node: Node<'_, '_>,
+    by_id: &HashMap<&str, Node<'_, '_>>,
+    by_uid: &HashMap<&str, Node<'_, '_>>,
+) -> (u32, u32, Option<Rational>) {
+    let mut w = 0u32;
+    let mut h = 0u32;
+    let mut fps: Option<Rational> = None;
+    if let Some(props) = seq_node
+        .children()
+        .find(|n| n.has_tag_name("Node"))
+        .and_then(|n| n.children().find(|p| p.has_tag_name("Properties")))
+    {
+        if let Some(pw) =
+            child_text(props, "MZ.Sequence.PreviewFrameSizeWidth").and_then(|s| s.parse().ok())
+        {
+            w = pw;
+        }
+        if let Some(ph) =
+            child_text(props, "MZ.Sequence.PreviewFrameSizeHeight").and_then(|s| s.parse().ok())
+        {
+            h = ph;
+        }
+    }
+    if let Some(tg_sec) = seq_node.children().find(|n| n.has_tag_name("TrackGroups")) {
+        for tg_pair in tg_sec.children().filter(|n| n.has_tag_name("TrackGroup")) {
+            let Some(second) = tg_pair.children().find(|n| n.has_tag_name("Second")) else {
+                continue;
+            };
+            let Some(tg) = resolve_node(second, by_id, by_uid) else {
+                continue;
+            };
+            if tg.has_tag_name("VideoTrackGroup") {
+                if let Some((rw, rh)) = parse_frame_rect(child_text(tg, "FrameRect").as_deref()) {
+                    w = rw;
+                    h = rh;
+                }
+                if let Some(fr_ticks) = find_descendant(tg, "FrameRate")
+                    .and_then(|n| n.text())
+                    .and_then(|t| t.trim().parse::<i64>().ok())
+                    .filter(|&v| v > 0)
+                {
+                    fps = Some(Rational::from_adobe_frame_ticks(fr_ticks));
+                }
+                break;
+            }
+        }
+    }
+    (w, h, fps)
+}
+
+/// Detect Premiere Pro track mute stored on `<AudioTrack><ComponentOwner><Components>` →
+/// `<AudioFader>` → `<Param>` (`Name == "Mute"`, `StartKeyframe` containing `,true,`).
+fn is_audio_track_fader_muted(
+    audio_track: Option<Node<'_, '_>>,
+    by_id: &HashMap<&str, Node<'_, '_>>,
+    by_uid: &HashMap<&str, Node<'_, '_>>,
+) -> bool {
+    let Some(at) = audio_track else {
+        return false;
+    };
+    let Some(cc) = at
+        .children()
+        .find(|n| n.has_tag_name("ComponentOwner"))
+        .and_then(|co| co.children().find(|n| n.has_tag_name("Components")))
+        .and_then(|r| resolve_node(r, by_id, by_uid))
+    else {
+        return false;
+    };
+    let Some(comps) = cc
+        .children()
+        .find(|n| n.has_tag_name("ComponentChain"))
+        .and_then(|c| c.children().find(|n| n.has_tag_name("Components")))
+    else {
+        return false;
+    };
+    for comp_ref in comps.children().filter(|n| n.has_tag_name("Component")) {
+        let Some(comp) = resolve_node(comp_ref, by_id, by_uid) else {
+            continue;
+        };
+        if !comp.has_tag_name("AudioFader") {
+            continue;
+        }
+        let Some(params) = find_descendant(comp, "Params") else {
+            continue;
+        };
+        for pref in params.children().filter(|n| n.has_tag_name("Param")) {
+            let Some(p) = resolve_node(pref, by_id, by_uid) else {
+                continue;
+            };
+            if child_text(p, "Name").as_deref() == Some("Mute")
+                && let Some(sk) = child_text(p, "StartKeyframe")
+                && sk
+                    .split(',')
+                    .nth(1)
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Infer Mono (`1`) vs Stereo (`2`) channel width for Premiere "Standard" `<AudioClipTrack>`s
+/// (which omit `<AudioTrack><ChannelType>`) by inspecting `<AudioClip><AudioChannelLayout>`
+/// across all clips placed on the track. If at least one clip declares an explicit channel
+/// layout and every declared clip on the track is 1-channel (`[{"channellabel":0}]`), return
+/// `Some(1)`; if any clip declares 6 channels return `Some(6)`; otherwise `Some(2)`.
+fn infer_standard_audio_track_channels(
+    track_el: Node<'_, '_>,
+    by_id: &HashMap<&str, Node<'_, '_>>,
+    by_uid: &HashMap<&str, Node<'_, '_>>,
+) -> Option<u32> {
+    let clip_items = track_el
+        .children()
+        .find(|n| n.has_tag_name("ClipTrack"))
+        .and_then(|ct| ct.children().find(|n| n.has_tag_name("ClipItems")))
+        .and_then(|ci| ci.children().find(|n| n.has_tag_name("TrackItems")))?;
+    let mut max_ch = 0u32;
+    let mut saw_any = false;
+    for ti_ref in clip_items.children().filter(|n| n.has_tag_name("TrackItem")) {
+        let Some(ti_node) = resolve_node(ti_ref, by_id, by_uid) else {
+            continue;
+        };
+        let Some(cti) = ti_node.children().find(|n| n.has_tag_name("ClipTrackItem")) else {
+            continue;
+        };
+        let Some(sc) = cti
+            .children()
+            .find(|n| n.has_tag_name("SubClip"))
+            .and_then(|r| resolve_node(r, by_id, by_uid))
+        else {
+            continue;
+        };
+        let Some(clip_el) = sc
+            .children()
+            .find(|n| n.has_tag_name("Clip"))
+            .and_then(|r| resolve_node(r, by_id, by_uid))
+        else {
+            continue;
+        };
+        if let Some(layout) = child_text(clip_el, "AudioChannelLayout") {
+            let count = layout.matches("channellabel").count() as u32;
+            if count > 0 {
+                saw_any = true;
+                max_ch = max_ch.max(count);
+            }
+        }
+    }
+    if !saw_any {
+        None
+    } else if max_ch == 1 {
+        Some(1)
+    } else if max_ch >= 6 {
+        Some(6)
+    } else {
+        Some(2)
+    }
+}
+
 fn find_media_for_clip<'a, 'input>(
     clip_el: Node<'a, 'input>,
     by_id: &HashMap<&str, Node<'a, 'input>>,
@@ -1189,16 +1353,21 @@ fn parse_sequence(
                     media_map,
                 );
                 let audio_track = track_el.children().find(|n| n.has_tag_name("AudioTrack"));
-                track.audio_channels = match audio_track
+                let explicit_channel_type = audio_track
                     .and_then(|at| child_text(at, "ChannelType"))
-                    .and_then(|s| s.trim().parse::<u32>().ok())
-                {
+                    .and_then(|s| s.trim().parse::<u32>().ok());
+                track.audio_channels = match explicit_channel_type {
                     Some(0) => 1,
-                    Some(1) | None => 2,
+                    Some(1) => 2,
                     Some(2) => 6,
                     Some(3) => default_adaptive_ch,
                     Some(_) => 2,
+                    None => infer_standard_audio_track_channels(track_el, by_id, by_uid).unwrap_or(2),
                 };
+                if !track.muted && is_audio_track_fader_muted(audio_track, by_id, by_uid) {
+                    track.muted = true;
+                    track.enabled = false;
+                }
                 if !audio_buses.is_empty() {
                     let assign_bus = audio_track
                         .and_then(|at| child_text(at, "Assign"))
@@ -1733,7 +1902,28 @@ fn parse_clip(
             }
 
             if let Some(seq_uid) = find_sequence_uid_for_clip(clip_el, by_id, by_uid) {
-                media_id = seq_uid;
+                media_id = seq_uid.clone();
+                if let Some(&target_seq) = by_uid.get(seq_uid.as_str()) {
+                    let (tw, th, tfps) = extract_sequence_geometry_and_fps(target_seq, by_id, by_uid);
+                    if tw > 0 && th > 0 {
+                        source_w = tw;
+                        source_h = th;
+                    }
+                    if let Some(fps) = tfps {
+                        source_fps = fps;
+                    }
+                }
+                if let Some(orig_dur_ticks) = clip_el
+                    .children()
+                    .find(|n| n.has_tag_name("Clip"))
+                    .and_then(|c| c.children().find(|n| n.has_tag_name("Source")))
+                    .and_then(|r| resolve_node(r, by_id, by_uid))
+                    .and_then(|s| child_text(s, "OriginalDuration"))
+                    .and_then(|s| s.trim().parse::<i64>().ok())
+                    .filter(|&v| v > 0)
+                {
+                    source_full_duration = source_fps.adobe_ticks_to_frames(orig_dur_ticks);
+                }
                 let inner_clip = clip_el.children().find(|n| n.has_tag_name("Clip"));
                 let is_mc = inner_clip
                     .and_then(|c| child_text(c, "IsMulticam"))

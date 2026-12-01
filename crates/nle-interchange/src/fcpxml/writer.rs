@@ -347,6 +347,11 @@ struct ResourceRegistry<'a> {
     media_seq_ids: HashMap<String, String>,
     /// `seq_id -> Vec<(angle_name, angle_id)>`
     multicam_angles: HashMap<String, Vec<(String, String)>>,
+    /// `seq_id -> default active audio angle_id` (first non-muted audio angle for Premiere fixed-camera multicam)
+    multicam_default_audio_angle: HashMap<String, String>,
+    /// True when the source project stores Premiere pixel-native `MotionTransform.scale`
+    /// (Premiere Pro / DaVinci Resolve IR) and must be normalized against FCP's Fit conform.
+    pixel_native_scale: bool,
 }
 
 impl<'a> ResourceRegistry<'a> {
@@ -378,6 +383,11 @@ impl<'a> ResourceRegistry<'a> {
             effects: BTreeMap::new(),
             media_seq_ids: HashMap::new(),
             multicam_angles: HashMap::new(),
+            multicam_default_audio_angle: HashMap::new(),
+            pixel_native_scale: matches!(
+                project.source_format,
+                NleFormat::PremierePro | NleFormat::DaVinciResolve
+            ),
         }
     }
 
@@ -750,6 +760,33 @@ impl<'a> ResourceRegistry<'a> {
                 .enumerate()
                 .map(|(i, t)| (t.name.clone(), format!("angle-{}", i + 1)))
                 .collect();
+            // Determine default active audio angle (first video angle with unmuted audio,
+            // defaulting to angle-1).
+            let mut link_to_angle: HashMap<&str, usize> = HashMap::new();
+            for (ai, vt) in seq.video_tracks.iter().enumerate() {
+                for c in &vt.clips {
+                    if let Some(lg) = c.link_group_id.as_deref() {
+                        link_to_angle.entry(lg).or_insert(ai);
+                    }
+                }
+            }
+            let default_audio_idx = seq
+                .audio_tracks
+                .iter()
+                .enumerate()
+                .find(|(_, at)| !at.muted && at.enabled && !at.clips.is_empty())
+                .map(|(i, at)| {
+                    at.clips
+                        .first()
+                        .and_then(|c| c.link_group_id.as_deref())
+                        .and_then(|lg| link_to_angle.get(lg).copied())
+                        .unwrap_or(i.min(angles.len().saturating_sub(1)))
+                })
+                .unwrap_or(0);
+            if let Some((_, aid)) = angles.get(default_audio_idx) {
+                self.multicam_default_audio_angle
+                    .insert(seq.id.clone(), aid.clone());
+            }
             self.multicam_angles.insert(seq.id.clone(), angles);
         }
     }
@@ -1468,6 +1505,39 @@ fn write_sequence_element(
     xml.push_str(&format!("{pad}</sequence>\n"));
 }
 
+/// Resolve an IR multicam `active_angle` string (e.g. `"Camera 2"`, `"Angle 2"`, `"V2"`,
+/// `"angle-2"`, or exact track name) against the registered `(angle_name, angle_id)` list.
+fn resolve_fcpxml_angle_id<'a>(angles: &'a [(String, String)], wanted: &str) -> Option<&'a str> {
+    let trimmed = wanted.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((_, id)) = angles
+        .iter()
+        .find(|(name, id)| name.eq_ignore_ascii_case(trimmed) || id.eq_ignore_ascii_case(trimmed))
+    {
+        return Some(id.as_str());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let num_str = lower
+        .strip_prefix("camera ")
+        .or_else(|| lower.strip_prefix("angle "))
+        .or_else(|| lower.strip_prefix("angle-"))
+        .or_else(|| lower.strip_prefix("cam "))
+        .or_else(|| lower.strip_prefix("camera"))
+        .or_else(|| lower.strip_prefix("angle"))
+        .or_else(|| lower.strip_prefix('v'))
+        .or_else(|| lower.strip_prefix('a'))
+        .unwrap_or(lower.as_str())
+        .trim();
+    if let Ok(one_based) = num_str.parse::<usize>()
+        && one_based >= 1
+    {
+        return angles.get(one_based - 1).map(|(_, id)| id.as_str());
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_clip_element(
     clip: &Clip,
@@ -1519,12 +1589,7 @@ fn write_clip_element(
                 let angle_id = res.multicam_angles.get(&clip.media_id).and_then(|angles| {
                     clip.active_angle
                         .as_deref()
-                        .and_then(|wanted| {
-                            angles
-                                .iter()
-                                .find(|(name, id)| name == wanted || id == wanted)
-                                .map(|(_, id)| id.as_str())
-                        })
+                        .and_then(|wanted| resolve_fcpxml_angle_id(angles, wanted))
                         .or_else(|| angles.first().map(|(_, id)| id.as_str()))
                 });
                 ("mc-clip", mid.as_str(), angle_id, false)
@@ -1752,13 +1817,31 @@ fn write_clip_element(
         }
 
         // 3. Transform (<adjust-transform>)
+        // Final Cut Pro defaults to Spatial Conform = Fit (scale="1 1" fits source into sequence),
+        // whereas canonical MotionTransform.scale uses Premiere pixel-native percent (e.g. 50% fits
+        // 4K into 1080p). Normalize scale by the source-to-sequence fit ratio so cross-resolution
+        // clips (4K media / 4K nested / 4K multicam in 1080p) do not double-shrink in FCP.
+        let fit = if res.pixel_native_scale
+            && clip.source_width > 0
+            && clip.source_height > 0
+            && seq.width > 0
+            && seq.height > 0
+        {
+            (seq.width as f64 / clip.source_width as f64)
+                .min(seq.height as f64 / clip.source_height as f64)
+                .max(1e-6)
+        } else {
+            1.0
+        };
+        let norm_sx = (m.scale / 100.0) / fit;
+        let norm_sy = (m.scale_y.unwrap_or(m.scale) / 100.0) / fit;
         let has_transform_kfs = m.position_keyframes.len() > 1
             || m.scale_keyframes.len() > 1
             || m.scale_y_keyframes.len() > 1
             || m.rotation_keyframes.len() > 1
             || m.anchor_keyframes.len() > 1;
-        let has_transform = (m.scale - 100.0).abs() > 1e-4
-            || m.scale_y.is_some()
+        let has_transform = (norm_sx - 1.0).abs() > 1e-4
+            || (norm_sy - 1.0).abs() > 1e-4
             || m.position_x.abs() > 1e-4
             || m.position_y.abs() > 1e-4
             || m.rotation.abs() > 1e-4
@@ -1770,8 +1853,8 @@ fn write_clip_element(
         if has_transform {
             let sx_sign = if m.flip_h { -1.0 } else { 1.0 };
             let sy_sign = if m.flip_v { -1.0 } else { 1.0 };
-            let sx = (m.scale / 100.0) * sx_sign;
-            let sy = (m.scale_y.unwrap_or(m.scale) / 100.0) * sy_sign;
+            let sx = norm_sx * sx_sign;
+            let sy = norm_sy * sy_sign;
             let px = m.position_x * aspect * 100.0;
             let py = m.position_y * 100.0;
             let rot = -m.rotation; // IR CW-positive -> FCPXML CCW-positive
@@ -1811,12 +1894,12 @@ fn write_clip_element(
                     ));
                     for (i, kf) in m.scale_keyframes.iter().enumerate() {
                         let t = fcpxml_kf_time(local_start, kf.time_sec, seq.frame_rate);
-                        let ksx = (kf.value / 100.0) * sx_sign;
+                        let ksx = ((kf.value / 100.0) / fit) * sx_sign;
                         let ksy = m
                             .scale_y_keyframes
                             .get(i)
-                            .map(|y| (y.value / 100.0) * sy_sign)
-                            .unwrap_or((kf.value / 100.0) * sy_sign);
+                            .map(|y| ((y.value / 100.0) / fit) * sy_sign)
+                            .unwrap_or(((kf.value / 100.0) / fit) * sy_sign);
                         xml.push_str(&format!(
                             "{cpad}      <keyframe time=\"{}\" value=\"{ksx:.4} {ksy:.4}\"/>\n",
                             t.to_fcpxml_string()
@@ -1937,9 +2020,34 @@ fn write_clip_element(
 
     // 5. Multicam <mc-source> (contains video intrinsic params + <filter-video> per FCPXML 1.11 DTD)
     if let Some(aid) = mc_angle_id {
+        let split_audio_aid: Option<&str> = if !is_audio_only && has_embedded_audio {
+            let desired_audio_aid = embedded_audio
+                .first()
+                .and_then(|e| e.clip.active_angle.as_deref())
+                .and_then(|wanted| {
+                    res.multicam_angles
+                        .get(&clip.media_id)
+                        .and_then(|angles| resolve_fcpxml_angle_id(angles, wanted))
+                })
+                .or_else(|| {
+                    if embedded_audio
+                        .first()
+                        .is_some_and(|e| e.clip.active_angle.is_none())
+                    {
+                        res.multicam_default_audio_angle
+                            .get(&clip.media_id)
+                            .map(String::as_str)
+                    } else {
+                        None
+                    }
+                });
+            desired_audio_aid.filter(|&a| a != aid)
+        } else {
+            None
+        };
         let src_enable = if is_audio_only {
             "audio"
-        } else if has_embedded_audio {
+        } else if has_embedded_audio && split_audio_aid.is_none() {
             "all"
         } else {
             "video"
@@ -1960,6 +2068,12 @@ fn write_clip_element(
                     );
                 }
             }
+        }
+        if let Some(audio_aid) = split_audio_aid {
+            xml.push_str(&format!(
+                "{cpad}<mc-source angleID=\"{}\" srcEnable=\"audio\"/>\n",
+                xml_escape(audio_aid)
+            ));
         }
         if mc_video_inner.is_empty() {
             xml.push_str(&format!(

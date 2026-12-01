@@ -26,6 +26,60 @@ pub use otio::{
     OtioReader, OtioWriter, extract_otioz_media, parse_otio_str, read_otio_file, write_otio_file,
 };
 
+/// Fast root-element tag sniffer that skips UTF-8 BOM, XML declarations (`<?...?>`),
+/// comments (`<!--...-->`), and `<!DOCTYPE ...>` without constructing a full XML DOM.
+fn sniff_xml_root_tag(raw: &str) -> Option<&str> {
+    let bytes = raw.as_bytes();
+    let mut i = if raw.starts_with('\u{feff}') { 3 } else { 0 };
+    while i < bytes.len() {
+        // Skip whitespace
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'<' {
+            return None;
+        }
+        let rest = &raw[i..];
+        if rest.starts_with("<?") {
+            let end = rest.find("?>")?;
+            i += end + 2;
+        } else if rest.starts_with("<!--") {
+            let end = rest.find("-->")?;
+            i += end + 3;
+        } else if rest.starts_with("<!") {
+            // Skip <!DOCTYPE ... [ ... ]> or simple <!DOCTYPE ...>
+            let mut j = i + 2;
+            let mut in_bracket = false;
+            while j < bytes.len() {
+                match bytes[j] {
+                    b'[' => in_bracket = true,
+                    b']' => in_bracket = false,
+                    b'>' if !in_bracket => {
+                        j += 1;
+                        break;
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            i = j;
+        } else {
+            let name_start = i + 1;
+            let mut name_end = name_start;
+            while name_end < bytes.len()
+                && !matches!(
+                    bytes[name_end],
+                    b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n'
+                )
+            {
+                name_end += 1;
+            }
+            return (name_end > name_start).then_some(&raw[name_start..name_end]);
+        }
+    }
+    None
+}
+
 /// Read an `.xml` interchange file, auto-detecting FCP7 XMEML (`<xmeml>`), Final Cut Pro XML (`<fcpxml>`), or Kdenlive MLT (`<mlt>`).
 pub fn read_xml_interchange_file(path: &std::path::Path) -> nle_core::NleResult<nle_core::Project> {
     let raw = std::fs::read_to_string(path)?;
@@ -34,16 +88,13 @@ pub fn read_xml_interchange_file(path: &std::path::Path) -> nle_core::NleResult<
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())
         .unwrap_or("XML Project");
-    let opts = roxmltree::ParsingOptions {
-        allow_dtd: true,
-        ..Default::default()
-    };
-    let doc = roxmltree::Document::parse_with_options(&raw, opts)
-        .map_err(|e| nle_core::NleError::Xml(format!("Invalid XML document: {e}")))?;
-    let mut project = match doc.root_element().tag_name().name() {
+    let root_tag = sniff_xml_root_tag(&raw).ok_or_else(|| {
+        nle_core::NleError::Xml("Invalid XML document: could not locate root element".into())
+    })?;
+    let mut project = match root_tag {
         "xmeml" => parse_fcp7_xml_str(&raw, default_name)?,
         "fcpxml" => parse_fcpxml_str(&raw, default_name)?,
-        "mlt" => return read_kdenlive_file(path),
+        "mlt" => kdenlive::reader::parse_kdenlive_str_with_base(&raw, default_name, Some(path))?,
         other => {
             return Err(nle_core::NleError::InvalidFormat(format!(
                 "Unsupported XML root element <{other}>. Expected <xmeml> (FCP7 XML), <fcpxml> (Final Cut Pro XML), or <mlt> (Kdenlive)."

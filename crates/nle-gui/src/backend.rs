@@ -1,12 +1,14 @@
 use nle_core::{
-    ConversionOptions, ConversionReport, NleFormat, Project, ProjectInspection, apply_relink_rules,
-    flatten_nested_and_multicam_clips,
+    ConversionMessage, ConversionOptions, ConversionReport, NleFormat, Project, ProjectInspection,
+    Severity, apply_relink_rules, detect_common_media_prefix_from_inspection,
+    flatten_nested_and_multicam_clips, preview_relink_path,
 };
 use nle_effects::{
     EffectMappingPlan, EffectMappingPreset, UserEffectDecisions, analyze_project_effects,
     apply_effect_decisions,
 };
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 pub const SUPPORTED_TARGETS: &[(NleFormat, &str)] = &[
     (NleFormat::DaVinciResolve, "DaVinci Resolve Native (.drp)"),
@@ -27,6 +29,12 @@ pub struct LoadedProject {
     pub project: Project,
     pub inspection: ProjectInspection,
     pub effect_plan: EffectMappingPlan,
+    /// Cached common media prefix computed off-thread from `inspection` (avoids UI-thread `stat()` calls).
+    pub detected_prefix: Option<String>,
+    /// Original disk path (when loaded from disk rather than built-in demo), used for `.otioz` media extraction.
+    pub source_path_buf: Option<PathBuf>,
+    /// Number of embedded media files inside a `.otioz` bundle, if applicable.
+    pub otioz_embedded_media_count: usize,
 }
 
 pub fn load_project_from_disk(path: &Path) -> Result<Project, String> {
@@ -78,11 +86,20 @@ pub fn load_and_inspect_project(
     let project = load_project_from_disk(path)?;
     let target = effective_target_for(project.source_format, requested_target);
     let inspection = ProjectInspection::from_project(&project);
+    let detected_prefix = detect_common_media_prefix_from_inspection(&inspection);
+    let otioz_embedded_media_count = project
+        .metadata
+        .get("otioz_embedded_media_count")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
     let effect_plan = analyze_project_effects(&project, &[], target);
     Ok(LoadedProject {
         project,
         inspection,
         effect_plan,
+        detected_prefix,
+        source_path_buf: Some(path.to_path_buf()),
+        otioz_embedded_media_count,
     })
 }
 
@@ -93,25 +110,105 @@ pub fn load_demo_project(requested_target: NleFormat) -> Result<LoadedProject, S
     project.source_path = Some("Built-in Demo (.prproj)".to_string());
     let target = effective_target_for(project.source_format, requested_target);
     let inspection = ProjectInspection::from_project(&project);
+    let detected_prefix = detect_common_media_prefix_from_inspection(&inspection);
     let effect_plan = analyze_project_effects(&project, &[], target);
     Ok(LoadedProject {
         project,
         inspection,
         effect_plan,
+        detected_prefix,
+        source_path_buf: None,
+        otioz_embedded_media_count: 0,
     })
 }
 
+#[cfg(test)]
 pub fn run_conversion(
     source_project: &Project,
     output_path: &Path,
-    mut options: ConversionOptions,
+    options: ConversionOptions,
     decisions: &UserEffectDecisions,
 ) -> Result<ConversionReport, String> {
-    let mut project = source_project.clone();
+    run_conversion_owned(source_project.clone(), output_path, options, decisions, None, false)
+}
+
+pub fn run_conversion_owned(
+    mut project: Project,
+    output_path: &Path,
+    mut options: ConversionOptions,
+    decisions: &UserEffectDecisions,
+    source_archive_path: Option<&Path>,
+    extract_bundle_media: bool,
+) -> Result<ConversionReport, String> {
+    let mut pre_messages = Vec::new();
+
+    if extract_bundle_media
+        && let Some(input_path) = source_archive_path
+        && input_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("otioz"))
+        && project.metadata.contains_key("otioz_embedded_media_count")
+    {
+        let out_parent = output_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let out_stem = output_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("otioz");
+        let media_dest = out_parent.join(format!("{out_stem}_bundle"));
+        let extracted = nle_interchange::extract_otioz_media(input_path, &media_dest)
+            .map_err(|e| e.to_string())?;
+        if !extracted.is_empty() {
+            let mut path_remap = HashMap::new();
+            for asset in &mut project.media_assets {
+                if let Some(entry_key) = asset.metadata.get("otioz_archive_entry")
+                    && let Some(new_path) = extracted.get(entry_key)
+                {
+                    let new_str = new_path.to_string_lossy().into_owned();
+                    path_remap.insert(asset.path.clone(), new_str.clone());
+                    asset.path = new_str;
+                }
+            }
+            for seq in &mut project.sequences {
+                for track in seq
+                    .video_tracks
+                    .iter_mut()
+                    .chain(seq.audio_tracks.iter_mut())
+                {
+                    for clip in &mut track.clips {
+                        if let Some(new_str) = path_remap.get(&clip.media_path) {
+                            clip.media_path = new_str.clone();
+                        }
+                    }
+                }
+            }
+            for bin in &mut project.bins {
+                for p in &mut bin.media_paths {
+                    if let Some(new_str) = path_remap.get(p) {
+                        *p = new_str.clone();
+                    }
+                }
+            }
+            pre_messages.push(ConversionMessage {
+                severity: Severity::Info,
+                code: "OTIOZ_MEDIA_EXTRACTED".into(),
+                sequence: None,
+                clip: None,
+                message: format!(
+                    "Extracted {} embedded .otioz media file(s) to {}",
+                    extracted.len(),
+                    media_dest.display()
+                ),
+            });
+        }
+    }
 
     apply_relink_rules(&mut project, &options.relink_rules);
 
-    let mut pre_messages = Vec::new();
     if options.flatten_nested_and_multicam {
         let flat = flatten_nested_and_multicam_clips(&mut project);
         pre_messages.extend(flat.messages);
@@ -226,8 +323,25 @@ pub fn count_matching_relink_rules(
 }
 
 /// Suggest the longest common media directory prefix for relinking missing paths.
+#[allow(dead_code)]
 pub fn detect_common_media_prefix(project: &Project) -> Option<String> {
     nle_core::detect_common_media_prefix(project)
+}
+
+/// Return a sample `(before, after)` path pair showing how the active relink rules rewrite a real media path.
+pub fn preview_relink_sample(
+    project: &Project,
+    rules: &[nle_core::PathRelinkRule],
+) -> Option<(String, String)> {
+    if rules.is_empty() {
+        return None;
+    }
+    for asset in &project.media_assets {
+        if let Some(after) = preview_relink_path(&asset.path, rules) {
+            return Some((asset.path.clone(), after));
+        }
+    }
+    None
 }
 
 #[cfg(test)]

@@ -1,5 +1,5 @@
 use crate::catalog::{
-    MappingFidelity, TargetEffectOption, builtin_effect_catalog,
+    MappingFidelity, TargetEffectOption, builtin_effect_catalog_ref,
     find_catalog_rule_for_source_and_kind,
 };
 use crate::plugins::{InstalledPlugin, InstalledPluginRegistry};
@@ -92,17 +92,20 @@ pub struct EffectApplicationSummary {
 
 /// Inspect the selected sequences of a `Project` and produce an interactive `EffectMappingPlan`,
 /// automatically cross-matching third-party plugins installed locally for the target NLE.
+///
+/// The OS plugin directory scan is deferred lazily and only runs if the project actually contains
+/// a third-party or unmapped effect that requires plugin matching.
 pub fn analyze_project_effects(
     project: &Project,
     selected_sequence_ids: &[String],
     target_format: NleFormat,
 ) -> EffectMappingPlan {
-    analyze_project_effects_with_plugins(
-        project,
-        selected_sequence_ids,
-        target_format,
-        InstalledPluginRegistry::system(),
-    )
+    let mut cached_system: Option<std::sync::Arc<InstalledPluginRegistry>> = None;
+    analyze_project_effects_impl(project, selected_sequence_ids, target_format, || {
+        cached_system
+            .get_or_insert_with(InstalledPluginRegistry::system)
+            .clone()
+    })
 }
 
 /// Inspect the selected sequences of a `Project` using an explicit `InstalledPluginRegistry`.
@@ -112,7 +115,22 @@ pub fn analyze_project_effects_with_plugins(
     target_format: NleFormat,
     plugin_registry: &InstalledPluginRegistry,
 ) -> EffectMappingPlan {
-    let catalog = builtin_effect_catalog();
+    let shared = std::sync::Arc::new(plugin_registry.clone());
+    analyze_project_effects_impl(project, selected_sequence_ids, target_format, || {
+        std::sync::Arc::clone(&shared)
+    })
+}
+
+fn analyze_project_effects_impl<F>(
+    project: &Project,
+    selected_sequence_ids: &[String],
+    target_format: NleFormat,
+    mut get_registry: F,
+) -> EffectMappingPlan
+where
+    F: FnMut() -> std::sync::Arc<InstalledPluginRegistry>,
+{
+    let catalog = builtin_effect_catalog_ref();
 
     struct Accum {
         match_name: String,
@@ -232,7 +250,8 @@ pub fn analyze_project_effects_with_plugins(
         // check locally installed cross-NLE plugins BEFORE generic built-in catalog fallback so
         // installed plugins aren't swallowed by generic built-in rules.
         let installed_first = if is_likely_third_party_effect(&acc.match_name) {
-            plugin_registry.find_target_matches(
+            let registry = get_registry();
+            registry.find_target_matches(
                 project.source_format,
                 target_format,
                 &acc.match_name,
@@ -244,7 +263,7 @@ pub fn analyze_project_effects_with_plugins(
         };
         let rule = if installed_first.is_empty() {
             find_catalog_rule_for_source_and_kind(
-                &catalog,
+                catalog,
                 project.source_format,
                 acc.media_kind,
                 &acc.match_name,
@@ -314,7 +333,8 @@ pub fn analyze_project_effects_with_plugins(
                 let installed_matches = if !installed_first.is_empty() {
                     installed_first
                 } else {
-                    plugin_registry.find_target_matches(
+                    let registry = get_registry();
+                    registry.find_target_matches(
                         project.source_format,
                         target_format,
                         &acc.match_name,

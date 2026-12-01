@@ -203,8 +203,10 @@ pub fn parse_bplist(data: &[u8]) -> Option<PlistValue> {
     }
 
     let mut visiting = HashSet::new();
-    parse_object(data, &offsets, object_ref_size, top_object, &mut visiting)
+    parse_object(data, &offsets, object_ref_size, top_object, &mut visiting, 0)
 }
+
+const MAX_BPLIST_DEPTH: usize = 64;
 
 fn parse_object(
     data: &[u8],
@@ -212,12 +214,16 @@ fn parse_object(
     ref_size: usize,
     idx: usize,
     visiting: &mut HashSet<usize>,
+    depth: usize,
 ) -> Option<PlistValue> {
+    if depth >= MAX_BPLIST_DEPTH {
+        return None;
+    }
     let off = *offsets.get(idx)?;
     if off >= data.len() || !visiting.insert(idx) {
         return None;
     }
-    let res = parse_object_at(data, offsets, ref_size, off, visiting);
+    let res = parse_object_at(data, offsets, ref_size, off, visiting, depth);
     visiting.remove(&idx);
     res
 }
@@ -228,6 +234,7 @@ fn parse_object_at(
     ref_size: usize,
     off: usize,
     visiting: &mut HashSet<usize>,
+    depth: usize,
 ) -> Option<PlistValue> {
     let marker = *data.get(off)?;
     let kind = marker >> 4;
@@ -243,7 +250,9 @@ fn parse_object_at(
         // Integer
         0x1 => {
             let nbytes = 1usize.checked_shl(info as u32)?;
-            let slice = data.get(off + 1..off + 1 + nbytes)?;
+            let start = off.checked_add(1)?;
+            let end = start.checked_add(nbytes)?;
+            let slice = data.get(start..end)?;
             let val = match nbytes {
                 1 => slice[0] as i64,
                 2 => u16::from_be_bytes([slice[0], slice[1]]) as i64,
@@ -257,7 +266,9 @@ fn parse_object_at(
         // Real
         0x2 => {
             let nbytes = 1usize.checked_shl(info as u32)?;
-            let slice = data.get(off + 1..off + 1 + nbytes)?;
+            let start = off.checked_add(1)?;
+            let end = start.checked_add(nbytes)?;
+            let slice = data.get(start..end)?;
             let val = match nbytes {
                 4 => f32::from_be_bytes(slice.try_into().ok()?) as f64,
                 8 => f64::from_be_bytes(slice.try_into().ok()?),
@@ -267,7 +278,9 @@ fn parse_object_at(
         }
         // Date
         0x3 => {
-            let slice = data.get(off + 1..off + 9)?;
+            let start = off.checked_add(1)?;
+            let end = start.checked_add(8)?;
+            let slice = data.get(start..end)?;
             let secs = f64::from_be_bytes(slice.try_into().ok()?);
             Some(PlistValue::Float(secs))
         }
@@ -301,18 +314,24 @@ fn parse_object_at(
         // UID
         0x8 => {
             let nbytes = (info as usize) + 1;
-            let slice = data.get(off + 1..off + 1 + nbytes)?;
+            let start = off.checked_add(1)?;
+            let end = start.checked_add(nbytes)?;
+            let slice = data.get(start..end)?;
             Some(PlistValue::Uid(read_be_uint(slice) as usize))
         }
         // Array or Set
         0xA | 0xC => {
             let (count, start) = read_length(data, off, info)?;
+            let total_bytes = count.checked_mul(ref_size)?;
+            if start.checked_add(total_bytes)? > data.len() {
+                return None;
+            }
             let mut items = Vec::with_capacity(count.min(4096));
             for i in 0..count {
                 let r_off = start + i * ref_size;
                 let r_idx = read_be_uint(data.get(r_off..r_off + ref_size)?) as usize;
                 items.push(
-                    parse_object(data, offsets, ref_size, r_idx, visiting)
+                    parse_object(data, offsets, ref_size, r_idx, visiting, depth + 1)
                         .unwrap_or(PlistValue::Null),
                 );
             }
@@ -321,16 +340,20 @@ fn parse_object_at(
         // Dict
         0xD => {
             let (count, start) = read_length(data, off, info)?;
-            let vals_start = start.checked_add(count.checked_mul(ref_size)?)?;
+            let section_bytes = count.checked_mul(ref_size)?;
+            let vals_start = start.checked_add(section_bytes)?;
+            if vals_start.checked_add(section_bytes)? > data.len() {
+                return None;
+            }
             let mut map = BTreeMap::new();
             for i in 0..count {
                 let k_off = start + i * ref_size;
                 let v_off = vals_start + i * ref_size;
                 let k_idx = read_be_uint(data.get(k_off..k_off + ref_size)?) as usize;
                 let v_idx = read_be_uint(data.get(v_off..v_off + ref_size)?) as usize;
-                let k_val = parse_object(data, offsets, ref_size, k_idx, visiting)
+                let k_val = parse_object(data, offsets, ref_size, k_idx, visiting, depth + 1)
                     .unwrap_or(PlistValue::Null);
-                let v_val = parse_object(data, offsets, ref_size, v_idx, visiting)
+                let v_val = parse_object(data, offsets, ref_size, v_idx, visiting, depth + 1)
                     .unwrap_or(PlistValue::Null);
                 if let Some(ks) = k_val.as_str() {
                     map.insert(ks.to_string(), v_val);
@@ -344,16 +367,18 @@ fn parse_object_at(
 
 fn read_length(data: &[u8], off: usize, info: u8) -> Option<(usize, usize)> {
     if info < 0x0f {
-        return Some((info as usize, off + 1));
+        return Some((info as usize, off.checked_add(1)?));
     }
-    let int_marker = *data.get(off + 1)?;
+    let int_marker = *data.get(off.checked_add(1)?)?;
     if (int_marker >> 4) != 0x1 {
         return None;
     }
     let nbytes = 1usize.checked_shl((int_marker & 0x0f) as u32)?;
-    let slice = data.get(off + 2..off + 2 + nbytes)?;
+    let start = off.checked_add(2)?;
+    let end = start.checked_add(nbytes)?;
+    let slice = data.get(start..end)?;
     let len = read_be_uint(slice) as usize;
-    Some((len, off + 2 + nbytes))
+    Some((len, end))
 }
 
 fn read_be_uint(bytes: &[u8]) -> u64 {

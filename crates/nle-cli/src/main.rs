@@ -296,7 +296,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if json {
                 let payload = serde_json::json!({
                     "inspection": inspection,
-                    "suggested_relink_prefix": nle_core::detect_common_media_prefix(&project),
+                    "suggested_relink_prefix": nle_core::detect_common_media_prefix_from_inspection(&inspection),
                     "effect_plan": plan,
                 });
                 println!("{}", serde_json::to_string_pretty(&payload)?);
@@ -389,7 +389,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     for m in &missing {
                         println!("  • {} -> {}", m.name, m.path);
                     }
-                    if let Some(prefix) = nle_core::detect_common_media_prefix(&project) {
+                    if let Some(prefix) =
+                        nle_core::detect_common_media_prefix_from_inspection(&inspection)
+                    {
                         println!("Suggested relink prefix: --relink \"{prefix}=<NEW_PATH>\"");
                     }
                 }

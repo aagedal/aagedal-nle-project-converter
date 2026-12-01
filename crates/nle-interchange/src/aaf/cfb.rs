@@ -166,12 +166,15 @@ impl<'a> CfbFile<'a> {
         // 4. Read MiniFAT & MiniStream (rooted at Directory entry 0)
         let mut mini_fat = Vec::new();
         if first_mini_fat_sector < DIFSECT && num_mini_fat_sectors > 0 {
+            let mf_len = num_mini_fat_sectors
+                .checked_mul(sector_size)
+                .ok_or_else(|| NleError::InvalidFormat("MiniFAT size overflow in CFB header".into()))?;
             let mf_bytes = read_fat_chain(
                 data,
                 sector_size,
                 &fat,
                 first_mini_fat_sector,
-                Some(num_mini_fat_sectors * sector_size),
+                Some(mf_len),
             )?;
             for chunk in mf_bytes.as_chunks::<4>().0 {
                 mini_fat.push(u32::from_le_bytes(*chunk));
@@ -245,11 +248,38 @@ impl<'a> CfbFile<'a> {
     }
 
     pub fn find_child(&self, storage_id: usize, name: &str) -> Option<usize> {
+        let entry = self.entries.get(storage_id)?;
+        let root_child = entry.child?;
         let target_utf16: Vec<u16> = name.encode_utf16().collect();
+
+        // Fast path: O(log N) traversal of the CFB Red-Black BST ordered by `cfb_name_cmp`.
+        let mut cur = Some(root_child);
+        let mut steps = 0usize;
+        let max_steps = self.entries.len();
+        let mut cand_buf: Vec<u16> = Vec::with_capacity(target_utf16.len().max(32));
+        while let Some(id) = cur {
+            if steps >= max_steps {
+                break;
+            }
+            steps += 1;
+            let Some(e) = self.entries.get(id) else {
+                break;
+            };
+            cand_buf.clear();
+            cand_buf.extend(e.name.encode_utf16());
+            match cfb_name_cmp(&target_utf16, &cand_buf) {
+                Ordering::Equal => return Some(id),
+                Ordering::Less => cur = e.left_sibling,
+                Ordering::Greater => cur = e.right_sibling,
+            }
+        }
+
+        // Fallback: linear scan for non-compliant writers that emitted an unsorted sibling tree.
         for cid in self.children(storage_id) {
             if let Some(e) = self.entries.get(cid) {
-                let cand: Vec<u16> = e.name.encode_utf16().collect();
-                if cfb_name_cmp(&cand, &target_utf16) == Ordering::Equal {
+                cand_buf.clear();
+                cand_buf.extend(e.name.encode_utf16());
+                if cfb_name_cmp(&cand_buf, &target_utf16) == Ordering::Equal {
                     return Some(cid);
                 }
             }
@@ -353,7 +383,7 @@ fn read_mini_chain(
             break;
         }
         let off = (sid as usize).saturating_mul(mini_sector_size);
-        let end = (off + mini_sector_size).min(mini_stream.len());
+        let end = off.saturating_add(mini_sector_size).min(mini_stream.len());
         if off >= mini_stream.len() {
             break;
         }

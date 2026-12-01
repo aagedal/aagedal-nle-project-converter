@@ -65,6 +65,16 @@ impl AboutWindow {
         cx.write_to_clipboard(ClipboardItem::new_string(self.system_info_summary()));
         self.copied_info = true;
         cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(2500))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.copied_info = false;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }
 

@@ -432,6 +432,7 @@ impl<'a> PrprojBuilder<'a> {
                         alpha_mode: AlphaMode::Default,
                         data_levels: DataLevels::Auto,
                         pixel_aspect_ratio: None,
+                        rotation_deg: nle_core::probe_mov_mp4_rotation(&clip.media_path),
                         metadata: BTreeMap::new(),
                         custom_metadata: BTreeMap::new(),
                     });
@@ -801,6 +802,22 @@ impl<'a> PrprojBuilder<'a> {
 
         let video_stream_id = if is_video {
             let vs_id = self.alloc_id();
+            let effective_rot = asset
+                .rotation_deg
+                .or_else(|| nle_core::probe_mov_mp4_rotation(&asset.path));
+            let orientation_type = match effective_rot {
+                Some(90) => 6,
+                Some(180) => 3,
+                Some(270) => 8,
+                _ => 1,
+            };
+            // Premiere Pro's VideoStream <FrameRect> stores pre-rotation coded pixel dimensions
+            // alongside <OriginalImageOrientationType> (EXIF 1=0°, 3=180°, 6=90° CW, 8=270° CW).
+            let (coded_w, coded_h) = if matches!(effective_rot, Some(90) | Some(270)) {
+                (h, w)
+            } else {
+                (w, h)
+            };
             let (ignore_alpha_str, alpha_type_num) = match asset.alpha_mode {
                 AlphaMode::Straight => ("false", 1),
                 AlphaMode::Premultiplied => ("false", 2),
@@ -823,9 +840,9 @@ impl<'a> PrprojBuilder<'a> {
                  \t\t<IgnoreAlpha>{ignore_alpha_str}</IgnoreAlpha>\n\
                  {par_xml}\
                  \t\t<FieldTypeIsUncertain>true</FieldTypeIsUncertain>\n\
-                 \t\t<OriginalImageOrientationType>1</OriginalImageOrientationType>\n\
+                 \t\t<OriginalImageOrientationType>{orientation_type}</OriginalImageOrientationType>\n\
                  \t\t<FrameRate>{frame_ticks}</FrameRate>\n\
-                 \t\t<FrameRect>0,0,{w},{h}</FrameRect>\n\
+                 \t\t<FrameRect>0,0,{coded_w},{coded_h}</FrameRect>\n\
                  \t\t<AlphaType>{alpha_type_num}</AlphaType>\n\
                  \t</VideoStream>"
             ));
@@ -1834,8 +1851,24 @@ impl<'a> PrprojBuilder<'a> {
             }
         }
 
+        let track_has_stereo_clip = track.clips.iter().any(|c| {
+            c.audio_channel == 0
+                && self
+                    .media_by_id
+                    .get(&c.media_id)
+                    .or_else(|| self.media_by_path.get(&c.media_path))
+                    .map(|h| h.is_stereo && !h.is_multi_mono)
+                    .unwrap_or(false)
+        });
+        let effective_track_channels = if track.audio_channels == 6 {
+            6
+        } else if track.audio_channels == 1 && !track_has_stereo_clip {
+            1
+        } else {
+            2
+        };
         let (track_chain_id, panner_id) =
-            self.emit_audio_track_mixer_components(false, track.audio_channels);
+            self.emit_audio_track_mixer_components(false, effective_track_channels);
 
         let mut clips_xml = String::new();
         for (i, id) in item_ids.iter().enumerate() {
@@ -1887,18 +1920,9 @@ impl<'a> PrprojBuilder<'a> {
         } else {
             String::new()
         };
-        let track_has_stereo_clip = track.clips.iter().any(|c| {
-            c.audio_channel == 0
-                && self
-                    .media_by_id
-                    .get(&c.media_id)
-                    .or_else(|| self.media_by_path.get(&c.media_path))
-                    .map(|h| h.is_stereo && !h.is_multi_mono)
-                    .unwrap_or(false)
-        });
-        let channel_type_el = if track.audio_channels == 6 {
+        let channel_type_el = if effective_track_channels == 6 {
             "\t\t\t<ChannelType>2</ChannelType>\n"
-        } else if track.audio_channels == 1 && !track_has_stereo_clip {
+        } else if effective_track_channels == 1 {
             "\t\t\t<ChannelType>0</ChannelType>\n"
         } else {
             ""
@@ -2099,7 +2123,8 @@ impl<'a> PrprojBuilder<'a> {
         ));
 
         let panner_id = self.alloc_id();
-        if is_master || ch_type == 2 {
+        if is_master || ch_type != 1 {
+            let out_ch_type = if is_master || ch_type == 2 { ch_type } else { 1 };
             self.push(format!(
                 "\t<DefaultPanProcessor ObjectID=\"{panner_id}\" ClassID=\"33a94282-ee2c-11d5-abc4-c1cd7f9e3c10\" Version=\"2\">\n\
                  \t\t<PanProcessor Version=\"3\">\n\
@@ -2111,7 +2136,7 @@ impl<'a> PrprojBuilder<'a> {
                  \t\t\t\t<ChannelType>{ch_type}</ChannelType>\n\
                  \t\t\t</AudioComponent>\n\
                  \t\t</PanProcessor>\n\
-                 \t\t<DefaultPannerOutputChannelType>{ch_type}</DefaultPannerOutputChannelType>\n\
+                 \t\t<DefaultPannerOutputChannelType>{out_ch_type}</DefaultPannerOutputChannelType>\n\
                  \t\t<DefaultPannerInputChannelType>{ch_type}</DefaultPannerInputChannelType>\n\
                  \t</DefaultPanProcessor>"
             ));
@@ -3921,14 +3946,18 @@ impl<'a> PrprojBuilder<'a> {
         }
         if self.options.include_lumetri_grades {
             for lum in &clip.lumetri_effects {
-                comp_ids.push(self.emit_lumetri_component(lum, next_comp_id));
+                comp_ids.push(self.emit_lumetri_component(
+                    lum,
+                    next_comp_id,
+                    in_ticks,
+                    speed_factor,
+                    seq_w.max(1) as f64,
+                    seq_h.max(1) as f64,
+                ));
                 next_comp_id += 1;
                 report.grades_attached += 1;
 
                 let mut approx_parts: Vec<&str> = Vec::new();
-                if lum.curves.as_ref().is_some_and(|c| !c.is_empty()) {
-                    approx_parts.push("Custom RGB/Luma Curves");
-                }
                 if lum.hue.is_some_and(|h| h.abs() > 1e-4) {
                     approx_parts.push("Primary Hue Rotation");
                 }
@@ -4482,7 +4511,16 @@ impl<'a> PrprojBuilder<'a> {
         cid
     }
 
-    fn emit_lumetri_component(&mut self, lum: &LumetriData, comp_id_num: u32) -> u64 {
+    #[allow(clippy::too_many_arguments)]
+    fn emit_lumetri_component(
+        &mut self,
+        lum: &LumetriData,
+        comp_id_num: u32,
+        in_ticks: i64,
+        speed_factor: f64,
+        frame_w: f64,
+        frame_h: f64,
+    ) -> u64 {
         let mut params = Vec::new();
         // Premiere Lumetri has no standalone 4th Offset wheel or Resolve HDR zone wheels;
         // fold Primary Offset RGB and HDR Global zone gently into Basic Correction.
@@ -4593,6 +4631,47 @@ impl<'a> PrprojBuilder<'a> {
         if let Some(v) = lum.vibrance {
             params.push(self.emit_float_param("Vibrance", 30, v, -100.0, 100.0, None, None));
         }
+        let has_rgb_curves = lum.curves.as_ref().is_some_and(|c| !c.is_empty());
+        let has_hue_sat_curves = lum.hue_sat_curves.as_ref().is_some_and(|c| !c.is_empty());
+        if has_rgb_curves || has_hue_sat_curves {
+            params.push(self.emit_bool_param(" ", 37, true));
+        }
+        if let Some(ref curves) = lum.curves
+            && !curves.is_empty()
+        {
+            params.push(self.emit_bool_param(" ", 118, true));
+            let curves_b64 = crate::lumetri::encode_rgb_curves_param39(curves);
+            params.push(self.emit_arb_param(" ", 39, 9, &curves_b64));
+        }
+        if let Some(ref hs) = lum.hue_sat_curves
+            && !hs.is_empty()
+        {
+            if !hs.hue_vs_sat.is_empty() {
+                params.push(self.emit_bool_param(" ", 104, true));
+                let b64 = crate::lumetri::encode_hue_sat_curve_520(3, &hs.hue_vs_sat);
+                params.push(self.emit_arb_param("Hue vs Sat", 42, 9, &b64));
+            }
+            if !hs.hue_vs_hue.is_empty() {
+                params.push(self.emit_bool_param(" ", 105, true));
+                let b64 = crate::lumetri::encode_hue_sat_curve_520(3, &hs.hue_vs_hue);
+                params.push(self.emit_arb_param("Hue vs Hue", 106, 9, &b64));
+            }
+            if !hs.hue_vs_luma.is_empty() {
+                params.push(self.emit_bool_param(" ", 107, true));
+                let b64 = crate::lumetri::encode_hue_sat_curve_520(3, &hs.hue_vs_luma);
+                params.push(self.emit_arb_param("Hue vs Luma", 108, 9, &b64));
+            }
+            if !hs.luma_vs_sat.is_empty() {
+                params.push(self.emit_bool_param(" ", 109, true));
+                let b64 = crate::lumetri::encode_hue_sat_curve_520(2, &hs.luma_vs_sat);
+                params.push(self.emit_arb_param("Luma vs Sat", 110, 9, &b64));
+            }
+            if !hs.sat_vs_sat.is_empty() {
+                params.push(self.emit_bool_param(" ", 111, true));
+                let b64 = crate::lumetri::encode_hue_sat_curve_520(2, &hs.sat_vs_sat);
+                params.push(self.emit_arb_param("Sat vs Sat", 112, 9, &b64));
+            }
+        }
         let has_wheels = lum.shadows_wheel.is_some_and(|w| !w.is_neutral())
             || lum.midtones_wheel.is_some_and(|w| !w.is_neutral())
             || lum.highlights_wheel.is_some_and(|w| !w.is_neutral());
@@ -4612,16 +4691,32 @@ impl<'a> PrprojBuilder<'a> {
                 "\t\t\t\t<Param Index=\"{i}\" ObjectRef=\"{pid}\" />\n"
             ));
         }
+        let (sub_xml, mask_count) =
+            self.emit_mask_subcomponents(&lum.masks, in_ticks, speed_factor, frame_w, frame_h);
+        let node_props_xml = if mask_count > 0 {
+            format!(
+                "\t\t\t<Node Version=\"1\">\n\
+                 \t\t\t\t<Properties Version=\"1\">\n\
+                 \t\t\t\t\t<BE.VideoFilterComponent.NextComponentNumber>{}</BE.VideoFilterComponent.NextComponentNumber>\n\
+                 \t\t\t\t</Properties>\n\
+                 \t\t\t</Node>\n",
+                mask_count + 1
+            )
+        } else {
+            String::new()
+        };
         let cid = self.alloc_id();
         self.push(format!(
             "\t<VideoFilterComponent ObjectID=\"{cid}\" ClassID=\"d10da199-beea-4dd1-b941-ed3a78766d50\" Version=\"9\">\n\
              \t\t<Component Version=\"7\">\n\
+             {node_props_xml}\
              \t\t\t<Params Version=\"1\">\n\
              {params_xml}\
              \t\t\t</Params>\n\
              \t\t\t<ID>{comp_id_num}</ID>\n\
              \t\t\t<DisplayName>{}</DisplayName>\n\
              \t\t</Component>\n\
+             {sub_xml}\
              \t\t<VideoFilterType>2</VideoFilterType>\n\
              \t\t<MatchName>AE.ADBE Lumetri</MatchName>\n\
              \t</VideoFilterComponent>",
@@ -4865,14 +4960,15 @@ impl<'a> PrprojBuilder<'a> {
         speed_factor: f64,
         frame_w: f64,
         frame_h: f64,
-    ) -> String {
+    ) -> (String, usize) {
         let mut sub_ids = Vec::new();
-        for (idx, mask) in masks.iter().enumerate() {
+        for mask in masks {
+            let next_num = (sub_ids.len() + 1) as u32;
             let mut alloc = || self.alloc_id();
             if let Some(emitted) = crate::masks::build_aemask2_subcomponent(
                 mask,
                 &mut alloc,
-                (idx + 1) as u32,
+                next_num,
                 in_ticks,
                 speed_factor,
                 frame_w,
@@ -4885,7 +4981,7 @@ impl<'a> PrprojBuilder<'a> {
             }
         }
         if sub_ids.is_empty() {
-            String::new()
+            (String::new(), 0)
         } else {
             let mut s = String::from("\t\t<SubComponents Version=\"1\">\n");
             for (i, sid) in sub_ids.iter().enumerate() {
@@ -4894,7 +4990,7 @@ impl<'a> PrprojBuilder<'a> {
                 ));
             }
             s.push_str("\t\t</SubComponents>\n");
-            s
+            (s, sub_ids.len())
         }
     }
 
@@ -4930,13 +5026,26 @@ impl<'a> PrprojBuilder<'a> {
         let p_amt = self.emit_float_param("Amount", 3, amount, 0.0, 1000.0, Some(100.0), None);
         let p_thick = self.emit_float_param("Thickness", 4, amount, 0.0, 1000.0, Some(100.0), None);
         let p_unif = self.emit_bool_param("Uniform Blur", 5, true);
-        let sub_xml =
+        let (sub_xml, mask_count) =
             self.emit_mask_subcomponents(&eff.masks, in_ticks, speed_factor, frame_w, frame_h);
+        let node_props_xml = if mask_count > 0 {
+            format!(
+                "\t\t\t<Node Version=\"1\">\n\
+                 \t\t\t\t<Properties Version=\"1\">\n\
+                 \t\t\t\t\t<BE.VideoFilterComponent.NextComponentNumber>{}</BE.VideoFilterComponent.NextComponentNumber>\n\
+                 \t\t\t\t</Properties>\n\
+                 \t\t\t</Node>\n",
+                mask_count + 1
+            )
+        } else {
+            String::new()
+        };
 
         let cid = self.alloc_id();
         self.push(format!(
             "\t<VideoFilterComponent ObjectID=\"{cid}\" ClassID=\"d10da199-beea-4dd1-b941-ed3a78766d50\" Version=\"9\">\n\
              \t\t<Component Version=\"7\">\n\
+             {node_props_xml}\
              \t\t\t<Params Version=\"1\">\n\
              \t\t\t\t<Param Index=\"0\" ObjectRef=\"{p_amt}\" />\n\
              \t\t\t\t<Param Index=\"1\" ObjectRef=\"{p_thick}\" />\n\
@@ -4984,13 +5093,26 @@ impl<'a> PrprojBuilder<'a> {
             self.emit_float_param("Tile Height", 16, 80.0, 1.0, 500.0, Some(200.0), None);
         let p_round =
             self.emit_float_param("Tile Roundness", 15, 20.0, 0.0, 100.0, Some(100.0), None);
-        let sub_xml =
+        let (sub_xml, mask_count) =
             self.emit_mask_subcomponents(&eff.masks, in_ticks, speed_factor, frame_w, frame_h);
+        let node_props_xml = if mask_count > 0 {
+            format!(
+                "\t\t\t<Node Version=\"1\">\n\
+                 \t\t\t\t<Properties Version=\"1\">\n\
+                 \t\t\t\t\t<BE.VideoFilterComponent.NextComponentNumber>{}</BE.VideoFilterComponent.NextComponentNumber>\n\
+                 \t\t\t\t</Properties>\n\
+                 \t\t\t</Node>\n",
+                mask_count + 1
+            )
+        } else {
+            String::new()
+        };
 
         let cid = self.alloc_id();
         self.push(format!(
             "\t<VideoFilterComponent ObjectID=\"{cid}\" ClassID=\"d10da199-beea-4dd1-b941-ed3a78766d50\" Version=\"9\">\n\
              \t\t<Component Version=\"7\">\n\
+             {node_props_xml}\
              \t\t\t<Params Version=\"1\">\n\
              \t\t\t\t<Param Index=\"0\" ObjectRef=\"{p_tiles}\" />\n\
              \t\t\t\t<Param Index=\"1\" ObjectRef=\"{p_height}\" />\n\
@@ -5077,13 +5199,26 @@ impl<'a> PrprojBuilder<'a> {
             s.push_str("\t\t\t</Params>\n");
             s
         };
-        let sub_xml =
+        let (sub_xml, mask_count) =
             self.emit_mask_subcomponents(&eff.masks, in_ticks, speed_factor, frame_w, frame_h);
+        let node_props_xml = if mask_count > 0 {
+            format!(
+                "\t\t\t<Node Version=\"1\">\n\
+                 \t\t\t\t<Properties Version=\"1\">\n\
+                 \t\t\t\t\t<BE.VideoFilterComponent.NextComponentNumber>{}</BE.VideoFilterComponent.NextComponentNumber>\n\
+                 \t\t\t\t</Properties>\n\
+                 \t\t\t</Node>\n",
+                mask_count + 1
+            )
+        } else {
+            String::new()
+        };
 
         let cid = self.alloc_id();
         self.push(format!(
             "\t<VideoFilterComponent ObjectID=\"{cid}\" ClassID=\"d10da199-beea-4dd1-b941-ed3a78766d50\" Version=\"9\">\n\
              \t\t<Component Version=\"7\">\n\
+             {node_props_xml}\
              {params_xml}\
              \t\t\t<ID>{comp_id_num}</ID>\n\
              \t\t\t<DisplayName>{}</DisplayName>\n\

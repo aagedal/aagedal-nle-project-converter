@@ -362,6 +362,7 @@ mod tests {
                 alpha_mode: AlphaMode::Straight,
                 data_levels: DataLevels::Auto,
                 pixel_aspect_ratio: Some(1.3333),
+                rotation_deg: None,
                 metadata: BTreeMap::from([
                     ("Description".into(), "Field interview".into()),
                     ("Comments".into(), "Keep audio".into()),
@@ -816,6 +817,7 @@ mod tests {
                 alpha_mode: AlphaMode::Default,
                 data_levels: DataLevels::Auto,
                 pixel_aspect_ratio: Some(1.3333),
+                rotation_deg: None,
                 metadata: BTreeMap::new(),
                 custom_metadata: BTreeMap::new(),
             }],
@@ -954,6 +956,7 @@ mod tests {
                 alpha_mode: AlphaMode::Default,
                 data_levels: DataLevels::Auto,
                 pixel_aspect_ratio: None,
+                rotation_deg: None,
                 metadata: BTreeMap::new(),
                 custom_metadata: BTreeMap::new(),
             }],
@@ -1136,6 +1139,7 @@ mod tests {
                 alpha_mode: AlphaMode::Default,
                 data_levels: DataLevels::Auto,
                 pixel_aspect_ratio: None,
+                rotation_deg: None,
                 metadata: BTreeMap::new(),
                 custom_metadata: BTreeMap::new(),
             }],
@@ -1465,6 +1469,7 @@ mod tests {
                 alpha_mode: AlphaMode::Default,
                 data_levels: DataLevels::Auto,
                 pixel_aspect_ratio: None,
+                rotation_deg: None,
                 metadata: BTreeMap::new(),
                 custom_metadata: BTreeMap::new(),
             }],
@@ -1924,6 +1929,7 @@ mod tests {
             alpha_mode: nle_core::AlphaMode::Default,
             data_levels: nle_core::DataLevels::Auto,
             pixel_aspect_ratio: Some(4.0 / 3.0),
+            rotation_deg: None,
             metadata: BTreeMap::new(),
             custom_metadata: BTreeMap::new(),
         };
@@ -2362,6 +2368,7 @@ mod tests {
             alpha_mode: nle_core::AlphaMode::Default,
             data_levels: nle_core::DataLevels::Auto,
             pixel_aspect_ratio: None,
+            rotation_deg: None,
             metadata: meta,
             custom_metadata: BTreeMap::new(),
         };
@@ -2492,14 +2499,7 @@ mod tests {
             custom_metadata_schema: BTreeMap::new(),
         };
 
-        let (xml, report) = build_prproj_xml(&proj, &ConversionOptions::default()).expect("build");
-        assert!(
-            report
-                .messages
-                .iter()
-                .any(|m| m.code == "COLOR_GRADE_PARTIAL"),
-            "expected partial grade warning for Resolve curves"
-        );
+        let (xml, _report) = build_prproj_xml(&proj, &ConversionOptions::default()).expect("build");
         let parsed = parse_prproj_xml(&xml, "Pr51Test").expect("parse");
         let a_back = parsed
             .media_assets
@@ -2527,6 +2527,9 @@ mod tests {
         let l_back = &s_back.video_tracks[0].clips[0].lumetri_effects[0];
         assert!((l_back.exposure.expect("hdr global exposure") - 0.75).abs() < 0.05);
         assert!((l_back.sharpen.expect("blur sharpen approximation") - 20.0).abs() < 0.5);
+        let c_back = l_back.curves.as_ref().expect("RGB curves round-tripped natively");
+        assert_eq!(c_back.red.len(), 2);
+        assert!((c_back.red[1].y - 0.9).abs() < 1e-6);
     }
 
     #[test]
@@ -2630,5 +2633,200 @@ mod tests {
         assert!(parent.audio_tracks[0].muted);
         assert_eq!(parent.audio_tracks[1].audio_channels, 2);
         assert!(!parent.audio_tracks[1].muted);
+    }
+
+    #[test]
+    fn roundtrips_video_orientation_and_mono_track_default_panner() {
+        use nle_core::*;
+        use std::collections::BTreeMap;
+        let mut proj = Project {
+            name: "OrientationAndMono".into(),
+            source_format: NleFormat::DaVinciResolve,
+            media_assets: vec![
+                MediaAsset {
+                    id: "rot180".into(),
+                    name: "FaceTrack_Sample.MOV".into(),
+                    path: "/Media/FaceTrack_Sample.MOV".into(),
+                    proxy_path: None,
+                    media_kind: MediaKind::Video,
+                    width: 3840,
+                    height: 2160,
+                    frame_rate: Rational::FPS_60,
+                    duration_frames: 300,
+                    source_tc_frame: 0,
+                    source_tc_string: "00:00:00:00".into(),
+                    audio_channels: 6,
+                    audio_sample_rate: 48_000,
+                    audio_track_mappings: Vec::new(),
+                    color_space: None,
+                    video_codec: None,
+                    audio_codec: None,
+                    alpha_mode: AlphaMode::None,
+                    data_levels: DataLevels::Auto,
+                    pixel_aspect_ratio: None,
+                    rotation_deg: Some(180),
+                    metadata: BTreeMap::new(),
+                    custom_metadata: BTreeMap::new(),
+                },
+                MediaAsset {
+                    id: "rot90".into(),
+                    name: "IMG_0151.MOV".into(),
+                    path: "/Media/IMG_0151.MOV".into(),
+                    proxy_path: None,
+                    media_kind: MediaKind::Video,
+                    width: 2160,
+                    height: 3840,
+                    frame_rate: Rational::FPS_60,
+                    duration_frames: 150,
+                    source_tc_frame: 0,
+                    source_tc_string: "00:00:00:00".into(),
+                    audio_channels: 2,
+                    audio_sample_rate: 48_000,
+                    audio_track_mappings: Vec::new(),
+                    color_space: None,
+                    video_codec: None,
+                    audio_codec: None,
+                    alpha_mode: AlphaMode::None,
+                    data_levels: DataLevels::Auto,
+                    pixel_aspect_ratio: None,
+                    rotation_deg: Some(90),
+                    metadata: BTreeMap::new(),
+                    custom_metadata: BTreeMap::new(),
+                },
+            ],
+            sequences: vec![Sequence {
+                id: "s1".into(),
+                name: "OrientSeq".into(),
+                kind: SequenceKind::Timeline,
+                width: 3840,
+                height: 2160,
+                frame_rate: Rational::FPS_60,
+                duration_frames: 200,
+                start_tc_frame: 0,
+                mark_in: None,
+                mark_out: None,
+                video_tracks: vec![Track {
+                    index: 0,
+                    kind: TrackKind::Video,
+                    name: "V1".into(),
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 0,
+                    output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
+                    clips: vec![
+                        Clip {
+                            id: "v1".into(),
+                            name: "FaceTrack_Sample.MOV".into(),
+                            media_id: "rot180".into(),
+                            media_path: "/Media/FaceTrack_Sample.MOV".into(),
+                            media_kind: MediaKind::Video,
+                            start_frame: 0,
+                            end_frame: 100,
+                            source_in_frame: 0,
+                            source_out_frame: 100,
+                            source_fps: Rational::FPS_60,
+                            source_width: 3840,
+                            source_height: 2160,
+                            ..Default::default()
+                        },
+                        Clip {
+                            id: "v2".into(),
+                            name: "IMG_0151.MOV".into(),
+                            media_id: "rot90".into(),
+                            media_path: "/Media/IMG_0151.MOV".into(),
+                            media_kind: MediaKind::Video,
+                            start_frame: 100,
+                            end_frame: 200,
+                            source_in_frame: 0,
+                            source_out_frame: 100,
+                            source_fps: Rational::FPS_60,
+                            source_width: 2160,
+                            source_height: 3840,
+                            ..Default::default()
+                        },
+                    ],
+                    transitions: Vec::new(),
+                    markers: Vec::new(),
+                }],
+                audio_tracks: vec![Track {
+                    index: 0,
+                    kind: TrackKind::Audio,
+                    name: "A1".into(),
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 1, // Mono track!
+                    output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
+                    clips: vec![Clip {
+                        id: "a1".into(),
+                        name: "FaceTrack_Sample.MOV".into(),
+                        media_id: "rot180".into(),
+                        media_path: "/Media/FaceTrack_Sample.MOV".into(),
+                        media_kind: MediaKind::Audio,
+                        start_frame: 0,
+                        end_frame: 100,
+                        source_in_frame: 0,
+                        source_out_frame: 100,
+                        source_fps: Rational::FPS_60,
+                        audio_channel: 5,
+                        ..Default::default()
+                    }],
+                    transitions: Vec::new(),
+                    markers: Vec::new(),
+                }],
+                subtitle_tracks: Vec::new(),
+                audio_buses: Vec::new(),
+                markers: Vec::new(),
+                metadata: BTreeMap::new(),
+            }],
+            ..Default::default()
+        };
+        proj.sequences[0].video_tracks[0].clips[1].motion.scale = 56.25;
+
+        let out_path = std::env::temp_dir().join("nle_test_premiere_orient_mono.prproj");
+        write_prproj_file(&proj, &out_path, &ConversionOptions::default()).expect("write prproj");
+
+        // Verify raw XML: EXIF orientation 3 (180°) & 6 (90° CW) with coded FrameRect 3840x2160,
+        // and NO StereoToStereoPanProcessor with ChannelType 0!
+        let gz = std::fs::File::open(&out_path).expect("open");
+        let mut dec = flate2::read::GzDecoder::new(gz);
+        let mut xml = String::new();
+        std::io::Read::read_to_string(&mut dec, &mut xml).expect("gunzip");
+        assert!(xml.contains("<OriginalImageOrientationType>3</OriginalImageOrientationType>"));
+        assert!(xml.contains("<OriginalImageOrientationType>6</OriginalImageOrientationType>"));
+        assert!(
+            !xml.contains("StereoToStereoPanProcessor"),
+            "Mono track must use DefaultPanProcessor, never StereoToStereoPanProcessor"
+        );
+        assert!(xml.contains("<DefaultPannerInputChannelType>0</DefaultPannerInputChannelType>"));
+        assert!(xml.contains("<DefaultPannerOutputChannelType>1</DefaultPannerOutputChannelType>"));
+
+        let back = read_prproj_file(&out_path).expect("read back prproj");
+        let _ = std::fs::remove_file(&out_path);
+
+        let a180 = back
+            .media_assets
+            .iter()
+            .find(|a| a.name == "FaceTrack_Sample.MOV")
+            .expect("rot180 asset");
+        assert_eq!(a180.rotation_deg, Some(180));
+        assert_eq!((a180.width, a180.height), (3840, 2160));
+
+        let a90 = back
+            .media_assets
+            .iter()
+            .find(|a| a.name == "IMG_0151.MOV")
+            .expect("rot90 asset");
+        assert_eq!(a90.rotation_deg, Some(90));
+        assert_eq!((a90.width, a90.height), (2160, 3840));
+        let v2_back = &back.sequences[0].video_tracks[0].clips[1];
+        assert_eq!((v2_back.source_width, v2_back.source_height), (2160, 3840));
     }
 }

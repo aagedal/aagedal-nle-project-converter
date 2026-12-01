@@ -1,13 +1,24 @@
 use base64::Engine as _;
-use nle_core::{ColorWheel, LumetriData};
+use nle_core::{ColorCurvePoint, ColorCurves, ColorWheel, HueSatCurves, LumetriData};
 use roxmltree::Node;
 use std::collections::HashMap;
 
-/// Parse a Premiere `AE.ADBE Lumetri` component node into `LumetriData`.
+/// Parse a Premiere `AE.ADBE Lumetri` component node into `LumetriData` (without `BinaryHash` fallback).
 pub fn parse_lumetri_component(
     component: Node<'_, '_>,
     order: usize,
     by_id: &HashMap<&str, Node<'_, '_>>,
+) -> LumetriData {
+    parse_lumetri_component_with_hashes(component, order, by_id, &HashMap::new())
+}
+
+/// Parse a Premiere `AE.ADBE Lumetri` component node into `LumetriData`, resolving deduplicated
+/// `BinaryHash` arbitrary blobs (color wheels, RGB curves, Hue/Sat/Luma curves) via `arb_hash_index`.
+pub fn parse_lumetri_component_with_hashes(
+    component: Node<'_, '_>,
+    order: usize,
+    by_id: &HashMap<&str, Node<'_, '_>>,
+    arb_hash_index: &HashMap<String, Vec<u8>>,
 ) -> LumetriData {
     let display_name = child_text(component, "InstanceName")
         .or_else(|| nested_text(component, &["Component", "DisplayName"]))
@@ -27,7 +38,15 @@ pub fn parse_lumetri_component(
 
     let mut basic_enabled = true;
     let mut creative_enabled = true;
+    let mut curves_enabled = true;
+    let mut rgb_curves_enabled = true;
+    let mut hvs_enabled = true;
+    let mut hvh_enabled = true;
+    let mut hvl_enabled = true;
+    let mut lvs_enabled = true;
+    let mut svs_enabled = true;
     let mut wheels_enabled = true;
+    let mut hue_sat = HueSatCurves::default();
 
     for param_ref in params_node.children().filter(|n| n.has_tag_name("Param")) {
         let Some(oid) = param_ref.attribute("ObjectRef") else {
@@ -50,8 +69,37 @@ pub fn parse_lumetri_component(
         }
 
         if pid == "1" {
-            if let Some(blob_b64) = child_text(param, "StartKeyframeValue") {
-                inspect_lumetri_blob(&blob_b64, &mut data);
+            if let Some(blob_bytes) = resolve_arb_bytes(param, arb_hash_index) {
+                inspect_lumetri_blob_bytes(&blob_bytes, &mut data);
+            }
+            continue;
+        }
+
+        // Premiere Pro RGB / Luma Curves (`ParameterID = 39`, 2080 bytes = 4 × 520 bytes)
+        if pid == "39" {
+            if let Some(raw) = resolve_arb_bytes(param, arb_hash_index)
+                && let Some(curves) = decode_rgb_curves_param39(&raw)
+                && !curves.is_empty()
+            {
+                data.curves = Some(curves);
+            }
+            continue;
+        }
+
+        // Premiere Pro Hue / Saturation / Luma secondary curves (520 bytes each)
+        if matches!(pid.as_str(), "42" | "106" | "108" | "110" | "112") {
+            if let Some(raw) = resolve_arb_bytes(param, arb_hash_index) {
+                let pts = decode_hue_sat_curve_520(&raw);
+                if !pts.is_empty() {
+                    match pid.as_str() {
+                        "42" => hue_sat.hue_vs_sat = pts,
+                        "106" => hue_sat.hue_vs_hue = pts,
+                        "108" => hue_sat.hue_vs_luma = pts,
+                        "110" => hue_sat.luma_vs_sat = pts,
+                        "112" => hue_sat.sat_vs_sat = pts,
+                        _ => {}
+                    }
+                }
             }
             continue;
         }
@@ -61,8 +109,8 @@ pub fn parse_lumetri_component(
         // (hue_deg [0..360), luma [0..1] neutral 0.5, saturation [0..1] neutral 0.0)
         // in order: [Shadows, Midtones, Highlights, (optional) Specular].
         if pid == "47" {
-            if let Some(wheel_b64) = child_text(param, "StartKeyframeValue")
-                && let Some([sh, mid, hi]) = decode_color_wheels_param47(&wheel_b64)
+            if let Some(raw) = resolve_arb_bytes(param, arb_hash_index)
+                && let Some([sh, mid, hi]) = decode_color_wheels_bytes(&raw)
             {
                 if !sh.is_neutral() {
                     data.shadows_wheel = Some(sh);
@@ -91,6 +139,41 @@ pub fn parse_lumetri_component(
             "23" => {
                 if let Some(b) = bool_val {
                     creative_enabled = b;
+                }
+            }
+            "37" => {
+                if let Some(b) = bool_val {
+                    curves_enabled = b;
+                }
+            }
+            "118" => {
+                if let Some(b) = bool_val {
+                    rgb_curves_enabled = b;
+                }
+            }
+            "104" => {
+                if let Some(b) = bool_val {
+                    hvs_enabled = b;
+                }
+            }
+            "105" => {
+                if let Some(b) = bool_val {
+                    hvh_enabled = b;
+                }
+            }
+            "107" => {
+                if let Some(b) = bool_val {
+                    hvl_enabled = b;
+                }
+            }
+            "109" => {
+                if let Some(b) = bool_val {
+                    lvs_enabled = b;
+                }
+            }
+            "111" => {
+                if let Some(b) = bool_val {
+                    svs_enabled = b;
                 }
             }
             "46" => {
@@ -178,6 +261,31 @@ pub fn parse_lumetri_component(
         data.sharpen = None;
         data.vibrance = None;
     }
+    if !curves_enabled || !rgb_curves_enabled {
+        data.curves = None;
+    }
+    if !curves_enabled {
+        hue_sat = HueSatCurves::default();
+    } else {
+        if !hvs_enabled {
+            hue_sat.hue_vs_sat.clear();
+        }
+        if !hvh_enabled {
+            hue_sat.hue_vs_hue.clear();
+        }
+        if !hvl_enabled {
+            hue_sat.hue_vs_luma.clear();
+        }
+        if !lvs_enabled {
+            hue_sat.luma_vs_sat.clear();
+        }
+        if !svs_enabled {
+            hue_sat.sat_vs_sat.clear();
+        }
+    }
+    if !hue_sat.is_empty() {
+        data.hue_sat_curves = Some(hue_sat);
+    }
     if !wheels_enabled {
         data.shadows_wheel = None;
         data.midtones_wheel = None;
@@ -187,13 +295,152 @@ pub fn parse_lumetri_component(
     data
 }
 
+fn resolve_arb_bytes(
+    param: Node<'_, '_>,
+    arb_hash_index: &HashMap<String, Vec<u8>>,
+) -> Option<Vec<u8>> {
+    let skv = param
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "StartKeyframeValue")?;
+    let b64: String = skv
+        .text()
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    if !b64.is_empty()
+        && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&b64)
+    {
+        return Some(bytes);
+    }
+    if let Some(hash) = skv.attribute("BinaryHash").map(str::trim)
+        && let Some(bytes) = arb_hash_index.get(hash)
+    {
+        return Some(bytes.clone());
+    }
+    None
+}
+
+fn is_identity_rgb_curve(pts: &[ColorCurvePoint]) -> bool {
+    if pts.is_empty() {
+        return true;
+    }
+    pts.iter().all(|p| (p.x - p.y).abs() < 1e-4)
+}
+
+fn decode_curve_520_points(buf: &[u8]) -> Option<(u32, Vec<ColorCurvePoint>)> {
+    if buf.len() < 520 {
+        return None;
+    }
+    let kind = u32::from_le_bytes(buf[0..4].try_into().ok()?);
+    let count = (u32::from_le_bytes(buf[4..8].try_into().ok()?) as usize).min(32);
+    let mut pts = Vec::with_capacity(count);
+    for i in 0..count {
+        let off = 8 + i * 16;
+        let x = f64::from_le_bytes(buf[off..off + 8].try_into().ok()?);
+        let y = f64::from_le_bytes(buf[off + 8..off + 16].try_into().ok()?);
+        if x.is_finite() && y.is_finite() {
+            pts.push(ColorCurvePoint { x, y });
+        }
+    }
+    Some((kind, pts))
+}
+
+fn encode_curve_520_bytes(kind: u32, pts: &[ColorCurvePoint], empty_slot1_one: bool) -> [u8; 520] {
+    let mut buf = [0u8; 520];
+    let count = pts.len().min(32);
+    buf[0..4].copy_from_slice(&kind.to_le_bytes());
+    buf[4..8].copy_from_slice(&(count as u32).to_le_bytes());
+    for (i, p) in pts.iter().take(32).enumerate() {
+        let off = 8 + i * 16;
+        buf[off..off + 8].copy_from_slice(&p.x.to_le_bytes());
+        buf[off + 8..off + 16].copy_from_slice(&p.y.to_le_bytes());
+    }
+    if count == 0 && empty_slot1_one {
+        // Matches Premiere Pro 2026 default empty Hue/Sat/Luma 520-byte buffer
+        buf[24..32].copy_from_slice(&1.0f64.to_le_bytes());
+        buf[32..40].copy_from_slice(&1.0f64.to_le_bytes());
+    }
+    buf
+}
+
+/// Decode Premiere Pro 2026 `AE.ADBE Lumetri` `ParameterID = 39` (`RGB Curves`, 2080 bytes =
+/// 4 × 520-byte blocks `[Luma, Red, Green, Blue]`) into canonical `ColorCurves`.
+pub fn decode_rgb_curves_param39(raw: &[u8]) -> Option<ColorCurves> {
+    if raw.len() < 2080 {
+        return None;
+    }
+    let (_, luma) = decode_curve_520_points(&raw[0..520])?;
+    let (_, red) = decode_curve_520_points(&raw[520..1040])?;
+    let (_, green) = decode_curve_520_points(&raw[1040..1560])?;
+    let (_, blue) = decode_curve_520_points(&raw[1560..2080])?;
+    Some(ColorCurves {
+        luma: if is_identity_rgb_curve(&luma) {
+            Vec::new()
+        } else {
+            luma
+        },
+        red: if is_identity_rgb_curve(&red) {
+            Vec::new()
+        } else {
+            red
+        },
+        green: if is_identity_rgb_curve(&green) {
+            Vec::new()
+        } else {
+            green
+        },
+        blue: if is_identity_rgb_curve(&blue) {
+            Vec::new()
+        } else {
+            blue
+        },
+    })
+}
+
+/// Encode canonical `ColorCurves` into Premiere Pro 2026's 2080-byte `ParameterID = 39` base64 payload.
+pub fn encode_rgb_curves_param39(curves: &ColorCurves) -> String {
+    let identity = [
+        ColorCurvePoint { x: 0.0, y: 0.0 },
+        ColorCurvePoint { x: 1.0, y: 1.0 },
+    ];
+    let mut out = Vec::with_capacity(2080);
+    for ch in [&curves.luma, &curves.red, &curves.green, &curves.blue] {
+        let pts: &[ColorCurvePoint] = if ch.len() >= 2 { ch } else { &identity };
+        out.extend_from_slice(&encode_curve_520_bytes(0, pts, false));
+    }
+    base64::engine::general_purpose::STANDARD.encode(out)
+}
+
+/// Decode a single 520-byte Premiere Lumetri Hue/Sat/Luma curve (`ParameterID = 42, 106, 108, 110, 112`).
+pub fn decode_hue_sat_curve_520(raw: &[u8]) -> Vec<ColorCurvePoint> {
+    let Some((_, pts)) = decode_curve_520_points(raw) else {
+        return Vec::new();
+    };
+    if pts.iter().all(|p| p.y.abs() < 1e-5) {
+        Vec::new()
+    } else {
+        pts
+    }
+}
+
+/// Encode a single 520-byte Premiere Lumetri Hue/Sat/Luma curve (`kind = 3` for Hue vs *, `2` for Luma/Sat vs Sat).
+pub fn encode_hue_sat_curve_520(kind: u32, pts: &[ColorCurvePoint]) -> String {
+    let buf = encode_curve_520_bytes(kind, pts, true);
+    base64::engine::general_purpose::STANDARD.encode(buf)
+}
+
 /// Decode Premiere `AE.ADBE Lumetri` `ParameterID=47` base64 payload into
 /// `[Shadows, Midtones, Highlights]` `ColorWheel`s.
 pub fn decode_color_wheels_param47(b64: &str) -> Option<[ColorWheel; 3]> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(b64.trim())
         .ok()?;
-    if bytes.len() < 72 || bytes.len() % 8 != 0 {
+    decode_color_wheels_bytes(&bytes)
+}
+
+fn decode_color_wheels_bytes(bytes: &[u8]) -> Option<[ColorWheel; 3]> {
+    if bytes.len() < 72 || !bytes.len().is_multiple_of(8) {
         return None;
     }
     let read_f64 = |idx: usize| -> Option<f64> {
@@ -235,11 +482,8 @@ pub fn encode_color_wheels_param47(
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
-fn inspect_lumetri_blob(b64: &str, data: &mut LumetriData) {
-    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) else {
-        return;
-    };
-    let Ok(xml_str) = std::str::from_utf8(&bytes) else {
+fn inspect_lumetri_blob_bytes(bytes: &[u8], data: &mut LumetriData) {
+    let Ok(xml_str) = std::str::from_utf8(bytes) else {
         return;
     };
     let Ok(doc) = roxmltree::Document::parse(xml_str) else {
@@ -272,6 +516,8 @@ fn inspect_lumetri_blob(b64: &str, data: &mut LumetriData) {
                     "BasicCorrection"
                         | "BasicCorrection2"
                         | "BasicCorrection3"
+                        | "ToneCurves"
+                        | "ColorCurves"
                         | "__GroupBegin"
                         | "__GroupEnd"
                         | "Linearize"
@@ -455,5 +701,51 @@ mod tests {
         assert!((sw.hue_deg - 300.0).abs() < 1e-6);
         assert!((sw.luma - 0.44).abs() < 1e-6);
         assert!((sw.saturation - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rgb_and_hue_sat_curves_roundtrip() {
+        let orig_rgb = ColorCurves {
+            luma: vec![
+                ColorCurvePoint { x: 0.0, y: 0.0 },
+                ColorCurvePoint { x: 0.25, y: 0.18 },
+                ColorCurvePoint { x: 0.75, y: 0.82 },
+                ColorCurvePoint { x: 1.0, y: 1.0 },
+            ],
+            red: vec![
+                ColorCurvePoint { x: 0.0, y: 0.0 },
+                ColorCurvePoint { x: 0.5, y: 0.56 },
+                ColorCurvePoint { x: 1.0, y: 1.0 },
+            ],
+            green: Vec::new(), // identity channel should decode back as empty
+            blue: vec![
+                ColorCurvePoint { x: 0.0, y: 0.0 },
+                ColorCurvePoint { x: 0.5, y: 0.43 },
+                ColorCurvePoint { x: 1.0, y: 1.0 },
+            ],
+        };
+        let b64_rgb = encode_rgb_curves_param39(&orig_rgb);
+        let raw_rgb = base64::engine::general_purpose::STANDARD
+            .decode(&b64_rgb)
+            .unwrap();
+        assert_eq!(raw_rgb.len(), 2080);
+        let dec_rgb = decode_rgb_curves_param39(&raw_rgb).unwrap();
+        assert_eq!(dec_rgb.luma.len(), 4);
+        assert!((dec_rgb.luma[1].y - 0.18).abs() < 1e-9);
+        assert_eq!(dec_rgb.red.len(), 3);
+        assert!(dec_rgb.green.is_empty());
+        assert_eq!(dec_rgb.blue.len(), 3);
+
+        let hvs_pts = vec![
+            ColorCurvePoint { x: 0.15, y: 0.22 },
+            ColorCurvePoint { x: 0.65, y: -0.35 },
+        ];
+        let b64_hvs = encode_hue_sat_curve_520(3, &hvs_pts);
+        let raw_hvs = base64::engine::general_purpose::STANDARD
+            .decode(&b64_hvs)
+            .unwrap();
+        assert_eq!(raw_hvs.len(), 520);
+        let dec_hvs = decode_hue_sat_curve_520(&raw_hvs);
+        assert_eq!(dec_hvs, hvs_pts);
     }
 }

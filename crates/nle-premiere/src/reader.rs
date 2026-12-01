@@ -1,6 +1,6 @@
 use crate::lumetri::{
     child_text, find_descendant, nested_text, parse_keyframe_bool, parse_keyframe_scalar,
-    parse_lumetri_component,
+    parse_lumetri_component_with_hashes,
 };
 use base64::Engine as _;
 use crate::text::{
@@ -948,9 +948,15 @@ fn extract_media_asset(
         .and_then(|vs_ref| vs_ref.attribute("ObjectRef"))
         .and_then(|oref| by_id.get(oref).copied());
 
-    let (width, height) = video_stream_node
+    let rotation_deg = video_stream_node.and_then(extract_video_stream_rotation);
+    let (raw_w, raw_h) = video_stream_node
         .and_then(|vs| parse_frame_rect(child_text(vs, "FrameRect").as_deref()))
         .unwrap_or((0, 0));
+    let (width, height) = if matches!(rotation_deg, Some(90) | Some(270)) {
+        (raw_h, raw_w)
+    } else {
+        (raw_w, raw_h)
+    };
 
     let explicit_fps = video_stream_node.and_then(extract_video_stream_fps);
     let asset_fps = explicit_fps.unwrap_or(Rational::FPS_25);
@@ -1001,11 +1007,24 @@ fn extract_media_asset(
             alpha_mode,
             data_levels: DataLevels::Auto,
             pixel_aspect_ratio,
+            rotation_deg,
             metadata: BTreeMap::new(),
             custom_metadata: BTreeMap::new(),
         },
         explicit_fps.is_some(),
     ))
+}
+
+fn extract_video_stream_rotation(vs: Node<'_, '_>) -> Option<u16> {
+    let raw = child_text(vs, "ImageOrientationType")
+        .or_else(|| child_text(vs, "OriginalImageOrientationType"))?;
+    match raw.trim().parse::<u32>().ok()? {
+        1 => Some(0),
+        3 => Some(180),
+        6 => Some(90),
+        8 => Some(270),
+        _ => None,
+    }
 }
 
 fn extract_video_stream_alpha_mode(vs: Node<'_, '_>) -> AlphaMode {
@@ -1812,6 +1831,7 @@ fn parse_clip(
     let mut media_color_space: Option<String> = None;
     let mut media_alpha_mode = AlphaMode::Default;
     let mut media_par: Option<f64> = None;
+    let mut media_rotation: Option<u16> = None;
     let mut speed_percent = 100.0f64;
     let mut reversed = false;
     let mut speed_keyframes: Vec<SpeedKeyframe> = Vec::new();
@@ -1976,10 +1996,16 @@ fn parse_clip(
                     .find(|n| n.has_tag_name("VideoStream"))
                     .and_then(|r| resolve_node(r, by_id, by_uid))
                 {
+                    media_rotation = extract_video_stream_rotation(vs);
                     if let Some((rw, rh)) = parse_frame_rect(child_text(vs, "FrameRect").as_deref())
                     {
-                        source_w = rw;
-                        source_h = rh;
+                        if matches!(media_rotation, Some(90) | Some(270)) {
+                            source_w = rh;
+                            source_h = rw;
+                        } else {
+                            source_w = rw;
+                            source_h = rh;
+                        }
                     }
                     if let Some(overridden_fps) = extract_video_stream_fps(vs) {
                         source_fps = overridden_fps;
@@ -2180,6 +2206,9 @@ fn parse_clip(
                 if existing.pixel_aspect_ratio.is_none() && media_par.is_some() {
                     existing.pixel_aspect_ratio = media_par;
                 }
+                if existing.rotation_deg.is_none() && media_rotation.is_some() {
+                    existing.rotation_deg = media_rotation;
+                }
                 if kind == TrackKind::Audio && audio_channel > existing.audio_channels {
                     existing.audio_channels = audio_channel;
                 }
@@ -2221,6 +2250,7 @@ fn parse_clip(
                 alpha_mode: media_alpha_mode,
                 data_levels: DataLevels::Auto,
                 pixel_aspect_ratio: media_par,
+                rotation_deg: media_rotation,
                 metadata: BTreeMap::new(),
                 custom_metadata: BTreeMap::new(),
             });
@@ -2371,7 +2401,28 @@ fn parse_clip(
                 if lower.contains("lumetri") {
                     if !is_bypassed {
                         let order = lumetri_effects.len();
-                        lumetri_effects.push(parse_lumetri_component(component, order, by_id));
+                        let mut lum = parse_lumetri_component_with_hashes(
+                            component,
+                            order,
+                            by_id,
+                            arb_hash_index,
+                        );
+                        if kind == TrackKind::Video {
+                            let masks = crate::masks::parse_filter_masks(
+                                component,
+                                by_id,
+                                arb_hash_index,
+                                kf_ctx.in_ticks,
+                                kf_ctx.speed_factor,
+                                seq_w.max(1) as f64,
+                                seq_h.max(1) as f64,
+                            );
+                            if !masks.is_empty() {
+                                lum.is_animated |= masks.iter().any(|m| m.is_tracked());
+                                lum.masks = masks;
+                            }
+                        }
+                        lumetri_effects.push(lum);
                     }
                     continue;
                 }

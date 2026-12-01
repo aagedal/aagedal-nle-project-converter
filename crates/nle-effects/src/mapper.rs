@@ -284,10 +284,15 @@ where
                 let native_supported = matches!(
                     target_format,
                     NleFormat::DaVinciResolve | NleFormat::PremierePro
-                ) || (matches!(
-                    target_format,
-                    NleFormat::FinalCutPro | NleFormat::Fcp7Xml | NleFormat::OpenTimelineIo
-                ) && rule.category == EffectCategory::Transform);
+                ) || (target_format == NleFormat::FinalCutPro
+                    && matches!(
+                        rule.category,
+                        EffectCategory::Transform | EffectCategory::Color
+                    ))
+                    || (matches!(
+                        target_format,
+                        NleFormat::Fcp7Xml | NleFormat::OpenTimelineIo
+                    ) && rule.category == EffectCategory::Transform);
 
                 let default_action = match rule.fidelity {
                     MappingFidelity::NativeAutomatic if native_supported => {
@@ -490,6 +495,18 @@ fn format_lumetri_summary(grades: &[nle_core::LumetriData]) -> String {
     {
         parts.push(format!("Shadows={v:+.1}"));
     }
+    let total_masks: usize = grades.iter().map(|l| l.masks.len()).sum();
+    if total_masks > 0 {
+        let any_tracked = grades
+            .iter()
+            .flat_map(|l| l.masks.iter())
+            .any(|m| m.is_tracked());
+        parts.push(if any_tracked {
+            format!("{total_masks} tracked mask(s)")
+        } else {
+            format!("{total_masks} mask(s)")
+        });
+    }
     if parts.is_empty() {
         format!("{} grade node(s)", grades.len())
     } else if grades.len() > 1 {
@@ -662,6 +679,57 @@ pub fn apply_effect_decisions(
                                 }
                             ),
                         });
+                    }
+                    // Flag any cache-backed AI masks attached to color grade / Lumetri nodes
+                    // (e.g. Resolve Magic Mask on a primary grade node or Premiere Object Mask on Lumetri).
+                    if !summary.disable_lumetri_native && inject_markers {
+                        for lum in &clip.lumetri_effects {
+                            for mask in &lum.masks {
+                                if let nle_core::MaskGeometry::AiMask {
+                                    ai_kind,
+                                    prompts,
+                                    subject_hint,
+                                } = &mask.geometry
+                                {
+                                    let mut details = Vec::new();
+                                    if let Some(hint) = subject_hint {
+                                        details.push(format!("Subject: {hint}"));
+                                    }
+                                    if !prompts.is_empty() {
+                                        let pts: Vec<String> = prompts
+                                            .iter()
+                                            .take(4)
+                                            .map(|p| {
+                                                format!("({:.2},{:.2})@{:.2}s", p.x, p.y, p.time_sec)
+                                            })
+                                            .collect();
+                                        details.push(format!("Prompts: {}", pts.join(", ")));
+                                    }
+                                    let detail_suffix = if details.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!(" | {}", details.join(" · "))
+                                    };
+                                    let target_label = if lum.display_name.is_empty() {
+                                        "Lumetri Color"
+                                    } else {
+                                        lum.display_name.as_str()
+                                    };
+                                    new_markers.push(Marker {
+                                        frame: clip_start,
+                                        duration_frames: clip_dur,
+                                        name: format!("AI Mask → {}", ai_kind.display_name()),
+                                        comment: format!(
+                                            "[{track_prefix} · {clip_name}] {} on '{target_label}' requires re-tracking in target NLE (cached AI matte does not export){detail_suffix}",
+                                            ai_kind.display_name(),
+                                        ),
+                                        color: "Orange".to_string(),
+                                        scope: MarkerScope::Sequence,
+                                    });
+                                    summary.markers_injected += 1;
+                                }
+                            }
+                        }
                     }
                 }
                 for eff in &mut clip.effects {
@@ -1504,12 +1572,18 @@ mod tests {
         // Skipped non-standard transition must actually be removed from the track
         assert!(project.sequences[0].video_tracks[0].transitions.is_empty());
 
-        // Lumetri -> FCP Color Wheels MapToEquivalent must inject a review marker with actual values
-        assert!(
-            project.sequences[0]
-                .markers
-                .iter()
-                .any(|m| m.comment.contains("Exp=+0.75") && m.comment.contains("Contrast=+12.0"))
+        // Lumetri -> FCP now converts natively to FCP Color Adjustments / Color Curves / Hue/Sat Curves
+        let lum_eff = plan
+            .effects
+            .iter()
+            .find(|e| e.key.contains("lumetri"))
+            .expect("lumetri effect in plan");
+        assert_eq!(lum_eff.default_action, MappingAction::NativeConvert);
+        assert_eq!(
+            project.sequences[0].video_tracks[0].clips[0]
+                .lumetri_effects
+                .len(),
+            1
         );
     }
 }

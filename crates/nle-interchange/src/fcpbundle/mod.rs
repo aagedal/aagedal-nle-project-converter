@@ -561,6 +561,9 @@ fn read_event_assets_and_containers(
         .collect();
     asset_pks.sort();
 
+    // Lazily scan `Original Media/` at most once per event instead of per asset.
+    let mut original_media_by_stem: Option<HashMap<String, String>> = None;
+
     for pk in asset_pks {
         let node = &graph.nodes[&pk];
         let Some(pl) = &node.plist else {
@@ -588,7 +591,9 @@ fn read_event_assets_and_containers(
             .cloned()
             .or_else(|| {
                 // Fallback: look in Original Media/ for a file whose stem matches displayName
-                find_original_media_by_stem(event_dir, &name)
+                let cache = original_media_by_stem
+                    .get_or_insert_with(|| index_original_media_stems(event_dir));
+                cache.get(&name).cloned()
             })
             .unwrap_or_default();
 
@@ -1269,16 +1274,20 @@ fn extract_graph_container_defs(
     defs
 }
 
-fn find_original_media_by_stem(event_dir: &Path, stem: &str) -> Option<String> {
+fn index_original_media_stems(event_dir: &Path) -> HashMap<String, String> {
+    let mut map = HashMap::new();
     let om = event_dir.join("Original Media");
-    let entries = fs::read_dir(om).ok()?;
+    let Ok(entries) = fs::read_dir(om) else {
+        return map;
+    };
     for e in entries.filter_map(|e| e.ok()) {
         let p = e.path();
-        if p.file_stem().and_then(|s| s.to_str()) == Some(stem) {
-            return Some(p.to_string_lossy().into_owned());
+        if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+            map.entry(stem.to_string())
+                .or_insert_with(|| p.to_string_lossy().into_owned());
         }
     }
-    None
+    map
 }
 
 // ── Project Sequence Loader ─────────────────────────────────────────────

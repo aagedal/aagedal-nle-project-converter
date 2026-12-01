@@ -19,6 +19,56 @@ use app::ConverterApp;
 use gpui_kit::*;
 use settings::{AppSettings, AppSettingsGlobal};
 use settings_view::SettingsSection;
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+static PENDING_OPEN_PATHS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+thread_local! {
+    static MAIN_ASYNC_APP: RefCell<Option<AsyncApp>> = const { RefCell::new(None) };
+}
+
+/// Decode a `file://` URL (or plain filesystem path) received from OS "Open With" / Dock drop events.
+fn open_url_to_path(url: &str) -> Option<PathBuf> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("file://") {
+        let decoded = nle_interchange::fcpxml::time::file_url_to_path(trimmed);
+        if decoded.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(decoded))
+        }
+    } else {
+        Some(PathBuf::from(trimmed))
+    }
+}
+
+fn enqueue_or_dispatch_open_path(path: PathBuf) {
+    let dispatched = MAIN_ASYNC_APP.with(|cell| {
+        if let Some(async_app) = cell.borrow().as_ref() {
+            let p = path.clone();
+            async_app
+                .spawn(async move |cx| {
+                    cx.update(|cx| {
+                        dispatch_to_main_window(cx, |app, window, cx| {
+                            app.trigger_open_path(p, window, cx);
+                        });
+                    });
+                })
+                .detach();
+            true
+        } else {
+            false
+        }
+    });
+    if !dispatched && let Ok(mut pending) = PENDING_OPEN_PATHS.lock() {
+        pending.push(path);
+    }
+}
 
 /// Holds the primary Converter window so global menu actions still work when an auxiliary
 /// window (such as About) is focused.
@@ -92,9 +142,18 @@ fn dispatch_to_main_window(
 }
 
 fn main() {
-    gpui_kit::application()
-        .with_assets(assets::AppAssets)
-        .run(|cx| {
+    let initial_cli_path: Option<PathBuf> = std::env::args_os()
+        .skip(1)
+        .map(PathBuf::from)
+        .find(|p| p.exists());
+
+    let app = gpui_kit::application().with_assets(assets::AppAssets);
+    app.on_open_urls(|urls| {
+        if let Some(path) = urls.iter().find_map(|u| open_url_to_path(u)) {
+            enqueue_or_dispatch_open_path(path);
+        }
+    });
+    app.run(move |cx| {
             gpui_kit::init(cx);
             assets::install_platform_app_icon();
             theme::apply_app_theme(cx);
@@ -128,7 +187,9 @@ fn main() {
                 dispatch_to_main_window(cx, |app, window, cx| app.trigger_convert(window, cx));
             });
             cx.on_action(|_: &CloseProject, cx| {
-                dispatch_to_main_window(cx, |app, _, cx| app.trigger_close_project(cx));
+                dispatch_to_main_window(cx, |app, window, cx| {
+                    app.trigger_close_project(window, cx)
+                });
             });
             cx.on_action(|_: &LoadEffectPreset, cx| {
                 dispatch_to_main_window(cx, |app, window, cx| app.trigger_load_preset(window, cx));
@@ -169,8 +230,45 @@ fn main() {
             cx.set_menus(actions::build_app_menus());
 
             let (handle, view) = open_main_window(cx);
-            cx.set_global(MainWindowRef { handle, view });
+            cx.set_global(MainWindowRef {
+                handle,
+                view: view.clone(),
+            });
+            MAIN_ASYNC_APP.with(|cell| {
+                *cell.borrow_mut() = Some(cx.to_async());
+            });
+
+            // Open any project passed via Finder "Open With" during cold launch or via CLI arg.
+            let startup_path = PENDING_OPEN_PATHS
+                .lock()
+                .ok()
+                .and_then(|mut q| q.drain(..).next())
+                .or(initial_cli_path);
+            if let Some(path) = startup_path {
+                let _ = cx.update_window(handle, |_, window, cx| {
+                    view.update(cx, |app, cx| app.trigger_open_path(path, window, cx));
+                });
+            }
 
             cx.activate(true);
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::open_url_to_path;
+    use std::path::PathBuf;
+
+    #[::core::prelude::v1::test]
+    fn open_url_to_path_decodes_file_urls_and_plain_paths() {
+        assert_eq!(
+            open_url_to_path("file:///Users/editor/My%20Project.prproj"),
+            Some(PathBuf::from("/Users/editor/My Project.prproj"))
+        );
+        assert_eq!(
+            open_url_to_path("/Volumes/RAID/Show.drp"),
+            Some(PathBuf::from("/Volumes/RAID/Show.drp"))
+        );
+        assert_eq!(open_url_to_path("   "), None);
+    }
 }

@@ -6,7 +6,9 @@ use crate::binary::{
     ProtoValue, decode_flag_prefixed_hex, decode_keyed_fields, decode_protobuf, decode_utf16be,
     decode_wrapper_bytes, decode_wrapper_hex, hex_decode,
 };
-use crate::grade::{has_resolve_stabilization, parse_resolve_grade_nodes};
+use crate::grade::{
+    decode_drx_body_top, has_resolve_stabilization_from_top, parse_resolve_grade_nodes_from_top,
+};
 use crate::state::{
     decode_lockable_blob, decode_media_metadata_blob, decode_mp_item_lockable_blob,
     resolve_color_to_premiere_label,
@@ -16,7 +18,7 @@ use crate::titles::{
     decode_edit_page_ofx_param, decode_fusion_text_plus_composition, decode_rich_title_blob,
     decode_subtitle_fields_text,
 };
-use crate::windows::parse_resolve_ofx_and_windows;
+use crate::windows::parse_resolve_ofx_and_windows_from_top;
 use nle_core::{
     AlphaMode, BlendMode, Clip, ClipSourceKind, ColorConfig, DataLevels, EffectCategory,
     EffectInstance, Marker, MarkerScope, MediaAsset, MediaKind, MotionTransform, NleError,
@@ -28,7 +30,7 @@ use nle_core::{
 use roxmltree::{Document, Node};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
-use std::io::Read;
+use std::io::{BufReader, Read};
 use std::path::Path;
 use zip::ZipArchive;
 
@@ -45,9 +47,9 @@ impl ProjectReader for ResolveReader {
 }
 
 /// Read a DaVinci Resolve `.drp` ZIP project archive directly into our canonical `Project` IR.
-/// Enables inspecting Resolve projects and exporting Resolve → FCPXML / OTIO / FCP7 XML (and future `.prproj`).
+/// Enables inspecting Resolve projects and exporting Resolve → FCPXML / OTIO / FCP7 XML / `.prproj`.
 pub fn read_drp_file(path: &Path) -> NleResult<Project> {
-    let file = File::open(path)?;
+    let file = BufReader::new(File::open(path)?);
     let mut archive = ZipArchive::new(file).map_err(|e| NleError::Archive(e.to_string()))?;
 
     let mut members: BTreeMap<String, String> = BTreeMap::new();
@@ -55,10 +57,17 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
         let mut entry = archive
             .by_index(i)
             .map_err(|e| NleError::Archive(e.to_string()))?;
-        if entry.name().ends_with(".xml") {
-            let mut text = String::new();
-            let _ = entry.read_to_string(&mut text);
-            members.insert(entry.name().to_string(), text);
+        let name = entry.name();
+        let needed = name == "project.xml"
+            || (name.starts_with("MediaPool/") && name.ends_with("MpFolder.xml"))
+            || (name.starts_with("SeqContainer/") && name.ends_with(".xml"));
+        if !needed {
+            continue;
+        }
+        let name_owned = name.to_string();
+        let mut text = String::with_capacity((entry.size() as usize).min(16 * 1024 * 1024));
+        if entry.read_to_string(&mut text).is_ok() {
+            members.insert(name_owned, text);
         }
     }
 
@@ -977,17 +986,19 @@ fn parse_resolve_tracks(
                                 .next()
                         });
 
-                    if let Some(body) = active_body {
-                        lumetri_effects = parse_resolve_grade_nodes(body);
-                        let ofx_and_windows = parse_resolve_ofx_and_windows(
-                            body,
+                    if let Some(body) = active_body
+                        && let Some(top) = decode_drx_body_top(body)
+                    {
+                        lumetri_effects = parse_resolve_grade_nodes_from_top(&top);
+                        let ofx_and_windows = parse_resolve_ofx_and_windows_from_top(
+                            &top,
                             effective_in_frame,
                             clip_fps.as_f64(),
                             width,
                             height,
                         );
                         clip_effects.extend(ofx_and_windows);
-                        if has_resolve_stabilization(body) {
+                        if has_resolve_stabilization_from_top(&top) {
                             clip_effects.push(EffectInstance {
                                 id: "resolve-stab".to_string(),
                                 match_name: "resolve.inspector.stabilization".to_string(),

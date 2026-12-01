@@ -227,11 +227,7 @@ pub fn path_to_file_url(path: &str) -> String {
 }
 
 pub fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+    nle_core::xml_escape(s).into_owned()
 }
 
 fn percent_decode(input: &str) -> String {

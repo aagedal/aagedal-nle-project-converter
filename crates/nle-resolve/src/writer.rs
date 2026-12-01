@@ -3388,10 +3388,17 @@ fn consolidate_multicam_audio_tracks(seq: &Sequence) -> Vec<nle_core::Track> {
             clips.sort_by_key(|c| c.start_frame);
             let all_muted =
                 angle_total_count[angle_idx] > 0 && angle_unmuted_count[angle_idx] == 0;
+            let angle_name = seq
+                .video_tracks
+                .get(angle_idx)
+                .map(|vt| vt.name.trim())
+                .filter(|n| !n.is_empty() && *n != format!("V{}", angle_idx + 1))
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("Angle {}", angle_idx + 1));
             nle_core::Track {
                 index: angle_idx + 1,
                 kind: nle_core::TrackKind::Audio,
-                name: format!("Angle {}", angle_idx + 1),
+                name: angle_name,
                 enabled: !all_muted,
                 locked: false,
                 muted: all_muted,

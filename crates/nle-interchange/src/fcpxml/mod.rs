@@ -1,3 +1,4 @@
+pub mod color;
 pub mod reader;
 pub mod time;
 pub mod writer;
@@ -101,11 +102,18 @@ mod tests {
                 .any(|e| e.match_name == "fcp.stabilization")
         );
 
-        // Clip 2: vertical 4K 60fps clip with scale=122% and rotation=+13.6905 deg CW
+        // Clip 2: vertical 4K (2160x3840) 60fps clip in 1080p sequence with FCP Spatial Conform=Fit
+        // (fit = 1080/3840 = 0.28125) and adjust-transform scale=1.22 -> 34.3125% pixel-native scale
+        // and rotation=+13.6905 deg CW
         let c1 = &seq.video_tracks[0].clips[1];
         assert_eq!(c1.start_frame, 80);
         assert_eq!(c1.end_frame, 137);
-        assert!((c1.motion.scale - 122.0).abs() < 1e-3);
+        let expected_native_scale = 122.0 * (1080.0 / 3840.0);
+        assert!(
+            (c1.motion.scale - expected_native_scale).abs() < 1e-3,
+            "expected pixel-native scale {expected_native_scale}, got {}",
+            c1.motion.scale
+        );
         assert!((c1.motion.rotation - 13.6905).abs() < 1e-3);
 
         // Clip 3: TimeCode_HEVC with asset start=3600s, clip start=3618.76s -> source_in=469 frames
@@ -181,6 +189,7 @@ mod tests {
                     alpha_mode: AlphaMode::Default,
                     data_levels: DataLevels::Auto,
                     pixel_aspect_ratio: None,
+                    rotation_deg: None,
                     metadata: asset1_meta,
                     custom_metadata: custom_meta,
                 },
@@ -205,6 +214,7 @@ mod tests {
                     alpha_mode: AlphaMode::Default,
                     data_levels: DataLevels::Auto,
                     pixel_aspect_ratio: None,
+                    rotation_deg: None,
                     metadata: BTreeMap::new(),
                     custom_metadata: BTreeMap::new(),
                 },
@@ -229,6 +239,7 @@ mod tests {
                     alpha_mode: AlphaMode::Default,
                     data_levels: DataLevels::Auto,
                     pixel_aspect_ratio: None,
+                    rotation_deg: None,
                     metadata: BTreeMap::new(),
                     custom_metadata: BTreeMap::new(),
                 },
@@ -647,6 +658,7 @@ mod tests {
                     alpha_mode: AlphaMode::Default,
                     data_levels: DataLevels::Auto,
                     pixel_aspect_ratio: None,
+                    rotation_deg: None,
                     metadata: BTreeMap::new(),
                     custom_metadata: BTreeMap::new(),
                 },
@@ -671,6 +683,7 @@ mod tests {
                     alpha_mode: AlphaMode::Default,
                     data_levels: DataLevels::Auto,
                     pixel_aspect_ratio: None,
+                    rotation_deg: None,
                     metadata: BTreeMap::new(),
                     custom_metadata: BTreeMap::new(),
                 },
@@ -929,6 +942,7 @@ mod tests {
                 alpha_mode: nle_core::AlphaMode::Default,
                 data_levels: nle_core::DataLevels::Auto,
                 pixel_aspect_ratio: None,
+                rotation_deg: None,
                 metadata: BTreeMap::new(),
                 custom_metadata: BTreeMap::new(),
             }],
@@ -1358,6 +1372,7 @@ mod tests {
                     alpha_mode: AlphaMode::Default,
                     data_levels: DataLevels::Auto,
                     pixel_aspect_ratio: None,
+                    rotation_deg: None,
                     metadata: BTreeMap::new(),
                     custom_metadata: BTreeMap::new(),
                 },
@@ -1382,6 +1397,7 @@ mod tests {
                     alpha_mode: AlphaMode::Default,
                     data_levels: DataLevels::Auto,
                     pixel_aspect_ratio: None,
+                    rotation_deg: None,
                     metadata: BTreeMap::new(),
                     custom_metadata: BTreeMap::new(),
                 },
@@ -1405,6 +1421,402 @@ mod tests {
         assert!(
             !xml.contains(r#"scale="0.5000 0.5000""#),
             "4K-fitted-to-1080p clip must not double-shrink in FCPXML:\n{xml}"
+        );
+    }
+
+    #[test]
+    fn roundtrips_fcp11_color_adjustments_curves_hue_sat_and_adjustment_masks() {
+        let fps = Rational::FPS_25;
+        let tracked_ellipse = MaskLayer {
+            name: "Face Window".into(),
+            enabled: true,
+            blend_mode: MaskBlendMode::Add,
+            inverted: false,
+            opacity: 1.0,
+            feather: 0.05,
+            expansion: 0.0,
+            geometry: MaskGeometry::Ellipse {
+                center_x: 0.35,
+                center_y: 0.45,
+                radius_x: 0.15,
+                radius_y: 0.22,
+                rotation_deg: 12.0,
+            },
+            keyframes: vec![
+                MaskKeyframe {
+                    time_sec: 0.0,
+                    center_x: 0.35,
+                    center_y: 0.45,
+                    radius_x: 0.15,
+                    radius_y: 0.22,
+                    rotation_deg: 12.0,
+                    feather: None,
+                    homography: None,
+                },
+                MaskKeyframe {
+                    time_sec: 2.0,
+                    center_x: 0.65,
+                    center_y: 0.55,
+                    radius_x: 0.15,
+                    radius_y: 0.22,
+                    rotation_deg: 12.0,
+                    feather: None,
+                    homography: None,
+                },
+            ],
+        };
+        let outside_quad = MaskLayer {
+            name: "Outside Vignette".into(),
+            enabled: true,
+            blend_mode: MaskBlendMode::Add,
+            inverted: true,
+            opacity: 1.0,
+            feather: 0.08,
+            expansion: 0.0,
+            geometry: MaskGeometry::Quad {
+                corners: [
+                    (0.25, 0.25),
+                    (0.75, 0.25),
+                    (0.75, 0.75),
+                    (0.25, 0.75),
+                ],
+            },
+            keyframes: Vec::new(),
+        };
+        let rgb_curves = ColorCurves {
+            luma: vec![
+                ColorCurvePoint { x: 0.0, y: 0.0 },
+                ColorCurvePoint { x: 0.3, y: 0.22 },
+                ColorCurvePoint { x: 0.7, y: 0.80 },
+                ColorCurvePoint { x: 1.0, y: 1.0 },
+            ],
+            red: vec![
+                ColorCurvePoint { x: 0.0, y: 0.04 },
+                ColorCurvePoint { x: 0.5, y: 0.58 },
+                ColorCurvePoint { x: 1.0, y: 1.0 },
+            ],
+            green: Vec::new(),
+            blue: Vec::new(),
+        };
+        let hsl_curves = HueSatCurves {
+            hue_vs_hue: vec![
+                ColorCurvePoint { x: 0.2, y: 0.08 },
+                ColorCurvePoint { x: 0.6, y: -0.12 },
+            ],
+            hue_vs_sat: vec![
+                ColorCurvePoint { x: 0.15, y: 0.20 },
+                ColorCurvePoint { x: 0.75, y: -0.15 },
+            ],
+            hue_vs_luma: Vec::new(),
+            luma_vs_sat: vec![
+                ColorCurvePoint { x: 0.0, y: 0.0 },
+                ColorCurvePoint { x: 0.5, y: 0.18 },
+                ColorCurvePoint { x: 1.0, y: 0.0 },
+            ],
+            sat_vs_sat: Vec::new(),
+        };
+
+        let proj = Project {
+            name: "FCP11ColorMaskTest".into(),
+            source_format: NleFormat::FinalCutPro,
+            media_assets: vec![MediaAsset {
+                id: "m1".into(),
+                name: "Shot1.mov".into(),
+                path: "/Media/Shot1.mov".into(),
+                proxy_path: None,
+                audio_track_mappings: Vec::new(),
+                media_kind: MediaKind::Video,
+                width: 1920,
+                height: 1080,
+                frame_rate: fps,
+                duration_frames: 250,
+                source_tc_frame: 0,
+                source_tc_string: "00:00:00:00".into(),
+                audio_channels: 0,
+                audio_sample_rate: 48_000,
+                color_space: None,
+                video_codec: None,
+                audio_codec: None,
+                alpha_mode: AlphaMode::Default,
+                data_levels: DataLevels::Auto,
+                pixel_aspect_ratio: None,
+                rotation_deg: None,
+                metadata: BTreeMap::new(),
+                custom_metadata: BTreeMap::new(),
+            }],
+            sequences: vec![Sequence {
+                id: "seq1".into(),
+                name: "ColorSeq".into(),
+                kind: SequenceKind::Timeline,
+                width: 1920,
+                height: 1080,
+                frame_rate: fps,
+                duration_frames: 100,
+                start_tc_frame: 0,
+                mark_in: None,
+                mark_out: None,
+                video_tracks: vec![
+                    Track {
+                        index: 0,
+                        name: "V1".into(),
+                        kind: TrackKind::Video,
+                        audio_channels: 0,
+                        enabled: true,
+                        locked: false,
+                        muted: false,
+                        solo: false,
+                        output_bus_id: None,
+                        extra_output_bus_ids: Vec::new(),
+                        send_bus_ids: Vec::new(),
+                        clips: vec![Clip {
+                            id: "c1".into(),
+                            name: "Shot1".into(),
+                            media_id: "m1".into(),
+                            media_path: "/Media/Shot1.mov".into(),
+                            media_kind: MediaKind::Video,
+                            source_kind: ClipSourceKind::Media,
+                            start_frame: 0,
+                            end_frame: 100,
+                            source_in_frame: 0,
+                            source_out_frame: 100,
+                            source_fps: fps,
+                            source_width: 1920,
+                            source_height: 1080,
+                            enabled: true,
+                            lumetri_effects: vec![
+                                LumetriData {
+                                    display_name: "Tracked Inside Grade".into(),
+                                    exposure: Some(0.8),
+                                    contrast: Some(20.0),
+                                    saturation: Some(115.0),
+                                    temperature: Some(18.0),
+                                    curves: Some(rgb_curves.clone()),
+                                    hue_sat_curves: Some(hsl_curves.clone()),
+                                    masks: vec![tracked_ellipse.clone()],
+                                    is_animated: true,
+                                    ..Default::default()
+                                },
+                                LumetriData {
+                                    display_name: "Outside Grade".into(),
+                                    exposure: Some(-1.2),
+                                    masks: vec![outside_quad],
+                                    ..Default::default()
+                                },
+                            ],
+                            ..Default::default()
+                        }],
+                        transitions: Vec::new(),
+                        markers: Vec::new(),
+                    },
+                    Track {
+                        index: 1,
+                        name: "V2".into(),
+                        kind: TrackKind::Video,
+                        audio_channels: 0,
+                        enabled: true,
+                        locked: false,
+                        muted: false,
+                        solo: false,
+                        output_bus_id: None,
+                        extra_output_bus_ids: Vec::new(),
+                        send_bus_ids: Vec::new(),
+                        clips: vec![Clip {
+                            id: "adj1".into(),
+                            name: "Adjustment Clip".into(),
+                            media_kind: MediaKind::Video,
+                            source_kind: ClipSourceKind::AdjustmentLayer,
+                            start_frame: 0,
+                            end_frame: 100,
+                            source_in_frame: 0,
+                            source_out_frame: 100,
+                            source_fps: fps,
+                            source_width: 1920,
+                            source_height: 1080,
+                            enabled: true,
+                            lumetri_effects: vec![LumetriData {
+                                display_name: "Adj Grade".into(),
+                                contrast: Some(14.0),
+                                shadows: Some(25.0),
+                                masks: vec![tracked_ellipse],
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        }],
+                        transitions: Vec::new(),
+                        markers: Vec::new(),
+                    },
+                ],
+                audio_tracks: Vec::new(),
+                subtitle_tracks: Vec::new(),
+                audio_buses: Vec::new(),
+                markers: Vec::new(),
+                metadata: BTreeMap::new(),
+            }],
+            ..Default::default()
+        };
+
+        let out_path = std::env::temp_dir().join("aagedal_nle_fcp11_color_masks_test.fcpxml");
+        let report = write_fcpxml_file(&proj, &out_path, &ConversionOptions::default())
+            .expect("write fcpxml");
+        assert_eq!(report.grades_attached, 5);
+        let xml = std::fs::read_to_string(&out_path).expect("read fcpxml");
+        let _ = std::fs::remove_file(&out_path);
+
+        // Verify FCP 11 exact <mask-shape> schema & Adjustment Clip role
+        assert!(xml.contains(r#"<param name="Radius" key="160""#));
+        assert!(xml.contains(r#"<param name="Curvature" key="159" value="1"/>"#));
+        assert!(xml.contains(r#"<param name="Curvature" key="159" value="0"/>"#));
+        assert!(xml.contains(r#"<param name="Transforms" key="200">"#));
+        assert!(xml.contains(r#"<param name="Position" key="201">"#));
+        assert!(xml.contains(r#"role="adjustments""#));
+
+        // Re-read FCPXML and assert all grades, curves, Hue/Sat curves, and masks round-trip!
+        let back = parse_fcpxml_str(&xml, "FCP11ColorMaskTest").expect("parse fcpxml");
+        let v1_clip = &back.sequences[0].video_tracks[0].clips[0];
+        // Expect 4 LumetriData entries on V1 clip:
+        // 0: Color Adjustments (inside tracked ellipse)
+        // 1: Color Curves (masked tracked ellipse)
+        // 2: Hue/Saturation Curves (masked tracked ellipse)
+        // 3: Color Adjustments (outside inverted quad)
+        assert_eq!(v1_clip.lumetri_effects.len(), 4);
+        assert!((v1_clip.lumetri_effects[0].exposure.unwrap() - 0.8).abs() < 0.02);
+        assert!((v1_clip.lumetri_effects[0].contrast.unwrap() - 20.0).abs() < 0.1);
+        assert!((v1_clip.lumetri_effects[0].saturation.unwrap() - 115.0).abs() < 0.1);
+        assert_eq!(v1_clip.lumetri_effects[0].masks.len(), 1);
+        assert!(!v1_clip.lumetri_effects[0].masks[0].inverted);
+        assert_eq!(v1_clip.lumetri_effects[0].masks[0].keyframes.len(), 2);
+        assert!((v1_clip.lumetri_effects[0].masks[0].keyframes[1].center_x - 0.65).abs() < 0.01);
+
+        let c_back = v1_clip.lumetri_effects[1]
+            .curves
+            .as_ref()
+            .expect("Color Curves round-trip");
+        assert_eq!(c_back.luma.len(), 4);
+        assert!((c_back.luma[1].y - 0.22).abs() < 1e-4);
+        assert_eq!(c_back.red.len(), 3);
+        assert!((c_back.red[1].y - 0.58).abs() < 1e-4);
+
+        let h_back = v1_clip.lumetri_effects[2]
+            .hue_sat_curves
+            .as_ref()
+            .expect("Hue/Saturation Curves round-trip");
+        assert_eq!(h_back.hue_vs_hue.len(), 2);
+        assert!((h_back.hue_vs_hue[1].y - (-0.12)).abs() < 1e-4);
+        assert_eq!(h_back.hue_vs_sat.len(), 2);
+        assert!((h_back.hue_vs_sat[0].y - 0.20).abs() < 1e-4);
+        assert_eq!(h_back.luma_vs_sat.len(), 3);
+        assert!((h_back.luma_vs_sat[1].y - 0.18).abs() < 1e-4);
+
+        // Outside Color Adjustments grade preserved with inverted=true!
+        assert!((v1_clip.lumetri_effects[3].exposure.unwrap() - (-1.2)).abs() < 0.02);
+        assert!(v1_clip.lumetri_effects[3].masks[0].inverted);
+
+        // Adjustment Clip carries Color Adjustments + static (non-keyframed) mask!
+        let adj_clip = &back.sequences[0].video_tracks[1].clips[0];
+        assert_eq!(adj_clip.source_kind, ClipSourceKind::AdjustmentLayer);
+        assert_eq!(adj_clip.lumetri_effects.len(), 1);
+        assert!((adj_clip.lumetri_effects[0].contrast.unwrap() - 14.0).abs() < 0.1);
+        assert_eq!(adj_clip.lumetri_effects[0].masks.len(), 1);
+        assert!(
+            adj_clip.lumetri_effects[0].masks[0].keyframes.is_empty(),
+            "Adjustment Clip masks must be emitted statically for FCP compatibility"
+        );
+    }
+
+    #[test]
+    fn fcpxml_spatial_conform_4k_in_8k_and_skips_unsupported_unused_ts_media() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE fcpxml>
+<fcpxml version="1.13">
+  <resources>
+    <format id="r1" name="FFVideoFormat7680x4320p25" frameDuration="1/25s" width="7680" height="4320"/>
+    <format id="r2" name="FFVideoFormat3840x2160p60" frameDuration="1/60s" width="3840" height="2160"/>
+    <format id="r3" frameDuration="1/60s" width="2160" height="3840"/>
+    <asset id="r4" name="FaceTrack_Sample" start="0s" duration="10s" hasVideo="1" format="r2">
+      <media-rep kind="original-media" src="file:///Media/FaceTrack_Sample.mov"/>
+    </asset>
+    <asset id="r5" name="IMG_0151" start="0s" duration="10s" hasVideo="1" format="r3">
+      <media-rep kind="original-media" src="file:///Media/IMG_0151.mov"/>
+    </asset>
+  </resources>
+  <library>
+    <event name="ConformTest">
+      <project name="8K_Seq">
+        <sequence format="r1" duration="6s" tcStart="0s" tcFormat="NDF">
+          <spine>
+            <asset-clip ref="r4" offset="0s" name="Fit4K" duration="2s" format="r2"/>
+            <asset-clip ref="r4" offset="2s" name="None4K" duration="2s" format="r2">
+              <adjust-conform type="none"/>
+            </asset-clip>
+            <asset-clip ref="r5" offset="4s" name="FillPortrait" duration="2s" format="r3">
+              <adjust-conform type="fill"/>
+            </asset-clip>
+          </spine>
+        </sequence>
+      </project>
+    </event>
+  </library>
+</fcpxml>"#;
+
+        let mut proj = parse_fcpxml_str(xml, "ConformTest").expect("parse");
+        let clips = &proj.sequences[0].video_tracks[0].clips;
+        // 4K in 8K default Spatial Conform = Fit -> 200% pixel-native scale (fits full 8K frame)
+        assert!((clips[0].motion.scale - 200.0).abs() < 1e-3);
+        // Spatial Conform = None -> 100% pixel-native scale
+        assert!((clips[1].motion.scale - 100.0).abs() < 1e-3);
+        // 2160x3840 in 7680x4320 Spatial Conform = Fill -> max(7680/2160, 4320/3840) = 355.555%
+        assert!((clips[2].motion.scale - (7680.0 / 2160.0 * 100.0)).abs() < 1e-2);
+
+        // Add an unused .ts media asset (which FCP rejects on import)
+        proj.media_assets.push(MediaAsset {
+            id: "unused-ts".into(),
+            name: "proxy.ts".into(),
+            path: "/Media/proxy.ts".into(),
+            proxy_path: None,
+            media_kind: MediaKind::Video,
+            width: 1440,
+            height: 1080,
+            frame_rate: Rational::FPS_25,
+            duration_frames: 100,
+            source_tc_frame: 0,
+            source_tc_string: "00:00:00:00".into(),
+            audio_channels: 2,
+            audio_sample_rate: 48_000,
+            audio_track_mappings: Vec::new(),
+            color_space: None,
+            video_codec: None,
+            audio_codec: None,
+            alpha_mode: AlphaMode::Default,
+            data_levels: DataLevels::Auto,
+            pixel_aspect_ratio: None,
+            rotation_deg: None,
+            metadata: BTreeMap::new(),
+            custom_metadata: BTreeMap::new(),
+        });
+
+        let out_path = std::env::temp_dir().join("nle_test_fcpxml_conform_ts.fcpxml");
+        let report = write_fcpxml_file(&proj, &out_path, &ConversionOptions::default())
+            .expect("write fcpxml");
+        let written = std::fs::read_to_string(&out_path).expect("read fcpxml");
+        let _ = std::fs::remove_file(&out_path);
+
+        assert!(
+            !written.contains("proxy.ts"),
+            "unused .ts asset must be omitted from FCPXML <resources>"
+        );
+        assert!(
+            report
+                .messages
+                .iter()
+                .any(|m| m.code == "FCP_SKIPPED_UNSUPPORTED_UNUSED_MEDIA")
+        );
+        // Round-trip back to FCPXML preserves 200% pixel-native (no double scaling!)
+        let back = parse_fcpxml_str(&written, "ConformTest").expect("reparse");
+        let back_c0 = &back.sequences[0].video_tracks[0].clips[0];
+        assert!(
+            (back_c0.motion.scale - 200.0).abs() < 1e-2,
+            "FCP->FCP round-trip must preserve 200% native scale, got {}",
+            back_c0.motion.scale
         );
     }
 }

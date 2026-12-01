@@ -106,6 +106,189 @@ pub trait ProjectWriter {
     ) -> NleResult<ConversionReport>;
 }
 
+/// Normalize a rotation angle in degrees to a canonical right-angle value (`0`, `90`, `180`, `270`).
+pub fn normalize_rotation_deg(deg: i32) -> u16 {
+    let q = ((deg as f64 / 90.0).round() as i32).rem_euclid(4);
+    (q * 90) as u16
+}
+
+fn percent_decode_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let h1 = (bytes[i + 1] as char).to_digit(16);
+            let h2 = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(a), Some(b)) = (h1, h2) {
+                out.push(((a << 4) | b) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
+}
+
+/// Best-effort probe of a QuickTime / MP4 / ISOBMFF file's video track `tkhd` display matrix
+/// rotation in clockwise degrees (`0`, `90`, `180`, `270`).
+///
+/// Uses `Seek` to skip `mdat` payloads so multi-gigabyte media files are inspected in microseconds.
+/// Returns `None` if the path is not a QuickTime/MP4 container, does not exist on disk, cannot be
+/// opened, or contains no video `tkhd` matrix.
+pub fn probe_mov_mp4_rotation(path: &str) -> Option<u16> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let fs_path = if let Some(rest) = trimmed.strip_prefix("file://localhost") {
+        percent_decode_path(rest)
+    } else if let Some(rest) = trimmed.strip_prefix("file://") {
+        percent_decode_path(rest)
+    } else {
+        trimmed.to_string()
+    };
+    let ext = Path::new(&fs_path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())?;
+    if !matches!(ext.as_str(), "mov" | "mp4" | "m4v" | "qt" | "3gp" | "3g2") {
+        return None;
+    }
+    let mut file = std::fs::File::open(&fs_path).ok()?;
+    parse_mov_mp4_rotation_from_reader(&mut file)
+}
+
+/// Parse the primary video track's `tkhd` display rotation (`0`, `90`, `180`, `270` degrees CW)
+/// from any seekable QuickTime / MP4 stream.
+pub fn parse_mov_mp4_rotation_from_reader<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+) -> Option<u16> {
+    use std::io::SeekFrom;
+
+    let file_len = reader.seek(SeekFrom::End(0)).ok()?;
+    reader.seek(SeekFrom::Start(0)).ok()?;
+
+    let mut pos = 0u64;
+    let mut hdr = [0u8; 8];
+    let mut ext_buf = [0u8; 8];
+
+    // Scan top-level atoms for `moov`, seeking past `mdat` without reading it.
+    let mut moov_bytes: Option<Vec<u8>> = None;
+    let mut safety = 0u32;
+    while pos + 8 <= file_len && safety < 4096 {
+        safety += 1;
+        reader.seek(SeekFrom::Start(pos)).ok()?;
+        reader.read_exact(&mut hdr).ok()?;
+        let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+        let kind = &hdr[4..8];
+        let (box_size, header_len) = if size32 == 1 {
+            if pos + 16 > file_len {
+                break;
+            }
+            reader.read_exact(&mut ext_buf).ok()?;
+            (u64::from_be_bytes(ext_buf), 16u64)
+        } else if size32 == 0 {
+            (file_len - pos, 8u64)
+        } else {
+            (size32, 8u64)
+        };
+        if box_size < header_len || pos.saturating_add(box_size) > file_len {
+            break;
+        }
+        if kind == b"moov" {
+            let payload_len = (box_size - header_len) as usize;
+            if payload_len > 64 * 1024 * 1024 {
+                return None;
+            }
+            let mut buf = vec![0u8; payload_len];
+            reader.read_exact(&mut buf).ok()?;
+            moov_bytes = Some(buf);
+            break;
+        }
+        pos += box_size;
+    }
+
+    let moov = moov_bytes?;
+    parse_moov_video_rotation(&moov)
+}
+
+fn iter_isobmff_children(data: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
+    let mut pos = 0usize;
+    std::iter::from_fn(move || {
+        if pos + 8 > data.len() {
+            return None;
+        }
+        let size32 = u32::from_be_bytes(data[pos..pos + 4].try_into().ok()?) as usize;
+        let kind: [u8; 4] = data[pos + 4..pos + 8].try_into().ok()?;
+        let (box_size, header_len) = if size32 == 1 {
+            if pos + 16 > data.len() {
+                return None;
+            }
+            let s64 = u64::from_be_bytes(data[pos + 8..pos + 16].try_into().ok()?);
+            (usize::try_from(s64).ok()?, 16usize)
+        } else if size32 == 0 {
+            (data.len() - pos, 8usize)
+        } else {
+            (size32, 8usize)
+        };
+        if box_size < header_len || pos.checked_add(box_size)? > data.len() {
+            return None;
+        }
+        let payload = &data[pos + header_len..pos + box_size];
+        pos += box_size;
+        Some((kind, payload))
+    })
+}
+
+fn parse_moov_video_rotation(moov: &[u8]) -> Option<u16> {
+    for (kind, trak) in iter_isobmff_children(moov) {
+        if &kind != b"trak" {
+            continue;
+        }
+        let mut is_video = false;
+        let mut tkhd_payload: Option<&[u8]> = None;
+        for (ckind, cdata) in iter_isobmff_children(trak) {
+            if &ckind == b"tkhd" {
+                tkhd_payload = Some(cdata);
+            } else if &ckind == b"mdia" {
+                for (mkind, mdata) in iter_isobmff_children(cdata) {
+                    // FullBox hdlr: [ver+flags: 4][pre_defined: 4][handler_type: 4]
+                    if &mkind == b"hdlr" && mdata.len() >= 12 && &mdata[8..12] == b"vide" {
+                        is_video = true;
+                    }
+                }
+            }
+        }
+        if !is_video {
+            continue;
+        }
+        if let Some(tkhd) = tkhd_payload {
+            let version = *tkhd.first()?;
+            let matrix_off = match version {
+                0 => 40usize,
+                1 => 52usize,
+                _ => continue,
+            };
+            if tkhd.len() < matrix_off + 36 {
+                continue;
+            }
+            let a = i32::from_be_bytes(tkhd[matrix_off..matrix_off + 4].try_into().ok()?) as f64;
+            let b =
+                i32::from_be_bytes(tkhd[matrix_off + 4..matrix_off + 8].try_into().ok()?) as f64;
+            if a.abs() < 1.0 && b.abs() < 1.0 {
+                continue;
+            }
+            let deg = b.atan2(a).to_degrees().rem_euclid(360.0);
+            let snapped = ((deg / 90.0).round() as i32).rem_euclid(4) * 90;
+            return Some(snapped as u16);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,5 +363,54 @@ mod tests {
         let collected = collect_target_sequences(&project, &["main".into()]);
         let ids: Vec<&str> = collected.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, vec!["main", "mid", "leaf"]);
+    }
+
+    #[test]
+    fn parses_isobmff_tkhd_rotation_matrices_across_all_right_angles() {
+        fn box_bytes(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(8 + payload.len());
+            out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(payload);
+            out
+        }
+
+        fn make_mov(version: u8, a: i32, b: i32, c: i32, d: i32) -> Vec<u8> {
+            let mut tkhd = vec![0u8; if version == 0 { 84 } else { 96 }];
+            tkhd[0] = version;
+            let moff = if version == 0 { 40 } else { 52 };
+            tkhd[moff..moff + 4].copy_from_slice(&a.to_be_bytes());
+            tkhd[moff + 4..moff + 8].copy_from_slice(&b.to_be_bytes());
+            tkhd[moff + 12..moff + 16].copy_from_slice(&c.to_be_bytes());
+            tkhd[moff + 16..moff + 20].copy_from_slice(&d.to_be_bytes());
+            let mut hdlr = vec![0u8; 16];
+            hdlr[8..12].copy_from_slice(b"vide");
+            let mdia = box_bytes(b"mdia", &box_bytes(b"hdlr", &hdlr));
+            let mut trak_payload = box_bytes(b"tkhd", &tkhd);
+            trak_payload.extend_from_slice(&mdia);
+            let moov = box_bytes(b"moov", &box_bytes(b"trak", &trak_payload));
+            let mut file = box_bytes(b"ftyp", b"qt  \x00\x00\x00\x00");
+            file.extend_from_slice(&box_bytes(b"mdat", &[0u8; 128]));
+            file.extend_from_slice(&moov);
+            file
+        }
+
+        const ONE: i32 = 1 << 16;
+        for (ver, a, b, c, d, expected) in [
+            (0u8, ONE, 0, 0, ONE, 0u16),
+            (0, 0, ONE, -ONE, 0, 90),
+            (0, -ONE, 0, 0, -ONE, 180),
+            (0, 0, -ONE, ONE, 0, 270),
+            (1, 0, ONE, -ONE, 0, 90),
+            (1, -ONE, 0, 0, -ONE, 180),
+        ] {
+            let bytes = make_mov(ver, a, b, c, d);
+            let mut cursor = std::io::Cursor::new(bytes);
+            assert_eq!(
+                parse_mov_mp4_rotation_from_reader(&mut cursor),
+                Some(expected),
+                "version={ver} expected {expected}°"
+            );
+        }
     }
 }

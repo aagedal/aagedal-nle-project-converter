@@ -90,13 +90,16 @@ Legend: **R/W** = Read & Write · **R** = Read only · **W** = Write only · **P
 
 ### 6. Color Grading
 
-| Feature | Premiere Pro (`.prproj`) | DaVinci Resolve (`.drp`) | Avid Media Composer (`.avp` / `.avb`) | Kdenlive & Other Formats |
-|---|:---:|:---:|:---:|:---:|
-| Primary Basic Correction (Exposure, Contrast, Highlights, Shadows, Whites, Blacks, Temp, Tint, Saturation) | R/W (`AE.ADBE Lumetri`) | R/W (DRX Serial Node `Corrector 1`) | R (`EFF2_RGB_COLOR_CORRECTION`) | Catalog mapping (`frei0r.coloradj_RGB`) / review marker |
-| Creative Vibrance / Sharpen ↔ Color Boost / Mid/Detail | R/W | R/W | — | Review marker |
-| Color Wheels (Shadows / Midtones / Highlights ↔ Lift / Gamma / Gain + Offset) | R/W (`ParameterID=47`) | R/W (DRX Primary Wheels) | R (Primary wheels) | Review marker |
-| Advanced DRX grading (Primary Hue, Custom Curves, HDR Wheels, ColorSlice, Color-page Blur/Sharpen) | Partial *(HDR Global + Sharpen approximated; Curves/ColorSlice flagged)* | R/W (native DRX nodes) | — | Review marker |
-| LUTs & HSL Secondary | Detected & flagged for review | Detected & flagged for review | — | Review marker |
+| Feature | Premiere Pro (`.prproj`) | DaVinci Resolve (`.drp`) | Final Cut Pro (`.fcpbundle` / `.fcpxml`) | Avid Media Composer (`.avp` / `.avb`) | Kdenlive & Other Formats |
+|---|:---:|:---:|:---:|:---:|:---:|
+| Primary Basic Correction (Exposure, Contrast, Highlights, Shadows, Whites, Blacks, Temp, Tint, Saturation) | R/W (`AE.ADBE Lumetri`) | R/W (DRX Serial Node `Corrector 1`) | R/W (`Color Adjustments` FxPlug, incl. Adjustment Clips & `Match Color` read) | R (`EFF2_RGB_COLOR_CORRECTION`) | Catalog mapping (`frei0r.coloradj_RGB`) / review marker |
+| Creative Vibrance / Sharpen ↔ Color Boost / Mid/Detail | R/W | R/W | — | — | Review marker |
+| Color Wheels (Shadows / Midtones / Highlights ↔ Lift / Gamma / Gain + Offset) | R/W (`ParameterID=47`) | R/W (DRX Primary Wheels) | R (`Color Wheels` `PAEColorWheelChannelData` & `Color Correction` Board; mapped to `Color Adjustments` Warmth/Tint on write) | R (Primary wheels) | Review marker |
+| Custom RGB / Luma Curves | R/W (`ParameterID=39`, 4×520-byte `Luma/R/G/B`) | R/W (DRX Custom Curves `0x8600_0506..0509`) | R/W (`Color Curves` `PAEColorCurveChannelData` OZML `bplist00`) | — | Review marker |
+| Hue / Saturation / Luma Curves (`Hue vs Sat/Hue/Luma`, `Luma/Sat vs Sat`) | R/W (`ParameterID=42/106/108/110/112`) | R/W (DRX `0x8600_0400..0404` cubic Bezier + cyclic wrap) | R/W (`Hue/Saturation Curves` `PAEHueCurveChannelData` / `PAEOffsetColorCurveChannelData`) | — | Review marker |
+| Color Grade Masks / Power Windows (Ellipse / Quad / Polygon / Bezier, Subtract/Invert, manual keyframes & 3×3 tracker) | R/W (`AE.ADBE Lumetri` `AE.ADBE AEMask2`) | R/W (DRX grade-node Power Windows `Corrector 3` & `4` + Cloud Tracker; `Corrector 5`/`6` Polygon & Curve read) | R/W (`<filter-video-mask>` + `<mask-shape>` with Inside/Outside pairs, `Transforms key="200"` keyframes, & static masks on Adjustment Clips) | — | Review marker |
+| Advanced DRX grading (Primary Hue, HDR Wheels, ColorSlice, Color-page Blur/Sharpen) | Partial *(HDR Global + Sharpen approximated; Hue/ColorSlice flagged)* | R/W (native DRX nodes) | — | — | Review marker |
+| LUTs & HSL Secondary | Detected & flagged for review | Detected & flagged for review | Detected (`<mask-isolation>` / `<mask-semantic>` Auto Mask) | — | Review marker |
 
 ### 7. Audio Mixing & Routing
 

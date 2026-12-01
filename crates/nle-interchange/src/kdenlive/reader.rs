@@ -1115,6 +1115,7 @@ fn register_media_asset(
         alpha_mode: AlphaMode::Default,
         data_levels: pinfo.data_levels,
         pixel_aspect_ratio: pinfo.pixel_aspect_ratio,
+        rotation_deg: None,
         metadata: BTreeMap::new(),
         custom_metadata: BTreeMap::new(),
     };

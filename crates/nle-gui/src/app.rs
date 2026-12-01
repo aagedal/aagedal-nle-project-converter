@@ -13,7 +13,8 @@ use crate::settings_view::{SettingsSection, SettingsView, SettingsViewEvent};
 use crate::theme::{self, PillTone};
 use gpui_kit::{
     component::{
-        ActiveTheme as _, Disableable as _, IconName, IndexPath, Selectable as _, Sizable as _,
+        ActiveTheme as _, Disableable as _, Icon, IconName, IndexPath, Selectable as _,
+        Sizable as _,
         button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
         h_flex,
@@ -93,6 +94,21 @@ impl SelectItem for EffectActionItem {
     }
 }
 
+fn reveal_label() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "Reveal in Finder"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "Reveal in File Explorer"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        "Reveal in File Manager"
+    }
+}
+
 fn format_conversion_log(rep: &ConversionReport) -> String {
     rep.messages
         .iter()
@@ -169,13 +185,18 @@ pub struct ConverterApp {
     include_lumetri: bool,
     inject_fx_markers: bool,
     flatten_nested_and_multicam: bool,
+    extract_bundle_media: bool,
 
     // Inputs & Selects
     target_select: Entity<SelectState<Vec<TargetFormatItem>>>,
+    output_name_input: Entity<InputState>,
+    seq_search_input: Entity<InputState>,
+    effect_search_input: Entity<InputState>,
     relink_rows: Vec<(Entity<InputState>, Entity<InputState>)>,
     relink_subscriptions: Vec<(Subscription, Subscription)>,
     effect_selects: BTreeMap<String, Entity<SelectState<Vec<EffectActionItem>>>>,
     effect_filter: EffectFilter,
+    report_severity_filter: Option<Severity>,
     show_missing_media: bool,
 
     // Subscriptions
@@ -187,6 +208,7 @@ pub struct ConverterApp {
     busy_label: Option<SharedString>,
     error_msg: Option<String>,
     status_toast: Option<String>,
+    toast_seq: u64,
     report: Option<ConversionReport>,
     cross_plugins: Option<Vec<CrossNlePluginSummary>>,
 }
@@ -233,13 +255,22 @@ impl ConverterApp {
 
         let relink_from = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("From prefix (e.g. /Media)")
+                .placeholder("From prefix (e.g. D:\\Media or /Media)")
                 .default_value(initial_relink_from)
         });
         let relink_to = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("To prefix (e.g. /Volumes/Edit)")
                 .default_value(initial_relink_to)
+        });
+        let output_name_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Output project name")
+        });
+        let seq_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Filter sequences...")
+        });
+        let effect_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Filter effects or match names...")
         });
 
         let settings_view = cx.new(|cx| SettingsView::new(window, cx));
@@ -248,6 +279,12 @@ impl ConverterApp {
             cx.notify();
         });
         let relink_to_obs = cx.observe(&relink_to, |_, _, cx| {
+            cx.notify();
+        });
+        let seq_search_obs = cx.observe(&seq_search_input, |_, _, cx| {
+            cx.notify();
+        });
+        let effect_search_obs = cx.observe(&effect_search_input, |_, _, cx| {
             cx.notify();
         });
         let relink_rows = vec![(relink_from, relink_to)];
@@ -280,8 +317,13 @@ impl ConverterApp {
                 SettingsViewEvent::ApplyDefaultsToProject => {
                     let s = this.current_settings(cx);
                     this.apply_defaults_from_settings(&s, window, cx);
-                    this.status_toast =
-                        Some("Applied default settings to current project.".to_string());
+                    this.set_toast("Applied default settings to current project.", cx);
+                }
+                SettingsViewEvent::PluginsRescanned(cross) => {
+                    this.cross_plugins = Some(cross.clone());
+                    if this.loaded.is_some() {
+                        this.reanalyze_effects(window, cx);
+                    }
                     cx.notify();
                 }
                 SettingsViewEvent::BackToConverter => {
@@ -320,21 +362,101 @@ impl ConverterApp {
             include_lumetri: initial_settings.default_include_lumetri,
             inject_fx_markers: initial_settings.default_inject_fx_markers,
             flatten_nested_and_multicam: initial_settings.default_flatten_nested,
+            extract_bundle_media: initial_settings.default_extract_bundle_media,
             target_select,
+            output_name_input,
+            seq_search_input,
+            effect_search_input,
             relink_rows,
             relink_subscriptions,
             effect_selects: BTreeMap::new(),
             effect_filter: EffectFilter::All,
+            report_severity_filter: None,
             show_missing_media: false,
-            _base_subscriptions: vec![target_sub, settings_sub],
+            _base_subscriptions: vec![target_sub, settings_sub, seq_search_obs, effect_search_obs],
             effect_subscriptions: Vec::new(),
             busy: false,
             busy_label: None,
             error_msg: None,
             status_toast: None,
+            toast_seq: 0,
             report: None,
             cross_plugins: None,
         }
+    }
+
+    fn set_toast(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        let seq = self.toast_seq;
+        self.status_toast = Some(msg.into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(4500))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.toast_seq == seq {
+                    this.status_toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn record_recent_project(&self, path: &Path, cx: &mut Context<Self>) {
+        if !cx.has_global::<AppSettingsGlobal>() {
+            return;
+        }
+        let changed = {
+            let g = cx.global_mut::<AppSettingsGlobal>();
+            g.0.record_recent_project(path)
+        };
+        if changed {
+            let updated = cx.global::<AppSettingsGlobal>().0.clone();
+            let _ = updated.save();
+        }
+    }
+
+    fn clear_recent_projects(&mut self, cx: &mut Context<Self>) {
+        if !cx.has_global::<AppSettingsGlobal>() {
+            return;
+        }
+        let updated = {
+            let g = cx.global_mut::<AppSettingsGlobal>();
+            g.0.recent_projects.clear();
+            g.0.clone()
+        };
+        let _ = updated.save();
+        cx.notify();
+    }
+
+    fn on_browse_relink_to(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, to_input)) = self.relink_rows.get(idx).cloned() else {
+            return;
+        };
+        let current_val = to_input.read(cx).value().trim().to_string();
+        let initial_dir = if !current_val.is_empty() && Path::new(&current_val).is_dir() {
+            Some(PathBuf::from(current_val))
+        } else {
+            self.current_settings(cx).last_dir_path()
+        };
+
+        cx.spawn_in(window, async move |_this, cx| {
+            let mut dialog = rfd::AsyncFileDialog::new()
+                .set_title("Choose Destination Media Folder (To Prefix)");
+            if let Some(dir) = initial_dir {
+                dialog = dialog.set_directory(dir);
+            }
+            let Some(handle) = dialog.pick_folder().await else {
+                return;
+            };
+            let picked = handle.path().to_string_lossy().into_owned();
+            let _ = to_input.update_in(cx, |input, window, cx| {
+                input.set_value(picked, window, cx);
+            });
+        })
+        .detach();
     }
 
     fn current_settings(&self, cx: &App) -> AppSettings {
@@ -381,6 +503,7 @@ impl ConverterApp {
         self.include_lumetri = s.default_include_lumetri;
         self.inject_fx_markers = s.default_inject_fx_markers;
         self.flatten_nested_and_multicam = s.default_flatten_nested;
+        self.extract_bundle_media = s.default_extract_bundle_media;
 
         if self.loaded.is_none() {
             self.target_format = s.default_target_format;
@@ -500,6 +623,10 @@ impl ConverterApp {
         cx.notify();
     }
 
+    pub fn trigger_open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_project_path(path, window, cx);
+    }
+
     pub fn trigger_open_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.on_open_file(window, cx);
     }
@@ -516,7 +643,7 @@ impl ConverterApp {
         self.on_convert(window, cx);
     }
 
-    pub fn trigger_close_project(&mut self, cx: &mut Context<Self>) {
+    pub fn trigger_close_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.loaded.is_none() || self.busy {
             return;
         }
@@ -527,6 +654,7 @@ impl ConverterApp {
         self.effect_selects.clear();
         self.effect_subscriptions.clear();
         self.effect_filter = EffectFilter::All;
+        self.report_severity_filter = None;
         self.show_missing_media = false;
         self.include_bins = settings.default_include_bins;
         self.include_unused_media = settings.default_include_unused_media;
@@ -535,7 +663,17 @@ impl ConverterApp {
         self.include_lumetri = settings.default_include_lumetri;
         self.inject_fx_markers = settings.default_inject_fx_markers;
         self.flatten_nested_and_multicam = settings.default_flatten_nested;
+        self.extract_bundle_media = settings.default_extract_bundle_media;
         self.target_format = settings.default_target_format;
+        self.target_select.update(cx, |state, cx| {
+            state.set_selected_value(&settings.default_target_format, window, cx);
+        });
+        self.output_name_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.seq_search_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.effect_search_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
         self.report = None;
         self.error_msg = None;
         self.status_toast = None;
@@ -603,8 +741,7 @@ impl ConverterApp {
         }
         let log_text = format_conversion_log(rep);
         cx.write_to_clipboard(ClipboardItem::new_string(log_text));
-        self.status_toast = Some("Copied conversion log to clipboard".to_string());
-        cx.notify();
+        self.set_toast("Copied conversion log to clipboard", cx);
     }
 
     fn apply_loaded_project(
@@ -642,13 +779,23 @@ impl ConverterApp {
         self.include_lumetri = settings.default_include_lumetri;
         self.inject_fx_markers = settings.default_inject_fx_markers;
         self.flatten_nested_and_multicam = settings.default_flatten_nested;
+        self.extract_bundle_media = settings.default_extract_bundle_media;
         self.effect_filter = EffectFilter::All;
+        self.report_severity_filter = None;
         self.show_missing_media = false;
         self.report = None;
         self.error_msg = None;
         self.status_toast = None;
         self.active_page = ActivePage::Converter;
+        let project_name = payload.inspection.name.clone();
         self.loaded = Some(payload);
+
+        self.output_name_input
+            .update(cx, |input, cx| input.set_value(project_name, window, cx));
+        self.seq_search_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.effect_search_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
 
         // Reset relink rows when switching projects, then auto-fill defaults if enabled
         self.clear_relink_rows(window, cx);
@@ -807,6 +954,7 @@ impl ConverterApp {
                 match result {
                     Ok(payload) => {
                         this.remember_directory(&remembered_path, cx);
+                        this.record_recent_project(&remembered_path, cx);
                         this.apply_loaded_project(payload, window, cx);
                     }
                     Err(err) => {
@@ -831,47 +979,69 @@ impl ConverterApp {
         let last_dir = settings.last_dir_path();
         cx.notify();
 
-        cx.spawn_in(window, async move |this, cx| {
-            let mut dialog = rfd::AsyncFileDialog::new()
-                .set_title("Open NLE Project File")
-                .add_filter(
-                    "NLE Projects",
-                    &[
-                        "prproj",
-                        "drp",
-                        "drt",
-                        "fcpbundle",
-                        "fcpxml",
-                        "fcpxmld",
-                        "avp",
-                        "avb",
-                        "kdenlive",
-                        "otio",
-                        "otiod",
-                        "otioz",
-                        "xml",
-                        "edl",
-                        "aaf",
-                    ],
-                )
-                .add_filter("Premiere Pro Project", &["prproj"])
-                .add_filter("DaVinci Resolve Project", &["drp", "drt"])
-                .add_filter(
-                    "Final Cut Pro Library / XML",
-                    &["fcpbundle", "fcpxml", "fcpxmld"],
-                )
-                .add_filter("Avid Media Composer Project / Bin", &["avp", "avb"])
-                .add_filter("Kdenlive Project", &["kdenlive"])
-                .add_filter("OpenTimelineIO", &["otio", "otiod", "otioz"])
-                .add_filter("FCP7 XML (XMEML)", &["xml"])
-                .add_filter("CMX 3600 EDL", &["edl"])
-                .add_filter("AAF (Advanced Authoring Format)", &["aaf"]);
-            if let Some(dir) = last_dir {
-                dialog = dialog.set_directory(dir);
-            }
-            let picked = dialog.pick_file().await;
+        #[cfg(target_os = "macos")]
+        let macos_prompt = {
+            let _ = &last_dir;
+            cx.prompt_for_paths(PathPromptOptions {
+                files: true,
+                directories: true,
+                multiple: false,
+                prompt: Some("Open Project".into()),
+            })
+        };
 
-            let Some(handle) = picked else {
+        cx.spawn_in(window, async move |this, cx| {
+            #[cfg(target_os = "macos")]
+            let picked_path: Option<PathBuf> = macos_prompt
+                .await
+                .ok()
+                .and_then(|res| res.ok())
+                .flatten()
+                .and_then(|paths| paths.into_iter().next());
+
+            #[cfg(not(target_os = "macos"))]
+            let picked_path: Option<PathBuf> = {
+                let mut dialog = rfd::AsyncFileDialog::new()
+                    .set_title("Open NLE Project")
+                    .add_filter(
+                        "NLE Projects",
+                        &[
+                            "prproj",
+                            "drp",
+                            "drt",
+                            "fcpbundle",
+                            "fcpxml",
+                            "fcpxmld",
+                            "avp",
+                            "avb",
+                            "kdenlive",
+                            "otio",
+                            "otiod",
+                            "otioz",
+                            "xml",
+                            "edl",
+                            "aaf",
+                        ],
+                    )
+                    .add_filter("Premiere Pro Project", &["prproj"])
+                    .add_filter("DaVinci Resolve Project", &["drp", "drt"])
+                    .add_filter(
+                        "Final Cut Pro Library / XML",
+                        &["fcpbundle", "fcpxml", "fcpxmld"],
+                    )
+                    .add_filter("Avid Media Composer Project / Bin", &["avp", "avb"])
+                    .add_filter("Kdenlive Project", &["kdenlive"])
+                    .add_filter("OpenTimelineIO", &["otio", "otiod", "otioz"])
+                    .add_filter("FCP7 XML (XMEML)", &["xml"])
+                    .add_filter("CMX 3600 EDL", &["edl"])
+                    .add_filter("AAF (Advanced Authoring Format)", &["aaf"]);
+                if let Some(dir) = last_dir {
+                    dialog = dialog.set_directory(dir);
+                }
+                dialog.pick_file().await.map(|h| h.path().to_path_buf())
+            };
+
+            let Some(path) = picked_path else {
                 let _ = this.update(cx, |this, cx| {
                     this.busy = false;
                     this.busy_label = None;
@@ -880,7 +1050,6 @@ impl ConverterApp {
                 return;
             };
 
-            let path = handle.path().to_path_buf();
             let remembered_path = path.clone();
             let result = cx
                 .background_executor()
@@ -893,6 +1062,7 @@ impl ConverterApp {
                 match result {
                     Ok(payload) => {
                         this.remember_directory(&remembered_path, cx);
+                        this.record_recent_project(&remembered_path, cx);
                         this.apply_loaded_project(payload, window, cx);
                     }
                     Err(err) => {
@@ -947,6 +1117,7 @@ impl ConverterApp {
                 match result {
                     Ok(payload) => {
                         this.remember_directory(&remembered_path, cx);
+                        this.record_recent_project(&remembered_path, cx);
                         this.apply_loaded_project(payload, window, cx);
                     }
                     Err(err) => {
@@ -1003,12 +1174,15 @@ impl ConverterApp {
             return;
         }
 
-        let source_project = loaded.project.clone();
         let target_format = self.target_format;
         let ext = target_format.default_extension();
-        let safe_stem: String = loaded
-            .inspection
-            .name
+        let edited_name = self.output_name_input.read(cx).value().trim().to_string();
+        let effective_name = if edited_name.is_empty() {
+            loaded.inspection.name.clone()
+        } else {
+            edited_name
+        };
+        let safe_stem: String = effective_name
             .chars()
             .map(|c| if "\\/:*?\"<>|".contains(c) { '_' } else { c })
             .collect();
@@ -1025,10 +1199,12 @@ impl ConverterApp {
         let filter_name = target_format.display_name();
 
         let relink_rules = self.active_relink_rules(cx);
+        let extract_bundle_media = self.extract_bundle_media;
+        let source_archive_path = loaded.source_path_buf.clone();
 
         let options = ConversionOptions {
             target_format,
-            project_name: Some(loaded.inspection.name.clone()),
+            project_name: Some(effective_name),
             selected_sequence_ids: self.selected_seq_ids.iter().cloned().collect(),
             include_bins: self.include_bins,
             include_unused_media: self.include_unused_media,
@@ -1044,7 +1220,7 @@ impl ConverterApp {
         };
 
         self.busy = true;
-        self.busy_label = Some("Converting...".into());
+        self.busy_label = Some("Choose save location...".into());
         self.error_msg = None;
         self.status_toast = None;
         let settings = self.current_settings(cx);
@@ -1076,10 +1252,38 @@ impl ConverterApp {
                 output_path.set_extension(ext);
             }
             let remembered_path = output_path.clone();
+
+            // Clone `Project` only after the user confirms a save destination, and hand
+            // ownership directly to `run_conversion_owned` to avoid a second deep clone.
+            let project_opt = this
+                .update(cx, |this, cx| {
+                    this.busy_label = Some("Converting project...".into());
+                    cx.notify();
+                    this.loaded.as_ref().map(|l| l.project.clone())
+                })
+                .ok()
+                .flatten();
+
+            let Some(owned_project) = project_opt else {
+                let _ = this.update(cx, |this, cx| {
+                    this.busy = false;
+                    this.busy_label = None;
+                    cx.notify();
+                });
+                return;
+            };
+
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    backend::run_conversion(&source_project, &output_path, options, &decisions)
+                    backend::run_conversion_owned(
+                        owned_project,
+                        &output_path,
+                        options,
+                        &decisions,
+                        source_archive_path.as_deref(),
+                        extract_bundle_media,
+                    )
                 })
                 .await;
 
@@ -1092,6 +1296,7 @@ impl ConverterApp {
                         if auto_reveal {
                             cx.reveal_path(Path::new(&report.output_path));
                         }
+                        this.report_severity_filter = None;
                         this.report = Some(report);
                     }
                     Err(err) => {
@@ -1146,14 +1351,16 @@ impl ConverterApp {
                 match result {
                     Ok(()) => {
                         this.remember_directory(&remembered_path, cx);
-                        this.status_toast =
-                            Some(format!("Saved effect mapping preset to {path_display}"));
+                        this.set_toast(
+                            format!("Saved effect mapping preset to {path_display}"),
+                            cx,
+                        );
                     }
                     Err(err) => {
                         this.error_msg = Some(err);
+                        cx.notify();
                     }
                 }
-                cx.notify();
             });
         })
         .detach();
@@ -1244,16 +1451,19 @@ impl ConverterApp {
                         } else {
                             String::new()
                         };
-                        this.status_toast = Some(format!(
-                            "Loaded preset '{}' ({matched} of {total_detected} detected effects matched){target_note}",
-                            preset.name
-                        ));
+                        this.set_toast(
+                            format!(
+                                "Loaded preset '{}' ({matched} of {total_detected} detected effects matched){target_note}",
+                                preset.name
+                            ),
+                            cx,
+                        );
                     }
                     Err(err) => {
                         this.error_msg = Some(err);
+                        cx.notify();
                     }
                 }
-                cx.notify();
             });
         })
         .detach();
@@ -1305,7 +1515,7 @@ impl ConverterApp {
                             )
                             .child(
                                 div().text_xs().text_color(rgb(theme::MUTED)).child(
-                                    "Direct Native Project Conversion · Rust + GPUI · GPL-3.0",
+                                    "Direct Native Project Conversion",
                                 ),
                             ),
                     ),
@@ -1314,22 +1524,13 @@ impl ConverterApp {
                 h_flex()
                     .items_center()
                     .gap(px(8.))
-                    .when(!in_settings, |row| {
+                    .when(!in_settings && self.loaded.is_some(), |row| {
                         row.child(
-                            Button::new("topbar-demo")
-                                .label("Load Demo .prproj")
-                                .disabled(self.busy)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.on_load_demo(window, cx);
-                                })),
-                        )
-                        .child(
                             h_flex()
                                 .items_center()
                                 .gap(px(6.))
                                 .child(
                                     Button::new("topbar-open")
-                                        .primary()
                                         .icon(IconName::FolderOpen)
                                         .label("Open Project...")
                                         .disabled(self.busy)
@@ -1394,6 +1595,37 @@ impl ConverterApp {
     fn render_banners(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut out = Vec::new();
 
+        if self.busy {
+            let label = self
+                .busy_label
+                .clone()
+                .unwrap_or_else(|| "Working...".into());
+            out.push(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(px(10.))
+                    .px(px(16.))
+                    .py(px(11.))
+                    .rounded(px(10.))
+                    .bg(theme::color_alpha(theme::ACCENT, 0.16))
+                    .border_1()
+                    .border_color(theme::color_alpha(theme::ACCENT, 0.45))
+                    .text_color(rgb(theme::ACCENT_TEXT))
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(
+                        div()
+                            .w(px(8.))
+                            .h(px(8.))
+                            .rounded_full()
+                            .bg(rgb(theme::ACCENT_HOVER)),
+                    )
+                    .child(label)
+                    .into_any_element(),
+            );
+        }
+
         if let Some(err) = &self.error_msg {
             out.push(
                 h_flex()
@@ -1456,123 +1688,190 @@ impl ConverterApp {
     }
 
     fn render_hero(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let cross_plugin_pill = self
-            .cross_plugins
-            .as_deref()
-            .filter(|plugins| !plugins.is_empty())
-            .map(|cross_plugins| {
-                let names: Vec<&str> = cross_plugins
-                    .iter()
-                    .take(3)
-                    .map(|p| p.name.as_str())
-                    .collect();
-                let suffix = if cross_plugins.len() > 3 {
-                    format!(" +{} more", cross_plugins.len() - 3)
-                } else {
-                    String::new()
-                };
-                theme::pill(
-                    format!(
-                        "{} Cross-NLE Plugins Installed ({}{suffix})",
-                        cross_plugins.len(),
-                        names.join(", ")
-                    ),
-                    PillTone::Green,
-                )
-            });
+        let mono = cx.theme().mono_font_family.clone();
+        let settings = self.current_settings(cx);
+        let recent_projects = settings.recent_projects;
+        let show_hints = settings.show_shortcut_hints;
 
-        div()
-            .w_full()
-            .flex()
-            .justify_center()
-            .pt(px(36.))
-            .child(
-                v_flex()
+        let recent_card = (!recent_projects.is_empty()).then(|| {
+            let rows = recent_projects.iter().enumerate().map(|(idx, raw_path)| {
+                let path_buf = PathBuf::from(raw_path);
+                let file_name = path_buf
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(raw_path)
+                    .to_string();
+                let fmt_badge = path_buf
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .and_then(NleFormat::from_extension)
+                    .map(|f| f.short_name())
+                    .unwrap_or("Project");
+                let click_path = path_buf.clone();
+
+                h_flex()
+                    .id(("recent-proj", idx))
                     .w_full()
-                    .max_w(px(720.))
-                    .bg(rgb(theme::SURFACE))
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .px(px(12.))
+                    .py(px(9.))
+                    .rounded(px(9.))
+                    .bg(rgb(theme::SURFACE_2))
                     .border_1()
                     .border_color(rgb(theme::BORDER))
+                    .cursor_pointer()
+                    .hover(|s| {
+                        s.bg(rgb(theme::SURFACE_HOVER))
+                            .border_color(rgb(theme::BORDER_STRONG))
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_project_path(click_path.clone(), window, cx);
+                    }))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme::TEXT))
+                                    .child(file_name),
+                            )
+                            .child(
+                                div()
+                                    .font_family(mono.clone())
+                                    .text_xs()
+                                    .text_color(rgb(theme::MUTED))
+                                    .child(raw_path.clone()),
+                            ),
+                    )
+                    .child(theme::pill(fmt_badge, PillTone::Neutral))
+            });
+
+            v_flex()
+                .w_full()
+                .max_w(px(620.))
+                .bg(rgb(theme::SURFACE))
+                .border_1()
+                .border_color(rgb(theme::BORDER))
+                .rounded(px(14.))
+                .px(px(22.))
+                .py(px(16.))
+                .gap(px(10.))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(theme::MUTED))
+                                .child("RECENT PROJECTS"),
+                        )
+                        .child(
+                            Button::new("recent-clear")
+                                .small()
+                                .label("Clear")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.clear_recent_projects(cx);
+                                })),
+                        ),
+                )
+                .child(v_flex().w_full().gap(px(6.)).children(rows))
+        });
+
+        v_flex()
+            .w_full()
+            .items_center()
+            .gap(px(18.))
+            .pt(px(56.))
+            .child(
+                v_flex()
+                    .id("hero-dropzone")
+                    .w_full()
+                    .max_w(px(620.))
+                    .bg(rgb(theme::SURFACE))
+                    .border_1()
+                    .border_dashed()
+                    .border_color(rgb(theme::BORDER_STRONG))
                     .rounded(px(16.))
-                    .px(px(36.))
-                    .py(px(40.))
+                    .px(px(40.))
+                    .py(px(52.))
                     .items_center()
-                    .gap(px(16.))
+                    .gap(px(14.))
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(theme::color_alpha(theme::ACCENT, 0.7)))
+                    .drag_over::<ExternalPaths>(|style, _, _, _| {
+                        style
+                            .border_color(rgb(theme::ACCENT_HOVER))
+                            .bg(theme::color_alpha(theme::ACCENT, 0.10))
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.on_open_file(window, cx);
+                    }))
                     .child(
                         div()
-                            .text_size(px(24.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(theme::TEXT))
-                            .text_center()
-                            .child("Convert NLE Projects Directly — No XML Required"),
+                            .w(px(48.))
+                            .h(px(48.))
+                            .rounded(px(12.))
+                            .bg(rgb(theme::SURFACE_2))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(rgb(theme::MUTED))
+                            .child(Icon::new(IconName::FolderOpen)),
                     )
                     .child(
                         div()
-                            .max_w(px(560.))
-                            .text_sm()
+                            .text_size(px(20.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::TEXT))
+                            .text_center()
+                            .child("Drop a project file or bundle here"),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(460.))
+                            .text_xs()
                             .text_color(rgb(theme::MUTED))
                             .text_center()
                             .child(
-                                "Read Adobe Premiere Pro (.prproj), DaVinci Resolve (.drp/.drt), Final Cut Pro (.fcpbundle/.fcpxml/.fcpxmld), Avid Media Composer (project folder/.avp/.avb), Kdenlive (.kdenlive), OpenTimelineIO (.otio/.otiod/.otioz), FCP7 XML (.xml), CMX 3600 EDL (.edl), and AAF (.aaf) directly in Rust, review effects interactively, and export ready-to-open projects. Drop a file or folder here, or open one below.",
+                                "Premiere Pro · DaVinci Resolve · Final Cut Pro · Avid · Kdenlive · OTIO · XML · EDL · AAF",
                             ),
                     )
                     .child(
                         h_flex()
+                            .items_center()
                             .justify_center()
-                            .flex_wrap()
-                            .gap(px(12.))
-                            .pt(px(8.))
-                            .pb(px(12.))
+                            .gap(px(8.))
+                            .pt(px(10.))
                             .child(
                                 Button::new("hero-open")
                                     .primary()
-                                    .label("Open Project File...")
+                                    .icon(IconName::FolderOpen)
+                                    .label("Open Project...")
                                     .disabled(self.busy)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.on_open_file(window, cx);
                                     })),
                             )
-                            .child(
-                                Button::new("hero-open-bundle")
-                                    .label("Open .fcpbundle / .fcpxmld / .otiod")
-                                    .disabled(self.busy)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.on_open_folder(window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("hero-demo")
-                                    .label("Try Built-in Demo Project")
-                                    .disabled(self.busy)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.on_load_demo(window, cx);
-                                    })),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .justify_center()
-                            .flex_wrap()
-                            .gap(px(8.))
-                            .child(theme::pill(
-                                "Premiere .prproj ↔ Resolve .drp (Native)",
-                                PillTone::Purple,
-                            ))
-                            .child(theme::pill(
-                                "FCP ↔ OTIO / FCP7 XML / EDL / AAF",
-                                PillTone::Cyan,
-                            ))
-                            .child(theme::pill(
-                                "Interactive Effect Mapping & Review Markers",
-                                PillTone::Amber,
-                            ))
-                            .child(theme::pill(
-                                "100% Local · Free & Open Source",
-                                PillTone::Green,
-                            ))
-                            .when_some(cross_plugin_pill, |row, p| row.child(p)),
+                            .when(show_hints, |el| {
+                                el.when_some(
+                                    shortcut_hint_badge(OPEN_PROJECT_KEYSTROKE),
+                                    |el, kbd| el.child(kbd),
+                                )
+                            }),
                     ),
             )
+            .when_some(recent_card, |col, card| col.child(card))
     }
 
     fn stat_box(
@@ -1609,6 +1908,17 @@ impl ConverterApp {
     fn render_report_panel(&self, rep: &ConversionReport, cx: &mut Context<Self>) -> Div {
         let out_path_reveal = rep.output_path.clone();
         let mono = cx.theme().mono_font_family.clone();
+        let warn_count = rep
+            .messages
+            .iter()
+            .filter(|m| m.severity == Severity::Warning)
+            .count();
+        let err_count = rep
+            .messages
+            .iter()
+            .filter(|m| m.severity == Severity::Error)
+            .count();
+        let sev_filter = self.report_severity_filter;
 
         v_flex()
             .w_full()
@@ -1623,18 +1933,37 @@ impl ConverterApp {
                 h_flex()
                     .items_center()
                     .justify_between()
+                    .flex_wrap()
                     .gap(px(12.))
                     .child(
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .gap(px(2.))
+                            .gap(px(4.))
                             .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(theme::GREEN_TEXT))
-                                    .child("Conversion Complete"),
+                                h_flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(theme::GREEN_TEXT))
+                                            .child("Conversion Complete"),
+                                    )
+                                    .when(warn_count > 0, |row| {
+                                        row.child(theme::pill(
+                                            format!("{warn_count} warning(s)"),
+                                            PillTone::Amber,
+                                        ))
+                                    })
+                                    .when(err_count > 0, |row| {
+                                        row.child(theme::pill(
+                                            format!("{err_count} error(s)"),
+                                            PillTone::Red,
+                                        ))
+                                    }),
                             )
                             .child(
                                 div()
@@ -1648,19 +1977,12 @@ impl ConverterApp {
                         h_flex()
                             .gap(px(8.))
                             .when(!rep.messages.is_empty(), |row| {
-                                let log_text = format_conversion_log(rep);
                                 row.child(
                                     Button::new("report-copy-log")
                                         .small()
                                         .label("Copy Log")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                log_text.clone(),
-                                            ));
-                                            this.status_toast = Some(
-                                                "Copied conversion log to clipboard".to_string(),
-                                            );
-                                            cx.notify();
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.trigger_copy_conversion_log(cx);
                                         })),
                                 )
                             })
@@ -1668,7 +1990,7 @@ impl ConverterApp {
                                 Button::new("report-reveal")
                                     .primary()
                                     .small()
-                                    .label("Reveal in Finder")
+                                    .label(reveal_label())
                                     .on_click(move |_, _, cx| {
                                         cx.reveal_path(Path::new(&out_path_reveal));
                                     }),
@@ -1676,6 +1998,7 @@ impl ConverterApp {
                             .child(Button::new("report-hide").small().label("Hide").on_click(
                                 cx.listener(|this, _, _, cx| {
                                     this.report = None;
+                                    this.report_severity_filter = None;
                                     cx.notify();
                                 }),
                             )),
@@ -1714,52 +2037,147 @@ impl ConverterApp {
                     )),
             )
             .when(!rep.messages.is_empty(), |panel| {
-                let entries = rep.messages.iter().enumerate().map(|(idx, m)| {
-                    let color = match m.severity {
-                        Severity::Info => rgb(theme::INFO_LOG),
-                        Severity::Warning => rgb(theme::AMBER_TEXT),
-                        Severity::Error => rgb(theme::RED_TEXT),
-                    };
-                    let prefix = match (&m.sequence, &m.clip) {
-                        (Some(s), Some(c)) => format!("[{s} · {c}] "),
-                        (Some(s), None) => format!("[{s}] "),
-                        _ => String::new(),
-                    };
-                    div()
-                        .id(("log-entry", idx))
-                        .py(px(3.))
-                        .border_b_1()
-                        .border_color(theme::color_alpha(0xffffff, 0.04))
-                        .font_family(mono.clone())
-                        .text_xs()
-                        .text_color(color)
-                        .child(format!("{}{} ({})", prefix, m.message, m.code))
-                });
+                let filtered_entries: Vec<_> = rep
+                    .messages
+                    .iter()
+                    .filter(|m| sev_filter.is_none_or(|s| m.severity == s))
+                    .enumerate()
+                    .map(|(idx, m)| {
+                        let color = match m.severity {
+                            Severity::Info => rgb(theme::INFO_LOG),
+                            Severity::Warning => rgb(theme::AMBER_TEXT),
+                            Severity::Error => rgb(theme::RED_TEXT),
+                        };
+                        let prefix = match (&m.sequence, &m.clip) {
+                            (Some(s), Some(c)) => format!("[{s} · {c}] "),
+                            (Some(s), None) => format!("[{s}] "),
+                            _ => String::new(),
+                        };
+                        div()
+                            .id(("log-entry", idx))
+                            .py(px(3.))
+                            .border_b_1()
+                            .border_color(theme::color_alpha(0xffffff, 0.04))
+                            .font_family(mono.clone())
+                            .text_xs()
+                            .text_color(color)
+                            .child(format!("{}{} ({})", prefix, m.message, m.code))
+                    })
+                    .collect();
 
-                panel.child(
-                    div()
-                        .w_full()
-                        .max_h(px(220.))
-                        .bg(rgb(theme::BG))
-                        .border_1()
-                        .border_color(rgb(theme::BORDER))
-                        .rounded(px(8.))
-                        .px(px(12.))
-                        .py(px(10.))
-                        .child(
-                            v_flex()
-                                .id("report-log-scroll")
-                                .max_h(px(198.))
-                                .overflow_y_scrollbar()
-                                .children(entries),
-                        ),
-                )
+                panel
+                    .when(warn_count > 0 || err_count > 0, |panel| {
+                        panel.child(
+                            h_flex()
+                                .flex_wrap()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .id("log-filter-all")
+                                        .cursor_pointer()
+                                        .rounded(px(999.))
+                                        .border_1()
+                                        .border_color(if sev_filter.is_none() {
+                                            theme::color_alpha(theme::ACCENT, 1.0)
+                                        } else {
+                                            theme::color_alpha(0xffffff, 0.0)
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.report_severity_filter = None;
+                                            cx.notify();
+                                        }))
+                                        .child(theme::pill(
+                                            format!("All ({})", rep.messages.len()),
+                                            PillTone::Neutral,
+                                        )),
+                                )
+                                .when(warn_count > 0, |row| {
+                                    row.child(
+                                        div()
+                                            .id("log-filter-warn")
+                                            .cursor_pointer()
+                                            .rounded(px(999.))
+                                            .border_1()
+                                            .border_color(if sev_filter == Some(Severity::Warning) {
+                                                theme::color_alpha(theme::AMBER, 1.0)
+                                            } else {
+                                                theme::color_alpha(0xffffff, 0.0)
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.report_severity_filter =
+                                                    if this.report_severity_filter
+                                                        == Some(Severity::Warning)
+                                                    {
+                                                        None
+                                                    } else {
+                                                        Some(Severity::Warning)
+                                                    };
+                                                cx.notify();
+                                            }))
+                                            .child(theme::pill(
+                                                format!("Warnings ({warn_count})"),
+                                                PillTone::Amber,
+                                            )),
+                                    )
+                                })
+                                .when(err_count > 0, |row| {
+                                    row.child(
+                                        div()
+                                            .id("log-filter-err")
+                                            .cursor_pointer()
+                                            .rounded(px(999.))
+                                            .border_1()
+                                            .border_color(if sev_filter == Some(Severity::Error) {
+                                                theme::color_alpha(theme::RED, 1.0)
+                                            } else {
+                                                theme::color_alpha(0xffffff, 0.0)
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.report_severity_filter =
+                                                    if this.report_severity_filter
+                                                        == Some(Severity::Error)
+                                                    {
+                                                        None
+                                                    } else {
+                                                        Some(Severity::Error)
+                                                    };
+                                                cx.notify();
+                                            }))
+                                            .child(theme::pill(
+                                                format!("Errors ({err_count})"),
+                                                PillTone::Red,
+                                            )),
+                                    )
+                                }),
+                        )
+                    })
+                    .child(
+                        div()
+                            .w_full()
+                            .max_h(px(220.))
+                            .bg(rgb(theme::BG))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER))
+                            .rounded(px(8.))
+                            .px(px(12.))
+                            .py(px(10.))
+                            .child(
+                                v_flex()
+                                    .id("report-log-scroll")
+                                    .max_h(px(198.))
+                                    .overflow_y_scrollbar()
+                                    .children(filtered_entries),
+                            ),
+                    )
             })
     }
 
-    fn render_workspace(&self, loaded: &LoadedProject, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sticky_convert_bar(
+        &self,
+        loaded: &LoadedProject,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let insp = &loaded.inspection;
-        let plan = &loaded.effect_plan;
         let mono = cx.theme().mono_font_family.clone();
         let color_label = insp
             .working_color_space
@@ -1774,87 +2192,134 @@ impl ConverterApp {
             "Convert & Save...".into()
         };
 
-        let convert_bar = h_flex()
+        let same_format = insp.source_format == self.target_format;
+
+        div()
             .w_full()
             .bg(rgb(theme::SURFACE))
-            .border_1()
+            .border_b_1()
             .border_color(rgb(theme::BORDER))
-            .rounded(px(12.))
-            .px(px(20.))
-            .py(px(16.))
-            .items_center()
-            .justify_between()
-            .flex_wrap()
-            .gap(px(16.))
+            .px(px(22.))
+            .py(px(12.))
             .child(
-                v_flex()
-                    .gap(px(4.))
+                h_flex()
+                    .w_full()
+                    .max_w(px(1320.))
+                    .mx_auto()
+                    .items_center()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap(px(12.))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w(px(280.))
+                            .gap(px(5.))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .w(px(240.))
+                                            .child(Input::new(&self.output_name_input).small()),
+                                    )
+                                    .child(theme::pill(
+                                        insp.source_format.display_name(),
+                                        PillTone::Purple,
+                                    ))
+                                    .child(theme::pill(
+                                        format!("Color: {color_label}"),
+                                        PillTone::Neutral,
+                                    ))
+                                    .when(same_format, |row| {
+                                        row.child(theme::pill(
+                                            "Same as Source Format",
+                                            PillTone::Amber,
+                                        ))
+                                    }),
+                            )
+                            .when_some(insp.source_path.clone(), |el, path| {
+                                el.child(
+                                    div()
+                                        .font_family(mono.clone())
+                                        .text_xs()
+                                        .text_color(rgb(theme::MUTED))
+                                        .child(path),
+                                )
+                            }),
+                    )
                     .child(
                         h_flex()
                             .items_center()
                             .flex_wrap()
-                            .gap(px(10.))
+                            .gap(px(8.))
                             .child(
                                 div()
-                                    .text_size(px(17.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(theme::TEXT))
-                                    .child(insp.name.clone()),
+                                    .text_xs()
+                                    .text_color(rgb(theme::MUTED))
+                                    .child("Convert to:"),
                             )
-                            .child(theme::pill(
-                                insp.source_format.display_name(),
-                                PillTone::Purple,
-                            ))
-                            .child(theme::pill(
-                                format!("Color: {color_label}"),
-                                PillTone::Neutral,
-                            )),
-                    )
-                    .when_some(insp.source_path.clone(), |el, path| {
-                        el.child(
-                            div()
-                                .font_family(mono.clone())
-                                .text_xs()
-                                .text_color(rgb(theme::MUTED))
-                                .child(path),
-                        )
-                    }),
-            )
-            .child(
-                h_flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap(px(10.))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(theme::MUTED))
-                            .child("Convert to:"),
-                    )
-                    .child(div().w(px(270.)).child(Select::new(&self.target_select)))
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap(px(6.))
+                            .child(div().w(px(260.)).child(Select::new(&self.target_select)))
                             .child(
-                                Button::new("convert-btn")
-                                    .primary()
-                                    .label(convert_label)
-                                    .disabled(self.busy || self.selected_seq_ids.is_empty())
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.on_convert(window, cx);
-                                    })),
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        Button::new("convert-btn")
+                                            .primary()
+                                            .label(convert_label)
+                                            .disabled(
+                                                self.busy || self.selected_seq_ids.is_empty(),
+                                            )
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.on_convert(window, cx);
+                                            })),
+                                    )
+                                    .when(self.current_settings(cx).show_shortcut_hints, |el| {
+                                        el.when_some(
+                                            shortcut_hint_badge(CONVERT_KEYSTROKE),
+                                            |el, kbd| el.child(kbd),
+                                        )
+                                    }),
                             )
-                            .when(self.current_settings(cx).show_shortcut_hints, |el| {
-                                el.when_some(shortcut_hint_badge(CONVERT_KEYSTROKE), |el, kbd| {
-                                    el.child(kbd)
-                                })
-                            }),
+                            .child(
+                                Button::new("close-project-btn")
+                                    .small()
+                                    .label("Close")
+                                    .tooltip("Close current project and return to start screen")
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.trigger_close_project(window, cx);
+                                    })),
+                            ),
                     ),
-            );
+            )
+    }
+
+    fn render_workspace(&self, loaded: &LoadedProject, cx: &mut Context<Self>) -> impl IntoElement {
+        let insp = &loaded.inspection;
+        let plan = &loaded.effect_plan;
+        let mono = cx.theme().mono_font_family.clone();
 
         // LEFT COLUMN
-        let sequence_rows = insp.sequences.iter().enumerate().map(|(idx, seq)| {
+        let seq_query = self
+            .seq_search_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        let filtered_seqs: Vec<_> = insp
+            .sequences
+            .iter()
+            .enumerate()
+            .filter(|(_, seq)| {
+                seq_query.is_empty() || seq.name.to_ascii_lowercase().contains(&seq_query)
+            })
+            .collect();
+
+        let sequence_rows = filtered_seqs.into_iter().map(|(idx, seq)| {
             let sid = seq.id.clone();
             let is_selected = self.selected_seq_ids.contains(&sid);
             let specs_line1 = format!(
@@ -2062,6 +2527,24 @@ impl ConverterApp {
                         )
                     })
             })
+            .when(loaded.otioz_embedded_media_count > 0, |panel| {
+                panel.child(
+                    div()
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(8.))
+                        .bg(theme::color_alpha(theme::CYAN, 0.12))
+                        .border_1()
+                        .border_color(theme::color_alpha(theme::CYAN, 0.35))
+                        .text_xs()
+                        .text_color(rgb(theme::CYAN_TEXT))
+                        .child(format!(
+                            "{} media file(s) are embedded inside this .otioz archive. Keep \"Extract embedded .otioz bundle media\" enabled below to unpack and link them next to the exported project.",
+                            loaded.otioz_embedded_media_count
+                        )),
+                )
+            })
             .child(
                 h_flex()
                     .pt(px(4.))
@@ -2072,7 +2555,11 @@ impl ConverterApp {
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(theme::TEXT))
-                            .child("Sequences to Convert"),
+                            .child(format!(
+                                "Sequences to Convert ({}/{})",
+                                self.selected_seq_ids.len(),
+                                insp.sequences.len()
+                            )),
                     )
                     .when(insp.sequences.len() > 1, |hdr| {
                         hdr.child(
@@ -2106,7 +2593,36 @@ impl ConverterApp {
                         )
                     }),
             )
+            .when(insp.sequences.len() > 5, |panel| {
+                panel.child(Input::new(&self.seq_search_input).small())
+            })
             .child(v_flex().gap(px(8.)).children(sequence_rows));
+
+        let auto_flat_target = matches!(
+            self.target_format,
+            NleFormat::OpenTimelineIo | NleFormat::Fcp7Xml | NleFormat::Edl
+        );
+        let limited_edl = self.target_format == NleFormat::Edl;
+        let bins_label = if limited_edl {
+            "Preserve nested project bins (not supported in EDL)"
+        } else {
+            "Preserve nested project bins (Media Pool folders)"
+        };
+        let unused_label = if limited_edl {
+            "Preserve unplaced project bin media (not supported in EDL)"
+        } else {
+            "Preserve unplaced project bin media"
+        };
+        let grades_label = if limited_edl {
+            "Translate color grades (not supported in EDL)"
+        } else {
+            "Translate color grades (Lumetri Basic + Color Wheels ↔ Resolve Primaries)"
+        };
+        let flatten_label = if auto_flat_target {
+            "Flatten nested sequences, compound & multicam clips (auto for this target)"
+        } else {
+            "Flatten nested sequences, compound & multicam clips to source media"
+        };
 
         let options_panel = v_flex()
             .w_full()
@@ -2126,8 +2642,9 @@ impl ConverterApp {
             )
             .child(
                 Checkbox::new("opt-bins")
-                    .checked(self.include_bins)
-                    .label("Preserve nested project bins (Media Pool folders)")
+                    .checked(self.include_bins && !limited_edl)
+                    .disabled(limited_edl)
+                    .label(bins_label)
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
                         this.include_bins = *checked;
                         cx.notify();
@@ -2135,8 +2652,9 @@ impl ConverterApp {
             )
             .child(
                 Checkbox::new("opt-unused-media")
-                    .checked(self.include_unused_media)
-                    .label("Preserve unplaced project bin media")
+                    .checked(self.include_unused_media && !limited_edl)
+                    .disabled(limited_edl)
+                    .label(unused_label)
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
                         this.include_unused_media = *checked;
                         cx.notify();
@@ -2144,10 +2662,9 @@ impl ConverterApp {
             )
             .child(
                 Checkbox::new("opt-lumetri")
-                    .checked(self.include_lumetri)
-                    .label(
-                        "Translate color grades (Lumetri Basic + Color Wheels ↔ Resolve Primaries)",
-                    )
+                    .checked(self.include_lumetri && !limited_edl)
+                    .disabled(limited_edl)
+                    .label(grades_label)
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
                         this.include_lumetri = *checked;
                         cx.notify();
@@ -2182,13 +2699,59 @@ impl ConverterApp {
             )
             .child(
                 Checkbox::new("opt-flatten-nested")
-                    .checked(self.flatten_nested_and_multicam)
-                    .label("Flatten nested sequences, compound & multicam clips to source media")
+                    .checked(self.flatten_nested_and_multicam || auto_flat_target)
+                    .disabled(auto_flat_target)
+                    .label(flatten_label)
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
                         this.flatten_nested_and_multicam = *checked;
                         cx.notify();
                     })),
-            );
+            )
+            .when(loaded.otioz_embedded_media_count > 0, |panel| {
+                panel.child(
+                    Checkbox::new("opt-extract-otioz")
+                        .checked(self.extract_bundle_media)
+                        .label(format!(
+                            "Extract {} embedded .otioz bundle media file(s) alongside output",
+                            loaded.otioz_embedded_media_count
+                        ))
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            this.extract_bundle_media = *checked;
+                            cx.notify();
+                        })),
+                )
+            })
+            .when(limited_edl, |panel| {
+                let selected_timelines = insp
+                    .sequences
+                    .iter()
+                    .filter(|s| {
+                        self.selected_seq_ids.contains(&s.id) && s.kind == SequenceKind::Timeline
+                    })
+                    .count();
+                let edl_file_count = if selected_timelines > 0 {
+                    selected_timelines
+                } else {
+                    self.selected_seq_ids.len()
+                };
+                panel.when(edl_file_count > 1, |panel| {
+                    panel.child(
+                        div()
+                            .w_full()
+                            .px(px(10.))
+                            .py(px(8.))
+                            .rounded(px(8.))
+                            .bg(theme::color_alpha(theme::CYAN, 0.12))
+                            .border_1()
+                            .border_color(theme::color_alpha(theme::CYAN, 0.35))
+                            .text_xs()
+                            .text_color(rgb(theme::CYAN_TEXT))
+                            .child(format!(
+                                "CMX 3600 EDL stores one timeline per file — {edl_file_count} separate .edl files (<name>_<timeline>.edl) will be saved."
+                            )),
+                    )
+                })
+            });
 
         let active_rules = self.active_relink_rules(cx);
         let relink_has_input = self.relink_rows.len() > 1
@@ -2197,7 +2760,9 @@ impl ConverterApp {
             });
         let (relink_matched, relink_total) =
             backend::count_matching_relink_rules(&loaded.project, &active_rules);
-        let detected_prefix = backend::detect_common_media_prefix(&loaded.project);
+        let relink_preview = backend::preview_relink_sample(&loaded.project, &active_rules);
+        // Use the off-thread cached prefix from `LoadedProject` — never `stat()` on the UI thread.
+        let detected_prefix = loaded.detected_prefix.clone();
         let show_remove = self.relink_rows.len() > 1;
 
         let relink_input_rows = self.relink_rows.iter().enumerate().map(|(idx, (rf, rt))| {
@@ -2206,8 +2771,17 @@ impl ConverterApp {
                 .w_full()
                 .items_center()
                 .gap(px(6.))
-                .child(div().flex_1().min_w_0().child(Input::new(rf)))
-                .child(div().flex_1().min_w_0().child(Input::new(rt)))
+                .child(div().flex_1().min_w_0().child(Input::new(rf).small()))
+                .child(div().flex_1().min_w_0().child(Input::new(rt).small()))
+                .child(
+                    Button::new(("relink-browse", idx))
+                        .small()
+                        .icon(IconName::FolderOpen)
+                        .tooltip("Choose destination folder for To prefix")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.on_browse_relink_to(idx, window, cx);
+                        })),
+                )
                 .when(show_remove, |row| {
                     row.child(
                         Button::new(("relink-remove", idx))
@@ -2313,6 +2887,28 @@ impl ConverterApp {
                         ),
                 )
             })
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme::MUTED))
+                            .child("From prefix"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme::MUTED))
+                            .child("To prefix"),
+                    )
+                    .child(div().w(px(28.))),
+            )
             .child(v_flex().w_full().gap(px(8.)).children(relink_input_rows))
             .when(!active_rules.is_empty(), |panel| {
                 let rule_suffix = if active_rules.len() > 1 {
@@ -2333,7 +2929,42 @@ impl ConverterApp {
                         format!("0 of {relink_total} media paths match{rule_suffix}"),
                     )
                 };
-                panel.child(div().text_xs().text_color(color).child(label))
+                panel
+                    .child(div().text_xs().text_color(color).child(label))
+                    .when_some(relink_preview, |panel, (before, after)| {
+                        panel.child(
+                            v_flex()
+                                .w_full()
+                                .px(px(10.))
+                                .py(px(8.))
+                                .rounded(px(8.))
+                                .bg(rgb(theme::BG))
+                                .border_1()
+                                .border_color(rgb(theme::BORDER))
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(theme::MUTED))
+                                        .child("SAMPLE PREVIEW"),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(mono.clone())
+                                        .text_xs()
+                                        .text_color(rgb(theme::MUTED))
+                                        .child(before),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(mono.clone())
+                                        .text_xs()
+                                        .text_color(rgb(theme::GREEN_TEXT))
+                                        .child(format!("→ {after}")),
+                                ),
+                        )
+                    })
             });
 
         let left_column = v_flex()
@@ -2346,6 +2977,12 @@ impl ConverterApp {
 
         // RIGHT COLUMN: Interactive Effect Mapping Review
         let active_filter = self.effect_filter;
+        let effect_query = self
+            .effect_search_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
         let filtered_effects: Vec<_> = plan
             .effects
             .iter()
@@ -2354,6 +2991,11 @@ impl ConverterApp {
                 EffectFilter::NeedsReview => fx.fidelity == MappingFidelity::AskUserSuggested,
                 EffectFilter::Unmapped => fx.fidelity == MappingFidelity::Unmapped,
                 EffectFilter::Native => fx.fidelity == MappingFidelity::NativeAutomatic,
+            })
+            .filter(|fx| {
+                effect_query.is_empty()
+                    || fx.display_name.to_ascii_lowercase().contains(&effect_query)
+                    || fx.match_name.to_ascii_lowercase().contains(&effect_query)
             })
             .collect();
 
@@ -2564,9 +3206,17 @@ impl ConverterApp {
                             .when_some(installed_plugin_banner, |col, txt| {
                                 col.child(
                                     div()
+                                        .id("workspace-plugins-banner")
+                                        .cursor_pointer()
                                         .text_xs()
                                         .text_color(rgb(theme::CYAN_TEXT))
-                                        .child(txt),
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.open_settings_section(
+                                                SettingsSection::Plugins,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(format!("{txt} · View all →")),
                                 )
                             }),
                     )
@@ -2744,6 +3394,9 @@ impl ConverterApp {
                         )
                     }),
             )
+            .when(plan.effects.len() > 5, |col| {
+                col.child(Input::new(&self.effect_search_input).small())
+            })
             .child(fx_body);
 
         v_flex()
@@ -2752,7 +3405,6 @@ impl ConverterApp {
             .when_some(self.report.as_ref(), |el, rep| {
                 el.child(self.render_report_panel(rep, cx))
             })
-            .child(convert_bar)
             .child(
                 h_flex()
                     .w_full()
@@ -2767,6 +3419,14 @@ impl ConverterApp {
 impl Render for ConverterApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let banners = self.render_banners(cx);
+        let sticky_bar: Option<AnyElement> =
+            if self.active_page == ActivePage::Converter {
+                self.loaded
+                    .as_ref()
+                    .map(|loaded| self.render_sticky_convert_bar(loaded, cx).into_any_element())
+            } else {
+                None
+            };
 
         let main_body: AnyElement = match self.active_page {
             ActivePage::Settings => self.settings_view.clone().into_any_element(),
@@ -2782,6 +3442,13 @@ impl Render for ConverterApp {
             .size_full()
             .bg(rgb(theme::BG))
             .text_color(rgb(theme::TEXT))
+            .border_2()
+            .border_color(theme::color_alpha(0xffffff, 0.0))
+            .drag_over::<ExternalPaths>(|style, _, _, _| {
+                style
+                    .border_color(rgb(theme::ACCENT_HOVER))
+                    .bg(theme::color_alpha(theme::ACCENT, 0.06))
+            })
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
                 this.toggle_settings(cx);
                 if this.active_page == ActivePage::Converter {
@@ -2805,9 +3472,9 @@ impl Render for ConverterApp {
                     this.on_convert(window, cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &CloseProject, _, cx| {
+            .on_action(cx.listener(|this, _: &CloseProject, window, cx| {
                 if this.active_page == ActivePage::Converter {
-                    this.trigger_close_project(cx);
+                    this.trigger_close_project(window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &LoadEffectPreset, window, cx| {
@@ -2862,11 +3529,22 @@ impl Render for ConverterApp {
             .on_action(|_: &MinimizeWindow, window, _| window.minimize_window())
             .on_action(|_: &ZoomWindow, window, _| window.zoom_window())
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                if let Some(first) = paths.paths().first() {
+                let list = paths.paths();
+                if let Some(first) = list.first() {
+                    if list.len() > 1 {
+                        this.set_toast(
+                            format!(
+                                "Dropped {} items — opening first project (one project at a time).",
+                                list.len()
+                            ),
+                            cx,
+                        );
+                    }
                     this.open_project_path(first.clone(), window, cx);
                 }
             }))
             .child(self.render_topbar(cx))
+            .when_some(sticky_bar, |shell, bar| shell.child(bar))
             .child(
                 div()
                     .id("main-scroll")

@@ -273,41 +273,100 @@ impl ProjectInspection {
     }
 }
 
-/// Match `from_prefix` against a `/`-normalized path on a path-segment boundary
-/// (case-insensitive, separator-normalized), returning the remaining suffix (either `""`
-/// or starting with `'/'`).
-fn relink_prefix_tail<'a>(
-    norm_path: &'a str,
-    norm_path_lower: &str,
-    from_prefix: &str,
-) -> Option<&'a str> {
-    let from_trimmed = from_prefix.trim();
-    if from_trimmed.is_empty() {
+/// Pre-normalized relink rule so prefix normalization happens once per rule rather than once per clip/asset.
+struct NormalizedRelinkRule<'a> {
+    base_len: usize,
+    base_lower: String,
+    is_root: bool,
+    to_raw: &'a str,
+    to_clean: &'a str,
+    to_uses_backslash: bool,
+}
+
+impl<'a> NormalizedRelinkRule<'a> {
+    fn from_rule(rule: &'a PathRelinkRule) -> Option<Self> {
+        let from_trimmed = rule.from_prefix.trim();
+        if from_trimmed.is_empty() {
+            return None;
+        }
+        let norm_from = from_trimmed.replace('\\', "/");
+        let base = norm_from.trim_end_matches('/');
+        let is_root = base.is_empty();
+        let base_lower = base.to_ascii_lowercase();
+        let to_raw = rule.to_prefix.trim();
+        let to_uses_backslash = to_raw.contains('\\') && !to_raw.contains('/');
+        let to_clean = to_raw.trim_end_matches(['/', '\\']);
+        Some(Self {
+            base_len: base.len(),
+            base_lower,
+            is_root,
+            to_raw,
+            to_clean,
+            to_uses_backslash,
+        })
+    }
+
+    fn match_tail<'p>(&self, norm_path: &'p str, norm_path_lower: &str) -> Option<&'p str> {
+        if self.is_root {
+            return norm_path.starts_with('/').then_some(norm_path);
+        }
+        if !norm_path_lower.starts_with(&self.base_lower) {
+            return None;
+        }
+        let rest = &norm_path[self.base_len..];
+        if rest.is_empty() || rest.starts_with('/') {
+            Some(rest)
+        } else {
+            None
+        }
+    }
+
+    fn format_rewritten(&self, tail: &str) -> String {
+        let formatted_tail = if self.to_uses_backslash {
+            std::borrow::Cow::Owned(tail.replace('/', "\\"))
+        } else {
+            std::borrow::Cow::Borrowed(tail)
+        };
+        if self.to_clean.is_empty() {
+            if !formatted_tail.is_empty() {
+                formatted_tail.into_owned()
+            } else {
+                self.to_raw.to_string()
+            }
+        } else {
+            format!("{}{}", self.to_clean, formatted_tail)
+        }
+    }
+}
+
+/// Preview how `path` would be rewritten by the first matching rule in `rules`.
+/// Returns `Some(rewritten_path)` if any rule matches, or `None` otherwise.
+pub fn preview_relink_path(path: &str, rules: &[PathRelinkRule]) -> Option<String> {
+    if path.is_empty() || rules.is_empty() {
         return None;
     }
-    let norm_from = from_trimmed.replace('\\', "/");
-    let base = norm_from.trim_end_matches('/');
-    if base.is_empty() {
-        // Root prefix ("/" or "\\"): match absolute POSIX paths
-        return norm_path.starts_with('/').then_some(norm_path);
+    let norm_path = path.replace('\\', "/");
+    let norm_path_lower = norm_path.to_ascii_lowercase();
+    for rule in rules {
+        let Some(nr) = NormalizedRelinkRule::from_rule(rule) else {
+            continue;
+        };
+        if let Some(tail) = nr.match_tail(&norm_path, &norm_path_lower) {
+            return Some(nr.format_rewritten(tail));
+        }
     }
-    let base_lower = base.to_ascii_lowercase();
-    if !norm_path_lower.starts_with(&base_lower) {
-        return None;
-    }
-    let rest = &norm_path[base.len()..];
-    if rest.is_empty() || rest.starts_with('/') {
-        Some(rest)
-    } else {
-        None
-    }
+    None
 }
 
 /// Apply path prefix relinking rules to all media references in a project clone.
 /// Matches prefixes case-insensitively on directory boundaries with normalized `/` / `\`
 /// separators so Windows and POSIX paths relink reliably across platforms.
 pub fn apply_relink_rules(project: &mut Project, rules: &[PathRelinkRule]) {
-    if rules.is_empty() {
+    let normalized: Vec<NormalizedRelinkRule<'_>> = rules
+        .iter()
+        .filter_map(NormalizedRelinkRule::from_rule)
+        .collect();
+    if normalized.is_empty() {
         return;
     }
     let rewrite = |path: &mut String| {
@@ -316,29 +375,11 @@ pub fn apply_relink_rules(project: &mut Project, rules: &[PathRelinkRule]) {
         }
         let norm_path = path.replace('\\', "/");
         let norm_path_lower = norm_path.to_ascii_lowercase();
-        for rule in rules {
-            let Some(tail) = relink_prefix_tail(&norm_path, &norm_path_lower, &rule.from_prefix)
-            else {
-                continue;
-            };
-            let to = rule.to_prefix.trim();
-            let to_uses_backslash = to.contains('\\') && !to.contains('/');
-            let to_clean = to.trim_end_matches(['/', '\\']);
-            let formatted_tail = if to_uses_backslash {
-                tail.replace('/', "\\")
-            } else {
-                tail.to_string()
-            };
-            if to_clean.is_empty() {
-                if !formatted_tail.is_empty() {
-                    *path = formatted_tail;
-                } else {
-                    *path = to.to_string();
-                }
-            } else {
-                *path = format!("{to_clean}{formatted_tail}");
+        for nr in &normalized {
+            if let Some(tail) = nr.match_tail(&norm_path, &norm_path_lower) {
+                *path = nr.format_rewritten(tail);
+                break;
             }
-            break;
         }
     };
     for asset in &mut project.media_assets {
@@ -374,12 +415,11 @@ pub fn count_matching_relink_rules(project: &Project, rules: &[PathRelinkRule]) 
         .iter()
         .filter(|a| !a.path.is_empty())
         .count();
-    let active_rules: Vec<&str> = rules
+    let normalized: Vec<NormalizedRelinkRule<'_>> = rules
         .iter()
-        .map(|r| r.from_prefix.trim())
-        .filter(|n| !n.is_empty())
+        .filter_map(NormalizedRelinkRule::from_rule)
         .collect();
-    if active_rules.is_empty() {
+    if normalized.is_empty() {
         return (0, total);
     }
     let matched = project
@@ -391,12 +431,38 @@ pub fn count_matching_relink_rules(project: &Project, rules: &[PathRelinkRule]) 
             }
             let norm = a.path.replace('\\', "/");
             let norm_lower = norm.to_ascii_lowercase();
-            active_rules
+            normalized
                 .iter()
-                .any(|from| relink_prefix_tail(&norm, &norm_lower, from).is_some())
+                .any(|nr| nr.match_tail(&norm, &norm_lower).is_some())
         })
         .count();
     (matched, total)
+}
+
+/// Suggest the most useful common directory prefix from an already-computed `ProjectInspection`
+/// without performing any filesystem `stat()` calls.
+pub fn detect_common_media_prefix_from_inspection(inspection: &ProjectInspection) -> Option<String> {
+    let non_empty: Vec<&str> = inspection
+        .media_preview
+        .iter()
+        .map(|m| m.path.as_str())
+        .filter(|p| !p.trim().is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return None;
+    }
+    let missing: Vec<&str> = inspection
+        .media_preview
+        .iter()
+        .filter(|m| !m.exists_on_disk && !m.path.trim().is_empty())
+        .map(|m| m.path.as_str())
+        .collect();
+    let candidates = if missing.is_empty() {
+        &non_empty
+    } else {
+        &missing
+    };
+    detect_common_prefix_from_paths(candidates)
 }
 
 /// Suggest the most useful common directory prefix across a project's missing media paths
@@ -422,6 +488,10 @@ pub fn detect_common_media_prefix(project: &Project) -> Option<String> {
     } else {
         &missing
     };
+    detect_common_prefix_from_paths(candidates)
+}
+
+fn detect_common_prefix_from_paths(candidates: &[&str]) -> Option<String> {
 
     let dir_of = |raw: &str| -> (bool, bool, Vec<String>) {
         let uses_bs = raw.contains('\\') && !raw.contains('/');

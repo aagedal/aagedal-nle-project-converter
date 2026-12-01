@@ -962,10 +962,6 @@ pub fn build_grade_and_effects_body(
     Some(body)
 }
 
-pub(crate) fn unwrap_drx_body_pub(body_hex: &str) -> Option<Vec<u8>> {
-    unwrap_drx_body(body_hex)
-}
-
 fn unwrap_drx_body(body_hex: &str) -> Option<Vec<u8>> {
     let raw = hex_decode(body_hex).ok()?;
     if raw.len() < 2 {
@@ -983,15 +979,24 @@ fn unwrap_drx_body(body_hex: &str) -> Option<Vec<u8>> {
     }
 }
 
+/// Decode a Resolve `<pLmVerTable><Body>` hex string (`0x80` raw or `0x81` zstd) once into
+/// top-level DRX protobuf fields so multiple extractors can inspect it without re-decoding.
+pub fn decode_drx_body_top(body_hex: &str) -> Option<Vec<ProtoField>> {
+    let proto_bytes = unwrap_drx_body(body_hex)?;
+    decode_protobuf(&proto_bytes).ok()
+}
+
 /// Decode Resolve `<pLmVerTable><Body>` (`0x80` raw or `0x81` zstd) Primary Corrector serial nodes
 /// into ordered `LumetriData` structs (Primaries – Color Wheels ↔ Lumetri Basic + Color Wheels).
 pub fn parse_resolve_grade_nodes(body_hex: &str) -> Vec<LumetriData> {
-    let Some(proto_bytes) = unwrap_drx_body(body_hex) else {
+    let Some(top) = decode_drx_body_top(body_hex) else {
         return Vec::new();
     };
-    let Ok(top) = decode_protobuf(&proto_bytes) else {
-        return Vec::new();
-    };
+    parse_resolve_grade_nodes_from_top(&top)
+}
+
+/// Parse Primary Corrector serial nodes from pre-decoded top-level DRX protobuf fields.
+pub fn parse_resolve_grade_nodes_from_top(top: &[ProtoField]) -> Vec<LumetriData> {
     let Some(f1_bytes) = top.iter().find_map(|f| {
         if f.number == 1
             && let ProtoValue::Bytes(b) = &f.value
@@ -1439,20 +1444,22 @@ fn extract_primary_corrector_params(f9_bytes: &[u8]) -> ExtractedPrimaryParams {
 /// Inspect a Resolve `<pLmVerTable><Body>` hex string (`0x80` raw or `0x81` zstd)
 /// and return `true` if Inspector Stabilization (node `f3`, corrector `f9.f1.f1 == 10`) is present.
 pub fn has_resolve_stabilization(body_hex: &str) -> bool {
-    let Some(proto_bytes) = unwrap_drx_body(body_hex) else {
+    let Some(top) = decode_drx_body_top(body_hex) else {
         return false;
     };
-    let Ok(top) = decode_protobuf(&proto_bytes) else {
-        return false;
-    };
+    has_resolve_stabilization_from_top(&top)
+}
+
+/// Inspect pre-decoded top-level DRX protobuf fields for Inspector Stabilization.
+pub fn has_resolve_stabilization_from_top(top: &[ProtoField]) -> bool {
     for f in top {
         if f.number != 3 {
             continue;
         }
-        let ProtoValue::Bytes(node_bytes) = f.value else {
+        let ProtoValue::Bytes(node_bytes) = &f.value else {
             continue;
         };
-        let Ok(node_fields) = decode_protobuf(&node_bytes) else {
+        let Ok(node_fields) = decode_protobuf(node_bytes) else {
             continue;
         };
         for nf in node_fields {

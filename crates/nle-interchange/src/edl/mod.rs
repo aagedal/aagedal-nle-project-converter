@@ -296,4 +296,106 @@ M2   AX       -024.0          01:00:10:00
             "Søndag_Å_Klipp.mov"
         );
     }
+
+    #[test]
+    fn exports_multiple_selected_timelines_as_separate_edl_files() {
+        let dir = std::env::temp_dir().join("aagedal_edl_multi_timeline_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let base_out = dir.join("ShowExport.edl");
+
+        let mk_seq = |id: &str, name: &str, kind: SequenceKind, clip_name: &str| Sequence {
+            id: id.into(),
+            name: name.into(),
+            kind,
+            width: 1920,
+            height: 1080,
+            frame_rate: Rational::FPS_25,
+            duration_frames: 100,
+            start_tc_frame: 90_000,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![Track {
+                index: 1,
+                kind: TrackKind::Video,
+                name: "V1".into(),
+                enabled: true,
+                locked: false,
+                muted: false,
+                solo: false,
+                audio_channels: 0,
+                output_bus_id: None,
+                extra_output_bus_ids: Vec::new(),
+                send_bus_ids: Vec::new(),
+                clips: vec![Clip {
+                    id: format!("c_{id}"),
+                    name: clip_name.into(),
+                    media_id: format!("m_{id}"),
+                    media_path: format!("/Media/{clip_name}"),
+                    start_frame: 0,
+                    end_frame: 100,
+                    source_in_frame: 0,
+                    source_out_frame: 100,
+                    ..Default::default()
+                }],
+                transitions: Vec::new(),
+                markers: Vec::new(),
+            }],
+            audio_tracks: Vec::new(),
+            subtitle_tracks: Vec::new(),
+            audio_buses: Vec::new(),
+            markers: Vec::new(),
+            metadata: BTreeMap::new(),
+        };
+
+        let proj = Project {
+            name: "MultiShow".into(),
+            source_format: NleFormat::PremierePro,
+            sequences: vec![
+                mk_seq("s1", "Ep01 / Main", SequenceKind::Timeline, "A001.mov"),
+                mk_seq("s2", "Ep01 / Main", SequenceKind::Timeline, "B002.mov"),
+                mk_seq("s3", "Trailer", SequenceKind::Timeline, "C003.mov"),
+                mk_seq(
+                    "helper",
+                    "UnusedCompound",
+                    SequenceKind::CompoundClip,
+                    "D004.mov",
+                ),
+            ],
+            ..Default::default()
+        };
+
+        let rep = write_edl_file(
+            &proj,
+            &base_out,
+            &ConversionOptions {
+                target_format: NleFormat::Edl,
+                ..Default::default()
+            },
+        )
+        .expect("multi-timeline EDL export");
+
+        // All 3 regular timelines exported; helper CompoundClip omitted when regular timelines exist
+        assert_eq!(rep.sequences_converted, 3);
+        assert_eq!(rep.video_clips_converted, 3);
+        assert!(rep.messages.iter().any(|m| m.code == "EDL_MULTI_FILE_EXPORT"));
+
+        let f1 = dir.join("ShowExport_Ep01 _ Main.edl");
+        let f2 = dir.join("ShowExport_Ep01 _ Main_2.edl");
+        let f3 = dir.join("ShowExport_Trailer.edl");
+        assert!(f1.exists(), "expected {f1:?} to exist");
+        assert!(f2.exists(), "expected {f2:?} to exist");
+        assert!(f3.exists(), "expected {f3:?} to exist");
+        assert!(!base_out.exists(), "single base stub should not be created");
+        assert_eq!(rep.output_path, f1.to_string_lossy());
+
+        let r1 = read_edl_file(&f1).expect("read f1");
+        let r2 = read_edl_file(&f2).expect("read f2");
+        let r3 = read_edl_file(&f3).expect("read f3");
+        assert_eq!(r1.sequences[0].video_tracks[0].clips[0].name, "A001.mov");
+        assert_eq!(r2.sequences[0].video_tracks[0].clips[0].name, "B002.mov");
+        assert_eq!(r3.sequences[0].video_tracks[0].clips[0].name, "C003.mov");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

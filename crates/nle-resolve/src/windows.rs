@@ -953,12 +953,20 @@ pub fn parse_resolve_ofx_and_windows(
     fallback_w: u32,
     fallback_h: u32,
 ) -> Vec<EffectInstance> {
-    let Some(proto_bytes) = crate::grade::unwrap_drx_body_pub(body_hex) else {
+    let Some(top) = crate::grade::decode_drx_body_top(body_hex) else {
         return Vec::new();
     };
-    let Ok(top) = decode_protobuf(&proto_bytes) else {
-        return Vec::new();
-    };
+    parse_resolve_ofx_and_windows_from_top(&top, clip_in_frame, clip_fps, fallback_w, fallback_h)
+}
+
+/// Parse Color Page OpenFX, Power Windows, and Magic Mask nodes from pre-decoded top-level DRX fields.
+pub fn parse_resolve_ofx_and_windows_from_top(
+    top: &[ProtoField],
+    clip_in_frame: i64,
+    clip_fps: f64,
+    fallback_w: u32,
+    fallback_h: u32,
+) -> Vec<EffectInstance> {
     let Some(f1_bytes) = top.iter().find_map(|f| match (&f.number, &f.value) {
         (1, ProtoValue::Bytes(b)) => Some(b.as_slice()),
         _ => None,

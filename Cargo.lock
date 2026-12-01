@@ -4309,7 +4309,6 @@ version = "0.4.0-beta.1"
 dependencies = [
  "nle-core",
  "roxmltree 0.20.0",
- "serde",
  "serde_json",
  "uuid",
  "zip",
@@ -4333,10 +4332,8 @@ version = "0.4.0-beta.1"
 dependencies = [
  "flate2",
  "nle-core",
- "regex",
  "roxmltree 0.20.0",
  "ruzstd",
- "serde",
  "uuid",
  "zip",
 ]

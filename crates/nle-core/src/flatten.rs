@@ -33,6 +33,18 @@ pub fn flatten_nested_and_multicam_clips(project: &mut Project) -> FlattenSummar
         return summary;
     }
 
+    // Fast path: avoid deep-cloning all sequences when no clip references a nested container.
+    let has_nested_clips = project.sequences.iter().any(|seq| {
+        seq.video_tracks
+            .iter()
+            .chain(seq.audio_tracks.iter())
+            .flat_map(|t| t.clips.iter())
+            .any(|c| c.source_kind.is_nested_container())
+    });
+    if !has_nested_clips {
+        return summary;
+    }
+
     // Snapshot original sequences for immutable lookup while mutating target sequences.
     let seq_snapshot: HashMap<String, Sequence> = project
         .sequences

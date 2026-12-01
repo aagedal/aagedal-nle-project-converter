@@ -24,6 +24,8 @@ impl DefaultEffectPolicy {
     ];
 }
 
+pub const MAX_RECENT_PROJECTS: usize = 6;
+
 /// Persistent user settings for Aagedal NLE Project Converter.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -34,6 +36,7 @@ pub struct AppSettings {
     pub show_shortcut_hints: bool,
     pub remember_last_directory: bool,
     pub last_directory: Option<String>,
+    pub recent_projects: Vec<String>,
 
     // Default conversion options applied to new sessions / projects
     pub default_include_bins: bool,
@@ -43,6 +46,7 @@ pub struct AppSettings {
     pub default_include_lumetri: bool,
     pub default_inject_fx_markers: bool,
     pub default_flatten_nested: bool,
+    pub default_extract_bundle_media: bool,
 
     // Default media path relinker rules
     pub auto_fill_relink: bool,
@@ -59,6 +63,7 @@ impl Default for AppSettings {
             show_shortcut_hints: true,
             remember_last_directory: true,
             last_directory: None,
+            recent_projects: Vec::new(),
             default_include_bins: true,
             default_include_unused_media: true,
             default_include_markers: true,
@@ -66,6 +71,7 @@ impl Default for AppSettings {
             default_include_lumetri: true,
             default_inject_fx_markers: true,
             default_flatten_nested: false,
+            default_extract_bundle_media: true,
             auto_fill_relink: true,
             default_relink_from: String::new(),
             default_relink_to: String::new(),
@@ -114,6 +120,20 @@ impl AppSettings {
             .map(PathBuf::from)
             .filter(|p| p.is_dir())
     }
+
+    pub fn record_recent_project(&mut self, path: &Path) -> bool {
+        let path_str = path.to_string_lossy().into_owned();
+        if path_str.trim().is_empty() {
+            return false;
+        }
+        if self.recent_projects.first().map(String::as_str) == Some(path_str.as_str()) {
+            return false;
+        }
+        self.recent_projects.retain(|p| p != &path_str);
+        self.recent_projects.insert(0, path_str);
+        self.recent_projects.truncate(MAX_RECENT_PROJECTS);
+        true
+    }
 }
 
 /// GPUI Global wrapper around `AppSettings`.
@@ -158,5 +178,32 @@ mod tests {
         assert_eq!(parsed.default_target_format, NleFormat::DaVinciResolve);
         assert!(parsed.default_include_bins);
         assert!(parsed.show_shortcut_hints);
+        assert!(parsed.default_extract_bundle_media);
+        assert!(parsed.recent_projects.is_empty());
+    }
+
+    #[test]
+    fn recent_projects_deduplicates_and_caps_at_max() {
+        let mut s = AppSettings::default();
+        for i in 0..8 {
+            assert!(s.record_recent_project(Path::new(&format!("/tmp/proj_{i}.prproj"))));
+        }
+        assert_eq!(s.recent_projects.len(), MAX_RECENT_PROJECTS);
+        assert_eq!(s.recent_projects[0], "/tmp/proj_7.prproj");
+
+        // Re-recording the most recent entry is a no-op
+        assert!(!s.record_recent_project(Path::new("/tmp/proj_7.prproj")));
+
+        // Re-recording an older entry promotes it to the front without duplicates
+        assert!(s.record_recent_project(Path::new("/tmp/proj_3.prproj")));
+        assert_eq!(s.recent_projects.len(), MAX_RECENT_PROJECTS);
+        assert_eq!(s.recent_projects[0], "/tmp/proj_3.prproj");
+        assert_eq!(
+            s.recent_projects
+                .iter()
+                .filter(|p| p.as_str() == "/tmp/proj_3.prproj")
+                .count(),
+            1
+        );
     }
 }

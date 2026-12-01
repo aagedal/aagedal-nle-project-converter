@@ -197,7 +197,7 @@ struct PrprojBuilder<'a> {
     options: &'a ConversionOptions,
     source_format: NleFormat,
     next_id: u64,
-    elements: Vec<String>,
+    xml_out: String,
     /// Media lookup by asset ID, and fallback lookup by normalized path.
     media_by_id: HashMap<String, MediaHandle>,
     media_by_path: HashMap<String, MediaHandle>,
@@ -210,11 +210,15 @@ struct PrprojBuilder<'a> {
 
 impl<'a> PrprojBuilder<'a> {
     fn new(project: &Project, options: &'a ConversionOptions) -> Self {
+        let mut xml_out = String::with_capacity(64 * 1024);
+        xml_out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n");
+        xml_out.push_str("<PremiereData Version=\"3\">\n");
+        xml_out.push_str("\t<Project ObjectRef=\"1\" />\n");
         Self {
             options,
             source_format: project.source_format,
             next_id: 2, // ObjectID 1 is reserved for <Project ObjectID="1">
-            elements: Vec::new(),
+            xml_out,
             media_by_id: HashMap::new(),
             media_by_path: HashMap::new(),
             seq_handles: HashMap::new(),
@@ -229,22 +233,15 @@ impl<'a> PrprojBuilder<'a> {
     }
 
     fn push(&mut self, xml: String) {
-        self.elements.push(xml);
+        self.xml_out.push_str(&xml);
+        if !xml.ends_with('\n') {
+            self.xml_out.push('\n');
+        }
     }
 
-    fn finish_xml(self) -> String {
-        let mut out = String::with_capacity(self.elements.len() * 256 + 1024);
-        out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n");
-        out.push_str("<PremiereData Version=\"3\">\n");
-        out.push_str("\t<Project ObjectRef=\"1\" />\n");
-        for el in self.elements {
-            out.push_str(&el);
-            if !el.ends_with('\n') {
-                out.push('\n');
-            }
-        }
-        out.push_str("</PremiereData>\n");
-        out
+    fn finish_xml(mut self) -> String {
+        self.xml_out.push_str("</PremiereData>\n");
+        self.xml_out
     }
 
     fn build(&mut self, project: &Project, sequences: &[&Sequence]) -> NleResult<ConversionReport> {
@@ -5793,17 +5790,6 @@ fn format_premiere_par(par: f64) -> String {
     format!("{num},10000")
 }
 
-fn xml_escape(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            _ => out.push(ch),
-        }
-    }
-    out
+fn xml_escape(input: &str) -> std::borrow::Cow<'_, str> {
+    nle_core::xml_escape(input)
 }

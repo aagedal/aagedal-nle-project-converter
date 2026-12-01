@@ -4,9 +4,9 @@ use nle_core::{
     Severity, Transition, flatten_nested_and_multicam_clips, frames_to_timecode,
 };
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub struct EdlWriter;
 
@@ -25,9 +25,13 @@ impl ProjectWriter for EdlWriter {
     }
 }
 
-/// Write a CMX 3600 `.edl` file from the canonical `Project` IR.
+/// Write CMX 3600 `.edl` file(s) from the canonical `Project` IR.
 /// Automatically flattens nested/compound/multicam clips into source media clips and exports the
 /// primary video track (`V1`) plus audio tracks (`A1`–`A4`), dissolves, `M2` retiming, and markers.
+///
+/// When multiple timelines are selected, each timeline is automatically written to its own
+/// sibling `.edl` file (`<stem>_<timeline_name>.edl`) because CMX 3600 EDL stores one timeline
+/// per file.
 pub fn write_edl_file(
     project: &Project,
     output_path: &Path,
@@ -60,32 +64,167 @@ pub fn write_edl_file(
             .filter(|s| options.selected_sequence_ids.contains(&s.id))
             .collect()
     };
-    let seq = selected
+    if selected.is_empty() {
+        return Err(NleError::InvalidFormat(
+            "No sequences selected for EDL export".into(),
+        ));
+    }
+
+    // Prefer regular timelines when any are selected so flattened helper compound/multicam
+    // sequences don't produce unwanted extra EDL files; fall back to all selected if none are timelines.
+    let timelines: Vec<&Sequence> = selected
         .iter()
         .copied()
-        .find(|s| s.kind == SequenceKind::Timeline)
-        .or_else(|| selected.first().copied())
-        .ok_or_else(|| NleError::InvalidFormat("No sequences selected for EDL export".into()))?;
-
-    let skipped_timelines: Vec<&str> = selected
-        .iter()
-        .filter(|s| s.id != seq.id && s.kind == SequenceKind::Timeline)
-        .map(|s| s.name.as_str())
+        .filter(|s| s.kind == SequenceKind::Timeline)
         .collect();
-    if !skipped_timelines.is_empty() {
+    let targets: Vec<&Sequence> = if timelines.is_empty() {
+        selected
+    } else {
+        timelines
+    };
+
+    let assets_by_id: HashMap<&str, &MediaAsset> = project
+        .media_assets
+        .iter()
+        .map(|a| (a.id.as_str(), a))
+        .collect();
+    let assets_by_path: HashMap<&str, &MediaAsset> = project
+        .media_assets
+        .iter()
+        .filter(|a| !a.path.is_empty())
+        .map(|a| (a.path.as_str(), a))
+        .collect();
+
+    if let Some(parent) = output_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    let output_paths: Vec<PathBuf> = if targets.len() == 1 {
+        vec![output_path.to_path_buf()]
+    } else {
+        build_multi_edl_paths(output_path, &targets)
+    };
+
+    let mut total_v = 0usize;
+    let mut total_a = 0usize;
+    let mut total_markers = 0usize;
+
+    for (seq, dest_path) in targets.iter().zip(output_paths.iter()) {
+        let (edl_text, v_count, a_count, m_count) =
+            render_single_edl_sequence(seq, &assets_by_id, &assets_by_path, options, &mut messages);
+        fs::write(dest_path, edl_text)?;
+        total_v += v_count;
+        total_a += a_count;
+        total_markers += m_count;
+    }
+
+    if output_paths.len() > 1 {
+        let names: Vec<String> = output_paths
+            .iter()
+            .map(|p| {
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect();
         messages.push(ConversionMessage {
-            severity: Severity::Warning,
-            code: "EDL_SINGLE_SEQUENCE".into(),
+            severity: Severity::Info,
+            code: "EDL_MULTI_FILE_EXPORT".into(),
             message: format!(
-                "CMX 3600 EDL (.edl) stores one timeline per file: exported '{}'; skipped {} other selected timeline(s).",
-                seq.name,
-                skipped_timelines.len()
+                "CMX 3600 EDL (.edl) stores one timeline per file: automatically exported {} selected timelines as separate files ({}).",
+                output_paths.len(),
+                names.join(", ")
             ),
-            sequence: Some(seq.name.clone()),
+            sequence: None,
             clip: None,
         });
     }
 
+    let primary_output = output_paths
+        .first()
+        .cloned()
+        .unwrap_or_else(|| output_path.to_path_buf());
+
+    Ok(ConversionReport {
+        output_path: primary_output.to_string_lossy().into_owned(),
+        source_format: project.source_format,
+        target_format: NleFormat::Edl,
+        sequences_converted: targets.len(),
+        video_clips_converted: total_v,
+        audio_clips_converted: total_a,
+        media_assets_linked: project.media_assets.len(),
+        bins_created: 0,
+        markers_written: total_markers,
+        grades_attached: 0,
+        effect_markers_injected: 0,
+        messages,
+    })
+}
+
+fn sanitize_edl_filename_part(raw: &str, fallback_idx: usize) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_control() || "\\/:*?\"<>|".contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        format!("Timeline_{}", fallback_idx + 1)
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn build_multi_edl_paths(output_path: &Path, targets: &[&Sequence]) -> Vec<PathBuf> {
+    let parent = output_path.parent().unwrap_or_else(|| Path::new(""));
+    let base_stem = output_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let ext = output_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("edl");
+
+    let mut used_lower: HashSet<String> = HashSet::with_capacity(targets.len());
+    let mut paths = Vec::with_capacity(targets.len());
+
+    for (idx, seq) in targets.iter().enumerate() {
+        let seq_part = sanitize_edl_filename_part(&seq.name, idx);
+        let candidate_stem = if base_stem.is_empty() {
+            seq_part
+        } else {
+            format!("{base_stem}_{seq_part}")
+        };
+
+        let mut unique_stem = candidate_stem.clone();
+        let mut suffix = 2usize;
+        while !used_lower.insert(unique_stem.to_ascii_lowercase()) {
+            unique_stem = format!("{candidate_stem}_{suffix}");
+            suffix += 1;
+        }
+        paths.push(parent.join(format!("{unique_stem}.{ext}")));
+    }
+    paths
+}
+
+fn render_single_edl_sequence(
+    seq: &Sequence,
+    assets_by_id: &HashMap<&str, &MediaAsset>,
+    assets_by_path: &HashMap<&str, &MediaAsset>,
+    options: &ConversionOptions,
+    messages: &mut Vec<ConversionMessage>,
+) -> (String, usize, usize, usize) {
     let extra_video_tracks = seq
         .video_tracks
         .iter()
@@ -104,18 +243,6 @@ pub fn write_edl_file(
             clip: None,
         });
     }
-
-    let assets_by_id: HashMap<&str, &MediaAsset> = project
-        .media_assets
-        .iter()
-        .map(|a| (a.id.as_str(), a))
-        .collect();
-    let assets_by_path: HashMap<&str, &MediaAsset> = project
-        .media_assets
-        .iter()
-        .filter(|a| !a.path.is_empty())
-        .map(|a| (a.path.as_str(), a))
-        .collect();
 
     let fps = seq.frame_rate;
     let is_df = fps.is_ntsc() && matches!(fps.timebase(), 30 | 60);
@@ -385,27 +512,7 @@ pub fn write_edl_file(
         });
     }
 
-    if let Some(parent) = output_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(output_path, out)?;
-
-    Ok(ConversionReport {
-        output_path: output_path.to_string_lossy().into_owned(),
-        source_format: project.source_format,
-        target_format: NleFormat::Edl,
-        sequences_converted: 1,
-        video_clips_converted: total_v,
-        audio_clips_converted: total_a,
-        media_assets_linked: project.media_assets.len(),
-        bins_created: 0,
-        markers_written: total_markers,
-        grades_attached: 0,
-        effect_markers_injected: 0,
-        messages,
-    })
+    (out, total_v, total_a, total_markers)
 }
 
 fn emit_m2_and_comments(

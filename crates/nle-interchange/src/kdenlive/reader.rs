@@ -43,7 +43,7 @@ pub fn parse_kdenlive_str(xml: &str, default_name: &str) -> NleResult<Project> {
     parse_kdenlive_str_with_base(xml, default_name, None)
 }
 
-fn parse_kdenlive_str_with_base(
+pub(crate) fn parse_kdenlive_str_with_base(
     xml: &str,
     default_name: &str,
     project_file_path: Option<&Path>,

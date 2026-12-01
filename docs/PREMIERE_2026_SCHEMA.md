@@ -137,14 +137,15 @@ Verified directly against live **Adobe Premiere Pro 2026** exports (`MaskAndTrac
 - **Built-in Censoring Effects**:
   - **Gaussian Blur**: `<MatchName>AE.Impact_Blur_FX</MatchName>` (`ParameterID=3` `Amount`, `4` `Thickness`, `5` `Uniform Blur`; legacy `AE.ADBE Gaussian Blur 2` `Blurriness` is also read).
   - **Mosaic**: `<MatchName>AE.Impact_Mosaic_FX</MatchName>` (`ParameterID=4` `Num. Tiles`, `16` `Tile Height`, `15` `Tile Roundness`; legacy `AE.ADBE Mosaic` is also read).
-- **Mask Attachment (`<SubComponents>`)**:
+- **Mask Attachment (`<SubComponents>` — verified against `Lumetri_Masks.prproj`)**:
   - Masks attach under `<VideoFilterComponent><SubComponents Version="1"><SubComponent ObjectRef="..."/>` as `<VideoFilterComponent>` children with `<MatchName>AE.ADBE AEMask2</MatchName>`.
+  - **Effect-assigned vs. Unassigned masks**: Effect-assigned `<SubComponent>` masks MUST omit `<ID>` and instead carry `<InstanceName>01</InstanceName>`, `<InstanceName>02</InstanceName>`, …, the 112-byte `kcin` `<PremiereFilterPrivateData>` (with `BinaryHash`), and all 35 `AEMask2` params (`Index="0"`..`Index="34"`) using `PointComponentParam` `ClassID="ca81d347-309b-44d2-acc7-1c572efb973c" Version="4"` and `ArbVideoComponentParam` `ClassID="313e54d4-6903-49ad-b0bf-8262cdd10f4e" Version="3"` (`ParameterControlType=22`). The parent filter records `<BE.VideoFilterComponent.NextComponentNumber>{count + 1}</BE.VideoFilterComponent.NextComponentNumber>`. Unassigned masks live in `<VideoClipTrackItem><SelectionComponents>` with `<ID>1</ID>` and `<Intrinsic>true</Intrinsic>`.
   - **`ParameterID = 21` (`Blend Mode`, `0..=2`)**: `0` = **Add**, `1` = **Subtract**, `2` = **Intersect**.
   - **`ParameterID = 17` (bool)**: **Inverted** (`true` / `false`). Note: `Intersect + Inverted` is mathematically equivalent to `Subtract`.
-  - **`ParameterID = 22` (`Type`, `0..=4`)**: `1` = **Ellipse**, `2` = **Rectangle / Quad**, `4` = **Object Mask (AI)**.
+  - **`ParameterID = 22` (`Type`, `0..=4`)**: `1` = **Ellipse**, `2` = **Rectangle / Quad**, `3` = **Freeform / Pen Bezier**, `4` = **Object Mask (AI)**.
   - **Transform & Style**: `Position` (`9`), `Anchor Point` (`10`), `Scale` (`11`), `Rotation` (`12`), `Feather` (`14`), `Opacity` (`15`), `Expansion` (`16`), `Scale Height` (`26`), `Scale Width` (`27`), `Uniform Scale` (`28`).
 - **`Path` Binary Format (`ArbVideoComponentParam`, `ParameterID = 7`)**:
-  - 21-byte header: `u32le version(2)`, `u32le num_paths(1)`, 5-byte tag (`56 79 00 00 00`), `u32le subpath_ver(2)`, `u32le num_vertices`.
+  - 21-byte header: `u32le version(2)`, `u32le num_paths(1)`, `0x56` (`'V'`) + `u32le subpath_byte_len` (`8 + num_vertices * 28 + 1`, e.g. `0x79` for 4 vertices, `0x95` for 5 vertices), `u32le subpath_ver(2)`, `u32le num_vertices`.
   - Per vertex (28 bytes): `u32le smooth_flag` (`1` = cubic Bezier, `0` = sharp corner) + 6 × `f32le` `(x, y, in_x, in_y, out_x, out_y)` in **normalized `[0..1]` frame coordinates (`+X` right, `+Y` down)**, using absolute tangent handle positions (ellipses use $\kappa = 4(\sqrt{2}-1)/3 \approx 0.55228475$).
   - Trailing `u8 closed` (`1`).
 - **`Tracker` Binary Format (`ArbVideoComponentParam`, `ParameterID = 6`)**:

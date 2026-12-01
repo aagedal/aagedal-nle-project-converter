@@ -371,6 +371,7 @@ impl BundleAsset {
             alpha_mode: AlphaMode::Default,
             data_levels: DataLevels::Auto,
             pixel_aspect_ratio: self.pixel_aspect_ratio,
+            rotation_deg: None,
             metadata: self.metadata.clone(),
             custom_metadata: BTreeMap::new(),
         }

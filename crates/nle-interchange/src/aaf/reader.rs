@@ -1294,6 +1294,7 @@ impl<'a> AafBuildCtx<'a> {
             alpha_mode: AlphaMode::Default,
             data_levels: DataLevels::Auto,
             pixel_aspect_ratio: src.pixel_aspect_ratio,
+            rotation_deg: None,
             metadata,
             custom_metadata: BTreeMap::new(),
         };

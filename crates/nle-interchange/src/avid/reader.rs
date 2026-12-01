@@ -730,6 +730,7 @@ fn resolve_master_clip_asset(
         alpha_mode: nle_core::AlphaMode::Default,
         data_levels: nle_core::DataLevels::Auto,
         pixel_aspect_ratio: None,
+        rotation_deg: None,
         metadata: BTreeMap::new(),
         custom_metadata: BTreeMap::new(),
     }

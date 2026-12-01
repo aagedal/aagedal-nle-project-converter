@@ -1185,6 +1185,7 @@ impl<'a> OtioParseCtx<'a> {
             alpha_mode: AlphaMode::Default,
             data_levels: DataLevels::Auto,
             pixel_aspect_ratio: None,
+            rotation_deg: None,
             metadata: BTreeMap::new(),
             custom_metadata: BTreeMap::new(),
         };

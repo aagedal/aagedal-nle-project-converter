@@ -45,6 +45,19 @@ const DRX_CURVE_R_ID: u64 = 0x8600_0506;
 const DRX_CURVE_G_ID: u64 = 0x8600_0507;
 const DRX_CURVE_B_ID: u64 = 0x8600_0508;
 const DRX_CURVE_Y_ID: u64 = 0x8600_0509;
+// Hue / Saturation / Luma Secondary Curves (`0x8600_00CF = 2` enable + `0x8600_0400..0404` cubic Bezier `f8`)
+const DRX_HUE_CURVES_EN_ID: u64 = 0x8600_00CF;
+const DRX_HUE_VS_HUE_FLAG_ID: u64 = 0x8600_00B7;
+const DRX_HUE_VS_SAT_FLAG_ID: u64 = 0x8600_00B8;
+const DRX_HUE_VS_LUM_FLAG_ID: u64 = 0x8600_00B9;
+const DRX_HUE_VS_LUM_EN2_ID: u64 = 0x8600_0118;
+const DRX_LUM_VS_SAT_FLAG_ID: u64 = 0x8600_00BA;
+const DRX_SAT_VS_SAT_FLAG_ID: u64 = 0x8600_0103;
+const DRX_HUE_VS_HUE_ID: u64 = 0x8600_0400;
+const DRX_HUE_VS_SAT_ID: u64 = 0x8600_0401;
+const DRX_HUE_VS_LUM_ID: u64 = 0x8600_0402;
+const DRX_LUM_VS_SAT_ID: u64 = 0x8600_0403;
+const DRX_SAT_VS_SAT_ID: u64 = 0x8600_0404;
 const DRX_CONTRAST_ID: u64 = 0x8600_00C1; // 2_248_147_137: ui * 1.0, neutral 1.0
 const DRX_HIGHLIGHTS_ID: u64 = 0x8600_0110; // 2_248_147_216: ui * 1.0, neutral 0.0
 const DRX_SHADOWS_ID: u64 = 0x8600_0111; // 2_248_147_217: ui * 1.0, neutral 0.0
@@ -111,17 +124,66 @@ fn varint_val_msg(value: u64) -> Vec<u8> {
     encode_protobuf(&[ProtoField::varint(2, value)])
 }
 
-fn encode_drx_curve_val(points: &[ColorCurvePoint]) -> Vec<u8> {
-    // Resolve 21.2 curve points live in 0..1023 with a leading (-1024, -1024) sentinel.
-    let mut curve_fields = Vec::with_capacity(points.len() + 1);
-    let sentinel = encode_protobuf(&[
-        ProtoField::f32_le(1, -1024.0),
-        ProtoField::f32_le(2, -1024.0),
-    ]);
-    curve_fields.push(ProtoField::bytes(1, sentinel));
-    for pt in points {
-        let x = (pt.x.clamp(0.0, 1.0) * 1023.0) as f32;
-        let y = (pt.y.clamp(0.0, 1.0) * 1023.0) as f32;
+/// Convert sorted anchor points `[(x, y)]` into Resolve's cubic Bezier triplet sequence
+/// `[A_0, Out_0, In_1, A_1, Out_1, In_2, ..., A_{n-1}]` (`3*(n-1) + 1` points) using smooth
+/// monotone/Catmull-Rom tangents clamped to `[y_min, y_max]`.
+fn anchors_to_cubic_bezier(anchors: &[(f64, f64)], y_min: f64, y_max: f64) -> Vec<(f64, f64)> {
+    let n = anchors.len();
+    if n < 2 {
+        return anchors.to_vec();
+    }
+    let mut slopes = vec![0.0_f64; n];
+    for i in 0..n {
+        let s = if i == 0 {
+            let dx = (anchors[1].0 - anchors[0].0).max(1e-6);
+            (anchors[1].1 - anchors[0].1) / dx
+        } else if i == n - 1 {
+            let dx = (anchors[n - 1].0 - anchors[n - 2].0).max(1e-6);
+            (anchors[n - 1].1 - anchors[n - 2].1) / dx
+        } else {
+            let dx = (anchors[i + 1].0 - anchors[i - 1].0).max(1e-6);
+            (anchors[i + 1].1 - anchors[i - 1].1) / dx
+        };
+        slopes[i] = s.clamp(-4.0, 4.0);
+    }
+    let mut out = Vec::with_capacity(3 * (n - 1) + 1);
+    for i in 0..n - 1 {
+        let (x0, y0) = anchors[i];
+        let (x1, y1) = anchors[i + 1];
+        let dx = (x1 - x0).max(1e-6);
+        let third = dx / 3.0;
+        let out_y = (y0 + slopes[i] * third).clamp(y_min, y_max);
+        let in_y = (y1 - slopes[i + 1] * third).clamp(y_min, y_max);
+        out.push((x0, y0));
+        out.push((x0 + third, out_y));
+        out.push((x1 - third, in_y));
+    }
+    out.push(anchors[n - 1]);
+    out
+}
+
+/// Extract anchor points from a Resolve cubic Bezier triplet sequence (`3*k + 1` points).
+/// Falls back to returning all points verbatim if the sequence is not a `3*k + 1` spline.
+fn extract_cubic_bezier_anchors(pts: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    if pts.len() >= 4 && (pts.len() - 1).is_multiple_of(3) {
+        pts.iter().step_by(3).copied().collect()
+    } else {
+        pts.to_vec()
+    }
+}
+
+fn encode_drx_point_list(pts: &[(f64, f64)], prepend_sentinel: bool) -> Vec<u8> {
+    let mut curve_fields = Vec::with_capacity(pts.len() + usize::from(prepend_sentinel));
+    if prepend_sentinel {
+        let sentinel = encode_protobuf(&[
+            ProtoField::f32_le(1, -1024.0),
+            ProtoField::f32_le(2, -1024.0),
+        ]);
+        curve_fields.push(ProtoField::bytes(1, sentinel));
+    }
+    for &(px, py) in pts {
+        let x = px as f32;
+        let y = py as f32;
         let mut pfields = Vec::with_capacity(2);
         if x.abs() > 1e-6 {
             pfields.push(ProtoField::f32_le(1, x));
@@ -134,7 +196,7 @@ fn encode_drx_curve_val(points: &[ColorCurvePoint]) -> Vec<u8> {
     encode_protobuf(&[ProtoField::bytes(8, encode_protobuf(&curve_fields))])
 }
 
-fn decode_drx_curve_val(val_msg: &[u8]) -> Vec<ColorCurvePoint> {
+fn decode_drx_point_list(val_msg: &[u8]) -> Vec<(f64, f64)> {
     let Ok(vfields) = decode_protobuf(val_msg) else {
         return Vec::new();
     };
@@ -156,7 +218,7 @@ fn decode_drx_curve_val(val_msg: &[u8]) -> Vec<ColorCurvePoint> {
             continue;
         };
         if pb.is_empty() {
-            pts.push(ColorCurvePoint { x: 0.0, y: 0.0 });
+            pts.push((0.0, 0.0));
             continue;
         }
         let Ok(pfields) = decode_protobuf(&pb) else {
@@ -174,18 +236,122 @@ fn decode_drx_curve_val(val_msg: &[u8]) -> Vec<ColorCurvePoint> {
                 }
             }
         }
-        // Skip Resolve's (-1024.0, -1024.0) sentinel entry
         if x < -500.0 && y < -500.0 {
             continue;
         }
         if x.is_finite() && y.is_finite() {
-            pts.push(ColorCurvePoint {
-                x: (x / 1023.0).clamp(0.0, 1.0),
-                y: (y / 1023.0).clamp(0.0, 1.0),
-            });
+            pts.push((x, y));
         }
     }
     pts
+}
+
+fn encode_drx_curve_val(points: &[ColorCurvePoint]) -> Vec<u8> {
+    // Resolve 21.2 Custom RGB/Luma curve points live in 0..1023 as a cubic Bezier spline
+    // (`3*(N-1) + 1` points) preceded by a (-1024, -1024) sentinel.
+    let mut anchors: Vec<(f64, f64)> = points
+        .iter()
+        .map(|p| (p.x.clamp(0.0, 1.0), p.y.clamp(0.0, 1.0)))
+        .collect();
+    anchors.sort_by(|a, b| a.0.total_cmp(&b.0));
+    anchors.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-4);
+    if anchors.first().is_none_or(|p| p.0 > 1e-3) {
+        anchors.insert(0, (0.0, 0.0));
+    }
+    if anchors.last().is_none_or(|p| p.0 < 1.0 - 1e-3) {
+        anchors.push((1.0, 1.0));
+    }
+    let bez = anchors_to_cubic_bezier(&anchors, 0.0, 1.0);
+    let scaled: Vec<(f64, f64)> = bez
+        .into_iter()
+        .map(|(x, y)| (x * 1023.0, y * 1023.0))
+        .collect();
+    encode_drx_point_list(&scaled, true)
+}
+
+fn decode_drx_curve_val(val_msg: &[u8]) -> Vec<ColorCurvePoint> {
+    let raw = decode_drx_point_list(val_msg);
+    let anchors = extract_cubic_bezier_anchors(&raw);
+    anchors
+        .into_iter()
+        .map(|(x, y)| ColorCurvePoint {
+            x: (x / 1023.0).clamp(0.0, 1.0),
+            y: (y / 1023.0).clamp(0.0, 1.0),
+        })
+        .collect()
+}
+
+/// Encode canonical `HueSatCurves` points (`x ∈ [0..1]`, `y ∈ [-1..1]` signed delta from `0.0`)
+/// into Resolve's `0x8600_0400..0404` cubic Bezier spline (`y ∈ [0..1]`, neutral `0.5`).
+/// When `cyclic == true` (`Hue vs Hue/Sat/Lum`), wraps 2 anchors before `0.0` (`x - 1.0`)
+/// and 2 anchors after `1.0` (`x + 1.0`) matching Resolve 21.2's native cyclic spline format.
+fn encode_drx_hue_sat_curve_val(points: &[ColorCurvePoint], cyclic: bool) -> Vec<u8> {
+    let mut base: Vec<(f64, f64)> = points
+        .iter()
+        .map(|p| {
+            let x = if cyclic {
+                p.x.rem_euclid(1.0)
+            } else {
+                p.x.clamp(0.0, 1.0)
+            };
+            let y = (0.5 + p.y.clamp(-1.0, 1.0) * 0.5).clamp(0.0, 1.0);
+            (x, y)
+        })
+        .collect();
+    base.sort_by(|a, b| a.0.total_cmp(&b.0));
+    base.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-4);
+
+    let anchors = if cyclic {
+        if base.len() == 1 {
+            let x0 = base[0].0;
+            let opposite = (x0 + 0.5).rem_euclid(1.0);
+            base.push((opposite, 0.5));
+            base.sort_by(|a, b| a.0.total_cmp(&b.0));
+        }
+        let n = base.len();
+        let mut wrapped = Vec::with_capacity(n + 4);
+        if n >= 2 {
+            wrapped.push((base[n - 2].0 - 1.0, base[n - 2].1));
+            wrapped.push((base[n - 1].0 - 1.0, base[n - 1].1));
+            wrapped.extend_from_slice(&base);
+            wrapped.push((base[0].0 + 1.0, base[0].1));
+            wrapped.push((base[1].0 + 1.0, base[1].1));
+        } else {
+            wrapped = base;
+        }
+        wrapped
+    } else {
+        if base.first().is_none_or(|p| p.0 > 1e-3) {
+            base.insert(0, (0.0, 0.5));
+        }
+        if base.last().is_none_or(|p| p.0 < 1.0 - 1e-3) {
+            base.push((1.0, 0.5));
+        }
+        base
+    };
+
+    let bez = anchors_to_cubic_bezier(&anchors, 0.0, 1.0);
+    encode_drx_point_list(&bez, false)
+}
+
+/// Decode Resolve's `0x8600_0400..0404` cubic Bezier spline into canonical `HueSatCurves`
+/// points (`x ∈ [0..1]`, `y ∈ [-1..1]` signed delta from neutral `0.0`).
+fn decode_drx_hue_sat_curve_val(val_msg: &[u8], cyclic: bool) -> Vec<ColorCurvePoint> {
+    let raw = decode_drx_point_list(val_msg);
+    let anchors = extract_cubic_bezier_anchors(&raw);
+    let pts: Vec<ColorCurvePoint> = anchors
+        .into_iter()
+        .filter(|&(x, _)| if cyclic { (0.0..1.0).contains(&x) } else { (-1e-4..=1.0 + 1e-4).contains(&x) })
+        .map(|(x, y)| ColorCurvePoint {
+            x: x.clamp(0.0, 1.0),
+            y: ((y.clamp(0.0, 1.0) - 0.5) * 2.0).clamp(-1.0, 1.0),
+        })
+        .collect();
+    if pts.iter().all(|p| p.y.abs() < 1e-4) {
+        Vec::new()
+    } else {
+        pts
+    }
 }
 
 fn encode_drx_hdr_zones_val(zones: &[HdrZoneData]) -> Vec<u8> {
@@ -615,6 +781,68 @@ fn primary_corrector(lumetri: &LumetriData) -> Vec<u8> {
         emit_curve(&mut params, DRX_CURVE_Y_EN_ID, DRX_CURVE_Y_ID, &curves.luma);
     }
 
+    // 8b. Hue / Saturation / Luma Secondary Curves (`0x8600_00CF = 2` + `0x8600_0400..0404`)
+    if let Some(ref hsl) = lumetri.hue_sat_curves
+        && !hsl.is_empty()
+    {
+        let emit_hsl = |params: &mut BTreeMap<u64, Vec<u8>>,
+                        flag_id: u64,
+                        curve_id: u64,
+                        pts: &[ColorCurvePoint],
+                        cyclic: bool|
+         -> bool {
+            if !pts.is_empty() {
+                params.insert(flag_id, varint_val_msg(2));
+                params.insert(curve_id, encode_drx_hue_sat_curve_val(pts, cyclic));
+                true
+            } else {
+                false
+            }
+        };
+        let mut any_hsl = false;
+        any_hsl |= emit_hsl(
+            &mut params,
+            DRX_HUE_VS_HUE_FLAG_ID,
+            DRX_HUE_VS_HUE_ID,
+            &hsl.hue_vs_hue,
+            true,
+        );
+        any_hsl |= emit_hsl(
+            &mut params,
+            DRX_HUE_VS_SAT_FLAG_ID,
+            DRX_HUE_VS_SAT_ID,
+            &hsl.hue_vs_sat,
+            true,
+        );
+        if emit_hsl(
+            &mut params,
+            DRX_HUE_VS_LUM_FLAG_ID,
+            DRX_HUE_VS_LUM_ID,
+            &hsl.hue_vs_luma,
+            true,
+        ) {
+            params.insert(DRX_HUE_VS_LUM_EN2_ID, varint_val_msg(2));
+            any_hsl = true;
+        }
+        any_hsl |= emit_hsl(
+            &mut params,
+            DRX_LUM_VS_SAT_FLAG_ID,
+            DRX_LUM_VS_SAT_ID,
+            &hsl.luma_vs_sat,
+            false,
+        );
+        any_hsl |= emit_hsl(
+            &mut params,
+            DRX_SAT_VS_SAT_FLAG_ID,
+            DRX_SAT_VS_SAT_ID,
+            &hsl.sat_vs_sat,
+            false,
+        );
+        if any_hsl {
+            params.insert(DRX_HUE_CURVES_EN_ID, varint_val_msg(2));
+        }
+    }
+
     // 9. HDR Color Wheels (`0x8600_0301..0303`, `0x8600_0305`, `0x8600_0309 = 4`)
     if let Some(ref hdr) = lumetri.hdr_grade
         && !hdr.is_empty()
@@ -676,11 +904,16 @@ fn primary_corrector(lumetri: &LumetriData) -> Vec<u8> {
     encode_protobuf(&[ProtoField::bytes(1, corrector)])
 }
 
+#[allow(clippy::too_many_arguments)]
 fn drx_node(
     node_id: u64,
     index: u64,
     total_nodes: usize,
     lumetri: &LumetriData,
+    clip_in_frame: i64,
+    clip_fps: f64,
+    frame_w: f64,
+    frame_h: f64,
     ts: u64,
 ) -> ProtoField {
     let label = if lumetri.display_name.is_empty() {
@@ -701,23 +934,37 @@ fn drx_node(
     ];
 
     let primary = primary_corrector(lumetri);
-    if !primary.is_empty() {
-        // Exact companion construction matching Resolve DRX wire layout:
-        let cp_inner = encode_protobuf(&[
-            ProtoField::varint(1, 2_284_847_105),
-            ProtoField::bytes(2, encode_protobuf(&[ProtoField::varint(2, 0)])),
-        ]);
-        let c_cont = encode_protobuf(&[ProtoField::varint(1, 1), ProtoField::bytes(3, cp_inner)]);
-        let companion = encode_protobuf(&[ProtoField::bytes(
-            1,
-            encode_protobuf(&[
-                ProtoField::varint(1, 2),
-                ProtoField::varint(3, 1),
-                ProtoField::bytes(6, encode_protobuf(&[ProtoField::bytes(2, c_cont)])),
-            ]),
-        )]);
-        let mut node_settings = primary;
-        node_settings.extend_from_slice(&companion);
+    let window_correctors = crate::windows::encode_window_corrector_fields(
+        &lumetri.masks,
+        clip_in_frame,
+        clip_fps,
+        frame_w,
+        frame_h,
+    );
+    if !primary.is_empty() || !window_correctors.is_empty() {
+        let mut node_settings = Vec::new();
+        if !primary.is_empty() {
+            // Exact companion construction matching Resolve DRX wire layout:
+            let cp_inner = encode_protobuf(&[
+                ProtoField::varint(1, 2_284_847_105),
+                ProtoField::bytes(2, encode_protobuf(&[ProtoField::varint(2, 0)])),
+            ]);
+            let c_cont =
+                encode_protobuf(&[ProtoField::varint(1, 1), ProtoField::bytes(3, cp_inner)]);
+            let companion = encode_protobuf(&[ProtoField::bytes(
+                1,
+                encode_protobuf(&[
+                    ProtoField::varint(1, 2),
+                    ProtoField::varint(3, 1),
+                    ProtoField::bytes(6, encode_protobuf(&[ProtoField::bytes(2, c_cont)])),
+                ]),
+            )]);
+            node_settings.extend_from_slice(&primary);
+            node_settings.extend_from_slice(&companion);
+        }
+        if !window_correctors.is_empty() {
+            node_settings.extend_from_slice(&encode_protobuf(&window_correctors));
+        }
         node_settings.extend_from_slice(&encode_protobuf(&[ProtoField::bytes(
             2,
             vec![3, 4, 5, 6, 18],
@@ -838,7 +1085,17 @@ pub fn build_grade_and_effects_body(
             res,
         ];
         for (idx, (&nid, eff)) in ids.iter().zip(effects.iter()).enumerate() {
-            fields.push(drx_node(nid, (idx + 1) as u64, effects.len(), eff, ts));
+            fields.push(drx_node(
+                nid,
+                (idx + 1) as u64,
+                effects.len(),
+                eff,
+                clip_in_frame,
+                clip_fps,
+                w as f64,
+                h as f64,
+                ts,
+            ));
         }
         for (j, fx) in ofx_effects.iter().enumerate() {
             let idx = effects.len() + j;
@@ -995,8 +1252,21 @@ pub fn parse_resolve_grade_nodes(body_hex: &str) -> Vec<LumetriData> {
     parse_resolve_grade_nodes_from_top(&top)
 }
 
-/// Parse Primary Corrector serial nodes from pre-decoded top-level DRX protobuf fields.
+/// Parse Primary Corrector serial nodes from pre-decoded top-level DRX protobuf fields
+/// using default clip timing (`in=0, 25fps, 1920x1080`) for any attached Power Windows.
 pub fn parse_resolve_grade_nodes_from_top(top: &[ProtoField]) -> Vec<LumetriData> {
+    parse_resolve_grade_nodes_with_context_from_top(top, 0, 25.0, 1920, 1080)
+}
+
+/// Parse Primary Corrector serial nodes (including any Power Windows / Magic Mask attached to
+/// each color node) from pre-decoded top-level DRX protobuf fields.
+pub fn parse_resolve_grade_nodes_with_context_from_top(
+    top: &[ProtoField],
+    clip_in_frame: i64,
+    clip_fps: f64,
+    fallback_w: u32,
+    fallback_h: u32,
+) -> Vec<LumetriData> {
     let Some(f1_bytes) = top.iter().find_map(|f| {
         if f.number == 1
             && let ProtoValue::Bytes(b) = &f.value
@@ -1010,6 +1280,8 @@ pub fn parse_resolve_grade_nodes_from_top(top: &[ProtoField]) -> Vec<LumetriData
     let Ok(graph_fields) = decode_protobuf(f1_bytes) else {
         return Vec::new();
     };
+    let (frame_w, frame_h) =
+        crate::windows::extract_drx_frame_dims(&graph_fields, fallback_w, fallback_h);
 
     let mut raw_nodes: Vec<(u64, LumetriData)> = Vec::new();
     for gf in graph_fields {
@@ -1019,7 +1291,9 @@ pub fn parse_resolve_grade_nodes_from_top(top: &[ProtoField]) -> Vec<LumetriData
         let ProtoValue::Bytes(node_bytes) = gf.value else {
             continue;
         };
-        if let Some((idx, data)) = parse_drx_primary_node(&node_bytes) {
+        if let Some((idx, data)) =
+            parse_drx_primary_node(&node_bytes, clip_in_frame, clip_fps, frame_w, frame_h)
+        {
             raw_nodes.push((idx, data));
         }
     }
@@ -1038,7 +1312,19 @@ pub fn parse_resolve_grade_nodes_from_top(top: &[ProtoField]) -> Vec<LumetriData
         .collect()
 }
 
-fn parse_drx_primary_node(node_bytes: &[u8]) -> Option<(u64, LumetriData)> {
+/// Returns `true` if a raw DRX serial node (`f7` bytes) contains primary/advanced color grade
+/// adjustments (so `windows.rs` knows its Power Windows were already attached to `LumetriData`).
+pub(crate) fn drx_node_has_primary_grade(node_bytes: &[u8]) -> bool {
+    parse_drx_primary_node(node_bytes, 0, 25.0, 1920.0, 1080.0).is_some()
+}
+
+fn parse_drx_primary_node(
+    node_bytes: &[u8],
+    clip_in_frame: i64,
+    clip_fps: f64,
+    frame_w: f64,
+    frame_h: f64,
+) -> Option<(u64, LumetriData)> {
     let node_fields = decode_protobuf(node_bytes).ok()?;
     let mut index = 0u64;
     let mut label = String::new();
@@ -1282,6 +1568,33 @@ fn parse_drx_primary_node(node_bytes: &[u8]) -> Option<(u64, LumetriData)> {
         data.curves = Some(curves);
     }
 
+    // Hue / Saturation / Luma Secondary Curves (`0x8600_0400..0404`)
+    let hsl = nle_core::HueSatCurves {
+        hue_vs_hue: raw_vals
+            .get(&DRX_HUE_VS_HUE_ID)
+            .map(|b| decode_drx_hue_sat_curve_val(b, true))
+            .unwrap_or_default(),
+        hue_vs_sat: raw_vals
+            .get(&DRX_HUE_VS_SAT_ID)
+            .map(|b| decode_drx_hue_sat_curve_val(b, true))
+            .unwrap_or_default(),
+        hue_vs_luma: raw_vals
+            .get(&DRX_HUE_VS_LUM_ID)
+            .map(|b| decode_drx_hue_sat_curve_val(b, true))
+            .unwrap_or_default(),
+        luma_vs_sat: raw_vals
+            .get(&DRX_LUM_VS_SAT_ID)
+            .map(|b| decode_drx_hue_sat_curve_val(b, false))
+            .unwrap_or_default(),
+        sat_vs_sat: raw_vals
+            .get(&DRX_SAT_VS_SAT_ID)
+            .map(|b| decode_drx_hue_sat_curve_val(b, false))
+            .unwrap_or_default(),
+    };
+    if !hsl.is_empty() {
+        data.hue_sat_curves = Some(hsl);
+    }
+
     // HDR Color Wheels (`0x8600_0301..0303`, `0x8600_0305`)
     let hdr_zones = raw_vals
         .get(&DRX_HDR_ZONES_ID)
@@ -1336,7 +1649,18 @@ fn parse_drx_primary_node(node_bytes: &[u8]) -> Option<(u64, LumetriData)> {
         }
     }
 
-    data.has_primary_adjustments().then_some((index, data))
+    if !data.has_primary_adjustments() {
+        return None;
+    }
+
+    let masks =
+        crate::windows::parse_node_windows(settings, clip_in_frame, clip_fps, frame_w, frame_h);
+    if !masks.is_empty() {
+        data.is_animated |= masks.iter().any(|m| m.is_tracked());
+        data.masks = masks;
+    }
+
+    Some((index, data))
 }
 
 #[derive(Default)]
@@ -1602,5 +1926,101 @@ mod tests {
         assert!((parsed[1].saturation.unwrap() - 108.36).abs() < 0.05);
         assert!((parsed[1].vibrance.unwrap() - 12.0).abs() < 0.01);
         assert!((parsed[1].sharpen.unwrap() - 4.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn drx_grade_node_power_windows_roundtrip_without_duplicate_effect() {
+        use nle_core::{MaskBlendMode, MaskGeometry, MaskKeyframe, MaskLayer};
+
+        let circle = MaskLayer {
+            name: "Subject Vignette".into(),
+            blend_mode: MaskBlendMode::Add,
+            inverted: false,
+            enabled: true,
+            opacity: 100.0,
+            feather: 0.04,
+            expansion: 0.0,
+            geometry: MaskGeometry::Ellipse {
+                center_x: 0.42,
+                center_y: 0.38,
+                radius_x: 0.14,
+                radius_y: 0.22,
+                rotation_deg: 12.0,
+            },
+            keyframes: vec![
+                MaskKeyframe {
+                    time_sec: 0.0,
+                    center_x: 0.42,
+                    center_y: 0.38,
+                    radius_x: 0.14,
+                    radius_y: 0.22,
+                    rotation_deg: 12.0,
+                    feather: Some(0.04),
+                    homography: None,
+                },
+                MaskKeyframe {
+                    time_sec: 2.0,
+                    center_x: 0.58,
+                    center_y: 0.44,
+                    radius_x: 0.16,
+                    radius_y: 0.24,
+                    rotation_deg: 18.0,
+                    feather: Some(0.04),
+                    homography: None,
+                },
+            ],
+        };
+        let wall_cutout = MaskLayer {
+            name: "Foreground Wall".into(),
+            blend_mode: MaskBlendMode::Subtract,
+            inverted: false,
+            enabled: true,
+            opacity: 100.0,
+            feather: 0.01,
+            expansion: 0.0,
+            geometry: MaskGeometry::Quad {
+                corners: [(0.60, 0.20), (0.85, 0.20), (0.85, 0.80), (0.60, 0.80)],
+            },
+            keyframes: Vec::new(),
+        };
+
+        let grade = LumetriData {
+            order: 0,
+            display_name: "Windowed Grade".into(),
+            exposure: Some(0.65),
+            contrast: Some(14.0),
+            masks: vec![circle, wall_cutout],
+            is_animated: true,
+            ..Default::default()
+        };
+
+        let body = build_grade_and_effects_body(&[grade], &[], false, 100, 25.0, 1920, 1080)
+            .expect("build DRX body with masked grade");
+        let top = decode_drx_body_top(&hex_encode(&body)).expect("decode DRX top");
+
+        let parsed_grades =
+            parse_resolve_grade_nodes_with_context_from_top(&top, 100, 25.0, 1920, 1080);
+        assert_eq!(parsed_grades.len(), 1);
+        let g = &parsed_grades[0];
+        assert_eq!(g.display_name, "Windowed Grade");
+        assert!((g.exposure.unwrap() - 0.65).abs() < 0.02);
+        assert!(g.is_animated);
+        assert_eq!(g.masks.len(), 2);
+        assert_eq!(g.masks[0].blend_mode, MaskBlendMode::Add);
+        assert_eq!(g.masks[0].keyframes.len(), 2);
+        assert!((g.masks[0].keyframes[0].center_x - 0.42).abs() < 0.01);
+        assert!((g.masks[0].keyframes[1].center_x - 0.58).abs() < 0.01);
+        assert!((g.masks[0].keyframes[1].time_sec - 2.0).abs() < 0.05);
+        assert_eq!(g.masks[1].blend_mode, MaskBlendMode::Subtract);
+        assert!(!g.masks[1].inverted);
+        assert!(matches!(g.masks[1].geometry, MaskGeometry::Quad { .. }));
+
+        // Verify `windows.rs` does not emit a duplicate standalone `resolve.color.power_window`.
+        let ofx_and_pw =
+            crate::windows::parse_resolve_ofx_and_windows_from_top(&top, 100, 25.0, 1920, 1080);
+        assert!(
+            ofx_and_pw.is_empty(),
+            "graded node Power Windows should attach to LumetriData without duplicating resolve.color.power_window, got: {ofx_and_pw:?}"
+        );
     }
 }

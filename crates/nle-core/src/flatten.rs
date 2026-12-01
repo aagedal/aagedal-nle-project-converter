@@ -474,6 +474,15 @@ fn expand_container_clip(
             composed_effects.extend(outer.effects.iter().cloned());
 
             let mut composed_lumetri = inner.lumetri_effects.clone();
+            if trim_head_inner > 0.5 {
+                let trim_sec = trim_head_inner / inner_fps_f;
+                let max_sec = ((clipped_end - clipped_start).max(1) as f64) / parent_fps_f;
+                for lum in &mut composed_lumetri {
+                    for mask in &mut lum.masks {
+                        shift_mask_keyframes(&mut mask.keyframes, trim_sec, max_sec);
+                    }
+                }
+            }
             let base_order = composed_lumetri.len();
             for (i, lum) in outer.lumetri_effects.iter().enumerate() {
                 let mut l = lum.clone();

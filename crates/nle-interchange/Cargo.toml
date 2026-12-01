@@ -6,6 +6,7 @@ license.workspace = true
 description = "Final Cut Pro FCPXML 1.8–1.15 / .fcpxmld & .fcpbundle, Avid Media Composer (.avp/.avb), Kdenlive (.kdenlive), OpenTimelineIO (.otio/.otiod/.otioz), FCP7 XMEML v4/v5, CMX 3600 EDL (.edl), and AAF (.aaf) readers & writers"
 
 [dependencies]
+base64.workspace = true
 nle-core.workspace = true
 roxmltree.workspace = true
 serde_json.workspace = true

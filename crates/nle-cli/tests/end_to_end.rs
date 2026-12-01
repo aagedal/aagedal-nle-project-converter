@@ -657,6 +657,7 @@ fn roundtrips_fades_transitions_opacity_and_blend_modes_across_all_three_nles() 
             alpha_mode: AlphaMode::Default,
             data_levels: DataLevels::Auto,
             pixel_aspect_ratio: None,
+            rotation_deg: None,
             metadata: BTreeMap::new(),
             custom_metadata: BTreeMap::new(),
         }],
@@ -1383,6 +1384,7 @@ fn roundtrips_keyframes_volume_and_fade_handles_across_formats() {
             alpha_mode: AlphaMode::Default,
             data_levels: DataLevels::Auto,
             pixel_aspect_ratio: None,
+            rotation_deg: None,
             metadata: BTreeMap::new(),
             custom_metadata: BTreeMap::new(),
         }],
@@ -1892,6 +1894,7 @@ fn bidirectional_premiere_resolve_time_remapping_flip_pan_and_pitch() {
             alpha_mode: AlphaMode::Default,
             data_levels: DataLevels::Auto,
             pixel_aspect_ratio: None,
+            rotation_deg: None,
             metadata: BTreeMap::new(),
             custom_metadata: BTreeMap::new(),
         }],
@@ -2166,6 +2169,7 @@ fn roundtrips_tracked_masks_negative_wall_masks_censoring_fx_and_ofx_across_all_
             alpha_mode: AlphaMode::Default,
             data_levels: DataLevels::Auto,
             pixel_aspect_ratio: None,
+            rotation_deg: None,
             metadata: BTreeMap::new(),
             custom_metadata: BTreeMap::new(),
         }],
@@ -2601,6 +2605,7 @@ fn roundtrips_titles_subtitles_and_adjustment_layers_across_resolve_premiere_and
             alpha_mode: Default::default(),
             data_levels: Default::default(),
             pixel_aspect_ratio: None,
+            rotation_deg: None,
             metadata: BTreeMap::new(),
             custom_metadata: BTreeMap::new(),
         }],
@@ -3201,6 +3206,7 @@ fn avid_media_composer_project_folder_converts_to_resolve_premiere_and_fcpxml() 
             alpha_mode: nle_core::AlphaMode::Default,
             data_levels: nle_core::DataLevels::Auto,
             pixel_aspect_ratio: None,
+            rotation_deg: None,
             metadata: BTreeMap::new(),
             custom_metadata: BTreeMap::new(),
         }],
@@ -3551,6 +3557,579 @@ fn avid_media_composer_project_folder_converts_to_resolve_premiere_and_fcpxml() 
     assert!(fcp_xml.contains("Hello World æøå"));
     assert!(fcp_xml.contains("<filter-video-mask>"));
     assert!(fcp_xml.contains("Cross Dissolve"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn roundtrips_color_grade_power_windows_and_lumetri_effect_masks_across_resolve_and_premiere() {
+    use nle_core::{
+        AiMaskKind, AiMaskPrompt, Clip, ConversionOptions, LumetriData, MaskBlendMode,
+        MaskGeometry, MaskKeyframe, MaskLayer, MediaAsset, MediaKind, NleFormat, Project, Rational,
+        Sequence, SequenceKind, Track, TrackKind,
+    };
+    use nle_effects::{UserEffectDecisions, analyze_project_effects, apply_effect_decisions};
+    use std::collections::BTreeMap;
+
+    let dir = std::env::temp_dir().join("aagedal_color_power_windows_lumetri_masks_e2e");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Homography translating the subject mask +0.15 in X and -0.05 in Y across 2 seconds.
+    let h_identity = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    let h_shifted = [1.0, 0.0, 0.15, 0.0, 1.0, -0.05, 0.0, 0.0, 1.0];
+
+    let project = Project {
+        name: "PowerWindowLumetriMasks".into(),
+        source_format: NleFormat::DaVinciResolve,
+        media_assets: vec![MediaAsset {
+            id: "m1".into(),
+            name: "Interview.mov".into(),
+            path: "/Media/Interview.mov".into(),
+            proxy_path: None,
+            audio_track_mappings: Vec::new(),
+            media_kind: MediaKind::Video,
+            width: 1920,
+            height: 1080,
+            frame_rate: Rational::new(25, 1),
+            duration_frames: 500,
+            source_tc_frame: 0,
+            source_tc_string: "00:00:00:00".into(),
+            audio_channels: 2,
+            audio_sample_rate: 48_000,
+            color_space: None,
+            video_codec: Some("avc1".into()),
+            audio_codec: Some("Linear PCM".into()),
+            alpha_mode: Default::default(),
+            data_levels: Default::default(),
+            pixel_aspect_ratio: None,
+            rotation_deg: None,
+            metadata: BTreeMap::new(),
+            custom_metadata: BTreeMap::new(),
+        }],
+        sequences: vec![Sequence {
+            id: "seq1".into(),
+            name: "ColorMaskSeq".into(),
+            kind: SequenceKind::Timeline,
+            frame_rate: Rational::new(25, 1),
+            width: 1920,
+            height: 1080,
+            duration_frames: 200,
+            start_tc_frame: 90_000,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![Track {
+                index: 1,
+                kind: TrackKind::Video,
+                name: "V1".into(),
+                enabled: true,
+                locked: false,
+                muted: false,
+                solo: false,
+                audio_channels: 0,
+                output_bus_id: None,
+                extra_output_bus_ids: Vec::new(),
+                send_bus_ids: Vec::new(),
+                clips: vec![
+                    // Clip 1: Primary grade + manually keyframed Circle Power Window + Subtract Linear Window
+                    Clip {
+                        id: "c1".into(),
+                        name: "Interview.mov".into(),
+                        media_id: "m1".into(),
+                        media_path: "/Media/Interview.mov".into(),
+                        media_kind: MediaKind::Video,
+                        start_frame: 0,
+                        end_frame: 100,
+                        source_in_frame: 25,
+                        source_out_frame: 125,
+                        source_width: 1920,
+                        source_height: 1080,
+                        lumetri_effects: vec![LumetriData {
+                            order: 0,
+                            display_name: "Subject Pop".into(),
+                            exposure: Some(0.55),
+                            contrast: Some(18.0),
+                            saturation: Some(112.0),
+                            masks: vec![
+                                MaskLayer {
+                                    name: "Face Window".into(),
+                                    blend_mode: MaskBlendMode::Add,
+                                    inverted: false,
+                                    enabled: true,
+                                    opacity: 100.0,
+                                    feather: 0.03,
+                                    expansion: 0.0,
+                                    geometry: MaskGeometry::Ellipse {
+                                        center_x: 0.36,
+                                        center_y: 0.42,
+                                        radius_x: 0.12,
+                                        radius_y: 0.20,
+                                        rotation_deg: 0.0,
+                                    },
+                                    keyframes: vec![
+                                        MaskKeyframe {
+                                            time_sec: 0.0,
+                                            center_x: 0.36,
+                                            center_y: 0.42,
+                                            radius_x: 0.12,
+                                            radius_y: 0.20,
+                                            rotation_deg: 0.0,
+                                            feather: Some(0.03),
+                                            homography: None,
+                                        },
+                                        MaskKeyframe {
+                                            time_sec: 2.0,
+                                            center_x: 0.60,
+                                            center_y: 0.48,
+                                            radius_x: 0.14,
+                                            radius_y: 0.22,
+                                            rotation_deg: 0.0,
+                                            feather: Some(0.03),
+                                            homography: None,
+                                        },
+                                    ],
+                                },
+                                MaskLayer {
+                                    name: "Foreground Cutout".into(),
+                                    blend_mode: MaskBlendMode::Subtract,
+                                    inverted: false,
+                                    enabled: true,
+                                    opacity: 100.0,
+                                    feather: 0.01,
+                                    expansion: 0.0,
+                                    geometry: MaskGeometry::Quad {
+                                        corners: [
+                                            (0.65, 0.15),
+                                            (0.90, 0.15),
+                                            (0.90, 0.85),
+                                            (0.65, 0.85),
+                                        ],
+                                    },
+                                    keyframes: Vec::new(),
+                                },
+                                // Also include a cache-backed AI mask to verify review-marker injection.
+                                MaskLayer {
+                                    name: "Magic Mask".into(),
+                                    blend_mode: MaskBlendMode::Add,
+                                    inverted: false,
+                                    enabled: true,
+                                    opacity: 100.0,
+                                    feather: 0.0,
+                                    expansion: 0.0,
+                                    geometry: MaskGeometry::AiMask {
+                                        ai_kind: AiMaskKind::MagicMask,
+                                        prompts: vec![AiMaskPrompt {
+                                            time_sec: 0.5,
+                                            x: 0.40,
+                                            y: 0.50,
+                                            positive: true,
+                                        }],
+                                        subject_hint: None,
+                                    },
+                                    keyframes: Vec::new(),
+                                },
+                            ],
+                            is_animated: true,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                    // Clip 2: Primary grade + 3×3 homography Cloud-Tracked Power Window
+                    Clip {
+                        id: "c2".into(),
+                        name: "Interview.mov".into(),
+                        media_id: "m1".into(),
+                        media_path: "/Media/Interview.mov".into(),
+                        media_kind: MediaKind::Video,
+                        start_frame: 100,
+                        end_frame: 200,
+                        source_in_frame: 0,
+                        source_out_frame: 100,
+                        source_width: 1920,
+                        source_height: 1080,
+                        lumetri_effects: vec![LumetriData {
+                            order: 0,
+                            display_name: "Tracked Sky".into(),
+                            temperature: Some(-12.0),
+                            masks: vec![MaskLayer {
+                                name: "Tracked Circle".into(),
+                                blend_mode: MaskBlendMode::Add,
+                                inverted: false,
+                                enabled: true,
+                                opacity: 100.0,
+                                feather: 0.02,
+                                expansion: 0.0,
+                                geometry: MaskGeometry::Ellipse {
+                                    center_x: 0.35,
+                                    center_y: 0.50,
+                                    radius_x: 0.10,
+                                    radius_y: 0.15,
+                                    rotation_deg: 0.0,
+                                },
+                                keyframes: vec![
+                                    MaskKeyframe {
+                                        time_sec: 0.0,
+                                        center_x: 0.35,
+                                        center_y: 0.50,
+                                        radius_x: 0.10,
+                                        radius_y: 0.15,
+                                        rotation_deg: 0.0,
+                                        feather: Some(0.02),
+                                        homography: Some(h_identity),
+                                    },
+                                    MaskKeyframe {
+                                        time_sec: 2.0,
+                                        center_x: 0.50,
+                                        center_y: 0.45,
+                                        radius_x: 0.10,
+                                        radius_y: 0.15,
+                                        rotation_deg: 0.0,
+                                        feather: Some(0.02),
+                                        homography: Some(h_shifted),
+                                    },
+                                ],
+                            }],
+                            is_animated: true,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                ],
+                transitions: Vec::new(),
+                markers: Vec::new(),
+            }],
+            audio_tracks: Vec::new(),
+            subtitle_tracks: Vec::new(),
+            audio_buses: Vec::new(),
+            markers: Vec::new(),
+            metadata: BTreeMap::new(),
+        }],
+        ..Default::default()
+    };
+
+    // 0. Effect planner flags the AI Magic Mask on the color grade node with a review marker.
+    let mut mapped = project.clone();
+    let plan = analyze_project_effects(&mapped, &[], NleFormat::PremierePro);
+    let summary = apply_effect_decisions(&mut mapped, &plan, &UserEffectDecisions::default(), true);
+    assert!(summary.markers_injected >= 1);
+    assert!(mapped.sequences[0].markers.iter().any(|m| {
+        m.name.contains("AI Mask")
+            && m.comment.contains("Subject Pop")
+            && m.comment.contains("0.40,0.50")
+    }));
+
+    // 1. Write DaVinci Resolve .drp & re-read -> Power Windows attach to lumetri_effects (no duplicate standalone effect).
+    let drp_path = dir.join("color_windows.drp");
+    nle_resolve::write_drp_file(&project, &drp_path, &ConversionOptions::default())
+        .expect("write color_windows.drp");
+    let from_drp = nle_resolve::read_drp_file(&drp_path).expect("read color_windows.drp");
+    let drp_clips = &from_drp.sequences[0].video_tracks[0].clips;
+    assert_eq!(drp_clips.len(), 2);
+
+    assert!(
+        drp_clips[0].effects.is_empty(),
+        "graded Power Windows should not emit duplicate resolve.color.power_window"
+    );
+    let drp_g1 = &drp_clips[0].lumetri_effects[0];
+    assert!((drp_g1.exposure.unwrap() - 0.55).abs() < 0.05);
+    assert_eq!(drp_g1.masks.len(), 2);
+    assert_eq!(drp_g1.masks[0].blend_mode, MaskBlendMode::Add);
+    assert_eq!(drp_g1.masks[0].keyframes.len(), 2);
+    assert!((drp_g1.masks[0].keyframes[0].center_x - 0.36).abs() < 0.01);
+    assert!((drp_g1.masks[0].keyframes[1].center_x - 0.60).abs() < 0.01);
+    assert_eq!(drp_g1.masks[1].blend_mode, MaskBlendMode::Subtract);
+    assert!(matches!(drp_g1.masks[1].geometry, MaskGeometry::Quad { .. }));
+
+    let drp_g2 = &drp_clips[1].lumetri_effects[0];
+    assert_eq!(drp_g2.masks.len(), 1);
+    assert_eq!(drp_g2.masks[0].keyframes.len(), 2);
+    assert!(drp_g2.masks[0].keyframes[1].homography.is_some());
+    assert!((drp_g2.masks[0].keyframes[1].center_x - 0.50).abs() < 0.05);
+
+    // 2. Convert Resolve IR -> Premiere .prproj & re-read -> Lumetri Color carries AE.ADBE AEMask2 effect masks!
+    let pr_path = dir.join("color_masks.prproj");
+    nle_premiere::write_prproj_file(
+        &from_drp,
+        &pr_path,
+        &ConversionOptions {
+            target_format: NleFormat::PremierePro,
+            ..Default::default()
+        },
+    )
+    .expect("write color_masks.prproj");
+    let from_pr = nle_premiere::read_prproj_file(&pr_path).expect("read color_masks.prproj");
+    let pr_clips = &from_pr.sequences[0].video_tracks[0].clips;
+    assert_eq!(pr_clips.len(), 2);
+
+    let pr_g1 = &pr_clips[0].lumetri_effects[0];
+    assert!((pr_g1.exposure.unwrap() - 0.55).abs() < 0.05);
+    assert_eq!(pr_g1.masks.len(), 2);
+    assert_eq!(pr_g1.masks[0].blend_mode, MaskBlendMode::Add);
+    assert_eq!(pr_g1.masks[0].keyframes.len(), 2);
+    assert!((pr_g1.masks[0].keyframes[1].center_x - 0.60).abs() < 0.02);
+    assert_eq!(pr_g1.masks[1].blend_mode, MaskBlendMode::Subtract);
+    assert!(matches!(pr_g1.masks[1].geometry, MaskGeometry::Quad { .. }));
+
+    let pr_g2 = &pr_clips[1].lumetri_effects[0];
+    assert!((pr_g2.temperature.unwrap() - (-12.0)).abs() < 0.5);
+    assert_eq!(pr_g2.masks.len(), 1);
+    assert_eq!(pr_g2.masks[0].keyframes.len(), 2);
+    assert!(pr_g2.masks[0].keyframes[1].homography.is_some());
+    assert!((pr_g2.masks[0].keyframes[1].center_x - 0.50).abs() < 0.05);
+
+    // 3. Round-trip Premiere IR -> DaVinci Resolve .drp & re-read -> Power Windows preserved back on the Color nodes!
+    let drp_back_path = dir.join("color_windows_back.drp");
+    nle_resolve::write_drp_file(&from_pr, &drp_back_path, &ConversionOptions::default())
+        .expect("write color_windows_back.drp");
+    let drp_back =
+        nle_resolve::read_drp_file(&drp_back_path).expect("read color_windows_back.drp");
+    let back_clips = &drp_back.sequences[0].video_tracks[0].clips;
+    let back_g1 = &back_clips[0].lumetri_effects[0];
+    assert_eq!(back_g1.masks.len(), 2);
+    assert_eq!(back_g1.masks[0].blend_mode, MaskBlendMode::Add);
+    assert_eq!(back_g1.masks[0].keyframes.len(), 2);
+    assert!((back_g1.masks[0].keyframes[1].center_x - 0.60).abs() < 0.02);
+    assert_eq!(back_g1.masks[1].blend_mode, MaskBlendMode::Subtract);
+
+    let back_g2 = &back_clips[1].lumetri_effects[0];
+    assert_eq!(back_g2.masks.len(), 1);
+    assert_eq!(back_g2.masks[0].keyframes.len(), 2);
+    assert!(back_g2.masks[0].keyframes[1].homography.is_some());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn roundtrips_masked_color_curves_and_hue_sat_across_premiere_fcp_and_resolve() {
+    use nle_core::*;
+    use std::collections::BTreeMap;
+
+    let dir = std::env::temp_dir().join("aagedal_nle_pr_fcp_drp_curves_e2e");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let fps = Rational::FPS_25;
+    let project = Project {
+        name: "TriNleColorCurvesSuite".into(),
+        source_format: NleFormat::PremierePro,
+        media_assets: vec![MediaAsset {
+            id: "m1".into(),
+            name: "GradeShot.mov".into(),
+            path: "/Media/GradeShot.mov".into(),
+            proxy_path: None,
+            audio_track_mappings: Vec::new(),
+            media_kind: MediaKind::Video,
+            width: 1920,
+            height: 1080,
+            frame_rate: fps,
+            duration_frames: 250,
+            source_tc_frame: 0,
+            source_tc_string: "00:00:00:00".into(),
+            audio_channels: 0,
+            audio_sample_rate: 48_000,
+            color_space: None,
+            video_codec: None,
+            audio_codec: None,
+            alpha_mode: AlphaMode::Default,
+            data_levels: DataLevels::Auto,
+            pixel_aspect_ratio: None,
+            rotation_deg: None,
+            metadata: BTreeMap::new(),
+            custom_metadata: BTreeMap::new(),
+        }],
+        sequences: vec![Sequence {
+            id: "seq1".into(),
+            name: "TriNleCurves".into(),
+            kind: SequenceKind::Timeline,
+            width: 1920,
+            height: 1080,
+            frame_rate: fps,
+            duration_frames: 125,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![Track {
+                index: 0,
+                name: "V1".into(),
+                kind: TrackKind::Video,
+                audio_channels: 0,
+                enabled: true,
+                locked: false,
+                muted: false,
+                solo: false,
+                output_bus_id: None,
+                extra_output_bus_ids: Vec::new(),
+                send_bus_ids: Vec::new(),
+                clips: vec![Clip {
+                    id: "c1".into(),
+                    name: "GradeShot".into(),
+                    media_id: "m1".into(),
+                    media_path: "/Media/GradeShot.mov".into(),
+                    media_kind: MediaKind::Video,
+                    source_kind: ClipSourceKind::Media,
+                    start_frame: 0,
+                    end_frame: 125,
+                    source_in_frame: 0,
+                    source_out_frame: 125,
+                    source_fps: fps,
+                    source_width: 1920,
+                    source_height: 1080,
+                    enabled: true,
+                    lumetri_effects: vec![LumetriData {
+                        display_name: "Primary + Curves + HSL".into(),
+                        exposure: Some(0.6),
+                        contrast: Some(18.0),
+                        saturation: Some(112.0),
+                        curves: Some(ColorCurves {
+                            luma: vec![
+                                ColorCurvePoint { x: 0.0, y: 0.0 },
+                                ColorCurvePoint { x: 0.25, y: 0.16 },
+                                ColorCurvePoint { x: 0.75, y: 0.86 },
+                                ColorCurvePoint { x: 1.0, y: 1.0 },
+                            ],
+                            red: vec![
+                                ColorCurvePoint { x: 0.0, y: 0.0 },
+                                ColorCurvePoint { x: 0.5, y: 0.60 },
+                                ColorCurvePoint { x: 1.0, y: 1.0 },
+                            ],
+                            green: Vec::new(),
+                            blue: Vec::new(),
+                        }),
+                        hue_sat_curves: Some(HueSatCurves {
+                            hue_vs_sat: vec![
+                                ColorCurvePoint { x: 0.15, y: 0.24 },
+                                ColorCurvePoint { x: 0.65, y: -0.18 },
+                            ],
+                            hue_vs_hue: vec![ColorCurvePoint { x: 0.4, y: 0.10 }],
+                            hue_vs_luma: Vec::new(),
+                            luma_vs_sat: vec![
+                                ColorCurvePoint { x: 0.0, y: 0.0 },
+                                ColorCurvePoint { x: 0.5, y: 0.15 },
+                                ColorCurvePoint { x: 1.0, y: 0.0 },
+                            ],
+                            sat_vs_sat: Vec::new(),
+                        }),
+                        masks: vec![MaskLayer {
+                            name: "Tracked Circle".into(),
+                            enabled: true,
+                            blend_mode: MaskBlendMode::Add,
+                            inverted: false,
+                            opacity: 1.0,
+                            feather: 0.04,
+                            expansion: 0.0,
+                            geometry: MaskGeometry::Ellipse {
+                                center_x: 0.40,
+                                center_y: 0.50,
+                                radius_x: 0.16,
+                                radius_y: 0.20,
+                                rotation_deg: 0.0,
+                            },
+                            keyframes: vec![
+                                MaskKeyframe {
+                                    time_sec: 0.0,
+                                    center_x: 0.40,
+                                    center_y: 0.50,
+                                    radius_x: 0.16,
+                                    radius_y: 0.20,
+                                    rotation_deg: 0.0,
+                                    feather: None,
+                                    homography: None,
+                                },
+                                MaskKeyframe {
+                                    time_sec: 3.0,
+                                    center_x: 0.62,
+                                    center_y: 0.46,
+                                    radius_x: 0.16,
+                                    radius_y: 0.20,
+                                    rotation_deg: 0.0,
+                                    feather: None,
+                                    homography: None,
+                                },
+                            ],
+                        }],
+                        is_animated: true,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                transitions: Vec::new(),
+                markers: Vec::new(),
+            }],
+            audio_tracks: Vec::new(),
+            subtitle_tracks: Vec::new(),
+            audio_buses: Vec::new(),
+            markers: Vec::new(),
+            metadata: BTreeMap::new(),
+        }],
+        ..Default::default()
+    };
+
+    // 1. Premiere .prproj write -> read preserves Primary, RGB Curves (PID 39), Hue/Sat Curves (PID 42..112), and tracked AEMask2!
+    let pr_path = dir.join("tri.prproj");
+    nle_premiere::write_prproj_file(&project, &pr_path, &ConversionOptions::default())
+        .expect("write prproj");
+    let from_pr = nle_premiere::read_prproj_file(&pr_path).expect("read prproj");
+    let pr_lum = &from_pr.sequences[0].video_tracks[0].clips[0].lumetri_effects[0];
+    assert!(pr_lum.curves.as_ref().is_some_and(|c| c.luma.len() == 4));
+    assert!(
+        pr_lum
+            .hue_sat_curves
+            .as_ref()
+            .is_some_and(|h| h.hue_vs_sat.len() == 2 && h.luma_vs_sat.len() == 3)
+    );
+    assert_eq!(pr_lum.masks[0].keyframes.len(), 2);
+
+    // 2. Premiere IR -> Final Cut Pro .fcpxml -> read preserves Color Adjustments, Color Curves, Hue/Sat Curves, and tracked Shape Mask!
+    let fcp_path = dir.join("tri.fcpxml");
+    nle_interchange::fcpxml::write_fcpxml_file(&from_pr, &fcp_path, &ConversionOptions::default())
+        .expect("write fcpxml");
+    let from_fcp = nle_interchange::fcpxml::read_fcpxml_file(&fcp_path).expect("read fcpxml");
+    let fcp_lums = &from_fcp.sequences[0].video_tracks[0].clips[0].lumetri_effects;
+    assert_eq!(fcp_lums.len(), 3);
+    assert!((fcp_lums[0].exposure.unwrap() - 0.6).abs() < 0.05);
+    assert_eq!(fcp_lums[0].masks[0].keyframes.len(), 2);
+    assert!(
+        fcp_lums[1]
+            .curves
+            .as_ref()
+            .is_some_and(|c| c.luma.len() == 4 && (c.luma[1].y - 0.16).abs() < 0.01)
+    );
+    assert!(
+        fcp_lums[2]
+            .hue_sat_curves
+            .as_ref()
+            .is_some_and(|h| h.hue_vs_sat.len() == 2 && (h.hue_vs_sat[0].y - 0.24).abs() < 0.02)
+    );
+
+    // 3. FCP IR -> DaVinci Resolve .drp -> read preserves primary + RGB Curves + Hue/Sat/Luma Curves + tracked Power Windows!
+    let drp_path = dir.join("tri.drp");
+    nle_resolve::write_drp_file(&from_fcp, &drp_path, &ConversionOptions::default())
+        .expect("write drp");
+    let from_drp = nle_resolve::read_drp_file(&drp_path).expect("read drp");
+    let drp_lums = &from_drp.sequences[0].video_tracks[0].clips[0].lumetri_effects;
+    assert_eq!(drp_lums.len(), 3);
+    assert!(
+        drp_lums
+            .iter()
+            .any(|l| l.exposure.is_some_and(|e| (e - 0.6).abs() < 0.08)
+                && l.masks.first().is_some_and(|m| m.keyframes.len() == 2))
+    );
+    assert!(
+        drp_lums
+            .iter()
+            .any(|l| l.curves.as_ref().is_some_and(|c| c.luma.len() == 4
+                && (c.luma[1].y - 0.16).abs() < 0.01))
+    );
+    assert!(
+        drp_lums
+            .iter()
+            .any(|l| l.hue_sat_curves.as_ref().is_some_and(|h| {
+                h.hue_vs_sat.len() == 2
+                    && (h.hue_vs_sat[0].y - 0.24).abs() < 0.02
+                    && h.luma_vs_sat.len() == 3
+                    && (h.luma_vs_sat[1].y - 0.15).abs() < 0.02
+            }))
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1352,6 +1352,7 @@ impl Fcp7ParseCtx {
             alpha_mode: AlphaMode::Default,
             data_levels: DataLevels::Auto,
             pixel_aspect_ratio: finfo.pixel_aspect_ratio,
+            rotation_deg: None,
             metadata,
             custom_metadata: BTreeMap::new(),
         };

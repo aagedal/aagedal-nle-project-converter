@@ -11,6 +11,8 @@ use uuid::Uuid;
 pub const DRX_MAGIC_MASK_CORRECTOR_ID: u64 = 2;
 pub const DRX_LINEAR_WINDOW_CORRECTOR_ID: u64 = 3;
 pub const DRX_CIRCLE_WINDOW_CORRECTOR_ID: u64 = 4;
+pub const DRX_POLYGON_WINDOW_CORRECTOR_ID: u64 = 5;
+pub const DRX_CURVE_WINDOW_CORRECTOR_ID: u64 = 6;
 
 // Linear Window (Corrector 3) parameter IDs
 const LIN_SOFT1: u64 = 0x0870_0009;
@@ -32,9 +34,11 @@ const LIN_MATRIX: u64 = 0x8870_001E;
 
 // Circle Window (Corrector 4) parameter IDs
 const CIR_ROTATE: u64 = 0x0850_0001;
-const CIR_INV_ASPECT: u64 = 0x0850_0004;
+/// Resolve Circle Window Aspect slider (`0.0` = perfect circle; `< 0` stretches X via `rx = ry / (1 + aspect)`).
+const CIR_ASPECT: u64 = 0x0850_0004;
 const CIR_SOFT1: u64 = 0x0850_0005;
-const CIR_ASPECT: u64 = 0x0850_0006;
+/// Resolve Circle Window uniform Size multiplier (`1.0` = neutral; effective `ry_px = CIR_RADIUS * CIR_SIZE`).
+const CIR_SIZE: u64 = 0x0850_0006;
 const CIR_PAN: u64 = 0x0850_000B;
 const CIR_TILT: u64 = 0x0850_000C;
 const CIR_ENABLED: u64 = 0x8850_0008;
@@ -44,6 +48,28 @@ const CIR_RADIUS: u64 = 0x8850_000D;
 const CIR_SOFT_IN: u64 = 0x8850_000E;
 const CIR_SOFT_OUT: u64 = 0x8850_000F;
 const CIR_MATRIX: u64 = 0x8850_0010;
+
+// Polygon Window (Corrector 5) parameter IDs
+const POLY_ENABLED: u64 = 0x08B0_0002;
+const POLY_INVERT: u64 = 0x08B0_0003;
+const POLY_ROTATE: u64 = 0x08B0_0004;
+const POLY_POINTS: u64 = 0x08B0_0006;
+const POLY_PAN: u64 = 0x08B0_0007;
+const POLY_TILT: u64 = 0x08B0_0008;
+const POLY_SIZE: u64 = 0x08B0_0009;
+const POLY_ASPECT: u64 = 0x08B0_000A;
+const POLY_MASK: u64 = 0x88B0_0011;
+
+// Curve / Bezier Window (Corrector 6) parameter IDs
+const CURVE_ENABLED: u64 = 0x08D0_0002;
+const CURVE_INVERT: u64 = 0x08D0_0003;
+const CURVE_ROTATE: u64 = 0x08D0_0004;
+const CURVE_POINTS: u64 = 0x08D0_0006;
+const CURVE_PAN: u64 = 0x08D0_0009;
+const CURVE_TILT: u64 = 0x08D0_000A;
+const CURVE_SIZE: u64 = 0x08D0_000B;
+const CURVE_ASPECT: u64 = 0x08D0_000C;
+const CURVE_MASK: u64 = 0x88D0_0013;
 
 // Cloud Tracker per-frame 3×3 homography parameter ID (inside f6[0].f2.f4)
 const TRACKER_HOMOGRAPHY_ID: u64 = 0x8600_004F;
@@ -236,7 +262,7 @@ fn parse_f2_snapshot(f2_bytes: &[u8]) -> (ParsedWindowSnapshot, Vec<(i64, [f64; 
                         _ => None,
                     });
                     if let (Some(pid), Some(pval)) = (pid, pval) {
-                        if pid == LIN_POINTS {
+                        if pid == LIN_POINTS || pid == POLY_POINTS || pid == CURVE_POINTS {
                             if let Some(pts) = read_param_points(pval) {
                                 snap.points = Some(pts);
                             }
@@ -456,7 +482,7 @@ struct RawResolveWindow {
     is_invert_flag: bool,
 }
 
-fn parse_node_windows(
+pub(crate) fn parse_node_windows(
     f9_bytes: &[u8],
     clip_in_frame: i64,
     clip_fps: f64,
@@ -565,9 +591,11 @@ fn parse_node_windows(
                 let pan = s.floats.get(&CIR_PAN).copied().unwrap_or(0.0);
                 let tilt = s.floats.get(&CIR_TILT).copied().unwrap_or(0.0);
                 let (cx, cy) = px_to_norm(pan, tilt, frame_w, frame_h);
-                let ry_px = s.floats.get(&CIR_RADIUS).copied().unwrap_or(160.0).max(1.0);
-                let aspect = s.floats.get(&CIR_ASPECT).copied().unwrap_or(1.0).max(0.01);
-                let rx_px = ry_px * aspect;
+                let radius_px = s.floats.get(&CIR_RADIUS).copied().unwrap_or(288.0).max(1.0);
+                let size_mult = s.floats.get(&CIR_SIZE).copied().unwrap_or(1.0).max(0.01);
+                let aspect_delta = s.floats.get(&CIR_ASPECT).copied().unwrap_or(0.0);
+                let ry_px = (radius_px * size_mult).max(1.0);
+                let rx_px = (ry_px * (1.0 + aspect_delta).max(0.05)).max(1.0);
                 let rot_deg = -s.floats.get(&CIR_ROTATE).copied().unwrap_or(0.0) * 180.0;
                 let feather =
                     resolve_soft_wire_to_norm(s.floats.get(&CIR_SOFT1).copied().unwrap_or(0.0));
@@ -754,6 +782,126 @@ fn parse_node_windows(
                     expansion: 0.0,
                     geometry: geom0,
                     keyframes,
+                },
+                is_mask_flag: is_mask,
+                is_invert_flag: is_invert,
+            });
+        } else if cid == DRX_POLYGON_WINDOW_CORRECTOR_ID || cid == DRX_CURVE_WINDOW_CORRECTOR_ID {
+            let is_curve = cid == DRX_CURVE_WINDOW_CORRECTOR_ID;
+            let (en_id, inv_id, mask_id, pan_id, tilt_id, size_id, asp_id, rot_id) = if is_curve {
+                (
+                    CURVE_ENABLED,
+                    CURVE_INVERT,
+                    CURVE_MASK,
+                    CURVE_PAN,
+                    CURVE_TILT,
+                    CURVE_SIZE,
+                    CURVE_ASPECT,
+                    CURVE_ROTATE,
+                )
+            } else {
+                (
+                    POLY_ENABLED,
+                    POLY_INVERT,
+                    POLY_MASK,
+                    POLY_PAN,
+                    POLY_TILT,
+                    POLY_SIZE,
+                    POLY_ASPECT,
+                    POLY_ROTATE,
+                )
+            };
+            let enabled = base.varints.get(&en_id).copied().unwrap_or(0) != 0;
+            if !enabled {
+                continue;
+            }
+            let Some(raw_pts) = base.points.as_ref().filter(|p| p.len() >= 3) else {
+                continue;
+            };
+            let is_invert = base.varints.get(&inv_id).copied().unwrap_or(0) != 0;
+            let is_mask = base.varints.get(&mask_id).copied().unwrap_or(0) != 0;
+            let pan = base.floats.get(&pan_id).copied().unwrap_or(0.0);
+            let tilt = base.floats.get(&tilt_id).copied().unwrap_or(0.0);
+            let size = base.floats.get(&size_id).copied().unwrap_or(1.0).max(0.01);
+            let asp = base.floats.get(&asp_id).copied().unwrap_or(1.0).max(0.01);
+            let rot_rad = base.floats.get(&rot_id).copied().unwrap_or(0.0) * std::f64::consts::PI;
+            let (sin_r, cos_r) = rot_rad.sin_cos();
+
+            let xform_pt = |px: f64, py: f64| -> (f64, f64) {
+                let sx = px * size * asp;
+                let sy = py * size;
+                let rx = sx * cos_r - sy * sin_r + pan;
+                let ry = sx * sin_r + sy * cos_r + tilt;
+                px_to_norm(rx, ry, frame_w, frame_h)
+            };
+
+            let geom = if is_curve && raw_pts.len() >= 4 && (raw_pts.len() - 1).is_multiple_of(3) {
+                let n = (raw_pts.len() - 1) / 3;
+                let mut verts = Vec::with_capacity(n);
+                for i in 0..n {
+                    let a = xform_pt(raw_pts[i * 3].0, raw_pts[i * 3].1);
+                    let out_h = xform_pt(raw_pts[i * 3 + 1].0, raw_pts[i * 3 + 1].1);
+                    let in_idx = if i == 0 {
+                        raw_pts.len() - 2
+                    } else {
+                        i * 3 - 1
+                    };
+                    let in_h = xform_pt(raw_pts[in_idx].0, raw_pts[in_idx].1);
+                    verts.push(nle_core::BezierVertex {
+                        x: a.0,
+                        y: a.1,
+                        in_x: in_h.0 - a.0,
+                        in_y: in_h.1 - a.1,
+                        out_x: out_h.0 - a.0,
+                        out_y: out_h.1 - a.1,
+                        smooth: true,
+                    });
+                }
+                MaskGeometry::Bezier {
+                    vertices: verts,
+                    closed: true,
+                }
+            } else {
+                let vertices: Vec<nle_core::BezierVertex> = raw_pts
+                    .iter()
+                    .map(|&(x, y)| {
+                        let (nx, ny) = xform_pt(x, y);
+                        nle_core::BezierVertex {
+                            x: nx,
+                            y: ny,
+                            in_x: 0.0,
+                            in_y: 0.0,
+                            out_x: 0.0,
+                            out_y: 0.0,
+                            smooth: false,
+                        }
+                    })
+                    .collect();
+                MaskGeometry::Bezier {
+                    vertices,
+                    closed: true,
+                }
+            };
+
+            raw_windows.push(RawResolveWindow {
+                layer: MaskLayer {
+                    name: if is_curve {
+                        "Curve Window".to_string()
+                    } else {
+                        "Polygon Window".to_string()
+                    },
+                    blend_mode: if is_mask {
+                        MaskBlendMode::Subtract
+                    } else {
+                        MaskBlendMode::Add
+                    },
+                    inverted: is_invert,
+                    enabled: true,
+                    opacity: 100.0,
+                    feather: 0.0,
+                    expansion: 0.0,
+                    geometry: geom,
+                    keyframes: Vec::new(),
                 },
                 is_mask_flag: is_mask,
                 is_invert_flag: is_invert,
@@ -959,6 +1107,32 @@ pub fn parse_resolve_ofx_and_windows(
     parse_resolve_ofx_and_windows_from_top(&top, clip_in_frame, clip_fps, fallback_w, fallback_h)
 }
 
+/// Extract timeline frame `(width, height)` from a DRX grade graph's `f1.f3` resolution header.
+pub(crate) fn extract_drx_frame_dims(
+    f1_fields: &[ProtoField],
+    fallback_w: u32,
+    fallback_h: u32,
+) -> (f64, f64) {
+    let mut frame_w = fallback_w.max(1) as f64;
+    let mut frame_h = fallback_h.max(1) as f64;
+    if let Some(f3_bytes) = f1_fields.iter().find_map(|f| match (&f.number, &f.value) {
+        (3, ProtoValue::Bytes(b)) => Some(b.as_slice()),
+        _ => None,
+    }) && let Ok(rf) = decode_protobuf(f3_bytes)
+    {
+        for r in rf {
+            if let ProtoValue::Varint(v) = r.value {
+                if r.number == 1 && v > 0 {
+                    frame_w = v as f64;
+                } else if r.number == 2 && v > 0 {
+                    frame_h = v as f64;
+                }
+            }
+        }
+    }
+    (frame_w, frame_h)
+}
+
 /// Parse Color Page OpenFX, Power Windows, and Magic Mask nodes from pre-decoded top-level DRX fields.
 pub fn parse_resolve_ofx_and_windows_from_top(
     top: &[ProtoField],
@@ -977,24 +1151,7 @@ pub fn parse_resolve_ofx_and_windows_from_top(
         return Vec::new();
     };
 
-    // Extract timeline width/height from f1.f3 (defaulting to sequence dimensions)
-    let mut frame_w = fallback_w.max(1) as f64;
-    let mut frame_h = fallback_h.max(1) as f64;
-    if let Some(f3_bytes) = f1_fields.iter().find_map(|f| match (&f.number, &f.value) {
-        (3, ProtoValue::Bytes(b)) => Some(b.as_slice()),
-        _ => None,
-    }) && let Ok(rf) = decode_protobuf(f3_bytes)
-    {
-        for r in rf {
-            if let ProtoValue::Varint(v) = r.value {
-                if r.number == 1 && v > 0 {
-                    frame_w = v as f64;
-                } else if r.number == 2 && v > 0 {
-                    frame_h = v as f64;
-                }
-            }
-        }
-    }
+    let (frame_w, frame_h) = extract_drx_frame_dims(&f1_fields, fallback_w, fallback_h);
 
     let mut out = Vec::new();
     for (node_idx, f) in f1_fields.iter().enumerate() {
@@ -1041,7 +1198,7 @@ pub fn parse_resolve_ofx_and_windows_from_top(
                 parameters,
                 masks,
             });
-        } else if !masks.is_empty() {
+        } else if !masks.is_empty() && !crate::grade::drx_node_has_primary_grade(node_bytes) {
             out.push(EffectInstance {
                 id: format!("resolve-pw-{}", node_idx + 1),
                 match_name: "resolve.color.power_window".to_string(),
@@ -1138,7 +1295,11 @@ fn encode_circle_snapshot(
     let (pan, tilt) = norm_to_px(cx, cy, frame_w, frame_h);
     let rx_px = (rx * frame_w).max(1.0);
     let ry_px = (ry * frame_h).max(1.0);
-    let aspect = (rx_px / ry_px).clamp(0.05, 20.0);
+    // In Resolve Corrector 4 (Circle), CIR_SIZE (0x0850_0006) is a uniform Size multiplier
+    // (neutral = 1.0) and CIR_ASPECT (0x0850_0004) is the Aspect delta (neutral = 0.0, UI 50.00)
+    // where ry_px = CIR_RADIUS * CIR_SIZE and rx_px = ry_px * (1.0 + CIR_ASPECT)
+    // (positive CIR_ASPECT > 0 / UI > 50 stretches horizontally wider; negative makes taller/narrower).
+    let aspect_delta = ((rx_px / ry_px) - 1.0).clamp(-0.95, 19.0);
     let rot_wire = (-rot_deg / 180.0) as f32;
     let soft_wire = norm_feather_to_resolve_soft_wire(feather);
 
@@ -1150,15 +1311,15 @@ fn encode_circle_snapshot(
         f2_fields.push(ProtoField::varint(1, 1));
     }
     f2_fields.push(f32_param(CIR_ROTATE, rot_wire));
-    f2_fields.push(f32_param(CIR_INV_ASPECT, (1.0 - aspect) as f32));
+    f2_fields.push(f32_param(CIR_ASPECT, aspect_delta as f32));
     f2_fields.push(f32_param(CIR_SOFT1, soft_wire));
-    f2_fields.push(f32_param(CIR_ASPECT, aspect as f32));
+    f2_fields.push(f32_param(CIR_SIZE, 1.0));
     f2_fields.push(f32_param(CIR_PAN, pan as f32));
     f2_fields.push(f32_param(CIR_TILT, tilt as f32));
     f2_fields.push(varint_param(CIR_ENABLED, 2));
     f2_fields.push(varint_param(CIR_INVERT, if is_invert { 2 } else { 0 }));
     f2_fields.push(varint_param(CIR_MASK, if is_mask { 2 } else { 0 }));
-    f2_fields.push(f32_param(CIR_RADIUS, ry_px.round() as f32));
+    f2_fields.push(f32_param(CIR_RADIUS, ry_px as f32));
     f2_fields.push(f32_param(CIR_SOFT_IN, 0.0));
     f2_fields.push(f32_param(CIR_SOFT_OUT, 0.0));
     f2_fields.push(mat3_param(CIR_MATRIX, &identity_mat3_f32()));
@@ -1309,13 +1470,15 @@ fn encode_linear_snapshot(
     encode_protobuf(&f2_fields)
 }
 
-fn encode_windows_f9(
+/// Encode non-AI enabled `MaskLayer`s into DRX `f9` repeated `f1` Power Window corrector fields
+/// (`Corrector 3` Linear / `Corrector 4` Circle, with manual keyframes or Cloud Tracker homographies).
+pub(crate) fn encode_window_corrector_fields(
     masks: &[MaskLayer],
     clip_in_frame: i64,
     clip_fps: f64,
     frame_w: f64,
     frame_h: f64,
-) -> Option<Vec<u8>> {
+) -> Vec<ProtoField> {
     let mut correctors = Vec::new();
     let fps = clip_fps.max(1.0);
 
@@ -1492,6 +1655,18 @@ fn encode_windows_f9(
         }
     }
 
+    correctors
+}
+
+fn encode_windows_f9(
+    masks: &[MaskLayer],
+    clip_in_frame: i64,
+    clip_fps: f64,
+    frame_w: f64,
+    frame_h: f64,
+) -> Option<Vec<u8>> {
+    let mut correctors =
+        encode_window_corrector_fields(masks, clip_in_frame, clip_fps, frame_w, frame_h);
     if correctors.is_empty() {
         return None;
     }

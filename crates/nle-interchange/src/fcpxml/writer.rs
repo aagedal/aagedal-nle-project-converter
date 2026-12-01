@@ -107,6 +107,21 @@ pub fn write_fcpxml_file(
                 for eff in &clip.effects {
                     res.ensure_clip_filter_effect(eff);
                 }
+                for lum in &clip.lumetri_effects {
+                    let has_curves = super::color::lumetri_has_rgb_curves(lum);
+                    let has_hsl = super::color::lumetri_has_hue_sat_curves(lum);
+                    if super::color::lumetri_has_basic_adjustments(lum)
+                        || (!has_curves && !has_hsl && !lum.masks.is_empty())
+                    {
+                        res.ensure_color_adjustments_effect();
+                    }
+                    if has_curves {
+                        res.ensure_color_curves_effect();
+                    }
+                    if has_hsl {
+                        res.ensure_hue_sat_curves_effect();
+                    }
+                }
             }
         }
         if let Some(v1) = seq.video_tracks.first() {
@@ -120,8 +135,49 @@ pub fn write_fcpxml_file(
             res.ensure_audio_transition_effect();
         }
     }
+    // Warn if any actively referenced timeline asset uses a container Final Cut Pro cannot import
+    let mut warned_unsupported: HashSet<String> = HashSet::new();
+    for asset_rec in res.assets.values() {
+        if is_fcp_unsupported_media_ext(&asset_rec.path)
+            && warned_unsupported.insert(asset_rec.path.clone())
+        {
+            pre_messages.push(ConversionMessage {
+                severity: nle_core::Severity::Warning,
+                code: "FCP_UNSUPPORTED_MEDIA_FORMAT".into(),
+                sequence: None,
+                clip: Some(asset_rec.name.clone()),
+                message: format!(
+                    "Final Cut Pro cannot natively import '{}' ({}); rewrap to .mov/.mp4 before importing.",
+                    asset_rec.name, asset_rec.path
+                ),
+            });
+        }
+    }
     if options.include_unused_media {
+        let mut skipped_unsupported: HashSet<String> = HashSet::new();
         for asset in &project.media_assets {
+            let check_path = if !asset.path.is_empty() {
+                asset.path.as_str()
+            } else {
+                asset.name.as_str()
+            };
+            if is_fcp_unsupported_media_ext(check_path) {
+                if !warned_unsupported.contains(check_path)
+                    && skipped_unsupported.insert(check_path.to_string())
+                {
+                    pre_messages.push(ConversionMessage {
+                        severity: nle_core::Severity::Info,
+                        code: "FCP_SKIPPED_UNSUPPORTED_UNUSED_MEDIA".into(),
+                        sequence: None,
+                        clip: Some(asset.name.clone()),
+                        message: format!(
+                            "Skipped unused media asset '{}' because Final Cut Pro rejects its container format during FCPXML import.",
+                            asset.name
+                        ),
+                    });
+                }
+                continue;
+            }
             res.ensure_asset_from_media_asset(asset);
         }
     }
@@ -237,10 +293,27 @@ pub fn write_fcpxml_file(
         media_assets_linked: res.assets.len(),
         bins_created: 1,
         markers_written: stats.markers_written,
-        grades_attached: 0,
+        grades_attached: stats.grades_attached,
         effect_markers_injected: 0,
         messages: pre_messages,
     })
+}
+
+/// Returns true for media container extensions that Final Cut Pro rejects with
+/// "Inappropriate file type or format" during FCPXML import (e.g. MPEG Transport Streams `.ts`).
+fn is_fcp_unsupported_media_ext(path: &str) -> bool {
+    let clean = path
+        .split('?')
+        .next()
+        .unwrap_or(path)
+        .trim_end_matches('/');
+    let Some(ext) = Path::new(clean).extension().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "ts" | "m2ts" | "mts" | "mkv" | "webm" | "flv" | "wmv" | "avi" | "vob" | "ogv" | "ogg" | "opus" | "wma"
+    )
 }
 
 #[derive(Default)]
@@ -249,6 +322,7 @@ struct WriteStats {
     video_clips_converted: usize,
     audio_clips_converted: usize,
     markers_written: usize,
+    grades_attached: usize,
 }
 
 fn collect_target_sequences<'a>(
@@ -386,7 +460,7 @@ impl<'a> ResourceRegistry<'a> {
             multicam_default_audio_angle: HashMap::new(),
             pixel_native_scale: matches!(
                 project.source_format,
-                NleFormat::PremierePro | NleFormat::DaVinciResolve
+                NleFormat::PremierePro | NleFormat::DaVinciResolve | NleFormat::FinalCutPro
             ),
         }
     }
@@ -725,6 +799,87 @@ impl<'a> ResourceRegistry<'a> {
     fn adjustment_layer_effect_id(&self) -> Option<&str> {
         let key = format!("Adjustment Clip|{FCP_ADJUSTMENT_CLIP_UID}");
         self.effects.get(&key).map(|e| e.res_id.as_str())
+    }
+
+    fn ensure_named_effect(&mut self, name: &str, uid: &str) -> String {
+        let key = format!("{name}|{uid}");
+        if let Some(e) = self.effects.get(&key) {
+            return e.res_id.clone();
+        }
+        let rid = self.alloc_res_id();
+        self.effects.insert(
+            key,
+            RegisteredEffect {
+                res_id: rid.clone(),
+                name: name.to_string(),
+                uid: uid.to_string(),
+            },
+        );
+        rid
+    }
+
+    fn named_effect_id(&self, name: &str, uid: &str) -> Option<&str> {
+        let key = format!("{name}|{uid}");
+        self.effects.get(&key).map(|e| e.res_id.as_str())
+    }
+
+    fn ensure_color_adjustments_effect(&mut self) -> String {
+        self.ensure_named_effect(
+            "Color Adjustments",
+            super::color::FCP_COLOR_ADJUSTMENTS_UID,
+        )
+    }
+
+    fn color_adjustments_effect_id(&self) -> Option<&str> {
+        self.named_effect_id(
+            "Color Adjustments",
+            super::color::FCP_COLOR_ADJUSTMENTS_UID,
+        )
+    }
+
+    fn ensure_color_curves_effect(&mut self) -> String {
+        self.ensure_named_effect("Color Curves", super::color::FCP_COLOR_CURVES_UID)
+    }
+
+    fn color_curves_effect_id(&self) -> Option<&str> {
+        self.named_effect_id("Color Curves", super::color::FCP_COLOR_CURVES_UID)
+    }
+
+    fn ensure_hue_sat_curves_effect(&mut self) -> String {
+        self.ensure_named_effect(
+            "Hue/Saturation Curves",
+            super::color::FCP_HUE_SAT_CURVES_UID,
+        )
+    }
+
+    fn hue_sat_curves_effect_id(&self) -> Option<&str> {
+        self.named_effect_id(
+            "Hue/Saturation Curves",
+            super::color::FCP_HUE_SAT_CURVES_UID,
+        )
+    }
+
+    fn clip_frame_dims(&self, clip: &Clip, seq: &Sequence) -> (u32, u32) {
+        if clip.source_kind == ClipSourceKind::Media {
+            if clip.source_width > 0 && clip.source_height > 0 {
+                return (clip.source_width, clip.source_height);
+            }
+            let ma = self
+                .asset_by_id
+                .get(clip.media_id.as_str())
+                .copied()
+                .or_else(|| {
+                    let key = asset_key(&clip.media_path, &clip.name);
+                    self.asset_by_path.get(&key).copied()
+                });
+            if let Some(a) = ma
+                && a.width > 0
+                && a.height > 0
+            {
+                return (a.width, a.height);
+            }
+        }
+        (seq.width.max(1), seq.height.max(1))
     }
 
     fn audio_transition_effect_id(&self) -> Option<(&str, &str)> {
@@ -1714,8 +1869,14 @@ fn write_clip_element(
         String::new()
     };
 
+    let role_attr = if clip.source_kind == ClipSourceKind::AdjustmentLayer {
+        " role=\"adjustments\""
+    } else {
+        ""
+    };
+
     xml.push_str(&format!(
-        "{pad}<{tag} ref=\"{ref_id}\"{lane_attr} offset=\"{}\" name=\"{}\" start=\"{}\" duration=\"{}\"{audio_timing_attrs}{src_ch_attr}{enabled_attr}>\n",
+        "{pad}<{tag} ref=\"{ref_id}\"{lane_attr} offset=\"{}\" name=\"{}\" start=\"{}\" duration=\"{}\"{role_attr}{audio_timing_attrs}{src_ch_attr}{enabled_attr}>\n",
         offset.to_fcpxml_string(),
         xml_escape(&clip.name),
         local_start.to_fcpxml_string(),
@@ -2053,6 +2214,8 @@ fn write_clip_element(
             "video"
         };
         if !is_audio_only {
+            let (clip_w, clip_h) = res.clip_frame_dims(clip, seq);
+            let allow_mask_anim = clip.source_kind != ClipSourceKind::AdjustmentLayer;
             for eff in &clip.effects {
                 if let Some((fx_rid, fx_name)) = res.clip_filter_effect_id(eff) {
                     write_filter_video_element(
@@ -2061,13 +2224,25 @@ fn write_clip_element(
                         fx_name,
                         local_start,
                         seq.frame_rate,
-                        seq.width,
-                        seq.height,
+                        clip_w,
+                        clip_h,
+                        allow_mask_anim,
                         &v_indent_pad,
                         &mut mc_video_inner,
                     );
                 }
             }
+            stats.grades_attached += write_clip_lumetri_filters(
+                clip,
+                res,
+                local_start,
+                seq.frame_rate,
+                clip_w,
+                clip_h,
+                allow_mask_anim,
+                &v_indent_pad,
+                &mut mc_video_inner,
+            );
         }
         if let Some(audio_aid) = split_audio_aid {
             xml.push_str(&format!(
@@ -2223,10 +2398,12 @@ fn write_clip_element(
         }
     }
 
-    // 8. Matched native FCP FxPlug / Motion Effect filters (<filter-video>)
-    // Per FCPXML 1.11 DTD, <filter-video> follows connected clips and <marker>s on <asset-clip>/<ref-clip>
+    // 8. Matched native FCP FxPlug / Motion Effect filters (<filter-video> / <filter-video-mask>)
+    // Per FCPXML 1.11 DTD, <filter-video> follows connected clips and <marker>s on <asset-clip>/<ref-clip>/<video>
     // (on <mc-clip> it is already emitted inside <mc-source> above).
     if !is_audio_only && !is_mc_clip {
+        let (clip_w, clip_h) = res.clip_frame_dims(clip, seq);
+        let allow_mask_anim = clip.source_kind != ClipSourceKind::AdjustmentLayer;
         for eff in &clip.effects {
             if let Some((fx_rid, fx_name)) = res.clip_filter_effect_id(eff) {
                 write_filter_video_element(
@@ -2235,13 +2412,25 @@ fn write_clip_element(
                     fx_name,
                     local_start,
                     seq.frame_rate,
-                    seq.width,
-                    seq.height,
+                    clip_w,
+                    clip_h,
+                    allow_mask_anim,
                     &cpad,
                     xml,
                 );
             }
         }
+        stats.grades_attached += write_clip_lumetri_filters(
+            clip,
+            res,
+            local_start,
+            seq.frame_rate,
+            clip_w,
+            clip_h,
+            allow_mask_anim,
+            &cpad,
+            xml,
+        );
     }
 
     xml.push_str(&format!("{pad}</{tag}>\n"));
@@ -2619,14 +2808,171 @@ const FCP_PIXELLATE_UID: &str =
     ".../Effects.localized/Stylize.localized/Pixellate.localized/Pixellate.moef";
 
 #[allow(clippy::too_many_arguments)]
+fn write_mask_shape_elements(
+    active_masks: &[&nle_core::MaskLayer],
+    allow_animation: bool,
+    local_start: FcpTime,
+    seq_fps: Rational,
+    frame_width: u32,
+    frame_height: u32,
+    mpad: &str,
+    xml: &mut String,
+) {
+    let w = frame_width.max(1) as f64;
+    let h = frame_height.max(1) as f64;
+    let ppad = format!("{mpad}  ");
+    let tpad = format!("{mpad}    ");
+
+    for (i, mask) in active_masks.iter().enumerate() {
+        let (blend_mode, _) = mask.normalized_blend_and_invert();
+        let blend_str = match blend_mode {
+            nle_core::MaskBlendMode::Add => "add",
+            nle_core::MaskBlendMode::Subtract => "subtract",
+            nle_core::MaskBlendMode::Intersect => "intersect",
+        };
+        let mname = if mask.name.is_empty() {
+            format!("Shape Mask {}", i + 1)
+        } else {
+            mask.name.clone()
+        };
+        let (cx, cy, rx, ry, rot_deg) = mask.geometry.bounding_center_and_radii();
+        let curvature = match mask.geometry {
+            nle_core::MaskGeometry::Ellipse { .. } => "1",
+            _ => "0",
+        };
+        let rad_x_px = (rx * w).max(1.0);
+        let rad_y_px = (ry * h).max(1.0);
+        let pos_x_px = (cx - 0.5) * w;
+        let pos_y_px = (0.5 - cy) * h;
+        let rot_fcp = -rot_deg;
+        let feather_px = (mask.feather * w).clamp(0.0, w * 0.5);
+
+        xml.push_str(&format!(
+            "{mpad}<mask-shape name=\"{}\" blendMode=\"{blend_str}\">\n",
+            xml_escape(&mname)
+        ));
+        xml.push_str(&format!(
+            "{ppad}<param name=\"Radius\" key=\"160\" value=\"{rad_x_px:.2} {rad_y_px:.2}\"/>\n"
+        ));
+        xml.push_str(&format!(
+            "{ppad}<param name=\"Curvature\" key=\"159\" value=\"{curvature}\"/>\n"
+        ));
+        if feather_px > 1e-3 {
+            xml.push_str(&format!(
+                "{ppad}<param name=\"Feather\" key=\"102\" value=\"{feather_px:.2}\"/>\n"
+            ));
+        }
+        xml.push_str(&format!("{ppad}<param name=\"Transforms\" key=\"200\">\n"));
+        if allow_animation && mask.keyframes.len() > 1 {
+            let kf_time = |t_sec: f64| -> String {
+                let kt = local_start
+                    + FcpTime::from_frames(
+                        (t_sec.max(0.0) * seq_fps.as_f64().max(1.0)).round() as i64,
+                        seq_fps,
+                    );
+                kt.to_fcpxml_string()
+            };
+            // Position (key="201")
+            xml.push_str(&format!(
+                "{tpad}<param name=\"Position\" key=\"201\">\n\
+                 {tpad}  <keyframeAnimation>\n"
+            ));
+            for kf in &mask.keyframes {
+                let kx = (kf.center_x - 0.5) * w;
+                let ky = (0.5 - kf.center_y) * h;
+                xml.push_str(&format!(
+                    "{tpad}    <keyframe time=\"{}\" value=\"{kx:.2} {ky:.2}\" interp=\"linear\"/>\n",
+                    kf_time(kf.time_sec)
+                ));
+            }
+            xml.push_str(&format!(
+                "{tpad}  </keyframeAnimation>\n\
+                 {tpad}</param>\n"
+            ));
+
+            // Rotation (key="202")
+            let rot_varies = mask
+                .keyframes
+                .iter()
+                .any(|kf| (kf.rotation_deg - rot_deg).abs() > 1e-3);
+            if rot_varies {
+                xml.push_str(&format!(
+                    "{tpad}<param name=\"Rotation\" key=\"202\">\n\
+                     {tpad}  <keyframeAnimation>\n"
+                ));
+                for kf in &mask.keyframes {
+                    let kr = -kf.rotation_deg;
+                    xml.push_str(&format!(
+                        "{tpad}    <keyframe time=\"{}\" value=\"{kr:.2}\" curve=\"linear\"/>\n",
+                        kf_time(kf.time_sec)
+                    ));
+                }
+                xml.push_str(&format!(
+                    "{tpad}  </keyframeAnimation>\n\
+                     {tpad}</param>\n"
+                ));
+            } else if rot_fcp.abs() > 1e-3 {
+                xml.push_str(&format!(
+                    "{tpad}<param name=\"Rotation\" key=\"202\" value=\"{rot_fcp:.2}\"/>\n"
+                ));
+            }
+
+            // Scale (key="203")
+            let scale_varies = mask.keyframes.iter().any(|kf| {
+                let sx = if rx > 1e-6 { kf.radius_x / rx } else { 1.0 };
+                let sy = if ry > 1e-6 { kf.radius_y / ry } else { 1.0 };
+                (sx - 1.0).abs() > 1e-3 || (sy - 1.0).abs() > 1e-3
+            });
+            if scale_varies {
+                xml.push_str(&format!(
+                    "{tpad}<param name=\"Scale\" key=\"203\">\n\
+                     {tpad}  <keyframeAnimation>\n"
+                ));
+                for kf in &mask.keyframes {
+                    let sx = if rx > 1e-6 { kf.radius_x / rx } else { 1.0 };
+                    let sy = if ry > 1e-6 { kf.radius_y / ry } else { 1.0 };
+                    xml.push_str(&format!(
+                        "{tpad}    <keyframe time=\"{}\" value=\"{sx:.4} {sy:.4}\" curve=\"linear\"/>\n",
+                        kf_time(kf.time_sec)
+                    ));
+                }
+                xml.push_str(&format!(
+                    "{tpad}  </keyframeAnimation>\n\
+                     {tpad}</param>\n"
+                ));
+            } else {
+                xml.push_str(&format!(
+                    "{tpad}<param name=\"Scale\" key=\"203\" value=\"1 1\"/>\n"
+                ));
+            }
+        } else {
+            xml.push_str(&format!(
+                "{tpad}<param name=\"Position\" key=\"201\" value=\"{pos_x_px:.2} {pos_y_px:.2}\"/>\n"
+            ));
+            if rot_fcp.abs() > 1e-3 {
+                xml.push_str(&format!(
+                    "{tpad}<param name=\"Rotation\" key=\"202\" value=\"{rot_fcp:.2}\"/>\n"
+                ));
+            }
+            xml.push_str(&format!(
+                "{tpad}<param name=\"Scale\" key=\"203\" value=\"1 1\"/>\n"
+            ));
+        }
+        xml.push_str(&format!("{ppad}</param>\n"));
+        xml.push_str(&format!("{mpad}</mask-shape>\n"));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn write_filter_video_element(
     eff: &nle_core::EffectInstance,
     fx_rid: &str,
     fx_name: &str,
     local_start: FcpTime,
     seq_fps: Rational,
-    seq_width: u32,
-    seq_height: u32,
+    frame_width: u32,
+    frame_height: u32,
+    allow_mask_anim: bool,
     pad: &str,
     xml: &mut String,
 ) {
@@ -2679,134 +3025,155 @@ fn write_filter_video_element(
         return;
     }
 
-    let w = seq_width.max(1) as f64;
-    let h = seq_height.max(1) as f64;
-    xml.push_str(&format!("{pad}<filter-video-mask>\n"));
+    let mask_inverted = active_masks.len() == 1 && active_masks[0].normalized_blend_and_invert().1;
+    let inv_attr = if mask_inverted { " inverted=\"1\"" } else { "" };
+    xml.push_str(&format!("{pad}<filter-video-mask{inv_attr}>\n"));
     let mpad = format!("{pad}  ");
-    let ppad = format!("{pad}    ");
-    for (i, mask) in active_masks.iter().enumerate() {
-        let (blend_mode, inverted) = mask.normalized_blend_and_invert();
-        let blend_str = match blend_mode {
-            nle_core::MaskBlendMode::Add => "add",
-            nle_core::MaskBlendMode::Subtract => "subtract",
-            nle_core::MaskBlendMode::Intersect => "intersect",
-        };
-        let mname = if mask.name.is_empty() {
-            format!("Shape Mask {}", i + 1)
-        } else {
-            mask.name.clone()
-        };
-        let (cx, cy, rx, ry, rot_deg) = mask.geometry.bounding_center_and_radii();
-        let curvature_pct = match mask.geometry {
-            nle_core::MaskGeometry::Ellipse { .. } => 100.0,
-            _ => 0.0,
-        };
-        let rad_x_px = (rx * w).max(1.0);
-        let rad_y_px = (ry * h).max(1.0);
-        let pos_x_px = (cx - 0.5) * w;
-        let pos_y_px = (0.5 - cy) * h;
-        let rot_fcp = -rot_deg;
-        let feather_px = (mask.feather * w).clamp(0.0, 500.0);
-
-        xml.push_str(&format!(
-            "{mpad}<mask-shape name=\"{}\" blendMode=\"{blend_str}\">\n",
-            xml_escape(&mname)
-        ));
-        xml.push_str(&format!(
-            "{ppad}<param name=\"Radius\" value=\"{rad_x_px:.2} {rad_y_px:.2}\"/>\n"
-        ));
-        xml.push_str(&format!(
-            "{ppad}<param name=\"Curvature\" value=\"{curvature_pct:.1}%\"/>\n"
-        ));
-        if feather_px > 1e-3 {
-            xml.push_str(&format!(
-                "{ppad}<param name=\"Feather\" value=\"{feather_px:.2}\"/>\n"
-            ));
-        }
-        if inverted {
-            xml.push_str(&format!(
-                "{ppad}<param name=\"Invert Mask\" value=\"1\"/>\n"
-            ));
-        }
-        if mask.keyframes.len() > 1 {
-            xml.push_str(&format!(
-                "{ppad}<param name=\"Position\" value=\"{pos_x_px:.2} {pos_y_px:.2}\">\n\
-                 {ppad}  <keyframeAnimation>\n"
-            ));
-            for kf in &mask.keyframes {
-                let kt = local_start
-                    + FcpTime::from_frames(
-                        (kf.time_sec.max(0.0) * seq_fps.as_f64().max(1.0)).round() as i64,
-                        seq_fps,
-                    );
-                let kx = (kf.center_x - 0.5) * w;
-                let ky = (0.5 - kf.center_y) * h;
-                xml.push_str(&format!(
-                    "{ppad}    <keyframe time=\"{}\" value=\"{kx:.2} {ky:.2}\"/>\n",
-                    kt.to_fcpxml_string()
-                ));
-            }
-            xml.push_str(&format!(
-                "{ppad}  </keyframeAnimation>\n\
-                 {ppad}</param>\n"
-            ));
-
-            xml.push_str(&format!(
-                "{ppad}<param name=\"Scale\" value=\"1 1\">\n\
-                 {ppad}  <keyframeAnimation>\n"
-            ));
-            for kf in &mask.keyframes {
-                let kt = local_start
-                    + FcpTime::from_frames(
-                        (kf.time_sec.max(0.0) * seq_fps.as_f64().max(1.0)).round() as i64,
-                        seq_fps,
-                    );
-                let sx = if rx > 1e-6 { kf.radius_x / rx } else { 1.0 };
-                let sy = if ry > 1e-6 { kf.radius_y / ry } else { 1.0 };
-                xml.push_str(&format!(
-                    "{ppad}    <keyframe time=\"{}\" value=\"{sx:.4} {sy:.4}\"/>\n",
-                    kt.to_fcpxml_string()
-                ));
-            }
-            xml.push_str(&format!(
-                "{ppad}  </keyframeAnimation>\n\
-                 {ppad}</param>\n"
-            ));
-
-            xml.push_str(&format!(
-                "{ppad}<param name=\"Rotation\" value=\"{rot_fcp:.2}\">\n\
-                 {ppad}  <keyframeAnimation>\n"
-            ));
-            for kf in &mask.keyframes {
-                let kt = local_start
-                    + FcpTime::from_frames(
-                        (kf.time_sec.max(0.0) * seq_fps.as_f64().max(1.0)).round() as i64,
-                        seq_fps,
-                    );
-                let kr = -kf.rotation_deg;
-                xml.push_str(&format!(
-                    "{ppad}    <keyframe time=\"{}\" value=\"{kr:.2}\"/>\n",
-                    kt.to_fcpxml_string()
-                ));
-            }
-            xml.push_str(&format!(
-                "{ppad}  </keyframeAnimation>\n\
-                 {ppad}</param>\n"
-            ));
-        } else {
-            xml.push_str(&format!(
-                "{ppad}<param name=\"Position\" value=\"{pos_x_px:.2} {pos_y_px:.2}\"/>\n"
-            ));
-            if rot_fcp.abs() > 1e-3 {
-                xml.push_str(&format!(
-                    "{ppad}<param name=\"Rotation\" value=\"{rot_fcp:.2}\"/>\n"
-                ));
-            }
-        }
-        xml.push_str(&format!("{mpad}</mask-shape>\n"));
-    }
+    write_mask_shape_elements(
+        &active_masks,
+        allow_mask_anim,
+        local_start,
+        seq_fps,
+        frame_width,
+        frame_height,
+        &mpad,
+        xml,
+    );
     emit_inner_filter(&mpad, xml);
     xml.push_str(&format!("{pad}</filter-video-mask>\n"));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_clip_lumetri_filters(
+    clip: &Clip,
+    res: &ResourceRegistry<'_>,
+    local_start: FcpTime,
+    seq_fps: Rational,
+    frame_width: u32,
+    frame_height: u32,
+    allow_mask_anim: bool,
+    pad: &str,
+    xml: &mut String,
+) -> usize {
+    let mut written = 0usize;
+    let mpad = format!("{pad}  ");
+    for lum in &clip.lumetri_effects {
+        let active_masks: Vec<&nle_core::MaskLayer> = lum
+            .masks
+            .iter()
+            .filter(|m| m.enabled && !m.is_ai_mask())
+            .collect();
+        let is_outside_grade = active_masks
+            .first()
+            .is_some_and(|m| m.normalized_blend_and_invert().1);
+        let has_basic = super::color::lumetri_has_basic_adjustments(lum);
+        let has_curves = super::color::lumetri_has_rgb_curves(lum);
+        let has_hsl = super::color::lumetri_has_hue_sat_curves(lum);
+
+        // 1. Primary Color Adjustments (FxPlug:7E2022A5-202B-4EEB-A311-AC2B585D01B0)
+        if (has_basic || (!has_curves && !has_hsl && !active_masks.is_empty()))
+            && let Some(fx_rid) = res.color_adjustments_effect_id()
+        {
+            if active_masks.is_empty() {
+                super::color::write_color_adjustments_filter_xml(
+                    lum, fx_rid, false, false, pad, xml,
+                );
+            } else {
+                // FCP 11 Color Adjustments inside <filter-video-mask> ALWAYS uses a dual
+                // <filter-video> pair: 1st = Inside Mask, 2nd = Outside Mask.
+                xml.push_str(&format!("{pad}<filter-video-mask>\n"));
+                write_mask_shape_elements(
+                    &active_masks,
+                    allow_mask_anim,
+                    local_start,
+                    seq_fps,
+                    frame_width,
+                    frame_height,
+                    &mpad,
+                    xml,
+                );
+                super::color::write_color_adjustments_filter_xml(
+                    lum,
+                    fx_rid,
+                    is_outside_grade,
+                    false,
+                    &mpad,
+                    xml,
+                );
+                super::color::write_color_adjustments_filter_xml(
+                    lum,
+                    fx_rid,
+                    !is_outside_grade,
+                    false,
+                    &mpad,
+                    xml,
+                );
+                xml.push_str(&format!("{pad}</filter-video-mask>\n"));
+            }
+            written += 1;
+        }
+
+        // 2. RGB / Luma Color Curves (FxPlug:920273EF-948C-4556-8EB8-8EFEF7A34111)
+        if has_curves
+            && let Some(curves) = lum.curves.as_ref()
+            && let Some(fx_rid) = res.color_curves_effect_id()
+        {
+            if active_masks.is_empty() {
+                super::color::write_color_curves_filter_xml(curves, fx_rid, pad, xml);
+            } else {
+                let inv_attr = if is_outside_grade {
+                    " inverted=\"1\""
+                } else {
+                    ""
+                };
+                xml.push_str(&format!("{pad}<filter-video-mask{inv_attr}>\n"));
+                write_mask_shape_elements(
+                    &active_masks,
+                    allow_mask_anim,
+                    local_start,
+                    seq_fps,
+                    frame_width,
+                    frame_height,
+                    &mpad,
+                    xml,
+                );
+                super::color::write_color_curves_filter_xml(curves, fx_rid, &mpad, xml);
+                xml.push_str(&format!("{pad}</filter-video-mask>\n"));
+            }
+            written += 1;
+        }
+
+        // 3. Hue/Saturation Curves (FxPlug:23723AD7-62C4-4ED0-A8C6-FA5A2D7162E4)
+        if has_hsl
+            && let Some(hsl) = lum.hue_sat_curves.as_ref()
+            && let Some(fx_rid) = res.hue_sat_curves_effect_id()
+        {
+            if active_masks.is_empty() {
+                super::color::write_hue_sat_curves_filter_xml(hsl, fx_rid, pad, xml);
+            } else {
+                let inv_attr = if is_outside_grade {
+                    " inverted=\"1\""
+                } else {
+                    ""
+                };
+                xml.push_str(&format!("{pad}<filter-video-mask{inv_attr}>\n"));
+                write_mask_shape_elements(
+                    &active_masks,
+                    allow_mask_anim,
+                    local_start,
+                    seq_fps,
+                    frame_width,
+                    frame_height,
+                    &mpad,
+                    xml,
+                );
+                super::color::write_hue_sat_curves_filter_xml(hsl, fx_rid, &mpad, xml);
+                xml.push_str(&format!("{pad}</filter-video-mask>\n"));
+            }
+            written += 1;
+        }
+    }
+    written
 }
 
 fn extract_fcp_filter_uid(eff: &nle_core::EffectInstance) -> Option<&str> {

@@ -1993,6 +1993,7 @@ fn ensure_media_pool_item(
         asset.map(|a| a.alpha_mode).unwrap_or(AlphaMode::Default),
         asset.map(|a| a.data_levels).unwrap_or(DataLevels::Auto),
         asset.and_then(|a| a.pixel_aspect_ratio),
+        asset.and_then(|a| a.rotation_deg),
     )?;
     node = rewritten;
 
@@ -2087,6 +2088,7 @@ fn ensure_media_pool_asset(
         asset.alpha_mode,
         asset.data_levels,
         asset.pixel_aspect_ratio,
+        asset.rotation_deg,
     )?;
     node = rewritten;
 
@@ -2233,9 +2235,11 @@ fn rewrite_media_pool_av_blobs(
     alpha_mode: AlphaMode,
     data_levels: DataLevels,
     pixel_aspect_ratio: Option<f64>,
+    rotation_deg: Option<u16>,
 ) -> NleResult<(String, Option<String>)> {
     let mut out = xml.to_string();
     let mut primary_info_id: Option<String> = None;
+    let effective_rotation = rotation_deg.or_else(|| nle_core::probe_mov_mp4_rotation(full_path));
     let norm = full_path.replace('\\', "/");
     let parent_dir = Path::new(&norm)
         .parent()
@@ -2268,11 +2272,24 @@ fn rewrite_media_pool_av_blobs(
                         const RADIOMETRY_BT2100_PQ: &str =
                             "8008940310027002787a8001408801329001b88210980100d80100";
                         block = set_child_text(&block, "Radiometry", RADIOMETRY_BT2100_PQ);
+                    } else if csl.contains("hlg") {
+                        // Verified Resolve 21.2 10-bit BT.2100 HLG <Radiometry> protobuf
+                        // (f1=404, f2=2, f14=2, f15=118, f16=60, f17=50, f18=262450, f19=0, f27=0)
+                        const RADIOMETRY_BT2100_HLG: &str =
+                            "8008940310027002787680013c8801329001b28210980100d80100";
+                        block = set_child_text(&block, "Radiometry", RADIOMETRY_BT2100_HLG);
                     }
                 }
-                if (alpha_mode != AlphaMode::Default || data_levels != DataLevels::Auto)
+                if (alpha_mode != AlphaMode::Default
+                    || data_levels != DataLevels::Auto
+                    || effective_rotation.is_some())
                     && let Some(rad_hex) = extract_tag_inner(&block, "Radiometry")
-                    && let Some(patched) = patch_bt_radiometry(&rad_hex, alpha_mode, data_levels)
+                    && let Some(patched) = patch_bt_radiometry(
+                        &rad_hex,
+                        alpha_mode,
+                        data_levels,
+                        effective_rotation,
+                    )
                 {
                     block = set_child_text(&block, "Radiometry", &patched);
                 }
@@ -2408,7 +2425,9 @@ fn rewrite_media_pool_av_blobs(
                     let effective_par = pixel_aspect_ratio
                         .filter(|p| p.is_finite() && *p > 0.0 && (*p - 1.0).abs() > 1e-3)
                         .or_else(|| sniff_mxf_par(full_path, width, height));
+                    let is_transposed = matches!(effective_rotation, Some(90) | Some(270));
                     let mut saw_par = false;
+                    let mut saw_transposed = false;
                     for (k, kind, v) in &mut gfields {
                         if k == "UniqueId" {
                             *kind = 10;
@@ -2416,6 +2435,12 @@ fn rewrite_media_pool_av_blobs(
                         } else if k == "Resolution" {
                             *kind = 12;
                             *v = res.clone();
+                        } else if k == "IsResolutionTransposed" {
+                            saw_transposed = true;
+                            if is_transposed {
+                                *kind = 1;
+                                *v = vec![1u8];
+                            }
                         } else if k == "PixelAspectRatio" {
                             saw_par = true;
                             if let Some(par) = effective_par {
@@ -2423,6 +2448,21 @@ fn rewrite_media_pool_av_blobs(
                                 *v = (par as f32 as f64).to_be_bytes().to_vec();
                             }
                         }
+                    }
+                    if is_transposed {
+                        if !saw_transposed {
+                            let insert_pos = gfields
+                                .iter()
+                                .position(|(k, _, _)| k == "Resolution")
+                                .map(|i| i + 1)
+                                .unwrap_or(gfields.len());
+                            gfields.insert(
+                                insert_pos,
+                                ("IsResolutionTransposed".to_string(), 1, vec![1u8]),
+                            );
+                        }
+                    } else {
+                        gfields.retain(|(k, _, _)| k != "IsResolutionTransposed");
                     }
                     if let Some(par) = effective_par {
                         if !saw_par {
@@ -2549,13 +2589,15 @@ fn rewrite_media_pool_av_blobs(
     Ok((out, primary_info_id))
 }
 
-/// Patch Resolve 21.2 `BtVideoInfo/Radiometry` protobuf (`0x80` / `0x81`) with
-/// `AlphaMode` (`f6`: `1` = Premultiplied, `3` = Straight, omitted = None) and
-/// `DataLevels` (`f13`: `1` = Video, `2` = Full, omitted = Auto).
+/// Patch Resolve 21.2 `BtVideoInfo/Radiometry` protobuf (`0x80` / `0x81`) with:
+/// - `AlphaMode` (`f6`: `1` = Premultiplied, `3` = Straight, omitted = None)
+/// - `DataLevels` (`f13`: `1` = Video, `2` = Full, omitted = Auto)
+/// - Display rotation (`f19` and `f27`: clockwise degrees × 2 — `0`, `180`, `360`, `540`)
 fn patch_bt_radiometry(
     hex: &str,
     alpha_mode: AlphaMode,
     data_levels: DataLevels,
+    rotation_deg: Option<u16>,
 ) -> Option<String> {
     let raw = decode_flag_prefixed_hex(hex).ok()?;
     let mut fields = decode_protobuf(&raw).ok()?;
@@ -2582,6 +2624,12 @@ fn patch_bt_radiometry(
         DataLevels::Video => upsert_varint(&mut fields, 13, Some(1)),
         DataLevels::Full => upsert_varint(&mut fields, 13, Some(2)),
         DataLevels::Auto => upsert_varint(&mut fields, 13, None),
+    }
+
+    if let Some(deg) = rotation_deg {
+        let rot2 = (nle_core::normalize_rotation_deg(deg as i32) as u64) * 2;
+        upsert_varint(&mut fields, 19, Some(rot2));
+        upsert_varint(&mut fields, 27, Some(rot2));
     }
 
     Some(encode_flag_prefixed_hex(&encode_protobuf(&fields)))

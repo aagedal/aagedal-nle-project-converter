@@ -285,13 +285,27 @@ fn expand_container_clip(
     }
 
     // Select which inner tracks to expand:
-    // - Multicam: only the active angle track.
+    // - Multicam video: only the active angle track.
+    // - Multicam audio:
+    //   * When `outer.active_angle` is set (Resolve/FCP audio-follows-video), pick that angle track.
+    //   * When `outer.active_angle` is None (Premiere adaptive multi-channel multicam audio where
+    //     each timeline audio clip selects a 1-based channel/track via `outer.audio_channel`),
+    //     pick the matching 1-based inner audio track instead of collapsing all tracks to track 0.
     // - Compound / Nested: all inner tracks of this kind.
-    let selected_tracks: Vec<(usize, &Track)> = if outer.source_kind == ClipSourceKind::MulticamClip
-        || target_seq.kind == SequenceKind::MulticamClip
-    {
-        let angle_idx = resolve_multicam_angle_index(outer.active_angle.as_deref(), inner_tracks);
-        vec![(0, &inner_tracks[angle_idx])]
+    let is_multicam = outer.source_kind == ClipSourceKind::MulticamClip
+        || target_seq.kind == SequenceKind::MulticamClip;
+    let selected_tracks: Vec<(usize, &Track)> = if is_multicam {
+        let track_idx = if kind == TrackKind::Audio && outer.active_angle.is_none() {
+            let ch_idx = outer.audio_channel.saturating_sub(1) as usize;
+            if ch_idx < inner_tracks.len() {
+                ch_idx
+            } else {
+                0
+            }
+        } else {
+            resolve_multicam_angle_index(outer.active_angle.as_deref(), inner_tracks)
+        };
+        vec![(0, &inner_tracks[track_idx])]
     } else {
         inner_tracks.iter().enumerate().collect()
     };
@@ -415,15 +429,33 @@ fn expand_container_clip(
             let composed_opacity =
                 ((inner.opacity / 100.0) * (outer.opacity / 100.0) * 100.0).clamp(0.0, 100.0);
 
-            // Preserve inner motion if non-identity (composing outer flip flags via XOR),
-            // otherwise inherit outer motion.
-            let composed_motion = if !inner.motion.is_identity() {
+            // Compose inner & outer Motion transforms multiplicatively in pixel-native scale space.
+            let composed_motion = if inner.motion.is_identity() {
+                outer.motion.clone()
+            } else if outer.motion.is_identity() {
+                inner.motion.clone()
+            } else {
                 let mut m = inner.motion.clone();
+                let sx_mul = outer.motion.scale / 100.0;
+                let sy_mul = outer.motion.scale_y.unwrap_or(outer.motion.scale) / 100.0;
+                m.scale *= sx_mul;
+                if let Some(sy) = m.scale_y.as_mut() {
+                    *sy *= sy_mul;
+                } else if (sx_mul - sy_mul).abs() > 1e-4 {
+                    m.scale_y = Some(inner.motion.scale * sy_mul);
+                }
+                for kf in &mut m.scale_keyframes {
+                    kf.value *= sx_mul;
+                }
+                for kf in &mut m.scale_y_keyframes {
+                    kf.value *= sy_mul;
+                }
+                m.position_x += outer.motion.position_x;
+                m.position_y += outer.motion.position_y;
+                m.rotation += outer.motion.rotation;
                 m.flip_h ^= outer.motion.flip_h;
                 m.flip_v ^= outer.motion.flip_v;
                 m
-            } else {
-                outer.motion.clone()
             };
 
             let mut composed_effects = inner.effects.clone();
@@ -474,6 +506,14 @@ fn expand_container_clip(
             }
             if flat.blend_mode.is_normal() && !outer.blend_mode.is_normal() {
                 flat.blend_mode = outer.blend_mode;
+            }
+            if kind == TrackKind::Audio
+                && is_multicam
+                && outer.active_angle.is_some()
+                && outer.audio_channel > 1
+                && flat.audio_channel <= 1
+            {
+                flat.audio_channel = outer.audio_channel;
             }
             flat.motion = composed_motion;
             if trim_head_inner > 0.5 {
@@ -533,6 +573,21 @@ fn expand_container_clip(
     }
 
     visited.remove(&target_seq.id);
+
+    // Rebase layer offsets when leading inner tracks were empty (e.g. a nested sequence whose
+    // sole clip sits on V2 with V1 empty) so the flattened clip replaces the nested clip on
+    // the parent track rather than leaving a gap and spilling onto an extra upper track.
+    if let Some(min_layer) = out_layers.iter().map(|(l, _, _)| *l).min()
+        && min_layer > 0
+    {
+        for (l, clip, _) in &mut out_layers {
+            *l -= min_layer;
+            if *l == 0 && outer.link_group_id.is_some() {
+                clip.link_group_id = outer.link_group_id.clone();
+            }
+        }
+    }
+
     Ok(out_layers)
 }
 
@@ -921,5 +976,133 @@ mod tests {
         assert_eq!(summary.messages.len(), 1);
         assert_eq!(summary.messages[0].code, "FLATTEN_UNRESOLVED");
         assert_eq!(project.sequences[0].video_tracks[0].clips.len(), 1);
+    }
+
+    #[test]
+    fn flattens_premiere_multicam_audio_channels_empty_leading_nest_track_and_nested_scale() {
+        let mut a_ch1 = make_media_clip("a1", "FX6.MXF", "/media/FX6.MXF", 0, 200, 0, 200);
+        a_ch1.media_kind = MediaKind::Audio;
+        a_ch1.audio_channel = 1;
+        let mut a_ch5 = make_media_clip("a5", "FX6.MXF", "/media/FX6.MXF", 0, 200, 0, 200);
+        a_ch5.media_kind = MediaKind::Audio;
+        a_ch5.audio_channel = 5;
+
+        let mc_seq = Sequence {
+            id: "mc-1".into(),
+            name: "FX6_Multicam".into(),
+            kind: SequenceKind::MulticamClip,
+            width: 3840,
+            height: 2160,
+            frame_rate: Rational::FPS_50,
+            duration_frames: 200,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![make_track(
+                1,
+                "V1",
+                TrackKind::Video,
+                vec![make_media_clip("v1", "FX6.MXF", "/media/FX6.MXF", 0, 200, 0, 200)],
+            )],
+            audio_tracks: vec![
+                make_track(1, "A1", TrackKind::Audio, vec![a_ch1]),
+                make_track(2, "A2", TrackKind::Audio, Vec::new()),
+                make_track(3, "A3", TrackKind::Audio, Vec::new()),
+                make_track(4, "A4", TrackKind::Audio, Vec::new()),
+                make_track(5, "A5", TrackKind::Audio, vec![a_ch5]),
+            ],
+            subtitle_tracks: Vec::new(),
+            audio_buses: Vec::new(),
+            markers: Vec::new(),
+            metadata: BTreeMap::new(),
+        };
+
+        // Nested sequence with empty V1 and scaled clip on V2
+        let mut inner_v2 = make_media_clip("nv2", "Face.MOV", "/media/Face.MOV", 0, 100, 0, 100);
+        inner_v2.motion.scale = 50.0;
+        let nest_seq = Sequence {
+            id: "nest-1".into(),
+            name: "Nested Sequence 01".into(),
+            kind: SequenceKind::Timeline,
+            width: 1920,
+            height: 1080,
+            frame_rate: Rational::FPS_50,
+            duration_frames: 100,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![
+                make_track(1, "V1", TrackKind::Video, Vec::new()),
+                make_track(2, "V2", TrackKind::Video, vec![inner_v2]),
+            ],
+            audio_tracks: Vec::new(),
+            subtitle_tracks: Vec::new(),
+            audio_buses: Vec::new(),
+            markers: Vec::new(),
+            metadata: BTreeMap::new(),
+        };
+
+        let mut outer_a1 = make_media_clip("oa1", "FX6_Multicam", "", 0, 100, 0, 100);
+        outer_a1.media_kind = MediaKind::Audio;
+        outer_a1.source_kind = ClipSourceKind::MulticamClip;
+        outer_a1.media_id = "mc-1".into();
+        outer_a1.audio_channel = 1;
+
+        let mut outer_a5 = make_media_clip("oa5", "FX6_Multicam", "", 0, 100, 0, 100);
+        outer_a5.media_kind = MediaKind::Audio;
+        outer_a5.source_kind = ClipSourceKind::MulticamClip;
+        outer_a5.media_id = "mc-1".into();
+        outer_a5.audio_channel = 5;
+
+        let mut outer_nest = make_media_clip("onest", "Nested Sequence 01", "", 100, 200, 0, 100);
+        outer_nest.source_kind = ClipSourceKind::NestedSequence;
+        outer_nest.media_id = "nest-1".into();
+        outer_nest.motion.scale = 80.0;
+
+        let main_seq = Sequence {
+            id: "main".into(),
+            name: "Multicam".into(),
+            kind: SequenceKind::Timeline,
+            width: 1920,
+            height: 1080,
+            frame_rate: Rational::FPS_50,
+            duration_frames: 200,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![
+                make_track(1, "V1", TrackKind::Video, Vec::new()),
+                make_track(2, "V2", TrackKind::Video, vec![outer_nest]),
+            ],
+            audio_tracks: vec![
+                make_track(1, "A1", TrackKind::Audio, vec![outer_a1]),
+                make_track(2, "A5", TrackKind::Audio, vec![outer_a5]),
+            ],
+            subtitle_tracks: Vec::new(),
+            audio_buses: Vec::new(),
+            markers: Vec::new(),
+            metadata: BTreeMap::new(),
+        };
+
+        let mut project = Project {
+            sequences: vec![mc_seq, nest_seq, main_seq],
+            ..Default::default()
+        };
+
+        flatten_nested_and_multicam_clips(&mut project);
+        let main = project
+            .sequences
+            .iter()
+            .find(|s| s.name == "Multicam")
+            .expect("main seq");
+        // Empty leading V1 inside Nested Sequence 01 rebases V2 directly onto parent V2 (no V3 spill)
+        assert_eq!(main.video_tracks.len(), 2);
+        let flat_v2 = &main.video_tracks[1].clips[0];
+        assert_eq!(flat_v2.media_path, "/media/Face.MOV");
+        // 50% inner * 80% outer = 40%
+        assert!((flat_v2.motion.scale - 40.0).abs() < 1e-4);
+        // Premiere multicam adaptive audio tracks resolve channel 1 -> ch 1 and channel 5 -> ch 5
+        assert_eq!(main.audio_tracks[0].clips[0].audio_channel, 1);
+        assert_eq!(main.audio_tracks[1].clips[0].audio_channel, 5);
     }
 }

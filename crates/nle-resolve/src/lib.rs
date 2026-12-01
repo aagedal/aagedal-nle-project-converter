@@ -2353,4 +2353,359 @@ mod tests {
         assert!((cs.slices[0].saturation - 0.35).abs() < 1e-4);
         assert_eq!(cs.tail_bytes, vec![1, 2, 3, 4]);
     }
+
+    #[test]
+    fn consolidates_premiere_multicam_audio_angles_and_avoids_4k_nested_double_scale() {
+        let mut mc_audio_tracks = Vec::new();
+        for ch in 1..=8u32 {
+            mc_audio_tracks.push(Track {
+                index: ch as usize,
+                kind: TrackKind::Audio,
+                name: format!("A{ch}"),
+                enabled: true,
+                locked: false,
+                muted: false,
+                solo: false,
+                audio_channels: 1,
+                output_bus_id: None,
+                extra_output_bus_ids: Vec::new(),
+                send_bus_ids: Vec::new(),
+                clips: vec![Clip {
+                    id: format!("mc-a{ch}"),
+                    name: "Cam1.MXF".into(),
+                    media_id: "m-cam1".into(),
+                    media_path: "/Media/Cam1.MXF".into(),
+                    media_kind: MediaKind::Audio,
+                    start_frame: 0,
+                    end_frame: 500,
+                    source_in_frame: 0,
+                    source_out_frame: 500,
+                    source_fps: Rational::FPS_50,
+                    audio_channel: ch,
+                    link_group_id: Some("lg-cam1".into()),
+                    ..Default::default()
+                }],
+                transitions: Vec::new(),
+                markers: Vec::new(),
+            });
+        }
+        // Muted Cam 2 stereo audio on A9
+        mc_audio_tracks.push(Track {
+            index: 9,
+            kind: TrackKind::Audio,
+            name: "A9".into(),
+            enabled: false,
+            locked: false,
+            muted: true,
+            solo: false,
+            audio_channels: 2,
+            output_bus_id: None,
+            extra_output_bus_ids: Vec::new(),
+            send_bus_ids: Vec::new(),
+            clips: vec![Clip {
+                id: "mc-a9".into(),
+                name: "Cam2.MP4".into(),
+                media_id: "m-cam2".into(),
+                media_path: "/Media/Cam2.MP4".into(),
+                media_kind: MediaKind::Audio,
+                start_frame: 0,
+                end_frame: 300,
+                source_in_frame: 0,
+                source_out_frame: 300,
+                source_fps: Rational::FPS_50,
+                audio_channel: 1,
+                link_group_id: Some("lg-cam2".into()),
+                ..Default::default()
+            }],
+            transitions: Vec::new(),
+            markers: Vec::new(),
+        });
+
+        let mc_seq = Sequence {
+            id: "seq-mc".into(),
+            name: "TwoCam_MC".into(),
+            kind: SequenceKind::MulticamClip,
+            width: 3840,
+            height: 2160,
+            frame_rate: Rational::FPS_50,
+            duration_frames: 500,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![
+                Track {
+                    index: 1,
+                    kind: TrackKind::Video,
+                    name: "V1".into(),
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 0,
+                    output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
+                    clips: vec![Clip {
+                        id: "mc-v1".into(),
+                        name: "Cam1.MXF".into(),
+                        media_id: "m-cam1".into(),
+                        media_path: "/Media/Cam1.MXF".into(),
+                        media_kind: MediaKind::Video,
+                        start_frame: 0,
+                        end_frame: 500,
+                        source_in_frame: 0,
+                        source_out_frame: 500,
+                        source_fps: Rational::FPS_50,
+                        source_width: 3840,
+                        source_height: 2160,
+                        link_group_id: Some("lg-cam1".into()),
+                        ..Default::default()
+                    }],
+                    transitions: Vec::new(),
+                    markers: Vec::new(),
+                },
+                Track {
+                    index: 2,
+                    kind: TrackKind::Video,
+                    name: "V2".into(),
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 0,
+                    output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
+                    clips: vec![Clip {
+                        id: "mc-v2".into(),
+                        name: "Cam2.MP4".into(),
+                        media_id: "m-cam2".into(),
+                        media_path: "/Media/Cam2.MP4".into(),
+                        media_kind: MediaKind::Video,
+                        start_frame: 0,
+                        end_frame: 300,
+                        source_in_frame: 0,
+                        source_out_frame: 300,
+                        source_fps: Rational::FPS_50,
+                        source_width: 3840,
+                        source_height: 2160,
+                        link_group_id: Some("lg-cam2".into()),
+                        ..Default::default()
+                    }],
+                    transitions: Vec::new(),
+                    markers: Vec::new(),
+                },
+            ],
+            audio_tracks: mc_audio_tracks,
+            subtitle_tracks: Vec::new(),
+            audio_buses: Vec::new(),
+            markers: Vec::new(),
+            metadata: BTreeMap::new(),
+        };
+
+        let mut mc_v_cut = Clip {
+            id: "cut-v1".into(),
+            name: "TwoCam_MC".into(),
+            media_id: "seq-mc".into(),
+            media_kind: MediaKind::Video,
+            source_kind: ClipSourceKind::MulticamClip,
+            active_angle: Some("Camera 2".into()),
+            start_frame: 0,
+            end_frame: 200,
+            source_in_frame: 0,
+            source_out_frame: 200,
+            source_fps: Rational::FPS_50,
+            source_width: 3840,
+            source_height: 2160,
+            link_group_id: Some("lg-edit".into()),
+            ..Default::default()
+        };
+        // Premiere 4K-fitted-to-1080p scale = 50%
+        mc_v_cut.motion.scale = 50.0;
+
+        let mc_a1 = Clip {
+            id: "cut-a1".into(),
+            name: "TwoCam_MC".into(),
+            media_id: "seq-mc".into(),
+            media_kind: MediaKind::Audio,
+            source_kind: ClipSourceKind::MulticamClip,
+            active_angle: None,
+            start_frame: 0,
+            end_frame: 200,
+            source_in_frame: 0,
+            source_out_frame: 200,
+            source_fps: Rational::FPS_50,
+            audio_channel: 1,
+            link_group_id: Some("lg-edit".into()),
+            ..Default::default()
+        };
+        let mc_a5 = Clip {
+            id: "cut-a5".into(),
+            audio_channel: 5,
+            ..mc_a1.clone()
+        };
+
+        let main_seq = Sequence {
+            id: "seq-main".into(),
+            name: "Main_1080p".into(),
+            kind: SequenceKind::Timeline,
+            width: 1920,
+            height: 1080,
+            frame_rate: Rational::FPS_50,
+            duration_frames: 200,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![Track {
+                index: 1,
+                kind: TrackKind::Video,
+                name: "V1".into(),
+                enabled: true,
+                locked: false,
+                muted: false,
+                solo: false,
+                audio_channels: 0,
+                output_bus_id: None,
+                extra_output_bus_ids: Vec::new(),
+                send_bus_ids: Vec::new(),
+                clips: vec![mc_v_cut],
+                transitions: Vec::new(),
+                markers: Vec::new(),
+            }],
+            audio_tracks: vec![
+                Track {
+                    index: 1,
+                    kind: TrackKind::Audio,
+                    name: "A1".into(),
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 2,
+                    output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
+                    clips: vec![mc_a1],
+                    transitions: Vec::new(),
+                    markers: Vec::new(),
+                },
+                Track {
+                    index: 2,
+                    kind: TrackKind::Audio,
+                    name: "A5".into(),
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 1,
+                    output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
+                    clips: vec![mc_a5],
+                    transitions: Vec::new(),
+                    markers: Vec::new(),
+                },
+            ],
+            subtitle_tracks: Vec::new(),
+            audio_buses: Vec::new(),
+            markers: Vec::new(),
+            metadata: BTreeMap::new(),
+        };
+
+        let proj = Project {
+            name: "MC_Adaptive_Test".into(),
+            source_format: NleFormat::PremierePro,
+            media_assets: vec![
+                MediaAsset {
+                    id: "m-cam1".into(),
+                    name: "Cam1.MXF".into(),
+                    path: "/Media/Cam1.MXF".into(),
+                    proxy_path: None,
+                    audio_track_mappings: Vec::new(),
+                    media_kind: MediaKind::Video,
+                    width: 3840,
+                    height: 2160,
+                    frame_rate: Rational::FPS_50,
+                    duration_frames: 500,
+                    source_tc_frame: 0,
+                    source_tc_string: "00:00:00:00".into(),
+                    audio_channels: 8,
+                    audio_sample_rate: 48_000,
+                    color_space: None,
+                    video_codec: None,
+                    audio_codec: None,
+                    alpha_mode: AlphaMode::Default,
+                    data_levels: DataLevels::Auto,
+                    pixel_aspect_ratio: None,
+                    metadata: BTreeMap::new(),
+                    custom_metadata: BTreeMap::new(),
+                },
+                MediaAsset {
+                    id: "m-cam2".into(),
+                    name: "Cam2.MP4".into(),
+                    path: "/Media/Cam2.MP4".into(),
+                    proxy_path: None,
+                    audio_track_mappings: Vec::new(),
+                    media_kind: MediaKind::Video,
+                    width: 3840,
+                    height: 2160,
+                    frame_rate: Rational::FPS_50,
+                    duration_frames: 300,
+                    source_tc_frame: 0,
+                    source_tc_string: "00:00:00:00".into(),
+                    audio_channels: 2,
+                    audio_sample_rate: 48_000,
+                    color_space: None,
+                    video_codec: None,
+                    audio_codec: None,
+                    alpha_mode: AlphaMode::Default,
+                    data_levels: DataLevels::Auto,
+                    pixel_aspect_ratio: None,
+                    metadata: BTreeMap::new(),
+                    custom_metadata: BTreeMap::new(),
+                },
+            ],
+            sequences: vec![mc_seq, main_seq],
+            ..Default::default()
+        };
+
+        let out_path = std::env::temp_dir().join("aagedal_nle_mc_adaptive_4k_rt.drp");
+        write_drp_file(&proj, &out_path, &ConversionOptions::default()).expect("write .drp");
+        let back = read_drp_file(&out_path).expect("read .drp");
+        let _ = std::fs::remove_file(&out_path);
+
+        let mc_back = back
+            .sequences
+            .iter()
+            .find(|s| s.name == "TwoCam_MC")
+            .expect("multicam seq");
+        assert_eq!(mc_back.audio_tracks.len(), 2);
+        assert_eq!(mc_back.audio_tracks[0].audio_channels, 8);
+        assert!(!mc_back.audio_tracks[0].muted);
+        assert_eq!(mc_back.audio_tracks[1].audio_channels, 2);
+        assert!(mc_back.audio_tracks[1].muted);
+
+        let main_back = back
+            .sequences
+            .iter()
+            .find(|s| s.name == "Main_1080p")
+            .expect("main seq");
+        let v_back = &main_back.video_tracks[0].clips[0];
+        assert_eq!(v_back.active_angle.as_deref(), Some("Camera 2"));
+        assert_eq!(v_back.source_width, 3840);
+        // 4K fitted into 1080p round-trips cleanly back to Premiere pixel-native 50% (not 25%!)
+        assert!((v_back.motion.scale - 50.0).abs() < 1e-3);
+
+        // Parent multicam audio picks unmuted Camera 1 and preserves channels 1 and 5
+        assert_eq!(
+            main_back.audio_tracks[0].clips[0].active_angle.as_deref(),
+            Some("Camera 1")
+        );
+        assert_eq!(main_back.audio_tracks[0].clips[0].audio_channel, 1);
+        assert_eq!(
+            main_back.audio_tracks[1].clips[0].active_angle.as_deref(),
+            Some("Camera 1")
+        );
+        assert_eq!(main_back.audio_tracks[1].clips[0].audio_channel, 5);
+    }
 }

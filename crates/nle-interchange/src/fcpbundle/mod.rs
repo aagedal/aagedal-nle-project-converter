@@ -80,6 +80,16 @@ pub fn read_fcpbundle_file(path: &Path) -> NleResult<Project> {
         )));
     }
 
+    struct EventContext {
+        event_name: String,
+        bin_media_paths: Vec<String>,
+        bin_seq_ids: Vec<String>,
+        project_dirs: Vec<PathBuf>,
+    }
+
+    // Pass A: discover all Event assets + Event/subdir Compound & Multicam definitions
+    // across every Event first so cross-event references resolve regardless of Event order.
+    let mut event_contexts: Vec<EventContext> = Vec::with_capacity(event_dirs.len());
     for event_dir in &event_dirs {
         let event_name = event_dir
             .file_name()
@@ -143,7 +153,7 @@ pub fn read_fcpbundle_file(path: &Path) -> NleResult<Project> {
             .collect();
         project_dirs.sort();
 
-        // Pass 1: register any standalone compound/multicam subdirectories before parsing project timelines.
+        // Register any standalone compound/multicam subdirectories before parsing project timelines.
         for proj_dir in &project_dirs {
             let fallback_name = proj_dir
                 .file_name()
@@ -171,9 +181,18 @@ pub fn read_fcpbundle_file(path: &Path) -> NleResult<Project> {
             }
         }
 
-        // Pass 2: read project timelines (resolving compound & multicam references).
-        let mut seen_seq_ids: HashSet<String> = sequences.iter().map(|s| s.id.clone()).collect();
-        for proj_dir in &project_dirs {
+        event_contexts.push(EventContext {
+            event_name,
+            bin_media_paths,
+            bin_seq_ids,
+            project_dirs,
+        });
+    }
+
+    // Pass B: read project timelines across all Events (resolving compound & multicam references).
+    let mut seen_seq_ids: HashSet<String> = HashSet::new();
+    for mut ctx in event_contexts {
+        for proj_dir in &ctx.project_dirs {
             let proj_fallback_name = proj_dir
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -196,11 +215,11 @@ pub fn read_fcpbundle_file(path: &Path) -> NleResult<Project> {
                     seq.id = Uuid::new_v4().to_string();
                     seen_seq_ids.insert(seq.id.clone());
                 }
-                bin_seq_ids.push(seq.id.clone());
+                ctx.bin_seq_ids.push(seq.id.clone());
                 sequences.push(seq);
                 for comp in inline_compounds {
-                    if !bin_seq_ids.contains(&comp.id) {
-                        bin_seq_ids.push(comp.id.clone());
+                    if !ctx.bin_seq_ids.contains(&comp.id) {
+                        ctx.bin_seq_ids.push(comp.id.clone());
                     }
                     seen_seq_ids.insert(comp.id.clone());
                     sequences.push(comp);
@@ -210,10 +229,10 @@ pub fn read_fcpbundle_file(path: &Path) -> NleResult<Project> {
 
         bins.push(ProjectBin {
             id: Uuid::new_v4().to_string(),
-            name: event_name,
+            name: ctx.event_name,
             parent_id: None,
-            media_paths: bin_media_paths,
-            sequence_ids: bin_seq_ids,
+            media_paths: ctx.bin_media_paths,
+            sequence_ids: ctx.bin_seq_ids,
             custom_metadata: BTreeMap::new(),
         });
     }
@@ -785,6 +804,7 @@ fn extract_graph_container_defs(
                 .map(|s| s.to_string());
 
             for rel in [
+                "primaryObject",
                 "anchoredCollection",
                 "rootCollection",
                 "sequence",
@@ -817,7 +837,12 @@ fn extract_graph_container_defs(
     let mut all_pks: Vec<i64> = graph.nodes.keys().copied().collect();
     all_pks.sort();
 
-    // Pass 1: Multicam definitions (FFMulticamMedia / FFAnchoredMulticam / FFAnchoredCollection with FFAnchoredAngle children)
+    // Pass 1: Multicam definitions:
+    // - Real FCP 11: FFAnchoredCollection with `isMultiAngle == true`, containing an
+    //   FFAnchoredGapGeneratorComponent whose `anchoredItems` are per-angle FFAnchoredCollection
+    //   spines (`isSpine == true`, `anchoredLane = 1, 2, ...`, `angleID = "..."`).
+    // - Legacy/synthetic: FFMulticamMedia / FFAnchoredMulticam / FFAnchoredCollection with
+    //   `angles` or `FFAnchoredAngle` children.
     for &pk in &all_pks {
         let Some(node) = graph.nodes.get(&pk) else {
             continue;
@@ -831,33 +856,98 @@ fn extract_graph_container_defs(
         if is_project {
             continue;
         }
-        let mut angle_pks = graph.named_child_items(pk, "angles");
+        let is_multi_angle = node
+            .plist
+            .as_ref()
+            .and_then(|p| p.get("isMultiAngle"))
+            .and_then(PlistValue::as_bool)
+            .unwrap_or(false);
+        let mut angle_entries: Vec<(i64, Option<FcpTime>)> = graph
+            .named_child_items(pk, "angles")
+            .into_iter()
+            .map(|apk| (apk, None))
+            .collect();
+        let mut gap_pks_to_consume: Vec<i64> = Vec::new();
         for cpk in graph.named_child_items(pk, "containedItems") {
-            if graph
-                .nodes
-                .get(&cpk)
-                .is_some_and(|n| n.ztype == "FFAnchoredAngle")
-                && !angle_pks.contains(&cpk)
-            {
-                angle_pks.push(cpk);
+            let Some(cnode) = graph.nodes.get(&cpk) else {
+                continue;
+            };
+            if cnode.ztype == "FFAnchoredAngle" && !angle_entries.iter().any(|(a, _)| *a == cpk) {
+                angle_entries.push((cpk, None));
+            } else if is_multi_angle && cnode.ztype == "FFAnchoredGapGeneratorComponent" {
+                gap_pks_to_consume.push(cpk);
+                let gap_start = cnode
+                    .plist
+                    .as_ref()
+                    .and_then(|p| p.get("clippedRange"))
+                    .and_then(PlistValue::as_str)
+                    .and_then(parse_fcp_range)
+                    .map(|(s, _)| s)
+                    .unwrap_or(FcpTime::ZERO);
+                let mut lane_angles: Vec<(i64, i64, Option<FcpTime>)> = Vec::new();
+                for apk in graph.named_child_items(cpk, "anchoredItems") {
+                    let Some(anode) = graph.nodes.get(&apk) else {
+                        continue;
+                    };
+                    if anode.ztype != "FFAnchoredCollection" {
+                        continue;
+                    }
+                    let apl = anode.plist.as_ref();
+                    let lane = apl
+                        .and_then(|p| p.get("anchoredLane"))
+                        .and_then(PlistValue::as_i64)
+                        .unwrap_or(1);
+                    if lane == 999999 {
+                        continue;
+                    }
+                    let is_spine = apl
+                        .and_then(|p| p.get("isSpine"))
+                        .and_then(PlistValue::as_bool)
+                        .unwrap_or(false);
+                    let has_angle_id = apl
+                        .and_then(|p| p.get("angleID"))
+                        .and_then(PlistValue::as_str)
+                        .is_some_and(|s| !s.is_empty());
+                    if is_spine || has_angle_id {
+                        let rel_offset = apl
+                            .and_then(|p| p.get("anchorPair"))
+                            .and_then(PlistValue::as_str)
+                            .and_then(parse_fcp_range)
+                            .map(|(child_anchor, parent_anchor)| {
+                                (parent_anchor - gap_start) - child_anchor
+                            });
+                        lane_angles.push((lane, apk, rel_offset));
+                    }
+                }
+                lane_angles.sort_by_key(|(lane, apk, _)| (*lane, *apk));
+                for (_, apk, rel_off) in lane_angles {
+                    if !angle_entries.iter().any(|(a, _)| *a == apk) {
+                        angle_entries.push((apk, rel_off));
+                    }
+                }
             }
         }
-        let is_mc_node = matches!(
-            node.ztype.as_str(),
-            "FFMulticamMedia" | "FFAnchoredMulticam"
-        ) || !angle_pks.is_empty()
+        let is_mc_node = is_multi_angle
+            || matches!(
+                node.ztype.as_str(),
+                "FFMulticamMedia" | "FFAnchoredMulticam"
+            )
+            || !angle_entries.is_empty()
             || node
                 .plist
                 .as_ref()
                 .and_then(|p| p.get("isMulticam"))
                 .and_then(PlistValue::as_bool)
                 .unwrap_or(false);
-        if !is_mc_node || angle_pks.is_empty() {
+        if !is_mc_node || angle_entries.is_empty() {
             continue;
         }
 
         consumed_pks.insert(pk);
-        for &apk in &angle_pks {
+        for gpk in gap_pks_to_consume {
+            consumed_pks.insert(gpk);
+        }
+        for &(apk, _) in &angle_entries {
             consumed_pks.insert(apk);
         }
 
@@ -912,7 +1002,7 @@ fn extract_graph_container_defs(
         let empty_containers = HashMap::new();
         let mut extra_seqs = Vec::new();
 
-        for (idx, &apk) in angle_pks.iter().enumerate() {
+        for (idx, &(apk, rel_off)) in angle_entries.iter().enumerate() {
             let Some(anode) = graph.nodes.get(&apk) else {
                 continue;
             };
@@ -937,11 +1027,12 @@ fn extract_graph_container_defs(
                 }
             }
 
+            let angle_start = rel_off.map(|off| tc_start + off).unwrap_or(tc_start);
             let mut tb = BundleTrackBuilder::new(width, height, fps, tc_start);
             walk_bundle_spine_items(
                 graph,
                 apk,
-                tc_start,
+                angle_start,
                 0,
                 assets_by_id,
                 &empty_containers,
@@ -950,7 +1041,7 @@ fn extract_graph_container_defs(
                 &mut extra_seqs,
                 &mut next_id,
             );
-            let (mut vt, mut at, _st) = tb.finish();
+            let (mut vt, at, _st) = tb.finish();
             let v_clips = if !vt.is_empty() {
                 vt.remove(0).clips
             } else {
@@ -959,7 +1050,7 @@ fn extract_graph_container_defs(
             video_tracks.push(Track {
                 index: idx + 1,
                 kind: TrackKind::Video,
-                name: angle_name,
+                name: angle_name.clone(),
                 enabled: true,
                 locked: false,
                 muted: false,
@@ -972,11 +1063,13 @@ fn extract_graph_container_defs(
                 transitions: Vec::new(),
                 markers: Vec::new(),
             });
-            if !at.is_empty() {
-                let mut a0 = at.remove(0);
-                a0.index = audio_tracks.len() + 1;
-                a0.name = format!("A{}", a0.index);
-                audio_tracks.push(a0);
+            for mut a_track in at {
+                if a_track.clips.is_empty() {
+                    continue;
+                }
+                a_track.index = audio_tracks.len() + 1;
+                a_track.name = angle_name.clone();
+                audio_tracks.push(a_track);
             }
         }
 
@@ -1011,10 +1104,16 @@ fn extract_graph_container_defs(
         existing_containers.insert(def.sequence().id.clone(), def.clone());
     }
 
-    // Determine which FFAnchoredCollection nodes are children of another FFAnchoredCollection's containedItems
+    // Determine which FFAnchoredCollection nodes are children of another container's containedItems/anchoredItems
     let mut nested_collection_pks: HashSet<i64> = HashSet::new();
     for node in graph.nodes.values() {
-        if node.ztype == "FFAnchoredCollection" || node.ztype == "FFAnchoredAngle" {
+        if matches!(
+            node.ztype.as_str(),
+            "FFAnchoredCollection"
+                | "FFAnchoredAngle"
+                | "FFAnchoredClip"
+                | "FFAnchoredGapGeneratorComponent"
+        ) {
             for cpk in graph.named_child_items(node.pk, "containedItems") {
                 nested_collection_pks.insert(cpk);
             }
@@ -1039,6 +1138,14 @@ fn extract_graph_container_defs(
             .and_then(|p| p.get("isProject"))
             .and_then(PlistValue::as_bool)
             .unwrap_or(false)
+            || pl
+                .and_then(|p| p.get("isMultiAngle"))
+                .and_then(PlistValue::as_bool)
+                .unwrap_or(false)
+            || pl
+                .and_then(|p| p.get("isSpine"))
+                .and_then(PlistValue::as_bool)
+                .unwrap_or(false)
         {
             continue;
         }
@@ -1048,6 +1155,8 @@ fn extract_graph_container_defs(
                 matches!(
                     n.ztype.as_str(),
                     "FFAnchoredCollection"
+                        | "FFAnchoredAngle"
+                        | "FFAnchoredClip"
                         | "FFAnchoredGapGeneratorComponent"
                         | "FFAnchoredTransition"
                         | "FFAnchoredMulticamComponent"
@@ -1664,7 +1773,7 @@ fn parse_bundle_item(
                 next_id,
             );
         }
-        "FFAnchoredMulticamComponent" => {
+        "FFAnchoredMulticamComponent" | "FFAnchoredAngle" => {
             emit_bundle_multicam_clip(
                 graph,
                 pk,
@@ -1682,7 +1791,7 @@ fn parse_bundle_item(
                 next_id,
             );
         }
-        "FFAnchoredCollection" => {
+        "FFAnchoredCollection" | "FFAnchoredClip" => {
             let clip_name = pl
                 .get("displayName")
                 .and_then(PlistValue::as_str)
@@ -1729,12 +1838,27 @@ fn parse_bundle_item(
                 return;
             }
 
-            // Find contained FFAnchoredMediaComponent(s) and their FFAssetRef(s)
+            // Find contained FFAnchoredMediaComponent(s) and their FFAssetRef(s), or direct
+            // `media -> FFClipRef` / `FFAssetRef` on `FFAnchoredClip` (real FCP 11 compound clip ref).
             let mut primary_asset_id: Option<String> = None;
             let mut has_video_comp = false;
             let mut has_audio_comp = false;
             let mut extra_effect_stacks: Vec<i64> = Vec::new();
             let mut has_nested_timeline_items = false;
+
+            for &ref_pk in &graph.named_child_items(pk, "media") {
+                if let Some(ref_node) = graph.nodes.get(&ref_pk)
+                    && let Some(mid) = ref_node
+                        .plist
+                        .as_ref()
+                        .and_then(|p| p.get("mediaIdentifier").or_else(|| p.get("uid")))
+                        .and_then(PlistValue::as_str)
+                        .filter(|s| !s.is_empty())
+                {
+                    primary_asset_id = Some(mid.to_string());
+                    break;
+                }
+            }
 
             for &comp_pk in &contained {
                 let Some(comp) = graph.nodes.get(&comp_pk) else {
@@ -1743,6 +1867,8 @@ fn parse_bundle_item(
                 if matches!(
                     comp.ztype.as_str(),
                     "FFAnchoredCollection"
+                        | "FFAnchoredAngle"
+                        | "FFAnchoredClip"
                         | "FFAnchoredGapGeneratorComponent"
                         | "FFAnchoredTransition"
                         | "FFAnchoredGeneratorComponent"
@@ -2225,6 +2351,15 @@ fn parse_bundle_item(
                     );
                 }
                 if emit_audio {
+                    let (a_vol_db, a_vol_kfs, a_fi, a_fo) = extract_bundle_clip_audio_level(
+                        graph,
+                        pk,
+                        clipped_start.as_seconds(),
+                        tb.seq_fps,
+                        volume_db,
+                        fade_in_frames,
+                        fade_out_frames,
+                    );
                     let cid = format!("fcpb-clip-{}", *next_id);
                     *next_id += 1;
                     let pref_a = if lane < 0 { ((-lane) - 1) as usize } else { 0 };
@@ -2260,9 +2395,10 @@ fn parse_bundle_item(
                             motion: MotionTransform::default(),
                             opacity: 100.0,
                             blend_mode: BlendMode::Normal,
-                            volume_db,
-                            fade_in_frames,
-                            fade_out_frames,
+                            volume_db: a_vol_db,
+                            volume_keyframes: a_vol_kfs,
+                            fade_in_frames: a_fi,
+                            fade_out_frames: a_fo,
                             lumetri_effects: Vec::new(),
                             effects: if emit_video { Vec::new() } else { effects },
                             markers: if emit_video { Vec::new() } else { clip_markers },
@@ -2411,19 +2547,14 @@ fn parse_bundle_item(
                     fade_in_frames,
                     fade_out_frames,
                 );
-                let speed = if retiming.speed_percent.abs() > 1e-3 {
-                    retiming.speed_percent / 100.0
-                } else {
-                    1.0
-                };
                 if !audio_components.is_empty() {
                     let mut a_fx_opt = Some(a_fx);
                     let mut clip_markers_opt = if emit_video { None } else { Some(clip_markers) };
                     for (idx, comp) in audio_components.into_iter().enumerate() {
                         let comp_dur = comp.end - comp.start;
                         let comp_tl_offset_sec = timeline_offset.as_seconds()
-                            + (comp.start.as_seconds() - clipped_start.as_seconds()) / speed;
-                        let comp_tl_dur_sec = (comp_dur.as_seconds() / speed).max(0.0);
+                            + (comp.start.as_seconds() - clipped_start.as_seconds());
+                        let comp_tl_dur_sec = comp_dur.as_seconds().max(0.0);
                         let comp_start_frame = ((comp_tl_offset_sec - tb.tc_start.as_seconds())
                             * tb.seq_fps.as_f64())
                         .round()
@@ -2504,8 +2635,8 @@ fn parse_bundle_item(
                         .and_then(parse_fcp_range)
                         .unwrap_or((clipped_start, clipped_dur));
                     let a_tl_offset_sec = timeline_offset.as_seconds()
-                        + (a_start.as_seconds() - clipped_start.as_seconds()) / speed;
-                    let a_tl_dur_sec = (a_dur.as_seconds() / speed).max(0.0);
+                        + (a_start.as_seconds() - clipped_start.as_seconds());
+                    let a_tl_dur_sec = a_dur.as_seconds().max(0.0);
                     let a_start_frame = ((a_tl_offset_sec - tb.tc_start.as_seconds())
                         * tb.seq_fps.as_f64())
                     .round()
@@ -2656,13 +2787,24 @@ fn emit_bundle_multicam_clip(
 
     let raw_angle = extract_active_angle_hint(graph, mc_comp_pk, mc_pl)
         .or_else(|| extract_active_angle_hint(graph, owner_pk, owner_pl));
+    let raw_audio_angles = extract_active_audio_angles(mc_pl)
+        .or_else(|| extract_active_audio_angles(owner_pl));
     let def = mc_ref_id.as_deref().and_then(|id| containers_by_id.get(id));
-    let (target_seq_id, active_angle, mc_w, mc_h, mc_fps, mc_tc_base, has_audio) =
+    let (target_seq_id, active_angle, resolved_audio_angles, mc_w, mc_h, mc_fps, mc_tc_base, has_audio) =
         if let Some(d) = def {
             let seq = d.sequence();
+            let v_angle = d.resolve_angle_name(raw_angle.as_deref());
+            let a_angles: Vec<Option<String>> = match &raw_audio_angles {
+                Some(list) => list
+                    .iter()
+                    .map(|aid| d.resolve_angle_name(Some(aid.as_str())))
+                    .collect(),
+                None => vec![v_angle.clone()],
+            };
             (
                 seq.id.clone(),
-                d.resolve_angle_name(raw_angle.as_deref()),
+                v_angle,
+                a_angles,
                 seq.width,
                 seq.height,
                 seq.frame_rate,
@@ -2670,9 +2812,15 @@ fn emit_bundle_multicam_clip(
                 seq.audio_tracks.iter().any(|t| !t.clips.is_empty()),
             )
         } else {
+            let v_angle = raw_angle.clone().or_else(|| Some("Camera 1".to_string()));
+            let a_angles: Vec<Option<String>> = match &raw_audio_angles {
+                Some(list) => list.iter().cloned().map(Some).collect(),
+                None => vec![v_angle.clone()],
+            };
             (
                 mc_ref_id.unwrap_or_default(),
-                raw_angle.or_else(|| Some("Camera 1".to_string())),
+                v_angle,
+                a_angles,
                 tb.seq_width,
                 tb.seq_height,
                 tb.seq_fps,
@@ -2687,6 +2835,18 @@ fn emit_bundle_multicam_clip(
         .max(start_frame + 1);
 
     let mut stacks = graph.named_child_items(owner_pk, "videoEffects");
+    stacks.extend(collect_angle_video_effect_stacks(
+        graph,
+        owner_pk,
+        raw_angle.as_deref(),
+    ));
+    if mc_comp_pk != owner_pk {
+        stacks.extend(collect_angle_video_effect_stacks(
+            graph,
+            mc_comp_pk,
+            raw_angle.as_deref(),
+        ));
+    }
     stacks.extend(graph.named_child_items(owner_pk, "audioEffects"));
     stacks.extend(graph.named_child_items(mc_comp_pk, "effectStack"));
     let (motion, opacity, blend_mode, volume_db, effects) = extract_bundle_effects(
@@ -2723,7 +2883,7 @@ fn emit_bundle_multicam_clip(
         .and_then(PlistValue::as_str)
         .unwrap_or("all");
     let emit_video = src_enable != "audio";
-    let emit_audio = src_enable != "video" && has_audio;
+    let emit_audio = src_enable != "video" && has_audio && !resolved_audio_angles.is_empty();
 
     let link_group_id = if emit_video && emit_audio {
         let lg = format!("fcpb-link-{}", *next_id);
@@ -2779,51 +2939,65 @@ fn emit_bundle_multicam_clip(
     }
 
     if emit_audio {
-        let cid = format!("fcpb-clip-{}", *next_id);
-        *next_id += 1;
-        let pref_a = if lane < 0 { ((-lane) - 1) as usize } else { 0 };
-        tb.place_audio_clip(
-            pref_a,
-            Clip {
-                id: cid,
-                name: clip_name,
-                media_id: target_seq_id,
-                media_path: String::new(),
-                media_kind: MediaKind::Audio,
-                source_kind: ClipSourceKind::MulticamClip,
-                active_angle,
-                start_frame,
-                end_frame,
-                source_in_frame: src_in_frame,
-                source_out_frame: src_out_frame,
-                source_in_ticks: None,
-                source_out_ticks: None,
-                source_fps: mc_fps,
-                source_width: mc_w,
-                source_height: mc_h,
-                speed_percent: retiming.speed_percent,
-                reversed: retiming.reversed,
-                speed_keyframes: retiming.speed_keyframes,
-                retime_interpolation: retiming.retime_interpolation,
-                maintain_audio_pitch: retiming.maintain_audio_pitch,
-                enabled: clip_enabled,
-                audio_channel: 1,
-                link_group_id,
-                label_name: None,
-                label_preset_index: None,
-                motion: MotionTransform::default(),
-                opacity: 100.0,
-                blend_mode: BlendMode::Normal,
-                volume_db,
-                fade_in_frames,
-                fade_out_frames,
-                lumetri_effects: Vec::new(),
-                effects: if emit_video { Vec::new() } else { effects },
-                markers: if emit_video { Vec::new() } else { clip_markers },
-                ..Default::default()
-            },
-            2,
+        let (a_vol_db, a_vol_kfs, a_fi, a_fo) = extract_bundle_clip_audio_level(
+            graph,
+            owner_pk,
+            clipped_start.as_seconds(),
+            tb.seq_fps,
+            volume_db,
+            fade_in_frames,
+            fade_out_frames,
         );
+        let pref_a = if lane < 0 { ((-lane) - 1) as usize } else { 0 };
+        let mut a_fx_opt = if emit_video { None } else { Some(effects) };
+        let mut a_markers_opt = if emit_video { None } else { Some(clip_markers) };
+        for (a_idx, a_angle) in resolved_audio_angles.into_iter().enumerate() {
+            let cid = format!("fcpb-clip-{}", *next_id);
+            *next_id += 1;
+            tb.place_audio_clip(
+                pref_a + a_idx,
+                Clip {
+                    id: cid,
+                    name: clip_name.clone(),
+                    media_id: target_seq_id.clone(),
+                    media_path: String::new(),
+                    media_kind: MediaKind::Audio,
+                    source_kind: ClipSourceKind::MulticamClip,
+                    active_angle: a_angle,
+                    start_frame,
+                    end_frame,
+                    source_in_frame: src_in_frame,
+                    source_out_frame: src_out_frame,
+                    source_in_ticks: None,
+                    source_out_ticks: None,
+                    source_fps: mc_fps,
+                    source_width: mc_w,
+                    source_height: mc_h,
+                    speed_percent: retiming.speed_percent,
+                    reversed: retiming.reversed,
+                    speed_keyframes: retiming.speed_keyframes.clone(),
+                    retime_interpolation: retiming.retime_interpolation,
+                    maintain_audio_pitch: retiming.maintain_audio_pitch,
+                    enabled: clip_enabled,
+                    audio_channel: 1,
+                    link_group_id: link_group_id.clone(),
+                    label_name: None,
+                    label_preset_index: None,
+                    motion: MotionTransform::default(),
+                    opacity: 100.0,
+                    blend_mode: BlendMode::Normal,
+                    volume_db: a_vol_db,
+                    volume_keyframes: a_vol_kfs.clone(),
+                    fade_in_frames: a_fi,
+                    fade_out_frames: a_fo,
+                    lumetri_effects: Vec::new(),
+                    effects: a_fx_opt.take().unwrap_or_default(),
+                    markers: a_markers_opt.take().unwrap_or_default(),
+                    ..Default::default()
+                },
+                2,
+            );
+        }
     }
 
     walk_bundle_anchored_items(
@@ -2840,8 +3014,61 @@ fn emit_bundle_multicam_clip(
     );
 }
 
+/// Traverse real FCP 11 `FFAnchoredAngle`'s `videoEffectsDict -> FFObjectDict -> value ->
+/// FFObjectDictKeyValue { key = angleID } -> value -> FFEffectStack` and return the
+/// `FFEffectStack` PKs matching `active_video_angle_id` (falling back to all stacks if None).
+fn collect_angle_video_effect_stacks(
+    graph: &EventGraph,
+    pk: i64,
+    active_video_angle_id: Option<&str>,
+) -> Vec<i64> {
+    let mut matched = Vec::new();
+    let mut fallback = Vec::new();
+    for dict_pk in graph.named_child_items(pk, "videoEffectsDict") {
+        for kv_pk in graph.named_child_items(dict_pk, "value") {
+            let Some(kv_node) = graph.nodes.get(&kv_pk) else {
+                continue;
+            };
+            let key = kv_node
+                .plist
+                .as_ref()
+                .and_then(|p| p.get("key"))
+                .and_then(PlistValue::as_str)
+                .unwrap_or("");
+            let stacks = graph.named_child_items(kv_pk, "value");
+            if let Some(wanted) = active_video_angle_id {
+                if key == wanted {
+                    matched.extend(stacks);
+                } else if fallback.is_empty() {
+                    fallback.extend(stacks);
+                }
+            } else {
+                matched.extend(stacks);
+            }
+        }
+    }
+    if !matched.is_empty() {
+        matched
+    } else {
+        fallback
+    }
+}
+
+fn extract_active_audio_angles(pl: &PlistValue) -> Option<Vec<String>> {
+    let arr = pl.get("audioAngles")?.as_array()?;
+    let angles: Vec<String> = arr
+        .iter()
+        .filter_map(PlistValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    Some(angles)
+}
+
 fn extract_active_angle_hint(graph: &EventGraph, pk: i64, pl: &PlistValue) -> Option<String> {
     for key in [
+        "videoAngle",
         "activeVideoAngle",
         "videoAngleID",
         "activeAngleID",
@@ -3204,9 +3431,19 @@ fn extract_bundle_retiming(
     clipped_dur: FcpTime,
 ) -> BundleRetiming {
     // 1. Primary: Inspect FCP 11 FFRetimingVideoEffect / FFRetimingAudioEffect inside the
-    //    clip's own videoEffects / audioEffects stacks (ignoring child FFAnchoredMediaComponent
-    //    stacks, which always hold an identity 100% FFRetimingVideoEffect).
+    //    clip's own videoEffects / videoEffectsDict (for FFAnchoredAngle) / audioEffects stacks
+    //    (ignoring child FFAnchoredMediaComponent stacks, which hold identity 100% retiming).
     let mut clip_stacks = graph.named_child_items(clip_pk, "videoEffects");
+    let active_video_angle = clip_pl
+        .get("videoAngle")
+        .and_then(PlistValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    clip_stacks.extend(collect_angle_video_effect_stacks(
+        graph,
+        clip_pk,
+        active_video_angle,
+    ));
     clip_stacks.extend(graph.named_child_items(clip_pk, "audioEffects"));
 
     let mut video_knots: Option<Vec<SpeedKeyframe>> = None;
@@ -4125,7 +4362,7 @@ fn process_bundle_effect_node(
                 }
             }
         }
-        "FFMotionEffect" | "FFFxPlugEffect" | "FFAudioUnitEffect" => {
+        "FFMotionEffect" | "FFFxPlugEffect" | "FFAudioUnitEffect" | "FFNoiseReduction" => {
             let display_name = pl
                 .get("displayName")
                 .and_then(PlistValue::as_str)
@@ -6221,5 +6458,488 @@ mod tests {
         let (_, _, audio_pitch) =
             parse_ozml_retiming(ozml_audio).expect("parse FFRetimingAudioEffect OZML");
         assert_eq!(audio_pitch, Some(true));
+    }
+
+    #[test]
+    fn reads_real_fcp11_is_multi_angle_anchored_angle_clip_video_effects_dict_and_retimed_audio() {
+        let dir = std::env::temp_dir().join("aagedal_nle_fcp11_multicam_real_schema_test");
+        let _ = fs::remove_dir_all(&dir);
+        let bundle = dir.join("RealMC.fcpbundle");
+        let ev_dir = bundle.join("MultiCam");
+        let proj_dir = ev_dir.join("MultiCam Timeline");
+        fs::create_dir_all(&proj_dir).unwrap();
+
+        let vp_1080 = || {
+            pdict(vec![
+                ("PB", PlistValue::String("{{0, 0}, {1920, 1080}}".into())),
+                (
+                    "FRD",
+                    pdict(vec![
+                        ("value", PlistValue::Int(100)),
+                        ("timescale", PlistValue::Int(2500)),
+                    ]),
+                ),
+            ])
+        };
+
+        // 1. Event DB: 2 assets + real FCP 11 isMultiAngle multicam + real compound with retimed clip
+        let mut ev = MockFcpEventDb::new();
+        for (id, name, rel_path, ch) in [
+            ("asset-1", "Cam1.mp4", "Original Media/Cam1.mp4", 2),
+            ("asset-2", "Cam2.mxf", "Original Media/Cam2.mxf", 8),
+        ] {
+            ev.add_node(
+                "FFMediaRep",
+                "",
+                &format!("rep-{id}"),
+                Some(pdict(vec![
+                    ("md5Seed", PlistValue::String(id.into())),
+                    ("repType", PlistValue::String("originalMediaRep".into())),
+                    ("projectRelativePath", PlistValue::String(rel_path.into())),
+                ])),
+            );
+            ev.add_node(
+                "FFAsset",
+                name,
+                id,
+                Some(pdict(vec![
+                    ("mediaIdentifier", PlistValue::String(id.into())),
+                    ("displayName", PlistValue::String(name.into())),
+                    ("mediaRange", PlistValue::String("{(0/1),(2500/25)}".into())),
+                    ("hasAudio", PlistValue::Bool(true)),
+                    ("audioChannelCount", PlistValue::Int(ch)),
+                    ("audioSampleRate", PlistValue::Float(48000.0)),
+                    (
+                        "videoFormatName",
+                        PlistValue::String("FFVideoFormat1080p25".into()),
+                    ),
+                ])),
+            );
+        }
+
+        // Multicam Angle 1 spine (anchoredLane=1, leading 4s Gap + Cam1)
+        let a1_ref = ev.add_node(
+            "FFAssetRef",
+            "",
+            "mc-a1-ref",
+            Some(pdict(vec![(
+                "mediaIdentifier",
+                PlistValue::String("asset-1".into()),
+            )])),
+        );
+        let a1_v = ev.add_node(
+            "FFAnchoredMediaComponent",
+            "",
+            "mc-a1-v1",
+            Some(pdict(vec![
+                ("providerSourceKey", PlistValue::String("v1".into())),
+                ("clippedRange", PlistValue::String("{(0/1),(500/25)}".into())),
+            ])),
+        );
+        ev.add_relation(a1_v, "media", &[a1_ref], None);
+        let a1_clip = ev.add_node(
+            "FFAnchoredCollection",
+            "",
+            "mc-a1-clip",
+            Some(pdict(vec![
+                ("displayName", PlistValue::String("Cam1".into())),
+                ("clippedRange", PlistValue::String("{(0/1),(500/25)}".into())),
+                ("videoProps", vp_1080()),
+            ])),
+        );
+        ev.add_relation(a1_clip, "containedItems", &[a1_v], Some(&["mc-a1-v1"]));
+        let a1_gap = ev.add_node(
+            "FFAnchoredGapGeneratorComponent",
+            "",
+            "mc-a1-gap",
+            Some(pdict(vec![
+                ("displayName", PlistValue::String("Gap".into())),
+                (
+                    "clippedRange",
+                    PlistValue::String("{(3600/1),(100/25)}".into()),
+                ),
+            ])),
+        );
+        let a1_spine = ev.add_node(
+            "FFAnchoredCollection",
+            "",
+            "mc-angle-1-spine",
+            Some(pdict(vec![
+                ("displayName", PlistValue::String("Cam1_Angle".into())),
+                ("anchoredLane", PlistValue::Int(1)),
+                ("isSpine", PlistValue::Bool(true)),
+                ("angleID", PlistValue::String("aid-cam1".into())),
+                ("anchorPair", PlistValue::String("{(0/1),(3600/1)}".into())),
+                ("videoProps", vp_1080()),
+            ])),
+        );
+        ev.add_relation(
+            a1_spine,
+            "containedItems",
+            &[a1_gap, a1_clip],
+            Some(&["mc-a1-gap", "mc-a1-clip"]),
+        );
+
+        // Multicam Angle 2 spine (anchoredLane=2, Cam2 starting at 0)
+        let a2_ref = ev.add_node(
+            "FFAssetRef",
+            "",
+            "mc-a2-ref",
+            Some(pdict(vec![(
+                "mediaIdentifier",
+                PlistValue::String("asset-2".into()),
+            )])),
+        );
+        let a2_v = ev.add_node(
+            "FFAnchoredMediaComponent",
+            "",
+            "mc-a2-v1",
+            Some(pdict(vec![
+                ("providerSourceKey", PlistValue::String("v1".into())),
+                ("clippedRange", PlistValue::String("{(0/1),(600/25)}".into())),
+            ])),
+        );
+        ev.add_relation(a2_v, "media", &[a2_ref], None);
+        let a2_clip = ev.add_node(
+            "FFAnchoredCollection",
+            "",
+            "mc-a2-clip",
+            Some(pdict(vec![
+                ("displayName", PlistValue::String("Cam2".into())),
+                ("clippedRange", PlistValue::String("{(0/1),(600/25)}".into())),
+                ("videoProps", vp_1080()),
+            ])),
+        );
+        ev.add_relation(a2_clip, "containedItems", &[a2_v], Some(&["mc-a2-v1"]));
+        let a2_spine = ev.add_node(
+            "FFAnchoredCollection",
+            "",
+            "mc-angle-2-spine",
+            Some(pdict(vec![
+                ("displayName", PlistValue::String("Cam2_Angle".into())),
+                ("anchoredLane", PlistValue::Int(2)),
+                ("isSpine", PlistValue::Bool(true)),
+                ("angleID", PlistValue::String("aid-cam2".into())),
+                ("anchorPair", PlistValue::String("{(0/1),(3600/1)}".into())),
+                ("videoProps", vp_1080()),
+            ])),
+        );
+        ev.add_relation(a2_spine, "containedItems", &[a2_clip], Some(&["mc-a2-clip"]));
+
+        // Gap holding both angle spines, inside FFAnchoredCollection(isMultiAngle=true), wrapped by FFAnchoredSequence(primaryObject)
+        let mc_gap = ev.add_node(
+            "FFAnchoredGapGeneratorComponent",
+            "",
+            "mc-root-gap",
+            Some(pdict(vec![
+                ("displayName", PlistValue::String("Gap".into())),
+                (
+                    "clippedRange",
+                    PlistValue::String("{(3600/1),(600/25)}".into()),
+                ),
+            ])),
+        );
+        ev.add_relation(mc_gap, "anchoredItems", &[a2_spine, a1_spine], None);
+        let mc_coll = ev.add_node(
+            "FFAnchoredCollection",
+            "",
+            "mc-coll",
+            Some(pdict(vec![
+                ("displayName", PlistValue::String("Studio Multicam".into())),
+                ("isCompoundClip", PlistValue::Bool(true)),
+                ("isMultiAngle", PlistValue::Bool(true)),
+                ("unclippedStart", PlistValue::String("0/1".into())),
+                ("videoProps", vp_1080()),
+            ])),
+        );
+        ev.add_relation(mc_coll, "containedItems", &[mc_gap], Some(&["mc-root-gap"]));
+        let mc_seq = ev.add_node(
+            "FFAnchoredSequence",
+            "",
+            "mc-seq-node",
+            Some(pdict(vec![
+                ("displayName", PlistValue::String("Studio Multicam".into())),
+                ("mediaIdentifier", PlistValue::String("mc-media-id".into())),
+            ])),
+        );
+        ev.add_relation(mc_seq, "primaryObject", &[mc_coll], None);
+
+        // Compound clip definition with a 200%-speed retimed clip (10s timeline = 20s source)
+        let cc_ref = ev.add_node(
+            "FFAssetRef",
+            "",
+            "cc-ref",
+            Some(pdict(vec![(
+                "mediaIdentifier",
+                PlistValue::String("asset-1".into()),
+            )])),
+        );
+        let cc_v = ev.add_node(
+            "FFAnchoredMediaComponent",
+            "",
+            "cc-v1",
+            Some(pdict(vec![
+                ("providerSourceKey", PlistValue::String("v1".into())),
+                ("clippedRange", PlistValue::String("{(0/1),(500/25)}".into())),
+            ])),
+        );
+        ev.add_relation(cc_v, "media", &[cc_ref], None);
+        let cc_retime_ozml = br#"<ozml version="5.15"><parameter name="Retiming" id="1"><parameter name="Time Map" id="1002"><curve type="1"><keypoint><time>0 600 1 0</time><value>0</value></keypoint><keypoint><time>6000 600 1 0</time><value>20</value></keypoint></curve></parameter></parameter></ozml>"#;
+        let cc_retime = ev.add_node(
+            "FFRetimingVideoEffect",
+            "",
+            "cc-retime",
+            Some(pdict(vec![(
+                "channelData",
+                PlistValue::Data(cc_retime_ozml.to_vec()),
+            )])),
+        );
+        let cc_vfx = ev.add_node("FFEffectStack", "", "cc-vfx", None);
+        ev.add_relation(cc_vfx, "intrinsicEffects", &[cc_retime], Some(&["cc-retime"]));
+        let cc_inner = ev.add_node(
+            "FFAnchoredCollection",
+            "",
+            "cc-inner",
+            Some(pdict(vec![
+                ("displayName", PlistValue::String("Cam1".into())),
+                ("clippedRange", PlistValue::String("{(0/1),(250/25)}".into())),
+                ("videoProps", vp_1080()),
+            ])),
+        );
+        ev.add_relation(cc_inner, "containedItems", &[cc_v], Some(&["cc-v1"]));
+        ev.add_relation(cc_inner, "videoEffects", &[cc_vfx], None);
+        let cc_coll = ev.add_node(
+            "FFAnchoredCollection",
+            "",
+            "cc-coll",
+            Some(pdict(vec![
+                ("displayName", PlistValue::String("Speed Compound".into())),
+                ("isCompoundClip", PlistValue::Bool(true)),
+                ("unclippedStart", PlistValue::String("0/1".into())),
+                ("videoProps", vp_1080()),
+            ])),
+        );
+        ev.add_relation(cc_coll, "containedItems", &[cc_inner], Some(&["cc-inner"]));
+        let cc_seq = ev.add_node(
+            "FFAnchoredSequence",
+            "",
+            "cc-seq-node",
+            Some(pdict(vec![
+                ("displayName", PlistValue::String("Speed Compound".into())),
+                ("mediaIdentifier", PlistValue::String("cc-media-id".into())),
+            ])),
+        );
+        ev.add_relation(cc_seq, "primaryObject", &[cc_coll], None);
+        ev.write_to(&ev_dir.join("CurrentVersion.fcpevent"));
+
+        // 2. Project DB: MultiCam Timeline with 2 FFAnchoredAngle cuts (cut 2 retimed via videoEffectsDict
+        //    with split audioAngle!) + 1 FFAnchoredClip referencing Speed Compound with FFNoiseReduction
+        let mut pr = MockFcpEventDb::new();
+        let mc_clip_ref1 = pr.add_node(
+            "FFClipRef",
+            "",
+            "pr-mc-ref1",
+            Some(pdict(vec![(
+                "mediaIdentifier",
+                PlistValue::String("mc-media-id".into()),
+            )])),
+        );
+        let cut1 = pr.add_node(
+            "FFAnchoredAngle",
+            "",
+            "pr-cut1",
+            Some(pdict(vec![
+                ("displayName", PlistValue::String("Studio Multicam".into())),
+                (
+                    "clippedRange",
+                    PlistValue::String("{(125/25),(100/25)}".into()),
+                ),
+                ("videoAngle", PlistValue::String("aid-cam1".into())),
+                (
+                    "audioAngles",
+                    PlistValue::Array(vec![PlistValue::String("aid-cam1".into())]),
+                ),
+            ])),
+        );
+        pr.add_relation(cut1, "media", &[mc_clip_ref1], None);
+
+        let mc_clip_ref2 = pr.add_node(
+            "FFClipRef",
+            "",
+            "pr-mc-ref2",
+            Some(pdict(vec![(
+                "mediaIdentifier",
+                PlistValue::String("mc-media-id".into()),
+            )])),
+        );
+        // Cut 2: videoAngle = Cam2, audioAngles = [Cam1] (split A/V!), 50% speed in videoEffectsDict
+        let cut2_retime_ozml = br#"<ozml version="5.15"><parameter name="Retiming" id="1"><parameter name="Time Map" id="1002"><curve type="1"><keypoint><time>0 600 1 0</time><value>0</value></keypoint><keypoint><time>24000 600 1 0</time><value>20</value></keypoint></curve></parameter></parameter></ozml>"#;
+        let cut2_retime = pr.add_node(
+            "FFRetimingVideoEffect",
+            "",
+            "pr-cut2-retime",
+            Some(pdict(vec![(
+                "channelData",
+                PlistValue::Data(cut2_retime_ozml.to_vec()),
+            )])),
+        );
+        let cut2_stack = pr.add_node("FFEffectStack", "", "pr-cut2-stack", None);
+        pr.add_relation(
+            cut2_stack,
+            "intrinsicEffects",
+            &[cut2_retime],
+            Some(&["pr-cut2-retime"]),
+        );
+        let cut2_kv = pr.add_node(
+            "FFObjectDictKeyValue",
+            "",
+            "pr-cut2-kv",
+            Some(pdict(vec![("key", PlistValue::String("aid-cam2".into()))])),
+        );
+        pr.add_relation(cut2_kv, "value", &[cut2_stack], None);
+        let cut2_dict = pr.add_node("FFObjectDict", "", "pr-cut2-dict", None);
+        pr.add_relation(cut2_dict, "value", &[cut2_kv], None);
+        let cut2 = pr.add_node(
+            "FFAnchoredAngle",
+            "",
+            "pr-cut2",
+            Some(pdict(vec![
+                ("displayName", PlistValue::String("Studio Multicam".into())),
+                (
+                    "clippedRange",
+                    PlistValue::String("{(250/25),(200/25)}".into()),
+                ),
+                ("videoAngle", PlistValue::String("aid-cam2".into())),
+                (
+                    "audioAngles",
+                    PlistValue::Array(vec![PlistValue::String("aid-cam1".into())]),
+                ),
+            ])),
+        );
+        pr.add_relation(cut2, "media", &[mc_clip_ref2], None);
+        pr.add_relation(cut2, "videoEffectsDict", &[cut2_dict], None);
+
+        // Compound clip instance with FFNoiseReduction
+        let cc_clip_ref = pr.add_node(
+            "FFClipRef",
+            "",
+            "pr-cc-ref",
+            Some(pdict(vec![(
+                "mediaIdentifier",
+                PlistValue::String("cc-media-id".into()),
+            )])),
+        );
+        let nr_fx = pr.add_node(
+            "FFNoiseReduction",
+            "",
+            "pr-nr",
+            Some(pdict(vec![
+                ("displayName", PlistValue::String("Noise Reduction".into())),
+                ("effectID", PlistValue::String("HENoiseReduction".into())),
+                ("effectType", PlistValue::String("effect.video.filter".into())),
+            ])),
+        );
+        let cc_vfx_stack = pr.add_node("FFEffectStack", "", "pr-cc-vfx", None);
+        pr.add_relation(cc_vfx_stack, "effects", &[nr_fx], Some(&["pr-nr"]));
+        let cc_inst = pr.add_node(
+            "FFAnchoredClip",
+            "",
+            "pr-cc-inst",
+            Some(pdict(vec![
+                ("displayName", PlistValue::String("Speed Compound".into())),
+                ("clippedRange", PlistValue::String("{(0/1),(250/25)}".into())),
+            ])),
+        );
+        pr.add_relation(cc_inst, "media", &[cc_clip_ref], None);
+        pr.add_relation(cc_inst, "videoEffects", &[cc_vfx_stack], None);
+
+        let root_coll = pr.add_node(
+            "FFAnchoredCollection",
+            "",
+            "pr-root",
+            Some(pdict(vec![
+                ("displayName", PlistValue::String("MultiCam Timeline".into())),
+                ("isProject", PlistValue::Bool(true)),
+                ("isCompoundClip", PlistValue::Bool(true)),
+                ("unclippedStart", PlistValue::String("0/1".into())),
+                ("videoProps", vp_1080()),
+            ])),
+        );
+        pr.add_relation(
+            root_coll,
+            "containedItems",
+            &[cut1, cut2, cc_inst],
+            Some(&["pr-cut1", "pr-cut2", "pr-cc-inst"]),
+        );
+        let root_seq = pr.add_node(
+            "FFAnchoredSequence",
+            "",
+            "pr-seq",
+            Some(pdict(vec![(
+                "displayName",
+                PlistValue::String("MultiCam Timeline".into()),
+            )])),
+        );
+        pr.add_relation(root_seq, "primaryObject", &[root_coll], None);
+        pr.write_to(&proj_dir.join("CurrentVersion.fcpevent"));
+
+        // 3. Parse and verify!
+        let project = read_fcpbundle_file(&bundle).expect("read FCP 11 multicam bundle");
+        // Must have exactly 3 sequences (Timeline + Multicam + Compound) — NO bogus angle-spine compounds!
+        assert_eq!(project.sequences.len(), 3);
+        let main = project
+            .sequences
+            .iter()
+            .find(|s| s.kind == SequenceKind::Timeline)
+            .expect("timeline");
+        let mc = project
+            .sequences
+            .iter()
+            .find(|s| s.kind == SequenceKind::MulticamClip)
+            .expect("multicam");
+        let cc = project
+            .sequences
+            .iter()
+            .find(|s| s.kind == SequenceKind::CompoundClip)
+            .expect("compound");
+
+        // Multicam angles sorted by anchoredLane (1 then 2), Angle 1 starts after 100f gap
+        assert_eq!(mc.video_tracks.len(), 2);
+        assert_eq!(mc.video_tracks[0].name, "Cam1_Angle");
+        assert_eq!(mc.video_tracks[0].clips[0].start_frame, 100);
+        assert_eq!(mc.video_tracks[1].name, "Cam2_Angle");
+        assert_eq!(mc.video_tracks[1].clips[0].start_frame, 0);
+        assert_eq!(mc.audio_tracks[0].name, "Cam1_Angle");
+        assert_eq!(mc.audio_tracks[1].name, "Cam2_Angle");
+
+        // Compound retimed audio duration matches video (250f, NOT 125f double-retimed!)
+        assert_eq!(cc.video_tracks[0].clips[0].duration_frames(), 250);
+        assert_eq!(cc.audio_tracks[0].clips[0].duration_frames(), 250);
+        assert!((cc.video_tracks[0].clips[0].speed_percent - 200.0).abs() < 0.5);
+
+        // Timeline cuts: 2 FFAnchoredAngle + 1 FFAnchoredClip
+        assert_eq!(main.video_tracks[0].clips.len(), 3);
+        let v0 = &main.video_tracks[0].clips[0];
+        let v1 = &main.video_tracks[0].clips[1];
+        let v2 = &main.video_tracks[0].clips[2];
+        assert_eq!(v0.source_kind, ClipSourceKind::MulticamClip);
+        assert_eq!(v0.active_angle.as_deref(), Some("Cam1_Angle"));
+        assert_eq!(v1.source_kind, ClipSourceKind::MulticamClip);
+        assert_eq!(v1.active_angle.as_deref(), Some("Cam2_Angle"));
+        assert!((v1.speed_percent - 50.0).abs() < 0.5);
+        // Split audio angle on cut 2!
+        assert_eq!(
+            main.audio_tracks[0].clips[1].active_angle.as_deref(),
+            Some("Cam1_Angle")
+        );
+        // Compound clip instance with FFNoiseReduction!
+        assert_eq!(v2.source_kind, ClipSourceKind::CompoundClip);
+        assert_eq!(v2.media_id, cc.id);
+        assert!(v2
+            .effects
+            .iter()
+            .any(|fx| fx.match_name == "fcp.Noise Reduction:HENoiseReduction"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

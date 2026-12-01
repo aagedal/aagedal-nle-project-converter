@@ -209,6 +209,26 @@ pub fn parse_fcpxml_str(xml: &str, default_name: &str) -> NleResult<Project> {
         }
     }
 
+    // Backfill source dimensions for nested/compound/multicam clips from their target sequence.
+    let seq_dims: HashMap<String, (u32, u32)> = sequences
+        .iter()
+        .map(|s| (s.id.clone(), (s.width, s.height)))
+        .collect();
+    for seq in &mut sequences {
+        for track in &mut seq.video_tracks {
+            for clip in &mut track.clips {
+                if clip.source_kind.is_nested_container()
+                    && let Some(&(sw, sh)) = seq_dims.get(&clip.media_id)
+                    && sw > 0
+                    && sh > 0
+                {
+                    clip.source_width = sw;
+                    clip.source_height = sh;
+                }
+            }
+        }
+    }
+
     let mut metadata = BTreeMap::new();
     metadata.insert("fcpxml_version".to_string(), version);
 

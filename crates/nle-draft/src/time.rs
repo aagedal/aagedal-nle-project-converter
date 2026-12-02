@@ -273,25 +273,52 @@ impl Anchor {
     }
 }
 
+/// Split `"@id"`, `"@id.end"`, `"@id+1.5"`, `"@id.end-0.5"` (supporting hyphenated IDs such as
+/// `"clip-1"` or UUIDs) into `(target_id, edge, optional_offset_str)`.
+pub(crate) fn split_at_shorthand<'a>(
+    s: &'a str,
+    anchors: &BTreeMap<String, ResolvedSpan>,
+) -> (&'a str, AnchorEdge, Option<&'a str>) {
+    let body = s.trim().trim_start_matches('@');
+    let strip_edge = |raw: &'a str| -> (&'a str, AnchorEdge) {
+        if let Some(base) = raw.strip_suffix(".end") {
+            (base, AnchorEdge::End)
+        } else if let Some(base) = raw.strip_suffix(".start") {
+            (base, AnchorEdge::Start)
+        } else {
+            (raw, AnchorEdge::Start)
+        }
+    };
+
+    // Prefer an exact anchor match first so hyphenated IDs ending in digits (e.g. `@clip-1`)
+    // are never mistaken for `@clip` with offset `-1`.
+    let (whole_target, whole_edge) = strip_edge(body);
+    if anchors.contains_key(whole_target) {
+        return (whole_target, whole_edge, None);
+    }
+
+    // Otherwise check for a trailing numeric `+N` / `-N` offset (scanning from the right so
+    // hyphens inside the clip ID or UUID are preserved).
+    if let Some(idx) = body.rfind(['+', '-'])
+        && idx > 0
+    {
+        let suffix = &body[idx..];
+        if suffix.trim().parse::<f64>().is_ok_and(f64::is_finite) {
+            let (target, edge) = strip_edge(&body[..idx]);
+            return (target, edge, Some(suffix));
+        }
+    }
+
+    (whole_target, whole_edge, None)
+}
+
 /// Parse `"@id"`, `"@id.end"`, `"@id+1.5"`, `"@id.end-0.5"` shorthand anchors.
 fn resolve_at_shorthand(
     s: &str,
     fps: Rational,
     anchors: &BTreeMap<String, ResolvedSpan>,
 ) -> Result<i64, String> {
-    let body = s.trim_start_matches('@');
-    let (id_and_edge, offset_str) = if let Some(idx) = body.find(['+', '-']) {
-        (&body[..idx], Some(&body[idx..]))
-    } else {
-        (body, None)
-    };
-    let (target, edge) = if let Some(base) = id_and_edge.strip_suffix(".end") {
-        (base, AnchorEdge::End)
-    } else if let Some(base) = id_and_edge.strip_suffix(".start") {
-        (base, AnchorEdge::Start)
-    } else {
-        (id_and_edge, AnchorEdge::Start)
-    };
+    let (target, edge, offset_str) = split_at_shorthand(s, anchors);
     let span = anchors
         .get(target)
         .ok_or_else(|| format!("Unknown anchor ref '{target}' in '{s}'"))?;
@@ -503,6 +530,48 @@ mod tests {
 
         let a3 = Anchor::Time(TimeValue::String("@hook.end-0.4".into()));
         assert_eq!(a3.resolve(Rational::FPS_25, 0, &map).unwrap(), 240);
+
+        // Hyphenated IDs (including trailing digits & UUIDs) resolve unambiguously
+        map.insert(
+            "clip-1".into(),
+            ResolvedSpan {
+                start_frame: 100,
+                end_frame: 200,
+            },
+        );
+        map.insert(
+            "550e8400-e29b-41d4-a716-446655440000".into(),
+            ResolvedSpan {
+                start_frame: 300,
+                end_frame: 400,
+            },
+        );
+        assert_eq!(
+            Anchor::Time(TimeValue::String("@clip-1".into()))
+                .resolve(Rational::FPS_25, 0, &map)
+                .unwrap(),
+            100
+        );
+        assert_eq!(
+            Anchor::Time(TimeValue::String("@clip-1+1.0".into()))
+                .resolve(Rational::FPS_25, 0, &map)
+                .unwrap(),
+            125
+        );
+        assert_eq!(
+            Anchor::Time(TimeValue::String("@clip-1.end-0.4".into()))
+                .resolve(Rational::FPS_25, 0, &map)
+                .unwrap(),
+            190
+        );
+        assert_eq!(
+            Anchor::Time(TimeValue::String(
+                "@550e8400-e29b-41d4-a716-446655440000+2.0".into()
+            ))
+            .resolve(Rational::FPS_25, 0, &map)
+            .unwrap(),
+            350
+        );
     }
 
     #[test]

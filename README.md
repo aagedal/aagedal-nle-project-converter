@@ -84,14 +84,26 @@ cargo run -p nle-cli -- convert /tmp/demo.prproj -o /tmp/demo.drp \
 # List locally installed cross-NLE third-party plugins (add --all for single-NLE plugins)
 cargo run -p nle-cli -- plugins
 
-# Scan a folder of media + .srt / Whisper .json transcripts (parallel ffprobe + timecode sync hints)
+# Scan a folder of media + .srt / Whisper .json transcripts (parallel ffprobe with pure-Rust native fallback)
 cargo run -p nle-cli -- scan /Volumes/Shoot/Ep04 --json -o /tmp/manifest.json
+
+# Generate a starter stringout/selects DraftSpec (auto-wires TC sync groups into multicams)
+cargo run -p nle-cli -- init-draft /Volumes/Shoot/Ep04 -o /tmp/draft.json
 
 # Assemble a declarative DraftSpec JSON into any native NLE or lossless .nleproject/.nleprojz
 cargo run -p nle-cli -- assemble /tmp/draft.json --manifest /tmp/manifest.json -o /tmp/rough_cut.drp
 
-# Print Draft 2020-12 JSON Schema for DraftSpec, MediaManifest, or .nleproject
+# Inspect any project clip-by-clip (tracks, multicam angles, transitions, subtitles, markers)
+cargo run -p nle-cli -- inspect /tmp/rough_cut.drp --timeline --json
+
+# Non-destructively patch an existing .nleproject / .drp / .prproj (markers, B-roll, subtitles, selects)
+cargo run -p nle-cli -- patch /tmp/edit.nleproject /tmp/edits.patch.json -o /tmp/edit_v2.nleproject
+
+# Print Draft 2020-12 JSON Schema for DraftSpec, MediaManifest, .nleproject, or PatchSpec
 cargo run -p nle-cli -- draft-schema --kind draft
+
+# Run the thin stdio MCP server for Claude Desktop and other MCP clients
+cargo run -p nle-mcp
 ```
 
 ---
@@ -107,12 +119,13 @@ cargo run -p nle-cli -- draft-schema --kind draft
 | Crate | Purpose |
 |---|---|
 | `crates/nle-core` | Canonical IR (`Project`, `Sequence`, `Track`, `Clip`, `TitleData`, `SubtitleTrack`, `MaskLayer`, `EffectInstance`, exact `Rational` time), flatten pass, & traits |
-| `crates/nle-draft` | Parallel `ffprobe` media folder scanner, `.srt`/Whisper JSON transcript parser & caption remapper, and `DraftSpec` v1 multicam/multi-track compiler |
+| `crates/nle-draft` | Parallel media folder scanner (`ffprobe` + seek-based pure-Rust MP4/MOV/WAV/PNG/JPEG fallback), `.srt`/Whisper JSON transcript parser, `init-draft` generator, `DraftSpec` v1 compiler, and non-destructive `PatchSpec` engine |
 | `crates/nle-effects` | Cross-NLE effect equivalency catalog, local plugin scanner, interactive `EffectMappingPlan`, & JSON presets |
 | `crates/nle-premiere` | Direct Adobe Premiere Pro `.prproj` reader, native `.prproj` writer, & demo fixture generator |
 | `crates/nle-resolve` | Direct DaVinci Resolve `.drp` / `.drt` native reader & writer |
 | `crates/nle-interchange` | Pure-Rust `.fcpbundle`, FCPXML 1.8–1.15, Avid Media Composer (`.avp`/`.avb`), Kdenlive (`.kdenlive`), OTIO, FCP7 XMEML, CMX 3600 EDL, AAF, and `.nleproject`/`.nleprojz` readers & writers |
-| `crates/nle-cli` | `nle-convert` CLI (`inspect`, `convert`, `scan`, `assemble`, `draft-schema`, `plugins`, `demo`) |
+| `crates/nle-cli` | `nle-convert` CLI (`inspect` + `--timeline`, `convert`, `scan`, `init-draft`, `assemble`, `patch`, `draft-schema`, `plugins`, `demo`) |
+| `crates/nle-mcp` | Thin stdio Model Context Protocol (MCP) server (`nle-mcp`) exposing scan, init, validate, assemble, inspect, convert, patch, and schema tools |
 | `crates/nle-gui` | Native GPUI desktop app (`aagedal-nle-converter`) |
 
 ## License

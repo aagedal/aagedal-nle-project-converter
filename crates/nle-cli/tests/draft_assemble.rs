@@ -21,7 +21,7 @@ fn temp_test_dir(label: &str) -> PathBuf {
 
 #[test]
 fn cli_draft_schema_outputs_valid_json() {
-    for kind in ["draft", "manifest", "nleproject"] {
+    for kind in ["draft", "manifest", "nleproject", "patch"] {
         let out = Command::new(cli_bin())
             .args(["draft-schema", "--kind", kind])
             .output()
@@ -690,6 +690,549 @@ fn cli_assemble_validation_failure_emits_structured_json_diagnostics() {
     assert_eq!(
         payload["draft_report"]["diagnostics"][0]["path"],
         "sequences[0].spine[0].media"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_init_draft_assembles_and_inspect_timeline_emits_clip_structure() {
+    let dir = temp_test_dir("init_and_inspect_timeline");
+
+    // Write a paired SRT transcript for the master audio recorder
+    let tr_dir = dir.join("Transcripts");
+    std::fs::create_dir_all(&tr_dir).unwrap();
+    std::fs::write(
+        tr_dir.join("Zoom_Mix.srt"),
+        "1\n00:00:01,000 --> 00:00:04,500\nWelcome to the stringout test.\n\n",
+    )
+    .unwrap();
+
+    let assets = vec![
+        nle_draft::AssetEntry {
+            path: "CamA/A001.mov".into(),
+            absolute_path: Some(dir.join("CamA/A001.mov").to_string_lossy().into_owned()),
+            kind: nle_core::MediaKind::Video,
+            duration_sec: 30.0,
+            duration_frames: 750,
+            fps: Some("25".into()),
+            width: 1920,
+            height: 1080,
+            pixel_aspect_ratio: None,
+            rotation_deg: None,
+            start_tc: Some("01:00:00:00".into()),
+            start_tc_frame: 90_000,
+            has_embedded_tc: true,
+            audio_channels: 2,
+            audio_sample_rate: 48_000,
+            video_codec: Some("apcn".into()),
+            audio_codec: Some("Linear PCM".into()),
+            color_space: Some("bt709".into()),
+            is_vfr: false,
+            transcript: None,
+            metadata: BTreeMap::new(),
+        },
+        nle_draft::AssetEntry {
+            path: "CamB/B001.mov".into(),
+            absolute_path: Some(dir.join("CamB/B001.mov").to_string_lossy().into_owned()),
+            kind: nle_core::MediaKind::Video,
+            duration_sec: 28.0,
+            duration_frames: 700,
+            fps: Some("25".into()),
+            width: 1920,
+            height: 1080,
+            pixel_aspect_ratio: None,
+            rotation_deg: None,
+            start_tc: Some("01:00:02:00".into()),
+            start_tc_frame: 90_050,
+            has_embedded_tc: true,
+            audio_channels: 2,
+            audio_sample_rate: 48_000,
+            video_codec: Some("apcn".into()),
+            audio_codec: Some("Linear PCM".into()),
+            color_space: Some("bt709".into()),
+            is_vfr: false,
+            transcript: None,
+            metadata: BTreeMap::new(),
+        },
+        nle_draft::AssetEntry {
+            path: "Audio/Zoom_Mix.wav".into(),
+            absolute_path: Some(dir.join("Audio/Zoom_Mix.wav").to_string_lossy().into_owned()),
+            kind: nle_core::MediaKind::Audio,
+            duration_sec: 32.0,
+            duration_frames: 800,
+            fps: None,
+            width: 0,
+            height: 0,
+            pixel_aspect_ratio: None,
+            rotation_deg: None,
+            start_tc: Some("01:00:00:00".into()),
+            start_tc_frame: 90_000,
+            has_embedded_tc: true,
+            audio_channels: 4,
+            audio_sample_rate: 48_000,
+            video_codec: None,
+            audio_codec: Some("Linear PCM".into()),
+            color_space: None,
+            is_vfr: false,
+            transcript: Some("Transcripts/Zoom_Mix.srt".into()),
+            metadata: BTreeMap::new(),
+        },
+        nle_draft::AssetEntry {
+            path: "BRoll/City.mov".into(),
+            absolute_path: Some(dir.join("BRoll/City.mov").to_string_lossy().into_owned()),
+            kind: nle_core::MediaKind::Video,
+            duration_sec: 10.0,
+            duration_frames: 250,
+            fps: Some("25".into()),
+            width: 1920,
+            height: 1080,
+            pixel_aspect_ratio: None,
+            rotation_deg: None,
+            start_tc: None,
+            start_tc_frame: 0,
+            has_embedded_tc: false,
+            audio_channels: 0,
+            audio_sample_rate: 0,
+            video_codec: Some("apcn".into()),
+            audio_codec: None,
+            color_space: Some("bt709".into()),
+            is_vfr: false,
+            transcript: None,
+            metadata: BTreeMap::new(),
+        },
+    ];
+    let sync_groups = nle_draft::detect_timecode_sync_groups(&assets);
+    let manifest = nle_draft::MediaManifest {
+        schema_version: 1,
+        media_root: dir.to_string_lossy().into_owned(),
+        assets,
+        unpaired_transcripts: Vec::new(),
+        timecode_sync_groups: sync_groups,
+        warnings: Vec::new(),
+    };
+    let manifest_path = dir.join("manifest.json");
+    std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest).unwrap()).unwrap();
+
+    // 1. Run `nle-convert init-draft --manifest ... -o starter.json`
+    let draft_path = dir.join("starter.json");
+    let init_out = Command::new(cli_bin())
+        .args([
+            "init-draft",
+            "--manifest",
+            manifest_path.to_str().unwrap(),
+            "-o",
+            draft_path.to_str().unwrap(),
+            "--project-name",
+            "Auto Stringout",
+            "--sequence-name",
+            "Selects_v1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        init_out.status.success(),
+        "init-draft failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&init_out.stdout),
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    let init_stdout = String::from_utf8_lossy(&init_out.stdout);
+    assert!(init_stdout.contains("1 multicam(s) auto-wired"));
+    assert!(init_stdout.contains("auto-subtitles enabled"));
+
+    // 2. Assemble the generated DraftSpec into .nleproject and .drp
+    let nleproj_path = dir.join("auto.nleproject");
+    let drp_path = dir.join("auto.drp");
+    for out_path in [&nleproj_path, &drp_path] {
+        let asm = Command::new(cli_bin())
+            .args([
+                "assemble",
+                draft_path.to_str().unwrap(),
+                "--manifest",
+                manifest_path.to_str().unwrap(),
+                "-o",
+                out_path.to_str().unwrap(),
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            asm.status.success(),
+            "assemble to {} failed:\nstdout: {}\nstderr: {}",
+            out_path.display(),
+            String::from_utf8_lossy(&asm.stdout),
+            String::from_utf8_lossy(&asm.stderr)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&asm.stdout).unwrap();
+        assert_eq!(parsed["valid"], true);
+        assert_eq!(parsed["draft_report"]["multicams_compiled"], 1);
+    }
+
+    // 3. Inspect .nleproject with `--timeline --json --sequence Selects_v1`
+    let insp_json = Command::new(cli_bin())
+        .args([
+            "inspect",
+            nleproj_path.to_str().unwrap(),
+            "--timeline",
+            "--sequence",
+            "Selects_v1",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        insp_json.status.success(),
+        "inspect --timeline --json failed: {}",
+        String::from_utf8_lossy(&insp_json.stderr)
+    );
+    let payload: serde_json::Value = serde_json::from_slice(&insp_json.stdout).unwrap();
+    let timelines = payload["timelines"].as_array().expect("timelines array");
+    assert_eq!(timelines.len(), 1);
+    assert_eq!(timelines[0]["name"], "Selects_v1");
+    let v1_clips = timelines[0]["video_tracks"][0]["clips"]
+        .as_array()
+        .expect("v1 clips");
+    assert_eq!(v1_clips.len(), 2);
+    assert_eq!(v1_clips[0]["source_kind"], "multicam_clip");
+    assert_eq!(v1_clips[0]["active_angle"], "CamA");
+    assert_eq!(v1_clips[1]["name"], "City.mov");
+    let sub_cues = timelines[0]["subtitle_tracks"][0]["cues"]
+        .as_array()
+        .expect("subtitle cues");
+    assert_eq!(sub_cues.len(), 1);
+    assert_eq!(sub_cues[0]["text"], "Welcome to the stringout test.");
+
+    // 4. Inspect .drp with human-readable `--timeline` (no --json)
+    let insp_text = Command::new(cli_bin())
+        .args(["inspect", drp_path.to_str().unwrap(), "--timeline"])
+        .output()
+        .unwrap();
+    assert!(insp_text.status.success());
+    let text = String::from_utf8_lossy(&insp_text.stdout);
+    assert!(text.contains("Timeline: Selects_v1"));
+    assert!(text.contains("City.mov"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_native_prober_fallback_scans_and_assembles_without_ffprobe() {
+    let dir = temp_test_dir("native_prober_fallback");
+    std::fs::create_dir_all(dir.join("Audio")).unwrap();
+    std::fs::create_dir_all(dir.join("Stills")).unwrap();
+
+    // Write a minimal 2-second 48kHz stereo 16-bit PCM WAV file with BWF bext time_reference = 1h
+    let mut fmt = [0u8; 16];
+    fmt[0..2].copy_from_slice(&1u16.to_le_bytes()); // PCM
+    fmt[2..4].copy_from_slice(&2u16.to_le_bytes()); // 2ch
+    fmt[4..8].copy_from_slice(&48_000u32.to_le_bytes());
+    fmt[8..12].copy_from_slice(&(48_000u32 * 4).to_le_bytes());
+    fmt[12..14].copy_from_slice(&4u16.to_le_bytes());
+    fmt[14..16].copy_from_slice(&16u16.to_le_bytes());
+    let mut bext = vec![0u8; 346];
+    let tr: u64 = 172_800_000; // 01:00:00:00 @ 48kHz
+    bext[338..342].copy_from_slice(&(tr as u32).to_le_bytes());
+    bext[342..346].copy_from_slice(&((tr >> 32) as u32).to_le_bytes());
+    let data_bytes = vec![0u8; 48_000 * 4 * 2]; // 2.0s
+    let mut wav = Vec::new();
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&0u32.to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&(fmt.len() as u32).to_le_bytes());
+    wav.extend_from_slice(&fmt);
+    wav.extend_from_slice(b"bext");
+    wav.extend_from_slice(&(bext.len() as u32).to_le_bytes());
+    wav.extend_from_slice(&bext);
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&(data_bytes.len() as u32).to_le_bytes());
+    wav.extend_from_slice(&data_bytes);
+    let riff_size = (wav.len() - 8) as u32;
+    wav[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    std::fs::write(dir.join("Audio/Voice.wav"), &wav).unwrap();
+
+    // Write a minimal PNG header (1920x1080)
+    let mut png = Vec::new();
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    png.extend_from_slice(&13u32.to_be_bytes());
+    png.extend_from_slice(b"IHDR");
+    png.extend_from_slice(&1920u32.to_be_bytes());
+    png.extend_from_slice(&1080u32.to_be_bytes());
+    png.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+    std::fs::write(dir.join("Stills/Slide.png"), &png).unwrap();
+
+    // Scan with `--prober auto` and a deliberately missing `--ffprobe` binary -> must fall back cleanly!
+    let scan_out = Command::new(cli_bin())
+        .args([
+            "scan",
+            dir.to_str().unwrap(),
+            "--prober",
+            "auto",
+            "--ffprobe",
+            "/nonexistent/ffprobe-binary",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        scan_out.status.success(),
+        "scan with auto fallback failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&scan_out.stdout),
+        String::from_utf8_lossy(&scan_out.stderr)
+    );
+    let mf: nle_draft::MediaManifest = serde_json::from_slice(&scan_out.stdout).unwrap();
+    assert_eq!(mf.assets.len(), 2);
+    let voice = mf.find_asset("Audio/Voice.wav").unwrap();
+    assert_eq!(voice.kind, nle_core::MediaKind::Audio);
+    assert_eq!(voice.audio_channels, 2);
+    assert_eq!(voice.audio_sample_rate, 48_000);
+    assert!((voice.duration_sec - 2.0).abs() < 0.01);
+    assert_eq!(voice.start_tc.as_deref(), Some("01:00:00:00"));
+
+    let slide = mf.find_asset("Stills/Slide.png").unwrap();
+    assert_eq!(slide.kind, nle_core::MediaKind::Image);
+    assert_eq!((slide.width, slide.height), (1920, 1080));
+
+    // Also verify init-draft + assemble end-to-end with `--prober native`
+    let draft_path = dir.join("native_draft.json");
+    let init_out = Command::new(cli_bin())
+        .args([
+            "init-draft",
+            dir.to_str().unwrap(),
+            "--prober",
+            "native",
+            "--include-audio",
+            "-o",
+            draft_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        init_out.status.success(),
+        "init-draft --prober native failed: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+
+    let out_proj = dir.join("native.nleproject");
+    let asm_out = Command::new(cli_bin())
+        .args([
+            "assemble",
+            draft_path.to_str().unwrap(),
+            "--prober",
+            "native",
+            "-o",
+            out_proj.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        asm_out.status.success(),
+        "assemble --prober native failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&asm_out.stdout),
+        String::from_utf8_lossy(&asm_out.stderr)
+    );
+    let asm_json: serde_json::Value = serde_json::from_slice(&asm_out.stdout).unwrap();
+    assert_eq!(asm_json["valid"], true);
+
+    // If real ffmpeg is installed, also cross-check NativeProber vs FfprobeProber on a real MOV
+    let ffmpeg_ok = Command::new("ffmpeg")
+        .arg("-version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if ffmpeg_ok {
+        let mov_path = dir.join("RealCam.mov");
+        let ffmpeg_status = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=1280x720:r=25:d=2",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=2",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "pcm_s16le",
+                "-timecode",
+                "01:02:03:04",
+            ])
+            .arg(&mov_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        if ffmpeg_status.success() {
+            let native = nle_draft::MediaProber::probe(
+                &nle_draft::NativeProber,
+                &mov_path,
+                "RealCam.mov",
+            )
+            .unwrap();
+            let ff = nle_draft::MediaProber::probe(
+                &nle_draft::FfprobeProber::default(),
+                &mov_path,
+                "RealCam.mov",
+            )
+            .unwrap();
+            assert_eq!(native.kind, ff.kind);
+            assert_eq!((native.width, native.height), (ff.width, ff.height));
+            assert_eq!(native.fps, ff.fps);
+            assert!((native.duration_sec - ff.duration_sec).abs() < 0.05);
+            assert_eq!(native.audio_channels, ff.audio_channels);
+            assert_eq!(native.audio_sample_rate, ff.audio_sample_rate);
+            assert_eq!(native.start_tc, ff.start_tc);
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_patch_preserves_existing_lumetri_grades_while_adding_markers_titles_subtitles_and_selects() {
+    let dir = temp_test_dir("cli_patch_non_destructive");
+
+    // 1. Generate a demo .prproj (contains bins, Lumetri color grades, Motion, and effects)
+    let demo_prproj = dir.join("demo.prproj");
+    let demo = Command::new(cli_bin())
+        .args(["demo", demo_prproj.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(demo.status.success());
+
+    // Convert demo.prproj -> base.nleproject
+    let base_nle = dir.join("base.nleproject");
+    let conv = Command::new(cli_bin())
+        .args([
+            "convert",
+            demo_prproj.to_str().unwrap(),
+            "-o",
+            base_nle.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(conv.status.success());
+
+    let before = nle_interchange::read_nleproject_file(&base_nle).unwrap();
+    let original_seq_name = before.sequences[0].name.clone();
+    let original_grades: usize = before.sequences[0]
+        .video_tracks
+        .iter()
+        .flat_map(|t| t.clips.iter())
+        .map(|c| c.lumetri_effects.len())
+        .sum();
+    assert!(original_grades > 0, "demo project should have Lumetri grades");
+
+    // Write an SRT file to import onto the graded timeline via patch
+    std::fs::write(
+        dir.join("captions.srt"),
+        "1\n00:00:01,000 --> 00:00:03,000\nPatched subtitle line.\n\n",
+    )
+    .unwrap();
+
+    // 2. Patch base.nleproject non-destructively (markers + title overlay + SRT subtitles + Selects sequence)
+    let patch_json = serde_json::json!({
+        "schema_version": 1,
+        "media_root": dir.to_string_lossy(),
+        "sequence_patches": [
+            {
+                "sequence": original_seq_name,
+                "add_markers": [
+                    { "at": 1.5, "name": "Color Approved", "color": "green" }
+                ],
+                "add_video_tracks": [
+                    {
+                        "name": "Titles",
+                        "clips": [
+                            {
+                                "title": { "text": "Director's Cut", "preset": "lower_third" },
+                                "at": 0.5,
+                                "duration": 2.5
+                            }
+                        ]
+                    }
+                ],
+                "add_subtitles": [
+                    {
+                        "name": "English",
+                        "language": "en",
+                        "from_transcript": "captions.srt"
+                    }
+                ]
+            }
+        ],
+        "append_sequences": [
+            {
+                "name": "Selects_Reel",
+                "video_tracks": [
+                    {
+                        "name": "Titles",
+                        "clips": [
+                            {
+                                "title": { "text": "Selects Intro", "preset": "center" },
+                                "at": 0.0,
+                                "duration": 2.0
+                            }
+                        ]
+                    }
+                ]
+            }
+        ]
+    });
+    let patch_path = dir.join("edit.patch.json");
+    std::fs::write(&patch_path, serde_json::to_string_pretty(&patch_json).unwrap()).unwrap();
+
+    let patched_nle = dir.join("patched.nleproject");
+    let patched_drp = dir.join("patched.drp");
+    for out_path in [&patched_nle, &patched_drp] {
+        let res = Command::new(cli_bin())
+            .args([
+                "patch",
+                base_nle.to_str().unwrap(),
+                patch_path.to_str().unwrap(),
+                "-o",
+                out_path.to_str().unwrap(),
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            res.status.success(),
+            "patch to {} failed:\nstdout: {}\nstderr: {}",
+            out_path.display(),
+            String::from_utf8_lossy(&res.stdout),
+            String::from_utf8_lossy(&res.stderr)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&res.stdout).unwrap();
+        assert_eq!(parsed["valid"], true);
+        assert_eq!(parsed["patch_report"]["sequences_patched"], 1);
+        assert_eq!(parsed["patch_report"]["sequences_appended"], 1);
+        assert_eq!(parsed["patch_report"]["markers_added"], 1);
+        assert_eq!(parsed["patch_report"]["subtitle_tracks_added"], 1);
+    }
+
+    // 3. Verify original grades and patch history survived in patched.nleproject
+    let doc = nle_interchange::read_nleproject_document(&patched_nle).unwrap();
+    assert!(doc.extensions.contains_key("aagedal.patches"));
+    let after_grades: usize = doc.project.sequences[0]
+        .video_tracks
+        .iter()
+        .flat_map(|t| t.clips.iter())
+        .map(|c| c.lumetri_effects.len())
+        .sum();
+    assert_eq!(after_grades, original_grades, "existing Lumetri grades must be preserved");
+    assert_eq!(doc.project.sequences.len(), before.sequences.len() + 1);
+    assert_eq!(doc.project.sequences[0].subtitle_tracks.len(), 1);
+    assert_eq!(
+        doc.project.sequences[0].subtitle_tracks[0].cues[0].text,
+        "Patched subtitle line."
     );
 
     let _ = std::fs::remove_dir_all(&dir);

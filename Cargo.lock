@@ -4328,6 +4328,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "nle-mcp"
+version = "0.4.0-beta.1"
+dependencies = [
+ "nle-core",
+ "nle-draft",
+ "nle-effects",
+ "nle-interchange",
+ "nle-premiere",
+ "nle-resolve",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nle-premiere"
 version = "0.4.0-beta.1"
 dependencies = [

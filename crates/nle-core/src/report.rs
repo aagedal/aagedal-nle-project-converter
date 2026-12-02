@@ -1,6 +1,10 @@
-use crate::model::{ClipSourceKind, NleFormat, Project, SequenceKind};
-use crate::time::frames_to_timecode;
+use crate::model::{
+    AudioBus, BlendMode, Clip, ClipSourceKind, Marker, MediaAsset, NleFormat, Project, Sequence,
+    SequenceKind, SubtitleCue, SubtitleTrack, Track, TrackKind, Transition,
+};
+use crate::time::{Rational, frames_to_timecode};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -270,6 +274,499 @@ impl ProjectInspection {
             sequences,
             media_preview,
         }
+    }
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+fn frames_to_sec(frames: i64, fps: Rational) -> f64 {
+    let rate = fps.as_f64();
+    if rate > 0.0 && rate.is_finite() {
+        round3(frames as f64 / rate)
+    } else {
+        0.0
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimelineMarkerInspection {
+    pub frame: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub duration_frames: i64,
+    pub time_sec: f64,
+    pub tc: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub comment: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub color: String,
+}
+
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+
+impl TimelineMarkerInspection {
+    fn from_marker(m: &Marker, seq_fps: Rational, seq_start_tc_frame: i64) -> Self {
+        Self {
+            frame: m.frame,
+            duration_frames: m.duration_frames,
+            time_sec: frames_to_sec(m.frame, seq_fps),
+            tc: frames_to_timecode(seq_start_tc_frame + m.frame, seq_fps),
+            name: m.name.clone(),
+            comment: m.comment.clone(),
+            color: m.color.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimelineTransitionInspection {
+    pub name: String,
+    pub start_frame: i64,
+    pub end_frame: i64,
+    pub duration_frames: i64,
+    pub start_sec: f64,
+    pub duration_sec: f64,
+    pub start_tc: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub alignment: String,
+}
+
+impl TimelineTransitionInspection {
+    fn from_transition(t: &Transition, seq_fps: Rational, seq_start_tc_frame: i64) -> Self {
+        let dur = (t.end_frame - t.start_frame).max(0);
+        Self {
+            name: t.name.clone(),
+            start_frame: t.start_frame,
+            end_frame: t.end_frame,
+            duration_frames: dur,
+            start_sec: frames_to_sec(t.start_frame, seq_fps),
+            duration_sec: frames_to_sec(dur, seq_fps),
+            start_tc: frames_to_timecode(seq_start_tc_frame + t.start_frame, seq_fps),
+            alignment: t.alignment.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimelineClipInspection {
+    pub id: String,
+    pub name: String,
+    pub source_kind: ClipSourceKind,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub media_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub media_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_angle: Option<String>,
+    pub start_frame: i64,
+    pub end_frame: i64,
+    pub duration_frames: i64,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub duration_sec: f64,
+    pub start_tc: String,
+    pub end_tc: String,
+    pub source_in_frame: i64,
+    pub source_out_frame: i64,
+    pub source_in_sec: f64,
+    pub source_out_sec: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_in_tc: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_out_tc: Option<String>,
+    pub source_fps: String,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reversed: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_speed_ramp: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_channel: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_group_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opacity: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blend_mode: Option<BlendMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_db: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pan: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fade_in_frames: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fade_out_frames: Option<i64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_transform: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_grade: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effects: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub markers: Vec<TimelineMarkerInspection>,
+}
+
+impl TimelineClipInspection {
+    fn from_clip(
+        clip: &Clip,
+        seq_fps: Rational,
+        seq_start_tc_frame: i64,
+        assets_by_id: &HashMap<&str, &MediaAsset>,
+        assets_by_path: &HashMap<&str, &MediaAsset>,
+    ) -> Self {
+        let dur_frames = clip.duration_frames();
+        let src_fps = if clip.source_fps.num > 0 && clip.source_fps.den > 0 {
+            clip.source_fps
+        } else {
+            seq_fps
+        };
+        let asset = (!clip.media_id.is_empty())
+            .then(|| assets_by_id.get(clip.media_id.as_str()).copied())
+            .flatten()
+            .or_else(|| {
+                (!clip.media_path.is_empty())
+                    .then(|| assets_by_path.get(clip.media_path.as_str()).copied())
+                    .flatten()
+            });
+        let (source_in_tc, source_out_tc) = if clip.source_kind.is_synthetic() {
+            (None, None)
+        } else {
+            let base_tc = asset.map(|a| a.source_tc_frame).unwrap_or(0);
+            (
+                Some(frames_to_timecode(base_tc + clip.source_in_frame, src_fps)),
+                Some(frames_to_timecode(base_tc + clip.source_out_frame, src_fps)),
+            )
+        };
+        let effects: Vec<String> = clip
+            .effects
+            .iter()
+            .filter(|e| !e.is_intrinsic)
+            .map(|e| e.display_name.clone())
+            .collect();
+        let markers: Vec<TimelineMarkerInspection> = clip
+            .markers
+            .iter()
+            .map(|m| TimelineMarkerInspection::from_marker(m, seq_fps, seq_start_tc_frame))
+            .collect();
+        Self {
+            id: clip.id.clone(),
+            name: clip.name.clone(),
+            source_kind: clip.source_kind,
+            media_id: clip.media_id.clone(),
+            media_path: clip.media_path.clone(),
+            active_angle: clip.active_angle.clone(),
+            start_frame: clip.start_frame,
+            end_frame: clip.end_frame,
+            duration_frames: dur_frames,
+            start_sec: frames_to_sec(clip.start_frame, seq_fps),
+            end_sec: frames_to_sec(clip.end_frame, seq_fps),
+            duration_sec: frames_to_sec(dur_frames, seq_fps),
+            start_tc: frames_to_timecode(seq_start_tc_frame + clip.start_frame, seq_fps),
+            end_tc: frames_to_timecode(seq_start_tc_frame + clip.end_frame, seq_fps),
+            source_in_frame: clip.source_in_frame,
+            source_out_frame: clip.source_out_frame,
+            source_in_sec: frames_to_sec(clip.source_in_frame, src_fps),
+            source_out_sec: frames_to_sec(clip.source_out_frame, src_fps),
+            source_in_tc,
+            source_out_tc,
+            source_fps: src_fps.to_string(),
+            enabled: clip.enabled,
+            speed_percent: ((clip.speed_percent - 100.0).abs() > 0.01 || clip.reversed)
+                .then_some(round3(clip.speed_percent)),
+            reversed: clip.reversed,
+            has_speed_ramp: clip.speed_keyframes.len() > 2,
+            audio_channel: (clip.audio_channel > 0).then_some(clip.audio_channel),
+            link_group_id: clip.link_group_id.clone(),
+            label_name: clip.label_name.clone(),
+            opacity: ((clip.opacity - 100.0).abs() > 0.01).then_some(round3(clip.opacity)),
+            blend_mode: (!clip.blend_mode.is_normal()).then_some(clip.blend_mode),
+            volume_db: (clip.volume_db.abs() > 0.01).then_some(round3(clip.volume_db)),
+            pan: (clip.pan.abs() > 0.01).then_some(round3(clip.pan)),
+            fade_in_frames: (clip.fade_in_frames > 0).then_some(clip.fade_in_frames),
+            fade_out_frames: (clip.fade_out_frames > 0).then_some(clip.fade_out_frames),
+            has_transform: !clip.motion.is_identity(),
+            has_grade: !clip.lumetri_effects.is_empty(),
+            title_text: clip.title_data.as_ref().map(|t| t.text.clone()),
+            effects,
+            markers,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimelineTrackInspection {
+    pub index: usize,
+    pub name: String,
+    pub kind: TrackKind,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub locked: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub muted: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub solo: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub audio_channels: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_bus_id: Option<String>,
+    pub clips: Vec<TimelineClipInspection>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transitions: Vec<TimelineTransitionInspection>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub markers: Vec<TimelineMarkerInspection>,
+}
+
+impl TimelineTrackInspection {
+    fn from_track(
+        track: &Track,
+        fallback_index: usize,
+        seq_fps: Rational,
+        seq_start_tc_frame: i64,
+        assets_by_id: &HashMap<&str, &MediaAsset>,
+        assets_by_path: &HashMap<&str, &MediaAsset>,
+    ) -> Self {
+        let mut clips: Vec<TimelineClipInspection> = track
+            .clips
+            .iter()
+            .map(|c| {
+                TimelineClipInspection::from_clip(
+                    c,
+                    seq_fps,
+                    seq_start_tc_frame,
+                    assets_by_id,
+                    assets_by_path,
+                )
+            })
+            .collect();
+        clips.sort_by_key(|c| (c.start_frame, c.end_frame));
+        let transitions: Vec<TimelineTransitionInspection> = track
+            .transitions
+            .iter()
+            .map(|t| TimelineTransitionInspection::from_transition(t, seq_fps, seq_start_tc_frame))
+            .collect();
+        let markers: Vec<TimelineMarkerInspection> = track
+            .markers
+            .iter()
+            .map(|m| TimelineMarkerInspection::from_marker(m, seq_fps, seq_start_tc_frame))
+            .collect();
+        Self {
+            index: if track.index == 0 {
+                fallback_index
+            } else {
+                track.index
+            },
+            name: track.name.clone(),
+            kind: track.kind,
+            enabled: track.enabled,
+            locked: track.locked,
+            muted: track.muted,
+            solo: track.solo,
+            audio_channels: if track.kind == TrackKind::Audio {
+                track.audio_channels
+            } else {
+                0
+            },
+            output_bus_id: track.output_bus_id.clone(),
+            clips,
+            transitions,
+            markers,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimelineSubtitleCueInspection {
+    pub id: String,
+    pub start_frame: i64,
+    pub end_frame: i64,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub start_tc: String,
+    pub end_tc: String,
+    pub text: String,
+    pub enabled: bool,
+}
+
+impl TimelineSubtitleCueInspection {
+    fn from_cue(cue: &SubtitleCue, seq_fps: Rational, seq_start_tc_frame: i64) -> Self {
+        Self {
+            id: cue.id.clone(),
+            start_frame: cue.start_frame,
+            end_frame: cue.end_frame,
+            start_sec: frames_to_sec(cue.start_frame, seq_fps),
+            end_sec: frames_to_sec(cue.end_frame, seq_fps),
+            start_tc: frames_to_timecode(seq_start_tc_frame + cue.start_frame, seq_fps),
+            end_tc: frames_to_timecode(seq_start_tc_frame + cue.end_frame, seq_fps),
+            text: cue.text.clone(),
+            enabled: cue.enabled,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimelineSubtitleTrackInspection {
+    pub index: usize,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    pub enabled: bool,
+    pub cues: Vec<TimelineSubtitleCueInspection>,
+}
+
+impl TimelineSubtitleTrackInspection {
+    fn from_track(track: &SubtitleTrack, seq_fps: Rational, seq_start_tc_frame: i64) -> Self {
+        Self {
+            index: track.index,
+            name: track.name.clone(),
+            language: track.language.clone(),
+            enabled: track.enabled,
+            cues: track
+                .cues
+                .iter()
+                .map(|c| TimelineSubtitleCueInspection::from_cue(c, seq_fps, seq_start_tc_frame))
+                .collect(),
+        }
+    }
+}
+
+/// Clip-by-clip timeline structure of a sequence, designed for both agent consumption
+/// (`nle-convert inspect --timeline --json`) and human-readable CLI inspection.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimelineInspection {
+    pub id: String,
+    pub name: String,
+    pub kind: SequenceKind,
+    pub width: u32,
+    pub height: u32,
+    pub fps: String,
+    pub fps_value: f64,
+    pub start_tc: String,
+    pub start_tc_frame: i64,
+    pub duration_frames: i64,
+    pub duration_sec: f64,
+    pub duration_tc: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio_buses: Vec<AudioBus>,
+    pub video_tracks: Vec<TimelineTrackInspection>,
+    pub audio_tracks: Vec<TimelineTrackInspection>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subtitle_tracks: Vec<TimelineSubtitleTrackInspection>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub markers: Vec<TimelineMarkerInspection>,
+}
+
+impl TimelineInspection {
+    /// Build a clip-by-clip `TimelineInspection` for a single sequence.
+    pub fn from_sequence(
+        seq: &Sequence,
+        assets_by_id: &HashMap<&str, &MediaAsset>,
+        assets_by_path: &HashMap<&str, &MediaAsset>,
+    ) -> Self {
+        let dur = seq.computed_duration_frames();
+        let fps = seq.frame_rate;
+        let video_tracks = seq
+            .video_tracks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                TimelineTrackInspection::from_track(
+                    t,
+                    i + 1,
+                    fps,
+                    seq.start_tc_frame,
+                    assets_by_id,
+                    assets_by_path,
+                )
+            })
+            .collect();
+        let audio_tracks = seq
+            .audio_tracks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                TimelineTrackInspection::from_track(
+                    t,
+                    i + 1,
+                    fps,
+                    seq.start_tc_frame,
+                    assets_by_id,
+                    assets_by_path,
+                )
+            })
+            .collect();
+        let subtitle_tracks = seq
+            .subtitle_tracks
+            .iter()
+            .map(|st| TimelineSubtitleTrackInspection::from_track(st, fps, seq.start_tc_frame))
+            .collect();
+        let markers = seq
+            .markers
+            .iter()
+            .map(|m| TimelineMarkerInspection::from_marker(m, fps, seq.start_tc_frame))
+            .collect();
+        Self {
+            id: seq.id.clone(),
+            name: seq.name.clone(),
+            kind: seq.kind,
+            width: seq.width,
+            height: seq.height,
+            fps: fps.to_string(),
+            fps_value: round3(fps.as_f64()),
+            start_tc: frames_to_timecode(seq.start_tc_frame, fps),
+            start_tc_frame: seq.start_tc_frame,
+            duration_frames: dur,
+            duration_sec: frames_to_sec(dur, fps),
+            duration_tc: frames_to_timecode(dur, fps),
+            audio_buses: seq.audio_buses.clone(),
+            video_tracks,
+            audio_tracks,
+            subtitle_tracks,
+            markers,
+        }
+    }
+
+    /// Build clip-by-clip timeline inspections for all sequences in `project`
+    /// (or only those matching `selected_sequence_ids` when non-empty).
+    pub fn from_project(project: &Project, selected_sequence_ids: &[String]) -> Vec<Self> {
+        let assets_by_id: HashMap<&str, &MediaAsset> = project
+            .media_assets
+            .iter()
+            .map(|a| (a.id.as_str(), a))
+            .collect();
+        let assets_by_path: HashMap<&str, &MediaAsset> = project
+            .media_assets
+            .iter()
+            .filter(|a| !a.path.is_empty())
+            .map(|a| (a.path.as_str(), a))
+            .collect();
+
+        project
+            .sequences
+            .iter()
+            .filter(|seq| {
+                selected_sequence_ids.is_empty()
+                    || selected_sequence_ids.iter().any(|id| id == &seq.id)
+            })
+            .map(|seq| Self::from_sequence(seq, &assets_by_id, &assets_by_path))
+            .collect()
     }
 }
 
@@ -720,5 +1217,175 @@ mod tests {
             }],
         );
         assert_eq!((matched, total), (2, 2));
+    }
+
+    #[test]
+    fn builds_clip_by_clip_timeline_inspection_with_source_tc_and_filtering() {
+        use crate::model::{MarkerScope, TitleData, TitleKind};
+
+        let project = Project {
+            name: "Edit Review".into(),
+            media_assets: vec![MediaAsset {
+                id: "m1".into(),
+                name: "A001.mov".into(),
+                path: "/shoot/A001.mov".into(),
+                proxy_path: None,
+                audio_track_mappings: Vec::new(),
+                media_kind: MediaKind::Video,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 500,
+                source_tc_frame: 90_000, // 01:00:00:00
+                source_tc_string: "01:00:00:00".into(),
+                audio_channels: 2,
+                audio_sample_rate: 48_000,
+                color_space: None,
+                video_codec: None,
+                audio_codec: None,
+                alpha_mode: AlphaMode::Default,
+                data_levels: DataLevels::Auto,
+                pixel_aspect_ratio: None,
+                rotation_deg: None,
+                metadata: BTreeMap::new(),
+                custom_metadata: BTreeMap::new(),
+            }],
+            sequences: vec![
+                Sequence {
+                    id: "seq-1".into(),
+                    name: "Main Cut".into(),
+                    kind: SequenceKind::Timeline,
+                    width: 1920,
+                    height: 1080,
+                    frame_rate: Rational::FPS_25,
+                    duration_frames: 200,
+                    start_tc_frame: 90_000, // 01:00:00:00
+                    mark_in: None,
+                    mark_out: None,
+                    video_tracks: vec![Track {
+                        index: 1,
+                        kind: TrackKind::Video,
+                        name: "V1".into(),
+                        enabled: true,
+                        locked: false,
+                        muted: false,
+                        solo: false,
+                        audio_channels: 0,
+                        output_bus_id: None,
+                        extra_output_bus_ids: Vec::new(),
+                        send_bus_ids: Vec::new(),
+                        clips: vec![
+                            Clip {
+                                id: "c2".into(),
+                                name: "Lower Third".into(),
+                                source_kind: ClipSourceKind::Title,
+                                start_frame: 100,
+                                end_frame: 175,
+                                source_fps: Rational::FPS_25,
+                                title_data: Some(TitleData {
+                                    text: "Host Name".into(),
+                                    kind: TitleKind::Basic,
+                                    style: Default::default(),
+                                }),
+                                ..Default::default()
+                            },
+                            Clip {
+                                id: "c1".into(),
+                                name: "A001.mov".into(),
+                                media_id: "m1".into(),
+                                media_path: "/shoot/A001.mov".into(),
+                                source_kind: ClipSourceKind::Media,
+                                start_frame: 0,
+                                end_frame: 100,
+                                source_in_frame: 25,
+                                source_out_frame: 125,
+                                source_fps: Rational::FPS_25,
+                                speed_percent: 50.0,
+                                ..Default::default()
+                            },
+                        ],
+                        transitions: vec![Transition {
+                            name: "Cross Dissolve".into(),
+                            effect_id: "AE.ADBE Cross Dissolve".into(),
+                            start_frame: 90,
+                            end_frame: 110,
+                            alignment: "center".into(),
+                        }],
+                        markers: Vec::new(),
+                    }],
+                    audio_tracks: Vec::new(),
+                    subtitle_tracks: vec![SubtitleTrack {
+                        index: 1,
+                        name: "English".into(),
+                        language: Some("en".into()),
+                        enabled: true,
+                        locked: false,
+                        style: Default::default(),
+                        cues: vec![SubtitleCue {
+                            id: "sub-1".into(),
+                            start_frame: 25,
+                            end_frame: 75,
+                            text: "Hello world".into(),
+                            enabled: true,
+                            style_override: None,
+                        }],
+                    }],
+                    audio_buses: Vec::new(),
+                    markers: vec![Marker {
+                        frame: 50,
+                        duration_frames: 0,
+                        name: "B-roll beat".into(),
+                        comment: "Insert office wide".into(),
+                        color: "green".into(),
+                        scope: MarkerScope::Sequence,
+                    }],
+                    metadata: BTreeMap::new(),
+                },
+                Sequence {
+                    id: "seq-2".into(),
+                    name: "Other".into(),
+                    kind: SequenceKind::Timeline,
+                    width: 1920,
+                    height: 1080,
+                    frame_rate: Rational::FPS_25,
+                    duration_frames: 50,
+                    start_tc_frame: 0,
+                    mark_in: None,
+                    mark_out: None,
+                    video_tracks: Vec::new(),
+                    audio_tracks: Vec::new(),
+                    subtitle_tracks: Vec::new(),
+                    audio_buses: Vec::new(),
+                    markers: Vec::new(),
+                    metadata: BTreeMap::new(),
+                },
+            ],
+            ..Default::default()
+        };
+
+        let all = TimelineInspection::from_project(&project, &[]);
+        assert_eq!(all.len(), 2);
+
+        let filtered = TimelineInspection::from_project(&project, &["seq-1".into()]);
+        assert_eq!(filtered.len(), 1);
+        let tl = &filtered[0];
+        assert_eq!(tl.name, "Main Cut");
+        assert_eq!(tl.start_tc, "01:00:00:00");
+        assert_eq!(tl.duration_sec, 8.0);
+        // Clips should be sorted chronologically (c1 before c2)
+        let clips = &tl.video_tracks[0].clips;
+        assert_eq!(clips.len(), 2);
+        assert_eq!(clips[0].id, "c1");
+        assert_eq!(clips[0].start_tc, "01:00:00:00");
+        assert_eq!(clips[0].end_tc, "01:00:04:00");
+        assert_eq!(clips[0].source_in_tc.as_deref(), Some("01:00:01:00"));
+        assert_eq!(clips[0].source_out_tc.as_deref(), Some("01:00:05:00"));
+        assert_eq!(clips[0].speed_percent, Some(50.0));
+        assert_eq!(clips[1].id, "c2");
+        assert_eq!(clips[1].title_text.as_deref(), Some("Host Name"));
+        assert!(clips[1].source_in_tc.is_none());
+        assert_eq!(tl.video_tracks[0].transitions.len(), 1);
+        assert_eq!(tl.subtitle_tracks[0].cues[0].text, "Hello world");
+        assert_eq!(tl.markers[0].tc, "01:00:02:00");
     }
 }

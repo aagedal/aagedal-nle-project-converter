@@ -6,7 +6,7 @@
 
 ## CLI Workflow
 
-### 1. Scan a media folder
+### 1. Scan a media folder (or quick-start a `DraftSpec`)
 
 ```bash
 # Inspect media inventory, paired transcripts, and overlapping timecode sync groups
@@ -14,16 +14,28 @@ nle-convert scan /Volumes/Shoot/Ep04
 
 # Save machine-readable MediaManifest JSON for an agent or script
 nle-convert scan /Volumes/Shoot/Ep04 --json -o /tmp/manifest.json
+
+# Pure-Rust native container probing fallback (MP4/MOV/M4V/M4A, WAV/BWF, PNG, JPEG)
+# --prober auto (default) uses ffprobe when installed and falls back transparently to native
+nle-convert scan /Volumes/Shoot/Ep04 --prober native --json
+
+# Generate a starter stringout/selects DraftSpec (auto-wires TC sync groups into multicams)
+nle-convert init-draft /Volumes/Shoot/Ep04 -o starter_draft.json
 ```
 
-`scan` runs `ffprobe` in parallel across the directory tree, extracts rational FPS, dimensions, embedded SMPTE timecodes (including BWF WAV `time_reference`), audio channels/sample rates, and VFR flags, auto-pairs `.srt` and Whisper `.json` transcripts, and detects overlapping timecode sync groups (multicam candidates).
+`scan` probes media files in parallel (using `ffprobe` when available, with automatic pure-Rust container probing fallback via `--prober auto|ffprobe|native`), extracts rational FPS, dimensions, display rotation, embedded SMPTE timecodes (including QuickTime `tmcd` and BWF WAV `time_reference`), audio channels/sample rates, and VFR flags, auto-pairs `.srt` and Whisper `.json` transcripts, and detects overlapping timecode sync groups (multicam candidates).
 
-### 2. Inspect the JSON Schema (optional)
+### 2. Inspect schemas or existing timelines
 
 ```bash
 nle-convert draft-schema                     # DraftSpec v1 JSON Schema (Draft 2020-12)
 nle-convert draft-schema --kind manifest     # MediaManifest v1 JSON Schema
 nle-convert draft-schema --kind nleproject   # Universal .nleproject v1 JSON Schema
+nle-convert draft-schema --kind patch        # PatchSpec v1 JSON Schema
+
+# Inspect any .drp/.prproj/.fcpxml/.nleproject clip-by-clip (tracks, angles, transitions, subtitles, markers)
+nle-convert inspect edit.drp --timeline --json
+nle-convert inspect edit.nleproject --sequence Main_Cut --timeline
 ```
 
 ### 3. Validate and assemble a `DraftSpec`
@@ -102,5 +114,29 @@ nle-convert convert archive.nleproject -o project.drp
 Key properties of `.nleproject` v1:
 - **Lossless IR:** Preserves exact `Rational` frame rates, multicams, compounds, color grades, RGB/Hue-Sat curves, Power Windows / tracked effect masks, display rotation (`rotation_deg`), Bezier keyframes, speed ramps, Fairlight/Premiere audio buses, titles, subtitles, markers, bins, and custom metadata.
 - **Portable media auto-relinking:** Records `media_index[asset_id]` with `relative_path` (from the `.nleproject` file) and `file_size_bytes`. If a project + media folder is moved to another path or machine, opening it automatically resolves relative paths before falling back to `--relink`.
-- **Namespaced `extensions`:** Free-form `BTreeMap<String, Value>` for tool/agent provenance (`"aagedal.draft"`) and third-party metadata without breaking core compatibility.
+- **Namespaced `extensions`:** Free-form `BTreeMap<String, Value>` for tool/agent provenance (`"aagedal.draft"`, `"aagedal.patches"`) and third-party metadata without breaking core compatibility.
+
+---
+
+## Iterative Non-Destructive Patching (`nle-convert patch`)
+
+Apply declarative edits (markers with `@<clip_id>` anchors, B-roll / title / adjustment video tracks, audio tracks routed to existing buses, new or re-timed subtitle tracks, and appended Selects sequences) onto an existing `.nleproject`, `.drp`, `.prproj`, or `.fcpxml` without disturbing existing color grades, curves, Power Windows / tracked masks, effects, or audio buses:
+
+```bash
+nle-convert patch graded.nleproject edits.patch.json -o updated.nleproject --json
+nle-convert patch graded.drp edits.patch.json -o updated.drp
+```
+
+---
+
+## Stdio MCP Server (`nle-mcp`)
+
+Build and run the thin stdio Model Context Protocol server (`crates/nle-mcp`) for Claude Desktop and other MCP clients:
+
+```bash
+cargo run --release -p nle-mcp
+```
+
+Exposed MCP tools: `scan_media_folder`, `init_draft`, `validate_draft`, `assemble_draft`, `inspect_project` (with `timeline: true`), `convert_project`, `patch_project`, and `get_schema`.
+
 

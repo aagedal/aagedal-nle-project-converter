@@ -1,0 +1,1255 @@
+use nle_core::{
+    ConversionOptions, ConversionReport, NleFormat, PathRelinkRule, Project, ProjectInspection,
+    TimelineInspection, apply_relink_rules, detect_common_media_prefix_from_inspection,
+    flatten_nested_and_multicam_clips,
+};
+use nle_draft::{
+    CompileOptions, DraftSpec, FallbackProber, InitDraftOptions, InitSortOrder, MediaManifest,
+    PatchOptions, PatchSpec, ProberMode, ScanOptions, apply_patch_to_project, compile_draft,
+    draft_spec_json_schema, init_draft_from_manifest, media_manifest_json_schema,
+    patch_spec_json_schema, scan_media_folder,
+};
+use nle_effects::{
+    MappingAction, UserEffectDecisions, analyze_project_effects, apply_effect_decisions,
+};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::path::{Path, PathBuf};
+
+const SERVER_NAME: &str = "aagedal-nle-mcp";
+const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
+
+/// Run the MCP server on process stdin/stdout until EOF.
+pub fn run_stdio() -> io::Result<()> {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = BufReader::new(stdin.lock());
+    let mut writer = BufWriter::new(stdout.lock());
+    run_with_io(&mut reader, &mut writer)
+}
+
+/// Run the MCP server loop over arbitrary buffered reader/writer streams (ideal for tests).
+pub fn run_with_io<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result<()> {
+    let mut use_content_length_framing = false;
+
+    while let Some((msg_bytes, was_framed)) = read_mcp_message(reader)? {
+        if was_framed {
+            use_content_length_framing = true;
+        }
+        let trimmed = msg_bytes.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parsed: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                let err_resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": {
+                        "code": -32700,
+                        "message": format!("Parse error: {e}")
+                    }
+                });
+                write_mcp_message(writer, &err_resp, use_content_length_framing)?;
+                continue;
+            }
+        };
+
+        if let Some(resp) = handle_jsonrpc_message(&parsed) {
+            write_mcp_message(writer, &resp, use_content_length_framing)?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Reads either a newline-delimited JSON-RPC message (MCP stdio standard) or a
+/// `Content-Length: N` framed message (LSP-compatible fallback).
+fn read_mcp_message<R: BufRead>(reader: &mut R) -> io::Result<Option<(String, bool)>> {
+    let mut first_line = String::new();
+    loop {
+        first_line.clear();
+        let n = reader.read_line(&mut first_line)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        if !first_line.trim().is_empty() {
+            break;
+        }
+    }
+
+    let trimmed = first_line.trim();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return Ok(Some((first_line, false)));
+    }
+
+    // Parse Content-Length headers
+    let mut content_length: Option<usize> = parse_content_length_header(trimmed);
+    let mut hdr_line = String::new();
+    loop {
+        hdr_line.clear();
+        let n = reader.read_line(&mut hdr_line)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let t = hdr_line.trim();
+        if t.is_empty() {
+            break;
+        }
+        if content_length.is_none() {
+            content_length = parse_content_length_header(t);
+        }
+    }
+
+    let Some(len) = content_length else {
+        return Ok(Some((first_line, false)));
+    };
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf)?;
+    let text = String::from_utf8(buf)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("Invalid UTF-8: {e}")))?;
+    Ok(Some((text, true)))
+}
+
+fn parse_content_length_header(line: &str) -> Option<usize> {
+    let (k, v) = line.split_once(':')?;
+    if k.trim().eq_ignore_ascii_case("content-length") {
+        v.trim().parse::<usize>().ok()
+    } else {
+        None
+    }
+}
+
+fn write_mcp_message<W: Write>(
+    writer: &mut W,
+    value: &Value,
+    content_length_framing: bool,
+) -> io::Result<()> {
+    let body = serde_json::to_string(value)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    if content_length_framing {
+        write!(writer, "Content-Length: {}\r\n\r\n{}", body.len(), body)?;
+    } else {
+        writeln!(writer, "{body}")?;
+    }
+    writer.flush()
+}
+
+/// Handle a single JSON-RPC 2.0 request/notification. Returns `None` for notifications.
+pub fn handle_jsonrpc_message(msg: &Value) -> Option<Value> {
+    let id = msg.get("id").cloned();
+    let method = msg.get("method").and_then(|m| m.as_str());
+
+    // Notifications (no `id`) never get a response per JSON-RPC 2.0
+    let Some(id_val) = id else {
+        return None;
+    };
+
+    let Some(method_name) = method else {
+        return Some(jsonrpc_error(id_val, -32600, "Invalid Request: missing 'method'"));
+    };
+
+    let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    match method_name {
+        "initialize" => {
+            let client_ver = params
+                .get("protocolVersion")
+                .and_then(|v| v.as_str())
+                .unwrap_or(DEFAULT_PROTOCOL_VERSION);
+            let negotiated = match client_ver {
+                "2024-11-05" | "2025-03-26" | "2025-06-18" => client_ver,
+                _ => DEFAULT_PROTOCOL_VERSION,
+            };
+            Some(jsonrpc_ok(
+                id_val,
+                json!({
+                    "protocolVersion": negotiated,
+                    "capabilities": {
+                        "tools": {
+                            "listChanged": false
+                        }
+                    },
+                    "serverInfo": {
+                        "name": SERVER_NAME,
+                        "version": SERVER_VERSION
+                    },
+                    "instructions": "Tools for scanning raw footage folders (with transcript pairing and timecode multicam sync detection), generating/validating/assembling DraftSpec rough cuts into native NLE projects (.drp, .prproj, .fcpxml, .kdenlive, .otio, .xml, .edl, .aaf, .nleproject/.nleprojz), inspecting clip-by-clip timelines, and converting between NLE formats."
+                }),
+            ))
+        }
+        "ping" => Some(jsonrpc_ok(id_val, json!({}))),
+        "tools/list" => Some(jsonrpc_ok(id_val, json!({ "tools": list_tools() }))),
+        "tools/call" => {
+            let Some(name) = params.get("name").and_then(|v| v.as_str()) else {
+                return Some(jsonrpc_error(
+                    id_val,
+                    -32602,
+                    "Invalid params: missing tool 'name'",
+                ));
+            };
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+
+            match dispatch_tool_call(name, &args) {
+                Ok(result_value) => {
+                    let text = serde_json::to_string_pretty(&result_value)
+                        .unwrap_or_else(|_| result_value.to_string());
+                    Some(jsonrpc_ok(
+                        id_val,
+                        json!({
+                            "content": [{ "type": "text", "text": text }],
+                            "isError": false
+                        }),
+                    ))
+                }
+                Err(ToolDispatchError::UnknownTool(unknown)) => Some(jsonrpc_error(
+                    id_val,
+                    -32602,
+                    &format!("Unknown tool '{unknown}'"),
+                )),
+                Err(ToolDispatchError::Execution(err_msg)) => Some(jsonrpc_ok(
+                    id_val,
+                    json!({
+                        "content": [{ "type": "text", "text": err_msg }],
+                        "isError": true
+                    }),
+                )),
+            }
+        }
+        "resources/list" => Some(jsonrpc_ok(id_val, json!({ "resources": [] }))),
+        "prompts/list" => Some(jsonrpc_ok(id_val, json!({ "prompts": [] }))),
+        other => Some(jsonrpc_error(
+            id_val,
+            -32601,
+            &format!("Method not found: '{other}'"),
+        )),
+    }
+}
+
+fn jsonrpc_ok(id: Value, result: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result
+    })
+}
+
+fn jsonrpc_error(id: Value, code: i64, message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message
+        }
+    })
+}
+
+enum ToolDispatchError {
+    UnknownTool(String),
+    Execution(String),
+}
+
+/// Return MCP `tools/list` metadata for all supported tools.
+pub fn list_tools() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "scan_media_folder",
+            "description": "Scan a media folder, probe video/audio/image metadata (using ffprobe or pure-Rust native fallback), auto-pair sidecar .srt / Whisper .json transcripts, and detect overlapping embedded-timecode multicam sync groups.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["dir"],
+                "properties": {
+                    "dir": { "type": "string", "description": "Directory containing raw footage and optional transcripts." },
+                    "output_path": { "type": "string", "description": "Optional path to write the MediaManifest JSON file on disk." },
+                    "recursive": { "type": "boolean", "default": true },
+                    "include_hidden": { "type": "boolean", "default": false },
+                    "extensions": { "type": "array", "items": { "type": "string" }, "description": "Optional file extension filter (e.g. ['mov', 'mp4', 'wav'])." },
+                    "prober": { "type": "string", "enum": ["auto", "ffprobe", "native"], "default": "auto" },
+                    "ffprobe": { "type": "string", "default": "ffprobe" },
+                    "threads": { "type": "integer", "minimum": 1, "default": 8 }
+                }
+            }
+        }),
+        json!({
+            "name": "init_draft",
+            "description": "Generate a starter stringout/selects DraftSpec JSON from a media folder or pre-scanned MediaManifest, auto-wiring overlapping timecode sync groups into multicams and enabling auto-subtitles when transcripts are paired.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "dir": { "type": "string", "description": "Media folder to scan (optional if manifest_path is provided)." },
+                    "manifest_path": { "type": "string", "description": "Optional pre-scanned MediaManifest JSON path." },
+                    "output_path": { "type": "string", "description": "Optional path to write the generated DraftSpec JSON." },
+                    "project_name": { "type": "string" },
+                    "sequence_name": { "type": "string", "default": "01_Stringout" },
+                    "start_tc": { "type": "string", "default": "01:00:00:00" },
+                    "sort": { "type": "string", "enum": ["path", "timecode"], "default": "path" },
+                    "group_multicams": { "type": "boolean", "default": true },
+                    "include_stills": { "type": "boolean", "default": false },
+                    "include_audio": { "type": "boolean", "default": false },
+                    "include_subtitles": { "type": "boolean", "default": true },
+                    "prober": { "type": "string", "enum": ["auto", "ffprobe", "native"], "default": "auto" },
+                    "ffprobe": { "type": "string", "default": "ffprobe" }
+                }
+            }
+        }),
+        json!({
+            "name": "validate_draft",
+            "description": "Compile and validate a DraftSpec (inline JSON object or path on disk) against media metadata without writing an output NLE project. Returns structured diagnostics, resolved anchors, and sequence summaries.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "spec": { "type": "object", "description": "Inline DraftSpec JSON object (mutually exclusive with spec_path)." },
+                    "spec_path": { "type": "string", "description": "Path to a DraftSpec JSON file on disk." },
+                    "manifest_path": { "type": "string", "description": "Optional pre-scanned MediaManifest JSON path." },
+                    "media_root": { "type": "string", "description": "Override media_root folder." },
+                    "project_name": { "type": "string" },
+                    "clamp": { "type": "boolean", "default": false },
+                    "strict": { "type": "boolean", "default": false },
+                    "prober": { "type": "string", "enum": ["auto", "ffprobe", "native"], "default": "auto" },
+                    "ffprobe": { "type": "string", "default": "ffprobe" }
+                }
+            }
+        }),
+        json!({
+            "name": "assemble_draft",
+            "description": "Compile a DraftSpec (inline JSON object or path) and export a native NLE project (.drp, .prproj, .fcpxml, .kdenlive, .otio, .xml, .edl, .aaf, .nleproject, or .nleprojz).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["output_path"],
+                "properties": {
+                    "spec": { "type": "object", "description": "Inline DraftSpec JSON object (mutually exclusive with spec_path)." },
+                    "spec_path": { "type": "string", "description": "Path to a DraftSpec JSON file on disk." },
+                    "output_path": { "type": "string", "description": "Destination project path with target extension (.drp, .prproj, .fcpxml, .nleproject, etc.)." },
+                    "manifest_path": { "type": "string", "description": "Optional pre-scanned MediaManifest JSON path." },
+                    "media_root": { "type": "string", "description": "Override media_root folder." },
+                    "project_name": { "type": "string" },
+                    "clamp": { "type": "boolean", "default": false },
+                    "strict": { "type": "boolean", "default": false },
+                    "flatten_nested": { "type": "boolean", "default": false },
+                    "include_bins": { "type": "boolean", "default": true },
+                    "include_unused_media": { "type": "boolean", "default": true },
+                    "include_markers": { "type": "boolean", "default": true },
+                    "include_clip_colors": { "type": "boolean", "default": true },
+                    "prober": { "type": "string", "enum": ["auto", "ffprobe", "native"], "default": "auto" },
+                    "ffprobe": { "type": "string", "default": "ffprobe" }
+                }
+            }
+        }),
+        json!({
+            "name": "inspect_project",
+            "description": "Inspect any NLE project (.drp, .prproj, .fcpxml, .fcpbundle, Avid .avp/.avb, .kdenlive, .otio/.otioz, .xml, .edl, .aaf, .nleproject/.nleprojz). Pass timeline=true to include full clip-by-clip timeline structure (tracks, clips, multicam angles, transitions, titles, subtitles, markers).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["path"],
+                "properties": {
+                    "path": { "type": "string", "description": "Path to the NLE project file or bundle." },
+                    "target": { "type": "string", "description": "Optional target format for effect mapping analysis (e.g. 'drp', 'prproj', 'fcpxml')." },
+                    "sequences": { "type": "array", "items": { "type": "string" }, "description": "Optional sequence IDs or exact names to filter effect and timeline inspection." },
+                    "timeline": { "type": "boolean", "default": false, "description": "Include clip-by-clip timeline structure for each selected sequence." }
+                }
+            }
+        }),
+        json!({
+            "name": "convert_project",
+            "description": "Convert an NLE project directly between any supported formats (.prproj, .drp, .fcpxml, .kdenlive, .otio, .xml, .edl, .aaf, .nleproject, .nleprojz).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["input_path", "output_path"],
+                "properties": {
+                    "input_path": { "type": "string" },
+                    "output_path": { "type": "string" },
+                    "sequences": { "type": "array", "items": { "type": "string" } },
+                    "project_name": { "type": "string" },
+                    "relink": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["from", "to"],
+                            "properties": {
+                                "from": { "type": "string" },
+                                "to": { "type": "string" }
+                            }
+                        },
+                        "description": "Optional path prefix relink rules."
+                    },
+                    "effect_policy": { "type": "string", "enum": ["recommended", "markers", "skip"], "default": "recommended" },
+                    "flatten_nested": { "type": "boolean", "default": false },
+                    "include_bins": { "type": "boolean", "default": true },
+                    "include_unused_media": { "type": "boolean", "default": true },
+                    "include_markers": { "type": "boolean", "default": true },
+                    "include_clip_colors": { "type": "boolean", "default": true },
+                    "include_grades": { "type": "boolean", "default": true },
+                    "inject_fx_markers": { "type": "boolean", "default": true }
+                }
+            }
+        }),
+        json!({
+            "name": "patch_project",
+            "description": "Non-destructively apply declarative edits (add markers, insert B-roll/audio tracks, add/re-time subtitles, append a selects sequence) onto an existing .nleproject, .drp, .prproj, or .fcpxml while preserving all existing color grades, curves, Power Windows / tracked masks, effects, and audio buses.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["input_path"],
+                "properties": {
+                    "input_path": { "type": "string", "description": "Existing input project path (.nleproject, .nleprojz, .drp, .prproj, .fcpxml, etc.)." },
+                    "output_path": { "type": "string", "description": "Destination project path. Required unless validate_only=true." },
+                    "patch": { "type": "object", "description": "Inline PatchSpec JSON object (mutually exclusive with patch_path)." },
+                    "patch_path": { "type": "string", "description": "Path to a PatchSpec JSON file on disk." },
+                    "manifest_path": { "type": "string", "description": "Optional MediaManifest JSON path for newly added media." },
+                    "media_root": { "type": "string", "description": "Optional base folder for newly added media/transcripts." },
+                    "clamp": { "type": "boolean", "default": false },
+                    "strict": { "type": "boolean", "default": false },
+                    "validate_only": { "type": "boolean", "default": false },
+                    "prober": { "type": "string", "enum": ["auto", "ffprobe", "native"], "default": "auto" },
+                    "ffprobe": { "type": "string", "default": "ffprobe" }
+                }
+            }
+        }),
+        json!({
+            "name": "get_schema",
+            "description": "Return the JSON Schema (Draft 2020-12) for DraftSpec ('draft'), MediaManifest ('manifest'), Universal NLE Project ('nleproject'), or PatchSpec ('patch').",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "kind": { "type": "string", "enum": ["draft", "manifest", "nleproject", "patch"], "default": "draft" }
+                }
+            }
+        }),
+    ]
+}
+
+fn dispatch_tool_call(name: &str, args: &Value) -> Result<Value, ToolDispatchError> {
+    match name {
+        "scan_media_folder" => tool_scan_media_folder(args).map_err(ToolDispatchError::Execution),
+        "init_draft" => tool_init_draft(args).map_err(ToolDispatchError::Execution),
+        "validate_draft" => tool_validate_draft(args).map_err(ToolDispatchError::Execution),
+        "assemble_draft" => tool_assemble_draft(args).map_err(ToolDispatchError::Execution),
+        "inspect_project" => tool_inspect_project(args).map_err(ToolDispatchError::Execution),
+        "convert_project" => tool_convert_project(args).map_err(ToolDispatchError::Execution),
+        "patch_project" => tool_patch_project(args).map_err(ToolDispatchError::Execution),
+        "get_schema" => tool_get_schema(args).map_err(ToolDispatchError::Execution),
+        other => Err(ToolDispatchError::UnknownTool(other.to_string())),
+    }
+}
+
+fn str_arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key).and_then(|v| v.as_str())
+}
+
+fn bool_arg(args: &Value, key: &str, default: bool) -> bool {
+    args.get(key).and_then(|v| v.as_bool()).unwrap_or(default)
+}
+
+fn parse_prober_mode(raw: Option<&str>) -> Result<ProberMode, String> {
+    match raw.unwrap_or("auto").to_ascii_lowercase().as_str() {
+        "auto" => Ok(ProberMode::Auto),
+        "ffprobe" => Ok(ProberMode::Ffprobe),
+        "native" => Ok(ProberMode::Native),
+        other => Err(format!(
+            "Invalid prober '{other}'; expected 'auto', 'ffprobe', or 'native'"
+        )),
+    }
+}
+
+fn writable_format_from_ext(ext: &str) -> Option<NleFormat> {
+    match ext.trim_start_matches('.').to_ascii_lowercase().as_str() {
+        "prproj" => Some(NleFormat::PremierePro),
+        "drp" => Some(NleFormat::DaVinciResolve),
+        "fcpxml" => Some(NleFormat::FinalCutPro),
+        "kdenlive" => Some(NleFormat::Kdenlive),
+        "otio" => Some(NleFormat::OpenTimelineIo),
+        "xml" => Some(NleFormat::Fcp7Xml),
+        "edl" => Some(NleFormat::Edl),
+        "aaf" => Some(NleFormat::Aaf),
+        "nleproject" | "nleprojz" => Some(NleFormat::NleProject),
+        _ => None,
+    }
+}
+
+fn default_target_for_source(source: NleFormat) -> NleFormat {
+    match source {
+        NleFormat::DaVinciResolve => NleFormat::PremierePro,
+        _ => NleFormat::DaVinciResolve,
+    }
+}
+
+pub fn load_any_project(path: &Path) -> Result<Project, String> {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if path.is_dir() && ext.is_empty() && nle_interchange::is_avid_project_dir(path) {
+        return nle_interchange::read_avid_project(path).map_err(|e| e.to_string());
+    }
+    match ext.as_str() {
+        "prproj" => nle_premiere::read_prproj_file(path).map_err(|e| e.to_string()),
+        "drp" | "drt" => nle_resolve::read_drp_file(path).map_err(|e| e.to_string()),
+        "fcpxml" | "fcpxmld" => nle_interchange::read_fcpxml_file(path).map_err(|e| e.to_string()),
+        "fcpbundle" => nle_interchange::read_fcpbundle_file(path).map_err(|e| e.to_string()),
+        "avp" | "avb" => nle_interchange::read_avid_project(path).map_err(|e| e.to_string()),
+        "kdenlive" => nle_interchange::read_kdenlive_file(path).map_err(|e| e.to_string()),
+        "otio" | "otiod" | "otioz" => nle_interchange::read_otio_file(path).map_err(|e| e.to_string()),
+        "xml" => nle_interchange::read_xml_interchange_file(path).map_err(|e| e.to_string()),
+        "edl" => nle_interchange::read_edl_file(path).map_err(|e| e.to_string()),
+        "aaf" => nle_interchange::read_aaf_file(path).map_err(|e| e.to_string()),
+        "nleproject" | "nleprojz" => {
+            nle_interchange::read_nleproject_file(path).map_err(|e| e.to_string())
+        }
+        _ if path.is_dir() && nle_interchange::is_avid_project_dir(path) => {
+            nle_interchange::read_avid_project(path).map_err(|e| e.to_string())
+        }
+        _ => Err(format!("Unsupported project input format '.{ext}'")),
+    }
+}
+
+pub fn write_any_project(
+    project: &Project,
+    target_fmt: NleFormat,
+    output: &Path,
+    options: &ConversionOptions,
+) -> Result<ConversionReport, String> {
+    if let Some(parent) = output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    match target_fmt {
+        NleFormat::PremierePro => {
+            nle_premiere::write_prproj_file(project, output, options).map_err(|e| e.to_string())
+        }
+        NleFormat::DaVinciResolve => {
+            nle_resolve::write_drp_file(project, output, options).map_err(|e| e.to_string())
+        }
+        NleFormat::FinalCutPro => {
+            nle_interchange::write_fcpxml_file(project, output, options).map_err(|e| e.to_string())
+        }
+        NleFormat::Kdenlive => {
+            nle_interchange::write_kdenlive_file(project, output, options).map_err(|e| e.to_string())
+        }
+        NleFormat::OpenTimelineIo => {
+            nle_interchange::write_otio_file(project, output, options).map_err(|e| e.to_string())
+        }
+        NleFormat::Fcp7Xml => {
+            nle_interchange::write_fcp7_xml_file(project, output, options).map_err(|e| e.to_string())
+        }
+        NleFormat::Edl => {
+            nle_interchange::write_edl_file(project, output, options).map_err(|e| e.to_string())
+        }
+        NleFormat::Aaf => {
+            nle_interchange::write_aaf_file(project, output, options).map_err(|e| e.to_string())
+        }
+        NleFormat::NleProject => {
+            nle_interchange::write_nleproject_file(project, output, options).map_err(|e| e.to_string())
+        }
+        NleFormat::AvidMediaComposer => Err(
+            "Writing native Avid .avp/.avb bins is not supported yet; export to .aaf instead."
+                .to_string(),
+        ),
+    }
+}
+
+fn resolve_selected_sequences(project: &Project, selectors: &[String]) -> Result<Vec<String>, String> {
+    if selectors.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut selected = Vec::new();
+    let mut unmatched = Vec::new();
+    for q in selectors {
+        let mut matched_any = false;
+        for s in &project.sequences {
+            if q == &s.id || q.eq_ignore_ascii_case(&s.name) {
+                if !selected.contains(&s.id) {
+                    selected.push(s.id.clone());
+                }
+                matched_any = true;
+            }
+        }
+        if !matched_any {
+            unmatched.push(q.as_str());
+        }
+    }
+    if !unmatched.is_empty() {
+        let available: Vec<&str> = project.sequences.iter().map(|s| s.name.as_str()).collect();
+        return Err(format!(
+            "Sequence(s) not found: {}. Available sequences: {}",
+            unmatched.join(", "),
+            if available.is_empty() {
+                "(none)".to_string()
+            } else {
+                available.join(", ")
+            }
+        ));
+    }
+    Ok(selected)
+}
+
+fn load_draft_spec_and_manifest(
+    args: &Value,
+) -> Result<(DraftSpec, String, MediaManifest, PathBuf), String> {
+    let (draft_spec, spec_text, spec_parent): (DraftSpec, String, Option<PathBuf>) =
+        if let Some(inline) = args.get("spec") {
+            let text = serde_json::to_string_pretty(inline).map_err(|e| e.to_string())?;
+            let parsed: DraftSpec =
+                serde_json::from_value(inline.clone()).map_err(|e| format!("Invalid DraftSpec: {e}"))?;
+            (parsed, text, None)
+        } else if let Some(sp) = str_arg(args, "spec_path") {
+            let p = PathBuf::from(sp);
+            let text = std::fs::read_to_string(&p)
+                .map_err(|e| format!("Failed to read spec_path '{}': {e}", p.display()))?;
+            let parsed: DraftSpec =
+                serde_json::from_str(&text).map_err(|e| format!("Invalid DraftSpec JSON: {e}"))?;
+            let parent = p
+                .parent()
+                .filter(|d| !d.as_os_str().is_empty())
+                .map(Path::to_path_buf);
+            (parsed, text, parent)
+        } else {
+            return Err("Provide either 'spec' (inline DraftSpec object) or 'spec_path'".into());
+        };
+
+    let media_root_override = str_arg(args, "media_root").map(PathBuf::from);
+    let prober_mode = parse_prober_mode(str_arg(args, "prober"))?;
+    let ffprobe_bin = PathBuf::from(str_arg(args, "ffprobe").unwrap_or("ffprobe"));
+
+    let (manifest, resolved_root) = if let Some(mf_path) = str_arg(args, "manifest_path") {
+        let text = std::fs::read_to_string(mf_path)
+            .map_err(|e| format!("Failed to read manifest_path '{mf_path}': {e}"))?;
+        let mf: MediaManifest =
+            serde_json::from_str(&text).map_err(|e| format!("Invalid MediaManifest JSON: {e}"))?;
+        let root = media_root_override
+            .or_else(|| draft_spec.media_root.as_deref().map(PathBuf::from))
+            .or_else(|| (!mf.media_root.is_empty()).then(|| PathBuf::from(&mf.media_root)))
+            .unwrap_or_else(|| PathBuf::from("."));
+        (mf, root)
+    } else {
+        let root = media_root_override
+            .or_else(|| draft_spec.media_root.as_deref().map(PathBuf::from))
+            .or(spec_parent)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let prober = FallbackProber::new(ffprobe_bin, prober_mode).map_err(|e| e.to_string())?;
+        let mf = scan_media_folder(&root, &prober, &ScanOptions::default())
+            .map_err(|e| e.to_string())?;
+        (mf, root)
+    };
+
+    Ok((draft_spec, spec_text, manifest, resolved_root))
+}
+
+fn tool_scan_media_folder(args: &Value) -> Result<Value, String> {
+    let dir = str_arg(args, "dir").ok_or("Missing required argument 'dir'")?;
+    let prober_mode = parse_prober_mode(str_arg(args, "prober"))?;
+    let ffprobe_bin = PathBuf::from(str_arg(args, "ffprobe").unwrap_or("ffprobe"));
+    let prober = FallbackProber::new(ffprobe_bin, prober_mode).map_err(|e| e.to_string())?;
+
+    let extensions = args.get("extensions").and_then(|v| v.as_array()).map(|arr| {
+        arr.iter()
+            .filter_map(|e| e.as_str())
+            .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect::<BTreeSet<String>>()
+    });
+    let threads = args
+        .get("threads")
+        .and_then(|v| v.as_u64())
+        .map(|n| n.max(1) as usize)
+        .unwrap_or(8);
+    let opts = ScanOptions {
+        recursive: bool_arg(args, "recursive", true),
+        include_hidden: bool_arg(args, "include_hidden", false),
+        extensions,
+        max_threads: threads,
+    };
+
+    let manifest = scan_media_folder(Path::new(dir), &prober, &opts).map_err(|e| e.to_string())?;
+    if let Some(out_path) = str_arg(args, "output_path") {
+        let p = Path::new(out_path);
+        if let Some(parent) = p.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let serialized = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
+        std::fs::write(p, serialized).map_err(|e| e.to_string())?;
+    }
+
+    serde_json::to_value(manifest).map_err(|e| e.to_string())
+}
+
+fn tool_init_draft(args: &Value) -> Result<Value, String> {
+    let manifest = if let Some(mf_path) = str_arg(args, "manifest_path") {
+        let text = std::fs::read_to_string(mf_path)
+            .map_err(|e| format!("Failed to read manifest_path '{mf_path}': {e}"))?;
+        let mut mf: MediaManifest =
+            serde_json::from_str(&text).map_err(|e| format!("Invalid MediaManifest JSON: {e}"))?;
+        if let Some(dir) = str_arg(args, "dir") {
+            let p = Path::new(dir);
+            let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            mf.media_root = canon.to_string_lossy().into_owned();
+        }
+        mf
+    } else {
+        let dir = str_arg(args, "dir")
+            .ok_or("Provide either 'dir' (folder to scan) or 'manifest_path'")?;
+        let prober_mode = parse_prober_mode(str_arg(args, "prober"))?;
+        let ffprobe_bin = PathBuf::from(str_arg(args, "ffprobe").unwrap_or("ffprobe"));
+        let prober = FallbackProber::new(ffprobe_bin, prober_mode).map_err(|e| e.to_string())?;
+        scan_media_folder(Path::new(dir), &prober, &ScanOptions::default())
+            .map_err(|e| e.to_string())?
+    };
+
+    let sort = match str_arg(args, "sort").unwrap_or("path") {
+        "path" => InitSortOrder::Path,
+        "timecode" => InitSortOrder::Timecode,
+        other => return Err(format!("Invalid sort '{other}'; expected 'path' or 'timecode'")),
+    };
+
+    let opts = InitDraftOptions {
+        project_name: str_arg(args, "project_name").map(str::to_string),
+        sequence_name: str_arg(args, "sequence_name")
+            .unwrap_or("01_Stringout")
+            .to_string(),
+        start_tc: str_arg(args, "start_tc")
+            .unwrap_or("01:00:00:00")
+            .to_string(),
+        sort,
+        group_multicams: bool_arg(args, "group_multicams", true),
+        include_stills: bool_arg(args, "include_stills", false),
+        include_audio_only: bool_arg(args, "include_audio", false),
+        include_subtitles: bool_arg(args, "include_subtitles", true),
+        ..Default::default()
+    };
+
+    let draft_spec = init_draft_from_manifest(&manifest, &opts);
+    if let Some(out_path) = str_arg(args, "output_path") {
+        let p = Path::new(out_path);
+        if let Some(parent) = p.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let serialized = serde_json::to_string_pretty(&draft_spec).map_err(|e| e.to_string())?;
+        std::fs::write(p, serialized).map_err(|e| e.to_string())?;
+    }
+
+    serde_json::to_value(draft_spec).map_err(|e| e.to_string())
+}
+
+fn tool_validate_draft(args: &Value) -> Result<Value, String> {
+    let (draft_spec, _, manifest, resolved_root) = load_draft_spec_and_manifest(args)?;
+    let clamp = bool_arg(args, "clamp", false);
+    let strict = bool_arg(args, "strict", false);
+    let project_name = str_arg(args, "project_name");
+
+    let compiled = compile_draft(
+        &draft_spec,
+        &manifest,
+        &resolved_root,
+        CompileOptions {
+            clamp,
+            strict,
+            ..Default::default()
+        },
+        project_name,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let valid =
+        compiled.report.error_count == 0 && (!strict || compiled.report.warning_count == 0);
+    Ok(json!({
+        "valid": valid,
+        "draft_report": compiled.report
+    }))
+}
+
+fn tool_assemble_draft(args: &Value) -> Result<Value, String> {
+    let out_str = str_arg(args, "output_path").ok_or("Missing required argument 'output_path'")?;
+    let out_path = PathBuf::from(out_str);
+    let out_ext = out_path.extension().and_then(|s| s.to_str()).unwrap_or("");
+    let target_fmt = writable_format_from_ext(out_ext).ok_or_else(|| {
+        format!(
+            "Unsupported output extension '.{out_ext}'. Supported: .drp, .prproj, .fcpxml, .kdenlive, .otio, .xml, .edl, .aaf, .nleproject, .nleprojz"
+        )
+    })?;
+
+    let (draft_spec, spec_text, manifest, resolved_root) = load_draft_spec_and_manifest(args)?;
+    let clamp = bool_arg(args, "clamp", false);
+    let strict = bool_arg(args, "strict", false);
+    let project_name = str_arg(args, "project_name").map(str::to_string);
+
+    let mut compiled = compile_draft(
+        &draft_spec,
+        &manifest,
+        &resolved_root,
+        CompileOptions {
+            clamp,
+            strict,
+            ..Default::default()
+        },
+        project_name.as_deref(),
+    )
+    .map_err(|e| e.to_string())?;
+
+    let valid =
+        compiled.report.error_count == 0 && (!strict || compiled.report.warning_count == 0);
+    if !valid {
+        return Ok(json!({
+            "valid": false,
+            "draft_report": compiled.report
+        }));
+    }
+
+    let mut pre_messages = Vec::new();
+    if bool_arg(args, "flatten_nested", false) {
+        let flat = flatten_nested_and_multicam_clips(&mut compiled.project);
+        pre_messages.extend(flat.messages);
+    }
+
+    let options = ConversionOptions {
+        target_format: target_fmt,
+        project_name,
+        selected_sequence_ids: Vec::new(),
+        include_bins: bool_arg(args, "include_bins", true),
+        include_unused_media: bool_arg(args, "include_unused_media", true)
+            && draft_spec.include_unused_media,
+        include_markers: bool_arg(args, "include_markers", true),
+        include_clip_colors: bool_arg(args, "include_clip_colors", true),
+        include_lumetri_grades: true,
+        inject_effect_review_markers: false,
+        flatten_nested_and_multicam: false,
+        relink_rules: Vec::new(),
+    };
+
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+
+    let mut conv_report = if target_fmt == NleFormat::NleProject {
+        let mut exts = BTreeMap::new();
+        exts.insert(
+            "aagedal.draft".to_string(),
+            json!({
+                "spec": draft_spec,
+                "report": compiled.report,
+            }),
+        );
+        let mut sidecars = Vec::new();
+        if out_ext.eq_ignore_ascii_case("nleprojz") {
+            sidecars.push(("sidecars/draft.json".to_string(), spec_text.into_bytes()));
+            if let Ok(mf_bytes) = serde_json::to_vec_pretty(&manifest) {
+                sidecars.push(("sidecars/manifest.json".to_string(), mf_bytes));
+            }
+        }
+        nle_interchange::write_nleproject_with_extensions(
+            &compiled.project,
+            &out_path,
+            &options,
+            exts,
+            &sidecars,
+        )
+        .map_err(|e| e.to_string())?
+    } else {
+        write_any_project(&compiled.project, target_fmt, &out_path, &options)?
+    };
+
+    pre_messages.append(&mut conv_report.messages);
+    conv_report.messages = pre_messages;
+
+    Ok(json!({
+        "valid": true,
+        "draft_report": compiled.report,
+        "conversion_report": conv_report
+    }))
+}
+
+fn tool_inspect_project(args: &Value) -> Result<Value, String> {
+    let path_str = str_arg(args, "path").ok_or("Missing required argument 'path'")?;
+    let project = load_any_project(Path::new(path_str))?;
+    let inspection = ProjectInspection::from_project(&project);
+
+    let target_fmt = match str_arg(args, "target") {
+        Some(t) => writable_format_from_ext(t)
+            .ok_or_else(|| format!("Unsupported target format '{t}'"))?,
+        None => default_target_for_source(project.source_format),
+    };
+
+    let seq_selectors: Vec<String> = args
+        .get("sequences")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|s| s.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let selected_ids = resolve_selected_sequences(&project, &seq_selectors)?;
+    let plan = analyze_project_effects(&project, &selected_ids, target_fmt);
+
+    let mut payload = json!({
+        "inspection": inspection,
+        "suggested_relink_prefix": detect_common_media_prefix_from_inspection(&inspection),
+        "effect_plan": plan
+    });
+
+    if bool_arg(args, "timeline", false) {
+        let timelines = TimelineInspection::from_project(&project, &selected_ids);
+        payload["timelines"] = serde_json::to_value(timelines).map_err(|e| e.to_string())?;
+    }
+
+    Ok(payload)
+}
+
+fn tool_convert_project(args: &Value) -> Result<Value, String> {
+    let input_str = str_arg(args, "input_path").ok_or("Missing required argument 'input_path'")?;
+    let output_str = str_arg(args, "output_path").ok_or("Missing required argument 'output_path'")?;
+    let output_path = PathBuf::from(output_str);
+    let out_ext = output_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let target_fmt = writable_format_from_ext(out_ext).ok_or_else(|| {
+        format!(
+            "Unsupported output extension '.{out_ext}'. Supported: .drp, .prproj, .fcpxml, .kdenlive, .otio, .xml, .edl, .aaf, .nleproject, .nleprojz"
+        )
+    })?;
+
+    let mut project = load_any_project(Path::new(input_str))?;
+
+    let seq_selectors: Vec<String> = args
+        .get("sequences")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|s| s.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let selected_ids = resolve_selected_sequences(&project, &seq_selectors)?;
+
+    let mut relink_rules = Vec::new();
+    if let Some(arr) = args.get("relink").and_then(|v| v.as_array()) {
+        for item in arr {
+            let from = item
+                .get("from")
+                .and_then(|v| v.as_str())
+                .ok_or("Each relink entry requires 'from' string")?;
+            let to = item
+                .get("to")
+                .and_then(|v| v.as_str())
+                .ok_or("Each relink entry requires 'to' string")?;
+            relink_rules.push(PathRelinkRule {
+                from_prefix: from.to_string(),
+                to_prefix: to.to_string(),
+            });
+        }
+    }
+
+    let mut options = ConversionOptions {
+        target_format: target_fmt,
+        project_name: str_arg(args, "project_name").map(str::to_string),
+        selected_sequence_ids: selected_ids,
+        include_bins: bool_arg(args, "include_bins", true),
+        include_unused_media: bool_arg(args, "include_unused_media", true),
+        include_markers: bool_arg(args, "include_markers", true),
+        include_clip_colors: bool_arg(args, "include_clip_colors", true),
+        include_lumetri_grades: bool_arg(args, "include_grades", true),
+        inject_effect_review_markers: bool_arg(args, "inject_fx_markers", true),
+        flatten_nested_and_multicam: bool_arg(args, "flatten_nested", false),
+        relink_rules,
+    };
+
+    apply_relink_rules(&mut project, &options.relink_rules);
+
+    let mut pre_messages = Vec::new();
+    if options.flatten_nested_and_multicam {
+        let flat = flatten_nested_and_multicam_clips(&mut project);
+        pre_messages.extend(flat.messages);
+        options.flatten_nested_and_multicam = false;
+    }
+
+    let plan = analyze_project_effects(&project, &options.selected_sequence_ids, target_fmt);
+    let mut decisions = UserEffectDecisions::default();
+    match str_arg(args, "effect_policy").unwrap_or("recommended") {
+        "recommended" => {}
+        "markers" => {
+            for fx in &plan.effects {
+                decisions
+                    .actions
+                    .insert(fx.key.clone(), MappingAction::PlaceMarkerOnly);
+            }
+        }
+        "skip" => {
+            for fx in &plan.effects {
+                decisions.actions.insert(fx.key.clone(), MappingAction::Skip);
+            }
+        }
+        other => {
+            return Err(format!(
+                "Invalid effect_policy '{other}'; expected 'recommended', 'markers', or 'skip'"
+            ));
+        }
+    }
+    let fx_summary = apply_effect_decisions(
+        &mut project,
+        &plan,
+        &decisions,
+        options.inject_effect_review_markers,
+    );
+    if fx_summary.disable_lumetri_native {
+        options.include_lumetri_grades = false;
+    }
+
+    let mut report = write_any_project(&project, target_fmt, &output_path, &options)?;
+    report.effect_markers_injected = fx_summary.markers_injected;
+    pre_messages.append(&mut report.messages);
+    pre_messages.extend(fx_summary.messages);
+    report.messages = pre_messages;
+
+    serde_json::to_value(report).map_err(|e| e.to_string())
+}
+
+fn tool_patch_project(args: &Value) -> Result<Value, String> {
+    let input_str = str_arg(args, "input_path").ok_or("Missing required argument 'input_path'")?;
+    let input_path = PathBuf::from(input_str);
+    let validate_only = bool_arg(args, "validate_only", false);
+    let output_path = str_arg(args, "output_path").map(PathBuf::from);
+    if !validate_only && output_path.is_none() {
+        return Err("Missing required 'output_path' (or set validate_only=true)".into());
+    }
+    let target_fmt = if let Some(out) = &output_path {
+        let out_ext = out.extension().and_then(|s| s.to_str()).unwrap_or("");
+        Some(writable_format_from_ext(out_ext).ok_or_else(|| {
+            format!(
+                "Unsupported output extension '.{out_ext}'. Supported: .nleproject, .nleprojz, .drp, .prproj, .fcpxml, .kdenlive, .otio, .xml, .edl, .aaf"
+            )
+        })?)
+    } else {
+        None
+    };
+
+    let patch_spec: PatchSpec = if let Some(inline) = args.get("patch") {
+        serde_json::from_value(inline.clone()).map_err(|e| format!("Invalid PatchSpec: {e}"))?
+    } else if let Some(pp) = str_arg(args, "patch_path") {
+        let text = std::fs::read_to_string(pp)
+            .map_err(|e| format!("Failed to read patch_path '{pp}': {e}"))?;
+        serde_json::from_str(&text).map_err(|e| format!("Invalid PatchSpec JSON: {e}"))?
+    } else {
+        return Err("Provide either 'patch' (inline PatchSpec object) or 'patch_path'".into());
+    };
+
+    let input_ext = input_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let (mut project, mut preserved_extensions) =
+        if matches!(input_ext.as_str(), "nleproject" | "nleprojz") {
+            let doc = nle_interchange::read_nleproject_document(&input_path)
+                .map_err(|e| e.to_string())?;
+            (doc.project, doc.extensions)
+        } else {
+            (load_any_project(&input_path)?, BTreeMap::new())
+        };
+
+    let loaded_manifest = if let Some(mf_path) = str_arg(args, "manifest_path") {
+        let text = std::fs::read_to_string(mf_path)
+            .map_err(|e| format!("Failed to read manifest_path '{mf_path}': {e}"))?;
+        Some(
+            serde_json::from_str::<MediaManifest>(&text)
+                .map_err(|e| format!("Invalid MediaManifest JSON: {e}"))?,
+        )
+    } else {
+        None
+    };
+
+    let resolved_root = str_arg(args, "media_root")
+        .map(PathBuf::from)
+        .or_else(|| patch_spec.media_root.as_deref().map(PathBuf::from))
+        .or_else(|| {
+            loaded_manifest
+                .as_ref()
+                .filter(|m| !m.media_root.is_empty())
+                .map(|m| PathBuf::from(&m.media_root))
+        })
+        .or_else(|| {
+            input_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+        });
+
+    let prober_mode = parse_prober_mode(str_arg(args, "prober"))?;
+    let ffprobe_bin = PathBuf::from(str_arg(args, "ffprobe").unwrap_or("ffprobe"));
+    let prober_impl = FallbackProber::new(ffprobe_bin, prober_mode).ok();
+    let prober_ref: Option<&dyn nle_draft::MediaProber> = prober_impl
+        .as_ref()
+        .map(|p| p as &dyn nle_draft::MediaProber);
+
+    let clamp = bool_arg(args, "clamp", false);
+    let strict = bool_arg(args, "strict", false);
+    let patch_report = apply_patch_to_project(
+        &mut project,
+        &patch_spec,
+        loaded_manifest.as_ref(),
+        resolved_root.as_deref(),
+        prober_ref,
+        PatchOptions { clamp, strict },
+    )
+    .map_err(|e| e.to_string())?;
+
+    let valid = patch_report.error_count == 0 && (!strict || patch_report.warning_count == 0);
+    if !valid || validate_only {
+        return Ok(json!({
+            "valid": valid,
+            "patch_report": patch_report
+        }));
+    }
+
+    let out_path = output_path.expect("checked above");
+    let fmt = target_fmt.expect("checked above");
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+
+    let options = ConversionOptions {
+        target_format: fmt,
+        project_name: patch_spec.project_name.clone(),
+        selected_sequence_ids: Vec::new(),
+        include_bins: true,
+        include_unused_media: true,
+        include_markers: true,
+        include_clip_colors: true,
+        include_lumetri_grades: true,
+        inject_effect_review_markers: false,
+        flatten_nested_and_multicam: false,
+        relink_rules: Vec::new(),
+    };
+
+    let conv_report = if fmt == NleFormat::NleProject {
+        let entry = json!({
+            "patch": patch_spec,
+            "report": patch_report,
+        });
+        let history = preserved_extensions
+            .entry("aagedal.patches".to_string())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Some(arr) = history.as_array_mut() {
+            arr.push(entry);
+        }
+        nle_interchange::write_nleproject_with_extensions(
+            &project,
+            &out_path,
+            &options,
+            preserved_extensions,
+            &[],
+        )
+        .map_err(|e| e.to_string())?
+    } else {
+        write_any_project(&project, fmt, &out_path, &options)?
+    };
+
+    Ok(json!({
+        "valid": true,
+        "patch_report": patch_report,
+        "conversion_report": conv_report
+    }))
+}
+
+fn tool_get_schema(args: &Value) -> Result<Value, String> {
+    match str_arg(args, "kind").unwrap_or("draft") {
+        "draft" => Ok(draft_spec_json_schema()),
+        "manifest" => Ok(media_manifest_json_schema()),
+        "nleproject" => Ok(nle_interchange::nleproject_json_schema()),
+        "patch" => Ok(patch_spec_json_schema()),
+        other => Err(format!(
+            "Unsupported schema kind '{other}'; expected 'draft', 'manifest', 'nleproject', or 'patch'"
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handles_initialize_ping_tools_list_and_get_schema() {
+        let input = [
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-03-26" }
+            })
+            .to_string(),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized"
+            })
+            .to_string(),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }).to_string(),
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }).to_string(),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": "get_schema", "arguments": { "kind": "draft" } }
+            })
+            .to_string(),
+        ]
+        .join("\n")
+            + "\n";
+
+        let mut reader = io::Cursor::new(input.into_bytes());
+        let mut out_buf = Vec::new();
+        run_with_io(&mut reader, &mut out_buf).unwrap();
+
+        let out_str = String::from_utf8(out_buf).unwrap();
+        let responses: Vec<Value> = out_str
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+
+        // Notification produces no response -> 4 responses total
+        assert_eq!(responses.len(), 4);
+        assert_eq!(responses[0]["result"]["protocolVersion"], "2025-03-26");
+        assert_eq!(responses[0]["result"]["serverInfo"]["name"], SERVER_NAME);
+        assert_eq!(responses[1]["id"], 2);
+        let tools = responses[2]["result"]["tools"].as_array().unwrap();
+        assert!(tools.len() >= 7);
+        assert!(tools.iter().any(|t| t["name"] == "scan_media_folder"));
+        assert!(tools.iter().any(|t| t["name"] == "assemble_draft"));
+        assert!(tools.iter().any(|t| t["name"] == "inspect_project"));
+        assert_eq!(responses[3]["result"]["isError"], false);
+        let schema_text = responses[3]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        let schema_json: Value = serde_json::from_str(schema_text).unwrap();
+        assert_eq!(schema_json["title"], "DraftSpec");
+    }
+
+    #[test]
+    fn supports_content_length_framed_messages() {
+        let body = json!({ "jsonrpc": "2.0", "id": 9, "method": "ping" }).to_string();
+        let framed = format!("Content-Length: {}\r\n\r\n{}", body.len(), body);
+        let mut reader = io::Cursor::new(framed.into_bytes());
+        let mut out_buf = Vec::new();
+        run_with_io(&mut reader, &mut out_buf).unwrap();
+
+        let out_str = String::from_utf8(out_buf).unwrap();
+        assert!(out_str.starts_with("Content-Length: "));
+        let (_, json_part) = out_str.split_once("\r\n\r\n").unwrap();
+        let resp: Value = serde_json::from_str(json_part).unwrap();
+        assert_eq!(resp["id"], 9);
+    }
+}

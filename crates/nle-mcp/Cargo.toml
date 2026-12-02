@@ -1,0 +1,24 @@
+[package]
+name = "nle-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Thin stdio Model Context Protocol (MCP) server for Aagedal NLE Project Converter"
+
+[[bin]]
+name = "nle-mcp"
+path = "src/main.rs"
+
+[lib]
+name = "nle_mcp"
+path = "src/lib.rs"
+
+[dependencies]
+nle-core.workspace = true
+nle-draft.workspace = true
+nle-effects.workspace = true
+nle-premiere.workspace = true
+nle-resolve.workspace = true
+nle-interchange.workspace = true
+serde.workspace = true
+serde_json.workspace = true

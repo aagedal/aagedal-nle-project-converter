@@ -48,7 +48,7 @@ fn default_channels() -> u32 {
 pub struct DraftSpec {
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_name: Option<String>,
     /// Optional base folder for resolving relative media/transcript paths.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -241,7 +241,11 @@ pub struct SequenceSpec {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub audio_tracks: Vec<AudioTrackSpec>,
     /// Subtitle / caption track(s) (accepts either a single object or an array).
-    #[serde(default, deserialize_with = "deserialize_one_or_many")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_one_or_many"
+    )]
     pub subtitles: Vec<SubtitleTrackSpec>,
     /// Sequence-level timeline markers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -366,6 +370,42 @@ pub struct SpineClipSpec {
     pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub markers: Vec<MarkerSpec>,
+}
+
+impl Default for SpineClipSpec {
+    fn default() -> Self {
+        Self {
+            id: None,
+            name: None,
+            media: None,
+            multicam: None,
+            compound: None,
+            angle: None,
+            audio_angle: None,
+            cuts: Vec::new(),
+            source_in: None,
+            source_out: None,
+            duration: None,
+            video: None,
+            audio: None,
+            audio_in_offset: None,
+            audio_out_offset: None,
+            transition_in: None,
+            audio_transition_in: None,
+            speed: None,
+            transform: None,
+            opacity: None,
+            blend_mode: None,
+            volume_db: None,
+            pan: None,
+            fade_in: None,
+            fade_out: None,
+            enabled: true,
+            color: None,
+            note: None,
+            markers: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -665,10 +705,25 @@ pub struct SubtitleTrackSpec {
     pub max_chars_per_line: usize,
     #[serde(default = "default_max_lines")]
     pub max_lines: usize,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "TextStyle::is_empty")]
     pub style: TextStyle,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cues: Vec<SubtitleCueSpec>,
+}
+
+impl Default for SubtitleTrackSpec {
+    fn default() -> Self {
+        Self {
+            name: None,
+            language: None,
+            enabled: true,
+            auto_from_transcripts: false,
+            max_chars_per_line: default_max_chars(),
+            max_lines: default_max_lines(),
+            style: TextStyle::default(),
+            cues: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

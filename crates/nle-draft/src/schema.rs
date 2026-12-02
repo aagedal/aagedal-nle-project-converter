@@ -11,7 +11,6 @@ const DRAFT_SPEC_SCHEMA_JSON: &str = r##"{
         "title": "DraftSpec",
         "description": "Declarative rough-cut / multi-track / multicam timeline specification compiled by `nle-convert assemble` into native NLE projects (.drp, .prproj, .fcpxml, .kdenlive, .otio, .xml, .edl, .aaf).",
         "type": "object",
-        "required": ["sequences"],
         "properties": {
             "schema_version": { "type": "integer", "const": 1, "default": 1 },
             "project_name": { "type": "string", "description": "Output project name (defaults to media_root folder name)." },
@@ -510,6 +509,7 @@ const PATCH_SPEC_SCHEMA_JSON: &str = r##"{
                                     "name": { "type": "string" },
                                     "language": { "type": "string" },
                                     "enabled": { "type": "boolean" },
+                                    "style": { "type": "object" },
                                     "from_transcript": { "type": "string", "description": "Optional .srt or Whisper .json path to import cues from." },
                                     "offset": { "description": "Optional timeline offset anchor applied to imported cues." },
                                     "cues": { "type": "array", "items": { "type": "object" } }

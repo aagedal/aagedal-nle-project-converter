@@ -395,19 +395,25 @@ fn apply_patch_to_project_inner(
         // 2b. Add video and/or audio tracks via compile_draft on a helper SequenceSpec so all
         //     titles, B-roll transforms, speeds, audio channels, fades, and buses work identically!
         if !sp.add_video_tracks.is_empty() || !sp.add_audio_tracks.is_empty() {
+            let v_zero_based = project.sequences[target_idx]
+                .video_tracks
+                .iter()
+                .any(|t| t.index == 0);
             let mut next_v_idx = project.sequences[target_idx]
                 .video_tracks
                 .iter()
-                .enumerate()
-                .map(|(i, t)| if t.index == 0 { i + 1 } else { t.index })
+                .map(|t| if v_zero_based { t.index + 1 } else { t.index })
                 .max()
                 .unwrap_or(0)
                 + 1;
+            let a_zero_based = project.sequences[target_idx]
+                .audio_tracks
+                .iter()
+                .any(|t| t.index == 0);
             let mut next_a_idx = project.sequences[target_idx]
                 .audio_tracks
                 .iter()
-                .enumerate()
-                .map(|(i, t)| if t.index == 0 { i + 1 } else { t.index })
+                .map(|t| if a_zero_based { t.index + 1 } else { t.index })
                 .max()
                 .unwrap_or(0)
                 + 1;
@@ -419,7 +425,16 @@ fn apply_patch_to_project_inner(
                     cloned.index = Some(next_v_idx);
                     next_v_idx += 1;
                 }
+                let mut auto_audio_track_idx: Option<usize> = None;
                 for (c_i, clip) in cloned.clips.iter_mut().enumerate() {
+                    if clip.audio && clip.audio_track.is_none() {
+                        let a_idx = *auto_audio_track_idx.get_or_insert_with(|| {
+                            let idx = next_a_idx;
+                            next_a_idx += 1;
+                            idx
+                        });
+                        clip.audio_track = Some(a_idx);
+                    }
                     rewrite_anchor_opt(
                         &mut clip.at,
                         seq_fps,
@@ -1143,17 +1158,15 @@ fn resolve_subtitle_cue(
 
 fn merge_track_into(
     target_tracks: &mut Vec<Track>,
-    incoming: Track,
+    mut incoming: Track,
     diag_prefix: &str,
     diags: &mut Vec<Diagnostic>,
 ) {
-    let existing_pos = target_tracks
-        .iter()
-        .enumerate()
-        .position(|(i, t)| {
-            let eff = if t.index == 0 { i + 1 } else { t.index };
-            eff == incoming.index
-        });
+    let zero_based = target_tracks.iter().any(|t| t.index == 0);
+    let existing_pos = target_tracks.iter().position(|t| {
+        let eff = if zero_based { t.index + 1 } else { t.index };
+        eff == incoming.index
+    });
 
     if let Some(pos) = existing_pos {
         let dest = &mut target_tracks[pos];
@@ -1184,6 +1197,9 @@ fn merge_track_into(
         dest.transitions.extend(incoming.transitions);
         dest.markers.extend(incoming.markers);
     } else {
+        if zero_based && incoming.index > 0 {
+            incoming.index -= 1;
+        }
         target_tracks.push(incoming);
         target_tracks.sort_by_key(|t| t.index);
     }
@@ -1963,5 +1979,97 @@ mod tests {
             music_track.clips[0].volume_keyframes.len() >= 2,
             "expected ducking keyframes under existing A1"
         );
+    }
+
+    #[test]
+    fn patch_normalizes_zero_based_track_indices_and_allocates_fresh_audio_track() {
+        let mut project = graded_project_with_bus_and_subtitles();
+        // Set existing audio tracks cleanly to 0-based indexing (0, 1)
+        project.sequences[0].audio_tracks = vec![Track {
+            index: 0,
+            kind: TrackKind::Audio,
+            name: "A1".into(),
+            enabled: true,
+            locked: false,
+            muted: false,
+            solo: false,
+            audio_channels: 2,
+            output_bus_id: None,
+            extra_output_bus_ids: Vec::new(),
+            send_bus_ids: Vec::new(),
+            clips: vec![Clip {
+                id: "dlg-1".into(),
+                name: "Dialogue".into(),
+                media_id: "asset-a001".into(),
+                media_path: "/shoot/CamA/A001.mov".into(),
+                media_kind: MediaKind::Audio,
+                source_kind: ClipSourceKind::Media,
+                start_frame: 0,
+                end_frame: 100,
+                source_in_frame: 0,
+                source_out_frame: 100,
+                source_fps: Rational::FPS_25,
+                speed_percent: 100.0,
+                enabled: true,
+                ..Default::default()
+            }],
+            transitions: Vec::new(),
+            markers: Vec::new(),
+        }];
+        // Convert existing tracks to 0-based indexing (0, 1) like some NLE readers produce
+        project.sequences[0].video_tracks[0].index = 0;
+        let mut v_second = project.sequences[0].video_tracks[0].clone();
+        v_second.index = 1;
+        v_second.name = "V2".into();
+        v_second.clips.clear();
+        project.sequences[0].video_tracks.push(v_second);
+
+        project.sequences[0].audio_tracks[0].index = 0;
+        let mut a_second = project.sequences[0].audio_tracks[0].clone();
+        a_second.index = 1;
+        a_second.name = "A2".into();
+        a_second.clips.clear();
+        project.sequences[0].audio_tracks.push(a_second);
+
+        // Add a new video track (no explicit index) with a clip that spawns audio (audio: true, audio_track: None)
+        let patch_json = r#"{
+            "schema_version": 1,
+            "sequence_patches": [{
+                "sequence": "Main_Edit",
+                "add_video_tracks": [{
+                    "name": "B-Roll",
+                    "clips": [{
+                        "media": "CamA/A001.mov",
+                        "at": 0.0,
+                        "in": 0.0,
+                        "out": 2.0,
+                        "audio": true
+                    }]
+                }]
+            }]
+        }"#;
+        let patch: PatchSpec = serde_json::from_str(patch_json).unwrap();
+        let rep = apply_patch_to_project(
+            &mut project,
+            &patch,
+            None,
+            Some(Path::new("/shoot")),
+            None,
+            PatchOptions::default(),
+        )
+        .expect("patch succeeds");
+        assert_eq!(rep.error_count, 0, "diagnostics: {:?}", rep.diagnostics);
+
+        let seq = &project.sequences[0];
+        // Existing V1(0), V2(1) stay untouched; new B-Roll track is added as 3rd track (index 2 in 0-based)
+        assert_eq!(seq.video_tracks.len(), 3);
+        assert_eq!(seq.video_tracks[2].index, 2);
+        assert_eq!(seq.video_tracks[2].clips.len(), 1);
+        // Existing A1(0), A2(1) stay untouched; newly spawned audio lands on fresh 3rd audio track (index 2)
+        assert_eq!(seq.audio_tracks.len(), 3);
+        assert_eq!(seq.audio_tracks[0].clips.len(), 1);
+        assert_eq!(seq.audio_tracks[1].clips.len(), 0);
+        assert_eq!(seq.audio_tracks[2].index, 2);
+        assert_eq!(seq.audio_tracks[2].clips.len(), 1);
     }
 }

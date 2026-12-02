@@ -102,7 +102,7 @@ pub fn build_prproj_xml(
     };
     let project = project_cow.as_ref();
 
-    let sequences = collect_target_sequences(project, options);
+    let sequences = nle_core::collect_target_sequences(project, &options.selected_sequence_ids);
     if sequences.is_empty() {
         return Err(NleError::InvalidFormat(
             "No sequences available to export to Premiere Pro (.prproj)".into(),
@@ -116,52 +116,9 @@ pub fn build_prproj_xml(
     Ok((ctx.finish_xml(), report))
 }
 
-/// Select requested sequences plus any transitively referenced nested/compound/multicam sequences
-/// so `<VideoSequenceSource>` / `<AudioSequenceSource>` references never dangle.
-fn collect_target_sequences<'a>(
-    project: &'a Project,
-    options: &ConversionOptions,
-) -> Vec<&'a Sequence> {
-    let by_id: HashMap<&str, &'a Sequence> = project
-        .sequences
-        .iter()
-        .map(|s| (s.id.as_str(), s))
-        .collect();
-
-    let mut chosen_ids: HashSet<&str> = if options.selected_sequence_ids.is_empty() {
-        project.sequences.iter().map(|s| s.id.as_str()).collect()
-    } else {
-        options
-            .selected_sequence_ids
-            .iter()
-            .map(|s| s.as_str())
-            .filter(|id| by_id.contains_key(id))
-            .collect()
-    };
-
-    // Transitive closure over nested / compound / multicam references.
-    let mut queue: Vec<&str> = chosen_ids.iter().copied().collect();
-    while let Some(sid) = queue.pop() {
-        if let Some(seq) = by_id.get(sid) {
-            for track in seq.video_tracks.iter().chain(seq.audio_tracks.iter()) {
-                for clip in &track.clips {
-                    if clip.source_kind.is_nested_container()
-                        && !clip.media_id.is_empty()
-                        && by_id.contains_key(clip.media_id.as_str())
-                        && chosen_ids.insert(clip.media_id.as_str())
-                    {
-                        queue.push(clip.media_id.as_str());
-                    }
-                }
-            }
-        }
-    }
-
-    project
-        .sequences
-        .iter()
-        .filter(|s| chosen_ids.contains(s.id.as_str()))
-        .collect()
+#[inline]
+fn finite_or(v: f64, fallback: f64) -> f64 {
+    if v.is_finite() { v } else { fallback }
 }
 
 // ── Internal object-graph records ──────────────────────────────────────
@@ -3177,6 +3134,7 @@ impl<'a> PrprojBuilder<'a> {
         upper: f64,
     ) -> u64 {
         let id = self.alloc_id();
+        let val = finite_or(val, 0.0);
         let ctl_el = control_type
             .map(|c| format!("\t\t<ParameterControlType>{c}</ParameterControlType>\n"))
             .unwrap_or_default();
@@ -3203,6 +3161,7 @@ impl<'a> PrprojBuilder<'a> {
         upper: i64,
     ) -> u64 {
         let id = self.alloc_id();
+        let val = finite_or(val, 0.0);
         self.push(format!(
             "\t<VideoComponentParam ObjectID=\"{id}\" ClassID=\"a4ff2d6e-7ac2-44f8-9d52-17d9ca50e542\" Version=\"10\">\n\
              \t\t<Name>{}</Name>\n\
@@ -3218,6 +3177,8 @@ impl<'a> PrprojBuilder<'a> {
 
     fn emit_point_video_param(&mut self, name: &str, param_id: i32, x: f64, y: f64) -> u64 {
         let id = self.alloc_id();
+        let x = finite_or(x, 0.5);
+        let y = finite_or(y, 0.5);
         self.push(format!(
             "\t<PointComponentParam ObjectID=\"{id}\" ClassID=\"ca81d347-309b-44d2-acc7-1c572efb973c\" Version=\"4\">\n\
              \t\t<Name>{}</Name>\n\
@@ -3599,18 +3560,23 @@ impl<'a> PrprojBuilder<'a> {
         ));
 
         let level_param_id = self.alloc_id();
-        if clip.volume_keyframes.len() > 1 {
+        let valid_vol_kfs: Vec<&ScalarKeyframe> = clip
+            .volume_keyframes
+            .iter()
+            .filter(|kf| kf.time_sec.is_finite() && kf.value.is_finite())
+            .collect();
+        if valid_vol_kfs.len() > 1 {
             let mut kfs_str = String::new();
-            for kf in &clip.volume_keyframes {
+            for kf in &valid_vol_kfs {
                 let t = in_ticks
                     + (kf.time_sec.clamp(0.0, clip_dur_sec)
                         * speed_factor.max(1e-4)
                         * ADOBE_TICKS_PER_SECOND as f64)
                         .round() as i64;
-                let amp = db_to_premiere_clip_level(kf.value);
+                let amp = finite_or(db_to_premiere_clip_level(kf.value), 1.0);
                 kfs_str.push_str(&format!("{t},{amp:.12},0,0,0,0,0,0;"));
             }
-            let cur_amp = db_to_premiere_clip_level(clip.volume_keyframes[0].value);
+            let cur_amp = finite_or(db_to_premiere_clip_level(valid_vol_kfs[0].value), 1.0);
             self.push(format!(
                 "\t<AudioComponentParam ObjectID=\"{level_param_id}\" ClassID=\"a714635e-a628-4b27-9d59-77eba47dbc1a\" Version=\"10\">\n\
                  \t\t<CurrentValue>{cur_amp:.12}</CurrentValue>\n\
@@ -3620,7 +3586,14 @@ impl<'a> PrprojBuilder<'a> {
                  \t</AudioComponentParam>"
             ));
         } else {
-            let amp = db_to_premiere_clip_level(if has_volume { clip.volume_db } else { 0.0 });
+            let amp = finite_or(
+                db_to_premiere_clip_level(if has_volume {
+                    finite_or(clip.volume_db, 0.0)
+                } else {
+                    0.0
+                }),
+                1.0,
+            );
             self.push(format!(
                 "\t<AudioComponentParam ObjectID=\"{level_param_id}\" ClassID=\"a714635e-a628-4b27-9d59-77eba47dbc1a\" Version=\"10\">\n\
                  \t\t<StartKeyframe>{START_KF_SENTINEL},{amp:.12},0,0,0,0,0,0</StartKeyframe>\n\
@@ -3679,9 +3652,14 @@ impl<'a> PrprojBuilder<'a> {
         let mut next_audio_comp_id = 3u32;
         if has_pan {
             let pan_param_id = self.alloc_id();
-            if clip.pan_keyframes.len() > 1 {
+            let valid_pan_kfs: Vec<&ScalarKeyframe> = clip
+                .pan_keyframes
+                .iter()
+                .filter(|kf| kf.time_sec.is_finite() && kf.value.is_finite())
+                .collect();
+            if valid_pan_kfs.len() > 1 {
                 let mut kfs_str = String::new();
-                for kf in &clip.pan_keyframes {
+                for kf in &valid_pan_kfs {
                     let t = in_ticks
                         + (kf.time_sec.clamp(0.0, clip_dur_sec)
                             * speed_factor.max(1e-4)
@@ -3690,7 +3668,7 @@ impl<'a> PrprojBuilder<'a> {
                     let v = kf.value.clamp(-100.0, 100.0);
                     kfs_str.push_str(&format!("{t},{v:.6},0,0,0,0,0,0;"));
                 }
-                let cur_v = clip.pan_keyframes[0].value.clamp(-100.0, 100.0);
+                let cur_v = valid_pan_kfs[0].value.clamp(-100.0, 100.0);
                 self.push(format!(
                     "\t<AudioComponentParam ObjectID=\"{pan_param_id}\" ClassID=\"a714635e-a628-4b27-9d59-77eba47dbc1a\" Version=\"10\">\n\
                      \t\t<CurrentValue>{cur_v:.6}</CurrentValue>\n\
@@ -3704,7 +3682,7 @@ impl<'a> PrprojBuilder<'a> {
                      \t</AudioComponentParam>"
                 ));
             } else {
-                let v = clip.pan.clamp(-100.0, 100.0);
+                let v = finite_or(clip.pan, 0.0).clamp(-100.0, 100.0);
                 self.push(format!(
                     "\t<AudioComponentParam ObjectID=\"{pan_param_id}\" ClassID=\"a714635e-a628-4b27-9d59-77eba47dbc1a\" Version=\"10\">\n\
                      \t\t<StartKeyframe>{START_KF_SENTINEL},{v:.6},0,0,0,0,0,0</StartKeyframe>\n\
@@ -3746,7 +3724,7 @@ impl<'a> PrprojBuilder<'a> {
         }
 
         if has_pitch {
-            let clamped = clip.pitch_semitones.clamp(-24.0, 24.0);
+            let clamped = finite_or(clip.pitch_semitones, 0.0).clamp(-24.0, 24.0);
             let semi = clamped.trunc();
             let cents = (clamped - semi) * 100.0;
             let semi_param_id = self.alloc_id();
@@ -4850,6 +4828,9 @@ impl<'a> PrprojBuilder<'a> {
         let mut kfs_str = String::new();
         let mut prev_tick: i64 = -1;
         for (u_sec, src_sec, ktype) in pr_pts {
+            if !u_sec.is_finite() || !src_sec.is_finite() {
+                continue;
+            }
             let mut ticks = (u_sec.max(0.0) * ADOBE_TICKS_PER_SECOND as f64).round() as i64;
             if ticks <= prev_tick {
                 ticks = prev_tick + 1;
@@ -5243,9 +5224,15 @@ impl<'a> PrprojBuilder<'a> {
         clip_dur_sec: f64,
     ) -> u64 {
         let oid = self.alloc_id();
-        let (is_tv_xml, kfs_xml) = if keyframes.len() > 1 {
+        let x = finite_or(x, 0.5);
+        let y = finite_or(y, 0.5);
+        let valid_kfs: Vec<&PointKeyframe> = keyframes
+            .iter()
+            .filter(|kf| kf.time_sec.is_finite() && kf.x.is_finite() && kf.y.is_finite())
+            .collect();
+        let (is_tv_xml, kfs_xml) = if valid_kfs.len() > 1 {
             let mut s = String::new();
-            for kf in keyframes {
+            for kf in valid_kfs {
                 let t = in_ticks
                     + (kf.time_sec.clamp(0.0, clip_dur_sec)
                         * speed_factor.max(1e-4)
@@ -5293,6 +5280,7 @@ impl<'a> PrprojBuilder<'a> {
         clip_dur_sec: f64,
     ) -> u64 {
         let oid = self.alloc_id();
+        let val = finite_or(val, 0.0);
         let ct = control_type
             .map(|c| format!("\t\t<ParameterControlType>{c}</ParameterControlType>\n"))
             .unwrap_or_default();
@@ -5302,9 +5290,13 @@ impl<'a> PrprojBuilder<'a> {
         let uui = upper_ui
             .map(|u| format!("\t\t<UpperUIBound>{u}</UpperUIBound>\n"))
             .unwrap_or_default();
-        let (is_tv_xml, kfs_xml) = if keyframes.len() > 1 {
+        let valid_kfs: Vec<&ScalarKeyframe> = keyframes
+            .iter()
+            .filter(|kf| kf.time_sec.is_finite() && kf.value.is_finite())
+            .collect();
+        let (is_tv_xml, kfs_xml) = if valid_kfs.len() > 1 {
             let mut s = String::new();
-            for kf in keyframes {
+            for kf in valid_kfs {
                 let t = in_ticks
                     + (kf.time_sec.clamp(0.0, clip_dur_sec)
                         * speed_factor.max(1e-4)
@@ -5403,6 +5395,7 @@ impl<'a> PrprojBuilder<'a> {
         upper: f64,
     ) -> u64 {
         let oid = self.alloc_id();
+        let val = finite_or(val, 0.0);
         self.push(format!(
             "\t<VideoComponentParam ObjectID=\"{oid}\" ClassID=\"a4ff2d6e-7ac2-44f8-9d52-17d9ca50e542\" Version=\"10\">\n\
              \t\t<Name>{}</Name>\n\
@@ -5546,19 +5539,43 @@ impl<'a> PrprojBuilder<'a> {
         let mut root_items: Vec<String> = Vec::new();
 
         if self.options.include_bins && !project.bins.is_empty() {
+            // Deduplicate bins by ID so malformed duplicate IDs never emit colliding ObjectUIDs.
+            let mut seen_bin_ids: HashSet<&str> = HashSet::new();
+            let unique_bins: Vec<&nle_core::ProjectBin> = project
+                .bins
+                .iter()
+                .filter(|b| seen_bin_ids.insert(b.id.as_str()))
+                .collect();
+            let bins_by_id: HashMap<&str, &nle_core::ProjectBin> =
+                unique_bins.iter().map(|&b| (b.id.as_str(), b)).collect();
             let mut bin_uid_by_id: HashMap<String, String> = HashMap::new();
-            for bin in &project.bins {
+            for bin in &unique_bins {
                 bin_uid_by_id.insert(bin.id.clone(), normalize_uuid(&bin.id));
             }
 
-            // Collect child bins for each bin
+            // Collect child bins while breaking self-parenting / cyclic bin chains into Root Bin.
             let mut child_bins: HashMap<String, Vec<String>> = HashMap::new();
-            for bin in &project.bins {
+            for bin in &unique_bins {
                 let buid = bin_uid_by_id[&bin.id].clone();
-                if let Some(pid) = bin
-                    .parent_id
-                    .as_ref()
-                    .filter(|p| bin_uid_by_id.contains_key(*p))
+                let mut cur = bin.parent_id.as_deref();
+                let mut seen = HashSet::new();
+                seen.insert(bin.id.as_str());
+                let mut cyclic = false;
+                while let Some(pid) = cur {
+                    if !bins_by_id.contains_key(pid) {
+                        break;
+                    }
+                    if !seen.insert(pid) {
+                        cyclic = true;
+                        break;
+                    }
+                    cur = bins_by_id.get(pid).and_then(|p| p.parent_id.as_deref());
+                }
+                if !cyclic
+                    && let Some(pid) = bin
+                        .parent_id
+                        .as_ref()
+                        .filter(|p| bin_uid_by_id.contains_key(*p))
                 {
                     child_bins.entry(pid.clone()).or_default().push(buid);
                 } else {
@@ -5566,7 +5583,7 @@ impl<'a> PrprojBuilder<'a> {
                 }
             }
 
-            for bin in &project.bins {
+            for bin in &unique_bins {
                 let buid = bin_uid_by_id[&bin.id].clone();
                 let mut items: Vec<String> = Vec::new();
                 if let Some(sub) = child_bins.get(&bin.id) {
@@ -5879,6 +5896,9 @@ fn is_valid_xml_tag_name(name: &str) -> bool {
 /// Snaps common broadcast/anamorphic PARs (HDV/XDCAM 4:3, DVCPRO HD 3:2, NTSC/PAL DV, 2× anamorphic)
 /// to their exact Premiere Pro rational forms rather than lossy `13333,10000` approximations.
 fn format_premiere_par(par: f64) -> String {
+    if !par.is_finite() || par <= 0.0 {
+        return "1,1".to_string();
+    }
     const KNOWN_PARS: &[(i64, i64)] = &[
         (1, 1),
         (4, 3),   // 1.3333 — 1440×1080 HDV / XDCAM / AVC-Intra 16:9

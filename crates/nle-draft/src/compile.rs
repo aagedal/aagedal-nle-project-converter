@@ -485,12 +485,26 @@ pub(crate) fn compile_draft_with_context(
         ));
     }
 
+    let mut seen_seq_ids: BTreeSet<String> = compiled_sequences
+        .iter()
+        .map(|s| s.id.clone())
+        .chain(containers.keys().cloned())
+        .collect();
+
     for (seq_idx, seq_spec) in spec.sequences.iter().enumerate() {
         let diag_prefix = format!("sequences[{seq_idx}]");
         let seq_id = seq_spec
             .id
             .clone()
             .unwrap_or_else(|| format!("seq-{}", seq_idx + 1));
+        if !seen_seq_ids.insert(seq_id.clone()) {
+            diags.push(Diagnostic::error(
+                "DUPLICATE_SEQUENCE_ID",
+                Some(format!("{diag_prefix}.id")),
+                format!("Duplicate sequence ID '{seq_id}'"),
+            ));
+            continue;
+        }
         let (seq, anchors) = compile_sequence(
             seq_spec,
             &seq_id,
@@ -729,35 +743,18 @@ fn compile_multicam(
     }
     let tc_base_sec = min_tc_sec.unwrap_or(0.0);
 
-    let mut video_tracks: Vec<Track> = Vec::new();
-    let mut audio_tracks: Vec<Track> = Vec::new();
-    let mut video_angles: Vec<String> = Vec::new();
-    let mut audio_angles: Vec<String> = Vec::new();
-    let mut clip_counter = 1usize;
+    struct ResolvedAngleClip {
+        angle_idx: usize,
+        asset_idx: usize,
+        src_in: i64,
+        src_out: i64,
+        raw_start_frame: i64,
+        dur_mc_frames: i64,
+    }
 
-    for (a_idx, angle) in spec.angles.iter().enumerate() {
-        let angle_clips: Vec<&RawAngleClip> = raw_clips
-            .iter()
-            .filter(|rc| rc.angle_idx == a_idx)
-            .collect();
-        if angle_clips.is_empty() {
-            continue;
-        }
-
-        let any_video = angle_clips
-            .iter()
-            .any(|rc| records[rc.asset_idx].asset.media_kind != MediaKind::Audio);
-        let any_audio = angle_clips
-            .iter()
-            .any(|rc| records[rc.asset_idx].asset.audio_channels > 0);
-        let include_video = angle.video.unwrap_or(any_video);
-        let include_audio = angle.audio.unwrap_or(any_audio);
-
-        let mut v_clips: Vec<Clip> = Vec::new();
-        let mut a_clips: Vec<Clip> = Vec::new();
-        let mut max_channels = angle.audio_channels.unwrap_or(0);
-
-        for rc in angle_clips {
+    let mut resolved_clips: Vec<ResolvedAngleClip> = Vec::with_capacity(raw_clips.len());
+    for (a_idx, _angle) in spec.angles.iter().enumerate() {
+        for rc in raw_clips.iter().filter(|rc| rc.angle_idx == a_idx) {
             let rec = &records[rc.asset_idx];
             let c_path = format!("{diag_prefix}.angles[{a_idx}].clips[{}]", rc.clip_idx);
             let src_fps = rec.asset.frame_rate;
@@ -808,21 +805,73 @@ fn compile_multicam(
                 None => 0,
             };
 
-            let start_frame = match spec.sync {
+            let raw_start_frame = match spec.sync {
                 MulticamSyncMode::Timecode => {
                     let tc_off = if rec.entry.has_embedded_tc {
-                        let sec = rec.asset.source_tc_frame as f64 / src_fps.as_f64();
+                        let sec = (rec.asset.source_tc_frame + src_in) as f64 / src_fps.as_f64();
                         ((sec - tc_base_sec) * mc_fps.as_f64()).round() as i64
                     } else {
                         0
                     };
-                    (tc_off + explicit_off_frames).max(0)
+                    tc_off + explicit_off_frames
                 }
-                MulticamSyncMode::Start | MulticamSyncMode::Offset => explicit_off_frames.max(0),
+                MulticamSyncMode::Start | MulticamSyncMode::Offset => explicit_off_frames,
             };
 
             let dur_mc_frames = convert_frames(src_out - src_in, src_fps, mc_fps).max(1);
-            let end_frame = start_frame + dur_mc_frames;
+            resolved_clips.push(ResolvedAngleClip {
+                angle_idx: a_idx,
+                asset_idx: rc.asset_idx,
+                src_in,
+                src_out,
+                raw_start_frame,
+                dur_mc_frames,
+            });
+        }
+    }
+
+    // Shift all clips uniformly so negative offsets preserve inter-angle sync while starting >= 0.
+    let min_raw_start = resolved_clips
+        .iter()
+        .map(|c| c.raw_start_frame)
+        .min()
+        .unwrap_or(0);
+    let global_shift = (-min_raw_start).max(0);
+
+    let mut video_tracks: Vec<Track> = Vec::new();
+    let mut audio_tracks: Vec<Track> = Vec::new();
+    let mut video_angles: Vec<String> = Vec::new();
+    let mut audio_angles: Vec<String> = Vec::new();
+    let mut clip_counter = 1usize;
+
+    for (a_idx, angle) in spec.angles.iter().enumerate() {
+        let angle_clips: Vec<&ResolvedAngleClip> = resolved_clips
+            .iter()
+            .filter(|rc| rc.angle_idx == a_idx)
+            .collect();
+        if angle_clips.is_empty() {
+            continue;
+        }
+
+        let any_video = angle_clips
+            .iter()
+            .any(|rc| records[rc.asset_idx].asset.media_kind != MediaKind::Audio);
+        let any_audio = angle_clips
+            .iter()
+            .any(|rc| records[rc.asset_idx].asset.audio_channels > 0);
+        let include_video = angle.video.unwrap_or(any_video);
+        let include_audio = angle.audio.unwrap_or(any_audio);
+
+        let mut v_clips: Vec<Clip> = Vec::new();
+        let mut a_clips: Vec<Clip> = Vec::new();
+        let mut max_channels = angle.audio_channels.unwrap_or(0);
+
+        for rc in angle_clips {
+            let rec = &records[rc.asset_idx];
+            let start_frame = rc.raw_start_frame + global_shift;
+            let end_frame = start_frame + rc.dur_mc_frames;
+            let src_in = rc.src_in;
+            let src_out = rc.src_out;
 
             let link_id = if include_video
                 && include_audio
@@ -1829,7 +1878,9 @@ fn compile_spine_clip(
         let mut segs: Vec<CutSeg> = Vec::new();
         let mut cur_s = src_in;
         let mut cur_v_angle = initial_angle;
-        let mut cur_a_angle = sc.audio_angle.clone();
+        let mut cur_a_angle = default_audio_pref
+            .filter(|a| !a.eq_ignore_ascii_case("follow_video"))
+            .map(str::to_string);
         let mut cur_id: Option<String> = None;
         let mut cur_note = sc.note.clone();
         let mut cur_color = sc.color.clone();
@@ -2247,6 +2298,31 @@ fn compile_spine_clip(
             item_path,
             diags,
         );
+        if !include_video {
+            if let Some(n) = sc.note.as_deref() {
+                aclip.markers.push(Marker {
+                    frame: 0,
+                    duration_frames: 0,
+                    name: n.to_string(),
+                    comment: String::new(),
+                    color: sc.color.as_deref().unwrap_or("blue").to_string(),
+                    scope: MarkerScope::Clip,
+                });
+            }
+            for (m_pos, m) in sc.markers.iter().enumerate() {
+                if let Some(mk) = resolve_marker(
+                    m,
+                    MarkerScope::Clip,
+                    seq_fps,
+                    0,
+                    anchors,
+                    &format!("{item_path}.markers[{m_pos}]"),
+                    diags,
+                ) {
+                    aclip.markers.push(mk);
+                }
+            }
+        }
         if a_end > end_frame {
             l_cut_audio_clip_ids.insert(aclip.id.clone());
         }
@@ -2346,10 +2422,31 @@ fn compile_video_track_clip(
             c_path,
             diags,
         );
+        for (m_pos, m) in vc.markers.iter().enumerate() {
+            if let Some(mk) = resolve_marker(
+                m,
+                MarkerScope::Clip,
+                seq_fps,
+                0,
+                anchors,
+                &format!("{c_path}.markers[{m_pos}]"),
+                diags,
+            ) {
+                clip.markers.push(mk);
+            }
+        }
         if let Some(id) = &vc.id {
             register_anchor(anchors, id, start_frame, end_frame, c_path, diags);
         }
         video_tracks_map.get_mut(&track_idx).unwrap().clips.push(clip);
+        attach_transition_if_present(
+            video_tracks_map.get_mut(&track_idx).unwrap(),
+            vc.transition_in.as_ref(),
+            start_frame,
+            seq_fps,
+            &format!("{c_path}.transition_in"),
+            diags,
+        );
         *clip_uid += 1;
         *track_cursor = end_frame;
         return;
@@ -2399,10 +2496,31 @@ fn compile_video_track_clip(
             c_path,
             diags,
         );
+        for (m_pos, m) in vc.markers.iter().enumerate() {
+            if let Some(mk) = resolve_marker(
+                m,
+                MarkerScope::Clip,
+                seq_fps,
+                0,
+                anchors,
+                &format!("{c_path}.markers[{m_pos}]"),
+                diags,
+            ) {
+                clip.markers.push(mk);
+            }
+        }
         if let Some(id) = &vc.id {
             register_anchor(anchors, id, start_frame, end_frame, c_path, diags);
         }
         video_tracks_map.get_mut(&track_idx).unwrap().clips.push(clip);
+        attach_transition_if_present(
+            video_tracks_map.get_mut(&track_idx).unwrap(),
+            vc.transition_in.as_ref(),
+            start_frame,
+            seq_fps,
+            &format!("{c_path}.transition_in"),
+            diags,
+        );
         *clip_uid += 1;
         *track_cursor = end_frame;
         return;
@@ -2479,7 +2597,7 @@ fn compile_video_track_clip(
         }
     }
 
-    let active_angle = if let ResolvedSource::Container(ref cid) = source
+    let (active_angle, audio_active_angle) = if let ResolvedSource::Container(ref cid) = source
         && containers[cid].kind == SequenceKind::MulticamClip
     {
         let container = &containers[cid];
@@ -2490,9 +2608,20 @@ fn compile_video_track_clip(
         if let Some(ref a) = ang {
             validate_multicam_angle(container, a, true, &format!("{c_path}.angle"), diags);
         }
-        ang
+        let audio_ang = match container.default_audio_angle.as_deref() {
+            Some(s) if s.eq_ignore_ascii_case("follow_video") => ang
+                .clone()
+                .filter(|v| container.audio_angles.iter().any(|a| a.eq_ignore_ascii_case(v)))
+                .or_else(|| container.audio_angles.first().cloned()),
+            Some(s) => Some(s.to_string()),
+            None => ang
+                .clone()
+                .filter(|v| container.audio_angles.iter().any(|a| a.eq_ignore_ascii_case(v)))
+                .or_else(|| container.audio_angles.first().cloned()),
+        };
+        (ang, audio_ang)
     } else {
-        None
+        (None, None)
     };
 
     let spawn_audio = vc.audio && source.has_audio(records, containers);
@@ -2566,7 +2695,7 @@ fn compile_video_track_clip(
             src_out,
             true,
         );
-        aclip.active_angle = active_angle;
+        aclip.active_angle = audio_active_angle;
         aclip.link_group_id = link_id;
         aclip.speed_percent = speed_percent;
         aclip.reversed = reversed;
@@ -3027,17 +3156,24 @@ fn resolve_source_and_end(
             ));
             return (0, 0, start_frame);
         }
-        let src_span = (convert_frames(tl_dur, seq_fps, src_fps) as f64 * speed_abs.max(0.01))
-            .round()
-            .max(1.0) as i64;
+        let src_span = if speed_percent.abs() < 1e-6 {
+            1
+        } else {
+            (convert_frames(tl_dur, seq_fps, src_fps) as f64 * speed_abs.max(0.01))
+                .round()
+                .max(1.0) as i64
+        };
         (s_in + src_span, Some(tl_dur))
     } else if let Some(dur_tv) = duration {
         match dur_tv.to_relative_frames(seq_fps) {
             Ok(tl_dur) if tl_dur > 0 => {
-                let src_span =
+                let src_span = if speed_percent.abs() < 1e-6 {
+                    1
+                } else {
                     (convert_frames(tl_dur, seq_fps, src_fps) as f64 * speed_abs.max(0.01))
                         .round()
-                        .max(1.0) as i64;
+                        .max(1.0) as i64
+                };
                 (s_in + src_span, Some(tl_dur))
             }
             Ok(_) => {

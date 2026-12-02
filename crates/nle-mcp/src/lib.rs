@@ -541,6 +541,11 @@ fn read_mcp_message<R: BufRead>(reader: &mut R) -> io::Result<Option<(String, bo
         if t.is_empty() {
             break;
         }
+        // If an NDJSON JSON-RPC message arrives while reading headers without a blank
+        // separator, abort header mode and return it directly instead of swallowing it.
+        if t.starts_with('{') || t.starts_with('[') {
+            return Ok(Some((hdr_line, false)));
+        }
         header_count += 1;
         if header_count > MAX_MCP_HEADERS {
             return Err(io::Error::new(
@@ -585,7 +590,7 @@ fn looks_like_mcp_header(line: &str) -> bool {
         return false;
     };
     let key = k.trim();
-    !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    key.eq_ignore_ascii_case("content-length") || key.eq_ignore_ascii_case("content-type")
 }
 
 fn write_mcp_message<W: Write>(
@@ -620,12 +625,16 @@ pub fn handle_jsonrpc_message_with_config(msg: &Value, config: &McpServerConfig)
     let id = msg.get("id").cloned();
     let method = msg.get("method").and_then(|m| m.as_str());
 
-    // Notifications (no `id`) never get a response per JSON-RPC 2.0
-    let id_val = id?;
-
     let Some(method_name) = method else {
-        return Some(jsonrpc_error(id_val, -32600, "Invalid Request: missing 'method'"));
+        return Some(jsonrpc_error(
+            id.unwrap_or(Value::Null),
+            -32600,
+            "Invalid Request: missing 'method'",
+        ));
     };
+
+    // Notifications (valid `method`, no `id`) never get a response per JSON-RPC 2.0
+    let id_val = id?;
 
     let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
 
@@ -2203,5 +2212,36 @@ mod tests {
         assert_ne!(reread.sequences[0].markers[0].name, "SourceMarker");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn mcp_framing_and_empty_json_object_validation() {
+        // 1. Arbitrary colon text is NOT treated as an MCP framing header (returns immediately)
+        let mut cursor = io::Cursor::new("foo: bar\n");
+        let (msg, framed) = read_mcp_message(&mut cursor).unwrap().unwrap();
+        assert!(!framed);
+        assert_eq!(msg.trim(), "foo: bar");
+
+        // 2. If JSON arrives after Content-Type header without a blank line, header mode aborts
+        let mut cursor2 = io::Cursor::new(
+            "Content-Type: application/json\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n",
+        );
+        let (msg2, framed2) = read_mcp_message(&mut cursor2).unwrap().unwrap();
+        assert!(!framed2);
+        assert!(msg2.trim().starts_with('{'));
+
+        // 3. Empty JSON object `{}` (missing both `id` and `method`) returns -32600 Invalid Request
+        let empty_resp = handle_jsonrpc_message(&json!({})).expect("must return -32600 error");
+        assert_eq!(empty_resp["error"]["code"], -32600);
+        assert_eq!(empty_resp["id"], Value::Null);
+
+        // 4. Valid notification (has `method`, no `id`) still returns None
+        assert!(
+            handle_jsonrpc_message(&json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized"
+            }))
+            .is_none()
+        );
     }
 }

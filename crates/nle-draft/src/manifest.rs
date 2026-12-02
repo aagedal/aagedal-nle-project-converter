@@ -679,9 +679,24 @@ pub fn scan_media_folder(
         .min(media_files.len().max(1));
     let mut probed: Vec<(usize, Result<AssetEntry, String>)> = Vec::with_capacity(media_files.len());
 
+    let probe_safe = |abs: &Path, rel: &str| -> Result<AssetEntry, String> {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prober.probe(abs, rel))) {
+            Ok(Ok(asset)) => Ok(asset),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(payload) => {
+                let msg = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("unknown panic");
+                Err(format!("Media prober panicked on '{rel}': {msg}"))
+            }
+        }
+    };
+
     if worker_count <= 1 || media_files.len() <= 2 {
         for (idx, (abs, rel)) in media_files.iter().enumerate() {
-            let res = prober.probe(abs, rel).map_err(|e| e.to_string());
+            let res = probe_safe(abs, rel);
             probed.push((idx, res));
         }
     } else {
@@ -695,12 +710,15 @@ pub fn scan_media_folder(
                         break;
                     }
                     let (abs, rel) = &media_files[i];
-                    let res = prober.probe(abs, rel).map_err(|e| e.to_string());
-                    results.lock().unwrap().push((i, res));
+                    let res = probe_safe(abs, rel);
+                    results
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((i, res));
                 });
             }
         });
-        probed = results.into_inner().unwrap();
+        probed = results.into_inner().unwrap_or_else(|e| e.into_inner());
         probed.sort_by_key(|(i, _)| *i);
     }
 
@@ -1157,5 +1175,64 @@ mod tests {
             ffprobe_file_input_arg(Path::new("-")),
             std::ffi::OsString::from("file:-")
         );
+    }
+
+    #[test]
+    fn scan_media_dir_catches_worker_prober_panic_as_warning() {
+        struct PanickingProber;
+        impl MediaProber for PanickingProber {
+            fn probe(&self, _abs: &Path, rel: &str) -> DraftResult<AssetEntry> {
+                if rel.contains("bad") {
+                    panic!("simulated prober crash");
+                }
+                Ok(AssetEntry {
+                    path: rel.to_string(),
+                    absolute_path: None,
+                    kind: MediaKind::Video,
+                    duration_sec: 10.0,
+                    duration_frames: 250,
+                    fps: Some("25".into()),
+                    width: 1920,
+                    height: 1080,
+                    pixel_aspect_ratio: None,
+                    rotation_deg: None,
+                    start_tc: None,
+                    start_tc_frame: 0,
+                    has_embedded_tc: false,
+                    audio_channels: 2,
+                    audio_sample_rate: 48_000,
+                    video_codec: None,
+                    audio_codec: None,
+                    color_space: None,
+                    is_vfr: false,
+                    transcript: None,
+                    metadata: BTreeMap::new(),
+                })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "nle_draft_panic_probe_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["good1.mov", "bad.mov", "good2.mov", "good3.mov"] {
+            std::fs::write(dir.join(name), b"stub").unwrap();
+        }
+
+        let opts = ScanOptions {
+            max_threads: 4,
+            ..Default::default()
+        };
+        let manifest = scan_media_folder(&dir, &PanickingProber, &opts).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(manifest.assets.len(), 3);
+        assert_eq!(manifest.warnings.len(), 1);
+        assert!(manifest.warnings[0].contains("simulated prober crash"));
     }
 }

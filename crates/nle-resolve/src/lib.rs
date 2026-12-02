@@ -3149,4 +3149,151 @@ mod tests {
             ref other => panic!("expected Ellipse, got {other:?}"),
         }
     }
+
+    #[test]
+    fn resolve_guards_nan_blur_control_char_bins_and_zoomy_only() {
+        let project = Project {
+            name: "EdgeGuards".into(),
+            bins: vec![
+                ProjectBin {
+                    id: "b1".into(),
+                    name: "Bin\x01One".into(),
+                    parent_id: Some("b2".into()),
+                    media_paths: vec!["/Media/Clip.mov".into()],
+                    sequence_ids: Vec::new(),
+                    custom_metadata: BTreeMap::new(),
+                },
+                ProjectBin {
+                    id: "b2".into(),
+                    name: "Bin\x07Two".into(),
+                    parent_id: Some("b1".into()),
+                    media_paths: Vec::new(),
+                    sequence_ids: Vec::new(),
+                    custom_metadata: BTreeMap::new(),
+                },
+            ],
+            media_assets: vec![MediaAsset {
+                id: "m1".into(),
+                name: "Clip.mov".into(),
+                path: "/Media/Clip.mov".into(),
+                proxy_path: None,
+                audio_track_mappings: Vec::new(),
+                media_kind: MediaKind::Video,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 100,
+                source_tc_frame: 0,
+                source_tc_string: "00:00:00:00".into(),
+                audio_channels: 0,
+                audio_sample_rate: 48_000,
+                color_space: None,
+                video_codec: None,
+                audio_codec: None,
+                alpha_mode: AlphaMode::Default,
+                data_levels: DataLevels::Auto,
+                pixel_aspect_ratio: None,
+                rotation_deg: None,
+                metadata: BTreeMap::new(),
+                custom_metadata: BTreeMap::new(),
+            }],
+            sequences: vec![Sequence {
+                id: "s1".into(),
+                name: "Main".into(),
+                kind: SequenceKind::Timeline,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 100,
+                start_tc_frame: 0,
+                mark_in: None,
+                mark_out: None,
+                video_tracks: vec![Track {
+                    index: 1,
+                    kind: TrackKind::Video,
+                    name: "V1".into(),
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 0,
+                    output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
+                    clips: vec![Clip {
+                        id: "c1".into(),
+                        name: "Clip.mov".into(),
+                        media_id: "m1".into(),
+                        media_path: "/Media/Clip.mov".into(),
+                        media_kind: MediaKind::Video,
+                        start_frame: 0,
+                        end_frame: 100,
+                        source_in_frame: 0,
+                        source_out_frame: 100,
+                        source_fps: Rational::FPS_25,
+                        source_width: 1920,
+                        source_height: 1080,
+                        motion: MotionTransform {
+                            scale: 100.0,
+                            scale_y: Some(150.0),
+                            ..Default::default()
+                        },
+                        effects: vec![EffectInstance {
+                            id: "fx-blur".into(),
+                            match_name: "com.blackmagicdesign.resolvefx.gaussianblur".into(),
+                            display_name: "Gaussian Blur".into(),
+                            category: EffectCategory::Blur,
+                            media_kind: TrackKind::Video,
+                            enabled: true,
+                            is_intrinsic: false,
+                            is_animated: false,
+                            parameters: vec![EffectParameter {
+                                id: "1".into(),
+                                name: "Blurriness".into(),
+                                value: "NaN".into(),
+                                is_animated: false,
+                            }],
+                            masks: Vec::new(),
+                        }],
+                        ..Default::default()
+                    }],
+                    transitions: Vec::new(),
+                    markers: Vec::new(),
+                }],
+                audio_tracks: Vec::new(),
+                subtitle_tracks: Vec::new(),
+                audio_buses: Vec::new(),
+                markers: Vec::new(),
+                metadata: BTreeMap::new(),
+            }],
+            ..Default::default()
+        };
+
+        let out_path = std::env::temp_dir().join("aagedal_nle_resolve_zoomy_nan_bins.drp");
+        write_drp_file(&project, &out_path, &ConversionOptions::default()).expect("write drp");
+
+        // Verify no control characters in zip entry names and ZoomY-only roundtrip works
+        {
+            let file = std::fs::File::open(&out_path).unwrap();
+            let mut archive = zip::ZipArchive::new(file).unwrap();
+            for i in 0..archive.len() {
+                let entry = archive.by_index(i).unwrap();
+                assert!(
+                    !entry.name().chars().any(|c| c.is_control()),
+                    "zip entry name '{}' must not contain control chars",
+                    entry.name()
+                );
+            }
+        }
+
+        let back = read_drp_file(&out_path).expect("read back drp");
+        let _ = std::fs::remove_file(&out_path);
+        let c = &back.sequences[0].video_tracks[0].clips[0];
+        assert!((c.motion.scale - 100.0).abs() < 1e-2);
+        assert!(
+            c.motion.scale_y.is_some_and(|sy| (sy - 150.0).abs() < 1e-2),
+            "expected scale_y ~150%, got {:?}",
+            c.motion.scale_y
+        );
+    }
 }

@@ -2206,19 +2206,26 @@ fn child_bool(node: Node<'_, '_>, tag: &str) -> Option<bool> {
 }
 
 fn convert_frames(frames: i64, from_fps: Rational, to_fps: Rational) -> i64 {
-    if from_fps == to_fps || frames == 0 {
+    if from_fps == to_fps
+        || frames == 0
+        || from_fps.num <= 0
+        || from_fps.den <= 0
+        || to_fps.num <= 0
+        || to_fps.den <= 0
+    {
         return frames;
     }
     let num = (frames as i128) * (to_fps.num as i128) * (from_fps.den as i128);
     let den = (from_fps.num as i128) * (to_fps.den as i128);
-    if den == 0 {
+    if den <= 0 {
         return frames;
     }
-    if num >= 0 {
-        ((num + den / 2) / den) as i64
+    let scaled = if num >= 0 {
+        (num + den / 2) / den
     } else {
-        -(((-num) + den / 2) / den) as i64
-    }
+        -((-num + den / 2) / den)
+    };
+    scaled.clamp(i64::MIN as i128, i64::MAX as i128) as i64
 }
 
 fn guess_fcp7_effect_category(

@@ -352,6 +352,15 @@ impl SettingsView {
         self.save_settings_async(updated, cx);
     }
 
+    pub fn enqueue_pending_settings_sync(&mut self, cx: &mut Context<Self>) {
+        if !self.dirty_settings {
+            return;
+        }
+        self.dirty_settings = false;
+        let updated = cx.global::<AppSettingsGlobal>().0.clone();
+        crate::settings::enqueue_settings_save(updated);
+    }
+
     fn save_settings_async(&mut self, updated: AppSettings, cx: &mut Context<Self>) {
         self.save_seq = self.save_seq.wrapping_add(1);
         let seq = self.save_seq;

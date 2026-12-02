@@ -35,13 +35,30 @@ fn open_url_to_path(url: &str) -> Option<PathBuf> {
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.starts_with("file://") {
-        let decoded = nle_interchange::fcpxml::time::file_url_to_path(trimmed);
+    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+        let rest = &trimmed[7..];
+        let authority = rest.split('/').next().unwrap_or("");
+        if !authority.is_empty()
+            && !authority.eq_ignore_ascii_case("localhost")
+            && authority != "127.0.0.1"
+        {
+            return None;
+        }
+        let normalized = format!("file://{rest}");
+        let decoded = nle_interchange::fcpxml::time::file_url_to_path(&normalized);
         if decoded.is_empty() {
             None
         } else {
             Some(PathBuf::from(decoded))
         }
+    } else if let Some((scheme, _)) = trimmed.split_once("://")
+        && scheme.len() >= 2
+        && scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        // Reject non-file URL schemes (e.g. http://, https://)
+        None
     } else {
         Some(PathBuf::from(trimmed))
     }
@@ -79,7 +96,7 @@ struct MainWindowRef {
 
 impl Global for MainWindowRef {}
 
-fn open_main_window(cx: &mut App) -> (AnyWindowHandle, Entity<ConverterApp>) {
+fn open_main_window(cx: &mut App) -> Option<(AnyWindowHandle, Entity<ConverterApp>)> {
     let bounds = Bounds::centered(None, size(px(1220.), px(840.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -91,10 +108,15 @@ fn open_main_window(cx: &mut App) -> (AnyWindowHandle, Entity<ConverterApp>) {
         ..Default::default()
     };
 
-    gpui_kit::open_window(options, cx, |window, cx| {
+    match gpui_kit::open_window(options, cx, |window, cx| {
         cx.new(|cx| ConverterApp::new(window, cx))
-    })
-    .expect("failed to open Aagedal NLE Project Converter window")
+    }) {
+        Ok(win) => Some(win),
+        Err(err) => {
+            eprintln!("Failed to open Aagedal NLE Project Converter window: {err}");
+            None
+        }
+    }
 }
 
 fn dispatch_to_main_window(
@@ -117,7 +139,9 @@ fn dispatch_to_main_window(
         }
         // Main window was closed while an auxiliary window (e.g. About) remained open:
         // recreate it and invoke the action on the new window.
-        let (new_handle, new_view) = open_main_window(cx);
+        let Some((new_handle, new_view)) = open_main_window(cx) else {
+            return;
+        };
         cx.set_global(MainWindowRef {
             handle: new_handle,
             view: new_view.clone(),
@@ -130,7 +154,9 @@ fn dispatch_to_main_window(
         }
         return;
     }
-    let (new_handle, new_view) = open_main_window(cx);
+    let Some((new_handle, new_view)) = open_main_window(cx) else {
+        return;
+    };
     cx.set_global(MainWindowRef {
         handle: new_handle,
         view: new_view.clone(),
@@ -229,7 +255,10 @@ fn main() {
             actions::bind_default_keys(cx);
             cx.set_menus(actions::build_app_menus());
 
-            let (handle, view) = open_main_window(cx);
+            let Some((handle, view)) = open_main_window(cx) else {
+                cx.quit();
+                return;
+            };
             cx.set_global(MainWindowRef {
                 handle,
                 view: view.clone(),
@@ -265,6 +294,12 @@ mod tests {
             open_url_to_path("file:///Users/editor/My%20Project.prproj"),
             Some(PathBuf::from("/Users/editor/My Project.prproj"))
         );
+        assert_eq!(
+            open_url_to_path("FILE://localhost/Users/editor/Show.drp"),
+            Some(PathBuf::from("/Users/editor/Show.drp"))
+        );
+        assert_eq!(open_url_to_path("file://remote.example/share/Show.drp"), None);
+        assert_eq!(open_url_to_path("https://example.com/Show.drp"), None);
         assert_eq!(
             open_url_to_path("/Volumes/RAID/Show.drp"),
             Some(PathBuf::from("/Volumes/RAID/Show.drp"))

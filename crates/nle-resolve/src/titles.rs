@@ -235,12 +235,58 @@ pub fn encode_rich_title_filter_bytes(title: &TitleData) -> Vec<u8> {
 
 // ── 2. Fusion `Text+` & Styled Subtitle Track (`CompositionBA`) ─────────────
 
-fn extract_lua_input_string(lua: &str, key: &str) -> Option<String> {
+fn find_lua_input_block<'a>(lua: &'a str, key: &str) -> Option<&'a str> {
     let needle = format!("{key} = Input {{");
-    let pos = lua.find(&needle)?;
-    let rest = &lua[pos + needle.len()..];
-    let vpos = rest.find("Value = \"")?;
-    let s = &rest[vpos + "Value = \"".len()..];
+    let mut search_from = 0usize;
+    let body_start = loop {
+        let rel = lua[search_from..].find(&needle)?;
+        let pos = search_from + rel;
+        let boundary_ok = pos == 0
+            || !lua.as_bytes()[pos - 1].is_ascii_alphanumeric()
+                && lua.as_bytes()[pos - 1] != b'_';
+        if boundary_ok {
+            break pos + needle.len();
+        }
+        search_from = pos + 1;
+    };
+
+    let bytes = lua.as_bytes();
+    let mut i = body_start;
+    let mut depth = 1usize;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+            }
+        } else {
+            match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(&lua[body_start..i]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_lua_input_string(lua: &str, key: &str) -> Option<String> {
+    let block = find_lua_input_block(lua, key)?;
+    let vpos = block.find("Value = \"")?;
+    let s = &block[vpos + "Value = \"".len()..];
     let mut out = String::new();
     let mut chars = s.chars();
     while let Some(c) = chars.next() {
@@ -262,31 +308,27 @@ fn extract_lua_input_string(lua: &str, key: &str) -> Option<String> {
 }
 
 fn extract_lua_input_number(lua: &str, key: &str) -> Option<f64> {
-    let needle = format!("{key} = Input {{");
-    let pos = lua.find(&needle)?;
-    let rest = &lua[pos + needle.len()..];
-    let vpos = rest.find("Value = ")?;
-    let mut after = rest[vpos + "Value = ".len()..].trim_start();
+    let block = find_lua_input_block(lua, key)?;
+    let vpos = block.find("Value = ")?;
+    let mut after = block[vpos + "Value = ".len()..].trim_start();
     if let Some(stripped) = after.strip_prefix("Number { Value = ") {
         after = stripped.trim_start();
     }
     let end = after
         .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == '+' || c == 'e' || c == 'E'))
         .unwrap_or(after.len());
-    after[..end].parse::<f64>().ok()
+    after[..end].parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
 fn extract_lua_input_pair(lua: &str, key: &str) -> Option<(f64, f64)> {
-    let needle = format!("{key} = Input {{");
-    let pos = lua.find(&needle)?;
-    let rest = &lua[pos + needle.len()..];
-    let vpos = rest.find("Value = {")?;
-    let after = &rest[vpos + "Value = {".len()..];
+    let block = find_lua_input_block(lua, key)?;
+    let vpos = block.find("Value = {")?;
+    let after = &block[vpos + "Value = {".len()..];
     let close = after.find('}')?;
     let inner = &after[..close];
     let mut parts = inner.split(',');
-    let x = parts.next()?.trim().parse::<f64>().ok()?;
-    let y = parts.next()?.trim().parse::<f64>().ok()?;
+    let x = parts.next()?.trim().parse::<f64>().ok().filter(|v| v.is_finite())?;
+    let y = parts.next()?.trim().parse::<f64>().ok().filter(|v| v.is_finite())?;
     Some((x, y))
 }
 
@@ -307,6 +349,9 @@ fn escape_lua_string(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => {}
             '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || (c as u32) == 0x7f => {
+                out.push_str(&format!("\\{:03}", c as u32));
+            }
             other => out.push(other),
         }
     }
@@ -324,11 +369,14 @@ pub fn decode_fusion_text_plus_composition(comp_ba_hex: &str) -> Option<TitleDat
         .find(|(k, _, _)| k == "0_data")
         .map(|(_, _, v)| v)?;
 
-    // Split Lua header ("Composition { ..., Compressed = true, }") and inner zlib stream
+    // Split Lua header ("Composition { ..., Compressed = true, }\0") and inner zlib stream
+    let marker_nul = b"Compressed = true, }\0";
     let marker = b"Compressed = true, }";
-    let (header_str, inner_lua) = if let Some(pos) =
-        data.windows(marker.len()).position(|w| w == marker)
-    {
+    let split_pos = data
+        .windows(marker_nul.len())
+        .position(|w| w == marker_nul)
+        .or_else(|| data.windows(marker.len()).position(|w| w == marker));
+    let (header_str, inner_lua) = if let Some(pos) = split_pos {
         let header = String::from_utf8_lossy(&data[..pos + marker.len()]).into_owned();
         let rest = &data[pos + marker.len()..];
         // Layout after marker: [0x00][u32le uncompressed_len][zlib bytes...]
@@ -428,9 +476,18 @@ pub fn encode_fusion_text_plus_composition(
     let w = width.max(1);
     let h = height.max(1);
     let guide_ratio = w as f64 / h as f64;
+    let safe_fps = if fps.is_finite() && fps > 0.0 {
+        fps
+    } else {
+        25.0
+    };
     let font = style.font_family.as_deref().unwrap_or("Open Sans");
     let font_style = style.font_style.as_deref().unwrap_or("Semibold");
-    let size = (style.font_size.unwrap_or(96.0) / 1080.0).clamp(0.01, 0.5);
+    let raw_font_size = style
+        .font_size
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(96.0);
+    let size = (raw_font_size / 1080.0).clamp(0.01, 0.5);
     let hj = match style.alignment {
         TextAlignment::Left => 0,
         TextAlignment::Center => 3,
@@ -456,8 +513,12 @@ pub fn encode_fusion_text_plus_composition(
     }
 
     if style.position_x.is_some() || style.position_y.is_some() {
-        let cx = style.position_x.unwrap_or(0.5).clamp(0.0, 1.0);
-        let cy = (1.0 - style.position_y.unwrap_or(0.5)).clamp(0.0, 1.0);
+        let cx = style
+            .position_x
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.5)
+            .clamp(0.0, 1.0);
+        let cy = (1.0 - style.position_y.filter(|v| v.is_finite()).unwrap_or(0.5)).clamp(0.0, 1.0);
         inputs.push_str(&format!(
             ", Center = Input {{ Value = {{ {cx:.4}, {cy:.4} }}, }}"
         ));
@@ -482,7 +543,7 @@ pub fn encode_fusion_text_plus_composition(
     );
 
     let header_lua = format!(
-        "Composition {{ CurrentTime = 0, RenderRange = {{ 0, {global_end} }}, GlobalRange = {{ 0, {global_end} }}, CurrentID = 3, HiQ = true, PlaybackUpdateMode = 0, StereoMode = false, Version = \"DaVinci Resolve Studio 21.2.0.0006\", SavedOutputs = 0, HeldTools = 0, DisabledTools = 0, LockedTools = 0, AudioOffset = 0, Resumable = true, OutputClips = {{ }}, CustomData = {{ TEMPLATE_ID = \"{}\" }}, Frames = {{ }}, Prefs = {{ Comp = {{ Interactive = {{ Proxy = {{ Scale = 1, }}, }}, Views = {{ View1 = {{ }}, }}, FrameFormat = {{ Rate = {fps:.6}, GuideRatio = {guide_ratio:.14}, DepthFull = 3, DepthPreview = 3, DepthInteractive = 3, }}, Unsorted = {{ GlobalEnd = {global_end} }}, SpellCheck = {{ }}, }} }}, Compressed = true, }}",
+        "Composition {{ CurrentTime = 0, RenderRange = {{ 0, {global_end} }}, GlobalRange = {{ 0, {global_end} }}, CurrentID = 3, HiQ = true, PlaybackUpdateMode = 0, StereoMode = false, Version = \"DaVinci Resolve Studio 21.2.0.0006\", SavedOutputs = 0, HeldTools = 0, DisabledTools = 0, LockedTools = 0, AudioOffset = 0, Resumable = true, OutputClips = {{ }}, CustomData = {{ TEMPLATE_ID = \"{}\" }}, Frames = {{ }}, Prefs = {{ Comp = {{ Interactive = {{ Proxy = {{ Scale = 1, }}, }}, Views = {{ View1 = {{ }}, }}, FrameFormat = {{ Rate = {safe_fps:.6}, GuideRatio = {guide_ratio:.14}, DepthFull = 3, DepthPreview = 3, DepthInteractive = 3, }}, Unsorted = {{ GlobalEnd = {global_end} }}, SpellCheck = {{ }}, }} }}, Compressed = true, }}",
         escape_lua_string(template_id),
     );
 
@@ -789,5 +850,23 @@ mod tests {
         let hex = encode_subtitle_fields_blob("Kjører på med sitt.", 180046, 48);
         let decoded = decode_subtitle_fields_text(&hex).expect("decode subtitle text");
         assert_eq!(decoded, "Kjører på med sitt.");
+    }
+
+    #[test]
+    fn lua_input_extractors_stay_bounded_to_target_input_block() {
+        let lua = r#"Inputs = {
+            Size = Input { SourceOp = "AnimSize", Source = "Value", },
+            Red1 = Input { Value = 0.75, },
+            StyledText = Input { Value = "Has } brace and Value = 999", },
+            Green1 = Input { Value = 0.25, },
+        }"#;
+        // Size has no literal Value inside its block; must NOT bleed into Red1's Value = 0.75
+        assert_eq!(extract_lua_input_number(lua, "Size"), None);
+        assert_eq!(extract_lua_input_number(lua, "Red1"), Some(0.75));
+        assert_eq!(
+            extract_lua_input_string(lua, "StyledText").as_deref(),
+            Some("Has } brace and Value = 999")
+        );
+        assert_eq!(extract_lua_input_number(lua, "Green1"), Some(0.25));
     }
 }

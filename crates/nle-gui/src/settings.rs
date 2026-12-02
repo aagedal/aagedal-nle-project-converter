@@ -100,15 +100,17 @@ impl AppSettings {
 
     pub fn load_from_path(path: &Path) -> Result<Self, String> {
         let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-        serde_json::from_str::<Self>(&raw).map_err(|e| e.to_string())
+        let mut settings = serde_json::from_str::<Self>(&raw).map_err(|e| e.to_string())?;
+        // Clamp default_target_format to supported writable output formats
+        if settings.default_target_format == NleFormat::AvidMediaComposer {
+            settings.default_target_format = NleFormat::DaVinciResolve;
+        }
+        Ok(settings)
     }
 
     pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(path, json).map_err(|e| e.to_string())
+        let json = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        nle_core::atomic_write_bytes(path, &json).map_err(|e| e.to_string())
     }
 
     pub fn last_dir_path(&self) -> Option<PathBuf> {

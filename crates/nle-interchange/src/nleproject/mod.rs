@@ -158,6 +158,66 @@ pub fn read_nleproject_file(path: &Path) -> NleResult<Project> {
     Ok(read_nleproject_document(path)?.project)
 }
 
+/// Extract any non-main sidecar entries from an `.nleprojz` ZIP bundle with bounded reads.
+/// Returns an empty vector if `path` is not a ZIP bundle or cannot be opened.
+pub fn read_nleprojz_sidecars(path: &Path) -> Vec<(String, Vec<u8>)> {
+    const MAX_SIDECAR_ENTRY_BYTES: usize = 32 * 1024 * 1024;
+    const MAX_SIDECAR_TOTAL_BYTES: usize = 128 * 1024 * 1024;
+
+    let Ok(file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(mut archive) = zip::ZipArchive::new(file) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut total_bytes = 0usize;
+    for i in 0..archive.len() {
+        let Ok(mut entry) = archive.by_index(i) else {
+            continue;
+        };
+        if entry.is_dir() {
+            continue;
+        }
+        let Some(safe_name) = sanitize_nleprojz_sidecar_name(entry.name()) else {
+            continue;
+        };
+        if safe_name == NLEPROJZ_MAIN_ENTRY {
+            continue;
+        }
+        let remaining = MAX_SIDECAR_TOTAL_BYTES.saturating_sub(total_bytes);
+        if remaining == 0 {
+            break;
+        }
+        let limit = remaining.min(MAX_SIDECAR_ENTRY_BYTES);
+        if let Ok(bytes) = nle_core::read_to_end_bounded(&mut entry, limit, &safe_name) {
+            total_bytes = total_bytes.saturating_add(bytes.len());
+            out.push((safe_name, bytes));
+        }
+    }
+    out
+}
+
+fn sanitize_nleprojz_sidecar_name(raw: &str) -> Option<String> {
+    let mut segments = Vec::new();
+    for comp in Path::new(raw).components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg.to_str()?;
+                if s.is_empty() || s.contains('\\') {
+                    return None;
+                }
+                segments.push(s);
+            }
+            _ => return None,
+        }
+    }
+    if segments.is_empty() {
+        return None;
+    }
+    Some(segments.join("/"))
+}
+
 fn finalize_loaded_project(doc: &mut NleProjectDocument, source_file: Option<&Path>) {
     if let Some(origin) = doc.origin_format {
         doc.project
@@ -179,9 +239,14 @@ fn auto_relink_portable_media(
     media_index: &BTreeMap<String, PortableMediaRef>,
     project_file: &Path,
 ) {
-    let Some(base_dir) = project_file.parent().filter(|p| !p.as_os_str().is_empty()) else {
-        return;
+    let base_dir_owned = match project_file.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(p) => p.to_path_buf(),
+        None => match std::env::current_dir() {
+            Ok(cwd) => cwd,
+            Err(_) => return,
+        },
     };
+    let base_dir = base_dir_owned.as_path();
     let mut remapped: HashMap<String, String> = HashMap::new();
     for asset in &mut project.media_assets {
         if !asset.path.is_empty() && Path::new(&asset.path).exists() {
@@ -353,11 +418,19 @@ pub fn write_nleproject_with_extensions(
         }
     }
 
+    if let Some(parent) = output_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+
     // Build portable media_index relative to output_path's parent directory
-    let out_parent = output_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+    let out_parent = match output_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(p) => Some(std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())),
+        None => std::env::current_dir()
+            .ok()
+            .map(|p| std::fs::canonicalize(&p).unwrap_or(p)),
+    };
 
     let mut media_index: BTreeMap<String, PortableMediaRef> = BTreeMap::new();
     for asset in &prepared.media_assets {
@@ -440,12 +513,6 @@ pub fn write_nleproject_with_extensions(
 
     let json_text = serde_json::to_string_pretty(&doc)?;
 
-    if let Some(parent) = output_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-
     let is_zip_bundle = output_path
         .extension()
         .and_then(|s| s.to_str())
@@ -459,15 +526,19 @@ pub fn write_nleproject_with_extensions(
         zip.start_file(NLEPROJZ_MAIN_ENTRY, opts)
             .map_err(|e| NleError::Archive(format!("Failed to start .nleprojz entry: {e}")))?;
         zip.write_all(json_text.as_bytes())?;
+        let mut written_sidecars = 0usize;
         for (rel_entry, bytes) in sidecars {
-            let safe = rel_entry.trim_start_matches('/');
-            if safe.is_empty() || safe == NLEPROJZ_MAIN_ENTRY || safe.contains("..") {
+            let Some(safe) = sanitize_nleprojz_sidecar_name(rel_entry) else {
+                continue;
+            };
+            if safe == NLEPROJZ_MAIN_ENTRY {
                 continue;
             }
-            zip.start_file(safe, opts).map_err(|e| {
+            zip.start_file(&safe, opts).map_err(|e| {
                 NleError::Archive(format!("Failed to write .nleprojz sidecar '{safe}': {e}"))
             })?;
             zip.write_all(bytes)?;
+            written_sidecars += 1;
         }
         zip.finish()
             .map_err(|e| NleError::Archive(format!("Failed to finish .nleprojz archive: {e}")))?;
@@ -477,8 +548,7 @@ pub fn write_nleproject_with_extensions(
             sequence: None,
             clip: None,
             message: format!(
-                "Wrote .nleprojz bundle ({} sidecar file(s) attached).",
-                sidecars.len()
+                "Wrote .nleprojz bundle ({written_sidecars} sidecar file(s) attached)."
             ),
         });
     } else {
@@ -536,9 +606,15 @@ fn normalize_lexical_path(path: &Path) -> PathBuf {
     for comp in path.components() {
         match comp {
             Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir) | Some(Component::Prefix(_)) => {}
+                None | Some(Component::ParentDir) | Some(Component::CurDir) => {
+                    out.push(Component::ParentDir.as_os_str());
+                }
+            },
             other => out.push(other.as_os_str()),
         }
     }

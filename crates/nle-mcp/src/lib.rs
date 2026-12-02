@@ -264,8 +264,13 @@ fn read_mcp_message<R: BufRead>(reader: &mut R) -> io::Result<Option<(String, bo
         return Ok(Some((first_line, false)));
     }
 
-    // Parse Content-Length headers
+    // Only enter Content-Length framing header loop if the first line looks like an ASCII header
+    // (e.g. `Content-Length: 123` or `Content-Type: ...`); otherwise return immediately so
+    // malformed non-JSON lines produce a JSON-RPC Parse error instead of blocking.
     let mut content_length: Option<usize> = parse_content_length_header(trimmed);
+    if content_length.is_none() && !looks_like_mcp_header(trimmed) {
+        return Ok(Some((first_line, false)));
+    }
     let mut hdr_line = String::new();
     let mut header_count = 1usize;
     loop {
@@ -316,6 +321,14 @@ fn parse_content_length_header(line: &str) -> Option<usize> {
     }
 }
 
+fn looks_like_mcp_header(line: &str) -> bool {
+    let Some((k, _)) = line.split_once(':') else {
+        return false;
+    };
+    let key = k.trim();
+    !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
 fn write_mcp_message<W: Write>(
     writer: &mut W,
     value: &Value,
@@ -338,6 +351,13 @@ pub fn handle_jsonrpc_message(msg: &Value) -> Option<Value> {
 
 /// Handle a single JSON-RPC 2.0 request/notification with explicit server configuration.
 pub fn handle_jsonrpc_message_with_config(msg: &Value, config: &McpServerConfig) -> Option<Value> {
+    if !msg.is_object() {
+        return Some(jsonrpc_error(
+            Value::Null,
+            -32600,
+            "Invalid Request: expected JSON object",
+        ));
+    }
     let id = msg.get("id").cloned();
     let method = msg.get("method").and_then(|m| m.as_str());
 
@@ -392,7 +412,21 @@ pub fn handle_jsonrpc_message_with_config(msg: &Value, config: &McpServerConfig)
                 .cloned()
                 .unwrap_or_else(|| json!({}));
 
-            match dispatch_tool_call(name, &args, config) {
+            let dispatch_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                dispatch_tool_call(name, &args, config)
+            }))
+            .unwrap_or_else(|payload| {
+                let msg = payload
+                    .downcast_ref::<&str>()
+                    .map(|s| (*s).to_string())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "unknown panic".to_string());
+                Err(ToolDispatchError::Execution(format!(
+                    "Internal panic in tool '{name}': {msg}"
+                )))
+            });
+
+            match dispatch_result {
                 Ok(result_value) => {
                     let text = serde_json::to_string_pretty(&result_value)
                         .unwrap_or_else(|_| result_value.to_string());
@@ -1294,13 +1328,18 @@ fn tool_patch_project(args: &Value, config: &McpServerConfig) -> Result<Value, S
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let (mut project, mut preserved_extensions) =
+    let (mut project, mut preserved_extensions, preserved_sidecars) =
         if matches!(input_ext.as_str(), "nleproject" | "nleprojz") {
             let doc = nle_interchange::read_nleproject_document(&input_path)
                 .map_err(|e| e.to_string())?;
-            (doc.project, doc.extensions)
+            let sidecars = if input_ext == "nleprojz" {
+                nle_interchange::read_nleprojz_sidecars(&input_path)
+            } else {
+                Vec::new()
+            };
+            (doc.project, doc.extensions, sidecars)
         } else {
-            (load_any_project(&input_path)?, BTreeMap::new())
+            (load_any_project(&input_path)?, BTreeMap::new(), Vec::new())
         };
 
     let loaded_manifest = if let Some(mf_path) = str_arg(args, "manifest_path") {
@@ -1337,10 +1376,9 @@ fn tool_patch_project(args: &Value, config: &McpServerConfig) -> Result<Value, S
 
     let prober_mode = parse_prober_mode(str_arg(args, "prober"))?;
     let ffprobe_bin = config.ffprobe_bin.clone();
-    let prober_impl = FallbackProber::new(ffprobe_bin, prober_mode).ok();
-    let prober_ref: Option<&dyn nle_draft::MediaProber> = prober_impl
-        .as_ref()
-        .map(|p| p as &dyn nle_draft::MediaProber);
+    let prober_impl = FallbackProber::new(ffprobe_bin, prober_mode).map_err(|e| e.to_string())?;
+    let prober_ref: Option<&dyn nle_draft::MediaProber> =
+        Some(&prober_impl as &dyn nle_draft::MediaProber);
 
     let clamp = bool_arg(args, "clamp", false);
     let strict = bool_arg(args, "strict", false);
@@ -1400,7 +1438,7 @@ fn tool_patch_project(args: &Value, config: &McpServerConfig) -> Result<Value, S
             &out_path,
             &options,
             preserved_extensions,
-            &[],
+            &preserved_sidecars,
         )
         .map_err(|e| e.to_string())?
     } else {

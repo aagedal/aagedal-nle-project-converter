@@ -9,7 +9,6 @@ use nle_core::{
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use uuid::Uuid;
 
@@ -186,18 +185,23 @@ fn read_otioz_bundle(path: &Path) -> NleResult<OtiozBundle> {
         }
     }
 
-    let mut content_json = String::new();
-    {
+    const MAX_OTIO_JSON_BYTES: usize = 128 * 1024 * 1024;
+    const MAX_OTIO_VERSION_BYTES: usize = 64 * 1024;
+
+    let content_json = {
         let mut entry = archive
             .by_index(idx)
             .map_err(|e| NleError::Archive(format!("Failed opening content.otio: {e}")))?;
-        entry.read_to_string(&mut content_json)?;
-    }
+        nle_core::read_to_string_bounded(&mut entry, MAX_OTIO_JSON_BYTES, ".otioz content.otio")?
+    };
 
     let bundle_version = if let Some(v_idx) = version_idx {
-        let mut v_str = String::new();
         if let Ok(mut ve) = archive.by_index(v_idx)
-            && ve.read_to_string(&mut v_str).is_ok()
+            && let Ok(v_str) = nle_core::read_to_string_bounded(
+                &mut ve,
+                MAX_OTIO_VERSION_BYTES,
+                ".otioz version.txt",
+            )
         {
             let trimmed = v_str.trim().to_string();
             (!trimmed.is_empty()).then_some(trimmed)
@@ -213,6 +217,59 @@ fn read_otioz_bundle(path: &Path) -> NleResult<OtiozBundle> {
         bundle_version,
         embedded_entries,
     })
+}
+
+fn list_otioz_embedded_entries(
+    archive: &mut zip::ZipArchive<fs::File>,
+    path: &Path,
+) -> NleResult<HashMap<String, String>> {
+    let mut target_name = String::new();
+    let mut has_target = false;
+    let mut all_file_entries: Vec<String> = Vec::new();
+
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index(i)
+            .map_err(|e| NleError::Archive(format!("Failed reading .otioz entry: {e}")))?;
+        let name = entry.name().to_string();
+        if entry.is_dir() {
+            continue;
+        }
+        let norm = normalize_zip_rel_path(&name);
+        if norm == "content.otio"
+            || norm.ends_with("/content.otio")
+            || (!has_target && norm.to_ascii_lowercase().ends_with(".otio"))
+        {
+            has_target = true;
+            target_name = norm.clone();
+        }
+        all_file_entries.push(name);
+    }
+
+    if !has_target {
+        return Err(NleError::InvalidFormat(format!(
+            "No content.otio found inside '{}'",
+            path.display()
+        )));
+    }
+
+    let prefix = match target_name.rfind('/') {
+        Some(pos) => &target_name[..=pos],
+        None => "",
+    };
+
+    let mut embedded_entries = HashMap::new();
+    for raw_name in all_file_entries {
+        let norm = normalize_zip_rel_path(&raw_name);
+        if norm == target_name || norm == format!("{prefix}version.txt") {
+            continue;
+        }
+        let rel = norm.strip_prefix(prefix).unwrap_or(&norm);
+        if !rel.is_empty() && !rel.starts_with("__MACOSX/") {
+            embedded_entries.insert(rel.to_string(), raw_name);
+        }
+    }
+    Ok(embedded_entries)
 }
 
 fn pick_otioz_media_base(
@@ -262,18 +319,22 @@ pub fn extract_otioz_media(
     otioz_path: &Path,
     dest_dir: &Path,
 ) -> NleResult<HashMap<String, PathBuf>> {
-    let bundle = read_otioz_bundle(otioz_path)?;
-    if bundle.embedded_entries.is_empty() {
-        return Ok(HashMap::new());
-    }
-    fs::create_dir_all(dest_dir)?;
+    const MAX_OTIOZ_ENTRY_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB per media file
+    const MAX_OTIOZ_TOTAL_BYTES: u64 = 16 * 1024 * 1024 * 1024; // 16 GiB total
 
     let file = fs::File::open(otioz_path)?;
     let mut archive = zip::ZipArchive::new(file)
         .map_err(|e| NleError::Archive(format!("Invalid .otioz archive: {e}")))?;
+    let embedded_entries = list_otioz_embedded_entries(&mut archive, otioz_path)?;
+    if embedded_entries.is_empty() {
+        return Ok(HashMap::new());
+    }
+    fs::create_dir_all(dest_dir)?;
+    let canon_dest = fs::canonicalize(dest_dir)?;
 
     let mut extracted = HashMap::new();
-    for (rel_path, raw_entry_name) in &bundle.embedded_entries {
+    let mut total_extracted = 0u64;
+    for (rel_path, raw_entry_name) in &embedded_entries {
         let rel = Path::new(rel_path);
         // Guard against zip-slip path traversal
         if rel.is_absolute()
@@ -288,17 +349,34 @@ pub fn extract_otioz_media(
                 "Unsafe embedded path '{rel_path}' in .otioz bundle"
             )));
         }
-        let target = dest_dir.join(rel);
+        let target = canon_dest.join(rel);
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
+            let canon_parent = fs::canonicalize(parent)?;
+            if !canon_parent.starts_with(&canon_dest) {
+                return Err(NleError::InvalidFormat(format!(
+                    "Symlink escape detected while extracting '{rel_path}'"
+                )));
+            }
         }
+        if let Ok(meta) = fs::symlink_metadata(&target)
+            && meta.file_type().is_symlink()
+        {
+            return Err(NleError::InvalidFormat(format!(
+                "Refusing to overwrite symlink target '{}'",
+                target.display()
+            )));
+        }
+        let remaining = MAX_OTIOZ_TOTAL_BYTES.saturating_sub(total_extracted);
+        let limit = remaining.min(MAX_OTIOZ_ENTRY_BYTES);
         let mut entry = archive.by_name(raw_entry_name).map_err(|e| {
             NleError::Archive(format!(
                 "Failed reading embedded .otioz entry '{raw_entry_name}': {e}"
             ))
         })?;
         let mut out_file = fs::File::create(&target)?;
-        std::io::copy(&mut entry, &mut out_file)?;
+        let written = nle_core::copy_bounded(&mut entry, &mut out_file, limit, raw_entry_name)?;
+        total_extracted = total_extracted.saturating_add(written);
         extracted.insert(raw_entry_name.clone(), target);
     }
 
@@ -1345,10 +1423,11 @@ fn parse_media_reference(
                 .and_then(Value::as_str)
                 .unwrap_or("");
             let start_frame = mref.get("start_frame").and_then(Value::as_i64).unwrap_or(0);
-            let pad = mref
+            let pad = (mref
                 .get("frame_zero_padding")
                 .and_then(Value::as_u64)
-                .unwrap_or(0) as usize;
+                .unwrap_or(0)
+                .min(32)) as usize;
             let frame_str = if pad > 0 {
                 format!("{start_frame:0pad$}")
             } else {
@@ -2249,7 +2328,7 @@ fn parse_qt_title_html(html: &str) -> (String, TextStyle) {
 
 fn parse_hex_rgb(raw: &str) -> Option<[u8; 3]> {
     let h = raw.trim().trim_start_matches('#');
-    if h.len() == 6 {
+    if h.len() == 6 && h.is_ascii() {
         let r = u8::from_str_radix(&h[0..2], 16).ok()?;
         let g = u8::from_str_radix(&h[2..4], 16).ok()?;
         let b = u8::from_str_radix(&h[4..6], 16).ok()?;

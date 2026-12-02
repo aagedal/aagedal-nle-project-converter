@@ -87,7 +87,14 @@ pub fn parse_bplist_nskeyed(data: &[u8]) -> Option<PlistValue> {
             let top = dict.get("$top")?.as_dict()?;
             let root_ref = top.get("root").or_else(|| top.values().next())?;
             let mut seen = HashSet::new();
-            return Some(resolve_nska(root_ref, objects, &mut seen, 0));
+            let mut remaining_nodes = MAX_BPLIST_NODES;
+            return Some(resolve_nska(
+                root_ref,
+                objects,
+                &mut seen,
+                0,
+                &mut remaining_nodes,
+            ));
         }
     }
     Some(raw)
@@ -98,26 +105,32 @@ fn resolve_nska(
     objects: &[PlistValue],
     seen: &mut HashSet<usize>,
     depth: usize,
+    remaining_nodes: &mut usize,
 ) -> PlistValue {
-    if depth > 24 {
+    if depth > 24 || *remaining_nodes == 0 {
         return PlistValue::Null;
     }
+    *remaining_nodes -= 1;
     match val {
         PlistValue::Uid(idx) => {
             if *idx >= objects.len() || !seen.insert(*idx) {
                 return PlistValue::Null;
             }
-            let resolved = resolve_nska(&objects[*idx], objects, seen, depth + 1);
+            let resolved = resolve_nska(&objects[*idx], objects, seen, depth + 1, remaining_nodes);
             seen.remove(idx);
             resolved
         }
         PlistValue::String(s) if s == "$null" => PlistValue::Null,
-        PlistValue::Array(items) => PlistValue::Array(
-            items
-                .iter()
-                .map(|it| resolve_nska(it, objects, seen, depth + 1))
-                .collect(),
-        ),
+        PlistValue::Array(items) => {
+            let mut out = Vec::with_capacity(items.len().min(*remaining_nodes));
+            for it in items {
+                if *remaining_nodes == 0 {
+                    break;
+                }
+                out.push(resolve_nska(it, objects, seen, depth + 1, remaining_nodes));
+            }
+            PlistValue::Array(out)
+        }
         PlistValue::Dict(d) => {
             // NSDictionary / NSMutableDictionary encoded as NS.keys + NS.objects
             if let (Some(keys), Some(vals)) = (
@@ -126,8 +139,11 @@ fn resolve_nska(
             ) {
                 let mut out = BTreeMap::new();
                 for (k, v) in keys.iter().zip(vals.iter()) {
-                    let rk = resolve_nska(k, objects, seen, depth + 1);
-                    let rv = resolve_nska(v, objects, seen, depth + 1);
+                    if *remaining_nodes == 0 {
+                        break;
+                    }
+                    let rk = resolve_nska(k, objects, seen, depth + 1, remaining_nodes);
+                    let rv = resolve_nska(v, objects, seen, depth + 1, remaining_nodes);
                     if let Some(ks) = rk.as_str() {
                         out.insert(ks.to_string(), rv);
                     } else if let Some(ki) = rk.as_i64() {
@@ -138,21 +154,24 @@ fn resolve_nska(
             }
             // NSArray / NSSet encoded as NS.objects
             if let Some(objs) = d.get("NS.objects").and_then(PlistValue::as_array) {
-                return PlistValue::Array(
-                    objs.iter()
-                        .map(|it| resolve_nska(it, objects, seen, depth + 1))
-                        .collect(),
-                );
+                let mut out = Vec::with_capacity(objs.len().min(*remaining_nodes));
+                for it in objs {
+                    if *remaining_nodes == 0 {
+                        break;
+                    }
+                    out.push(resolve_nska(it, objects, seen, depth + 1, remaining_nodes));
+                }
+                return PlistValue::Array(out);
             }
             if let Some(s) = d.get("NS.string") {
-                return resolve_nska(s, objects, seen, depth + 1);
+                return resolve_nska(s, objects, seen, depth + 1, remaining_nodes);
             }
             if let Some(b) = d.get("NS.data") {
-                return resolve_nska(b, objects, seen, depth + 1);
+                return resolve_nska(b, objects, seen, depth + 1, remaining_nodes);
             }
             // NSNull
             if let Some(cls) = d.get("$class") {
-                let rcls = resolve_nska(cls, objects, seen, depth + 1);
+                let rcls = resolve_nska(cls, objects, seen, depth + 1, remaining_nodes);
                 if rcls.get("$classname").and_then(PlistValue::as_str) == Some("NSNull") {
                     return PlistValue::Null;
                 }
@@ -162,7 +181,13 @@ fn resolve_nska(
                 if k == "$class" {
                     continue;
                 }
-                out.insert(k.clone(), resolve_nska(v, objects, seen, depth + 1));
+                if *remaining_nodes == 0 {
+                    break;
+                }
+                out.insert(
+                    k.clone(),
+                    resolve_nska(v, objects, seen, depth + 1, remaining_nodes),
+                );
             }
             PlistValue::Dict(out)
         }
@@ -178,9 +203,10 @@ pub fn parse_bplist(data: &[u8]) -> Option<PlistValue> {
     let trailer = &data[data.len() - 32..];
     let offset_int_size = trailer[6] as usize;
     let object_ref_size = trailer[7] as usize;
-    let num_objects = u64::from_be_bytes(trailer[8..16].try_into().ok()?) as usize;
-    let top_object = u64::from_be_bytes(trailer[16..24].try_into().ok()?) as usize;
-    let offset_table_offset = u64::from_be_bytes(trailer[24..32].try_into().ok()?) as usize;
+    let num_objects = usize::try_from(u64::from_be_bytes(trailer[8..16].try_into().ok()?)).ok()?;
+    let top_object = usize::try_from(u64::from_be_bytes(trailer[16..24].try_into().ok()?)).ok()?;
+    let offset_table_offset =
+        usize::try_from(u64::from_be_bytes(trailer[24..32].try_into().ok()?)).ok()?;
 
     if offset_int_size == 0
         || offset_int_size > 8
@@ -203,10 +229,20 @@ pub fn parse_bplist(data: &[u8]) -> Option<PlistValue> {
     }
 
     let mut visiting = HashSet::new();
-    parse_object(data, &offsets, object_ref_size, top_object, &mut visiting, 0)
+    let mut remaining_nodes = MAX_BPLIST_NODES;
+    parse_object(
+        data,
+        &offsets,
+        object_ref_size,
+        top_object,
+        &mut visiting,
+        0,
+        &mut remaining_nodes,
+    )
 }
 
 const MAX_BPLIST_DEPTH: usize = 64;
+const MAX_BPLIST_NODES: usize = 100_000;
 
 fn parse_object(
     data: &[u8],
@@ -215,15 +251,25 @@ fn parse_object(
     idx: usize,
     visiting: &mut HashSet<usize>,
     depth: usize,
+    remaining_nodes: &mut usize,
 ) -> Option<PlistValue> {
-    if depth >= MAX_BPLIST_DEPTH {
+    if depth >= MAX_BPLIST_DEPTH || *remaining_nodes == 0 {
         return None;
     }
+    *remaining_nodes -= 1;
     let off = *offsets.get(idx)?;
     if off >= data.len() || !visiting.insert(idx) {
         return None;
     }
-    let res = parse_object_at(data, offsets, ref_size, off, visiting, depth);
+    let res = parse_object_at(
+        data,
+        offsets,
+        ref_size,
+        off,
+        visiting,
+        depth,
+        remaining_nodes,
+    );
     visiting.remove(&idx);
     res
 }
@@ -235,6 +281,7 @@ fn parse_object_at(
     off: usize,
     visiting: &mut HashSet<usize>,
     depth: usize,
+    remaining_nodes: &mut usize,
 ) -> Option<PlistValue> {
     let marker = *data.get(off)?;
     let kind = marker >> 4;
@@ -328,11 +375,22 @@ fn parse_object_at(
             }
             let mut items = Vec::with_capacity(count.min(4096));
             for i in 0..count {
+                if *remaining_nodes == 0 {
+                    break;
+                }
                 let r_off = start + i * ref_size;
                 let r_idx = read_be_uint(data.get(r_off..r_off + ref_size)?) as usize;
                 items.push(
-                    parse_object(data, offsets, ref_size, r_idx, visiting, depth + 1)
-                        .unwrap_or(PlistValue::Null),
+                    parse_object(
+                        data,
+                        offsets,
+                        ref_size,
+                        r_idx,
+                        visiting,
+                        depth + 1,
+                        remaining_nodes,
+                    )
+                    .unwrap_or(PlistValue::Null),
                 );
             }
             Some(PlistValue::Array(items))
@@ -347,14 +405,33 @@ fn parse_object_at(
             }
             let mut map = BTreeMap::new();
             for i in 0..count {
+                if *remaining_nodes == 0 {
+                    break;
+                }
                 let k_off = start + i * ref_size;
                 let v_off = vals_start + i * ref_size;
                 let k_idx = read_be_uint(data.get(k_off..k_off + ref_size)?) as usize;
                 let v_idx = read_be_uint(data.get(v_off..v_off + ref_size)?) as usize;
-                let k_val = parse_object(data, offsets, ref_size, k_idx, visiting, depth + 1)
-                    .unwrap_or(PlistValue::Null);
-                let v_val = parse_object(data, offsets, ref_size, v_idx, visiting, depth + 1)
-                    .unwrap_or(PlistValue::Null);
+                let k_val = parse_object(
+                    data,
+                    offsets,
+                    ref_size,
+                    k_idx,
+                    visiting,
+                    depth + 1,
+                    remaining_nodes,
+                )
+                .unwrap_or(PlistValue::Null);
+                let v_val = parse_object(
+                    data,
+                    offsets,
+                    ref_size,
+                    v_idx,
+                    visiting,
+                    depth + 1,
+                    remaining_nodes,
+                )
+                .unwrap_or(PlistValue::Null);
                 if let Some(ks) = k_val.as_str() {
                     map.insert(ks.to_string(), v_val);
                 }

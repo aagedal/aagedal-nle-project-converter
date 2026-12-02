@@ -227,11 +227,16 @@ impl Fcp7ParseCtx {
         sequences: &mut Vec<Sequence>,
         seen_seq_ids: &mut HashSet<String>,
     ) {
-        let bin_id = bin_node
+        let raw_bin_id = bin_node
             .attribute("id")
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let bin_id = if bins.iter().any(|b| b.id == raw_bin_id) {
+            Uuid::new_v4().to_string()
+        } else {
+            raw_bin_id
+        };
         let name = child_text(bin_node, "name")
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "Bin".to_string());
@@ -1469,7 +1474,7 @@ fn parse_rate(rate_node: Node<'_, '_>) -> Option<Rational> {
             24 => Some(Rational::FPS_23_976),
             30 => Some(Rational::FPS_29_97),
             60 => Some(Rational::FPS_59_94),
-            _ => Some(Rational::new(tb * 1000, 1001)),
+            _ => tb.checked_mul(1000).map(|n| Rational::new(n, 1001)),
         }
     } else {
         Some(Rational::new(tb, 1))
@@ -1581,11 +1586,11 @@ fn parse_marker(node: Node<'_, '_>, scope: MarkerScope) -> Option<Marker> {
 }
 
 fn parse_marker_rgb_color(color_node: Node<'_, '_>) -> Option<String> {
-    let r = child_i64(color_node, "red")? as i32;
-    let g = child_i64(color_node, "green")? as i32;
-    let b = child_i64(color_node, "blue")? as i32;
+    let r = child_i64(color_node, "red")?.clamp(0, 255);
+    let g = child_i64(color_node, "green")?.clamp(0, 255);
+    let b = child_i64(color_node, "blue")?.clamp(0, 255);
 
-    const PALETTE: &[(&str, (i32, i32, i32))] = &[
+    const PALETTE: &[(&str, (i64, i64, i64))] = &[
         ("Red", (255, 45, 45)),
         ("Green", (45, 200, 75)),
         ("Blue", (55, 130, 245)),

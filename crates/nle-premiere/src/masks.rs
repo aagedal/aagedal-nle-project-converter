@@ -61,8 +61,11 @@ pub fn decode_aemask2_path(raw: &[u8]) -> Option<(Vec<BezierVertex>, bool)> {
     let _ver = u32::from_le_bytes(raw[0..4].try_into().ok()?);
     let _num_paths = u32::from_le_bytes(raw[4..8].try_into().ok()?);
     let num_verts = u32::from_le_bytes(raw[17..21].try_into().ok()?) as usize;
-    let needed = 21 + num_verts * 28;
-    if num_verts == 0 || num_verts > 10_000 || raw.len() < needed {
+    if num_verts == 0 || num_verts > 10_000 {
+        return None;
+    }
+    let needed = num_verts.checked_mul(28)?.checked_add(21)?;
+    if raw.len() < needed {
         return None;
     }
     let mut verts = Vec::with_capacity(num_verts);

@@ -31,7 +31,7 @@ use nle_core::{
 use roxmltree::{Document, Node};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::BufReader;
 use std::path::Path;
 use zip::ZipArchive;
 
@@ -50,10 +50,21 @@ impl ProjectReader for ResolveReader {
 /// Read a DaVinci Resolve `.drp` ZIP project archive directly into our canonical `Project` IR.
 /// Enables inspecting Resolve projects and exporting Resolve → FCPXML / OTIO / FCP7 XML / `.prproj`.
 pub fn read_drp_file(path: &Path) -> NleResult<Project> {
+    const MAX_DRP_ENTRIES: usize = 100_000;
+    const MAX_DRP_ENTRY_BYTES: usize = 128 * 1024 * 1024;
+    const MAX_DRP_TOTAL_BYTES: usize = 512 * 1024 * 1024;
+
     let file = BufReader::new(File::open(path)?);
     let mut archive = ZipArchive::new(file).map_err(|e| NleError::Archive(e.to_string()))?;
+    if archive.len() > MAX_DRP_ENTRIES {
+        return Err(NleError::Archive(format!(
+            ".drp archive contains too many entries ({})",
+            archive.len()
+        )));
+    }
 
     let mut members: BTreeMap<String, String> = BTreeMap::new();
+    let mut total_bytes = 0usize;
     for i in 0..archive.len() {
         let mut entry = archive
             .by_index(i)
@@ -66,10 +77,11 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
             continue;
         }
         let name_owned = name.to_string();
-        let mut text = String::with_capacity((entry.size() as usize).min(16 * 1024 * 1024));
-        if entry.read_to_string(&mut text).is_ok() {
-            members.insert(name_owned, text);
-        }
+        let remaining = MAX_DRP_TOTAL_BYTES.saturating_sub(total_bytes);
+        let entry_limit = remaining.min(MAX_DRP_ENTRY_BYTES);
+        let text = nle_core::read_to_string_bounded(&mut entry, entry_limit, &name_owned)?;
+        total_bytes = total_bytes.saturating_add(text.len());
+        members.insert(name_owned, text);
     }
 
     let fallback_name = path

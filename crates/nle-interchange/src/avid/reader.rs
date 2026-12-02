@@ -126,14 +126,25 @@ pub fn read_avid_project(path: &Path) -> NleResult<Project> {
                 default_height = 1080;
             }
         }
+        let canon_project_dir = std::fs::canonicalize(&project_dir).ok();
         for bp in info.bin_paths {
             let candidate = PathBuf::from(&bp);
-            if candidate.exists() {
-                avp_bin_paths.push(candidate);
-            } else if let Some(fname) = candidate.file_name() {
-                let local = project_dir.join(fname);
-                if local.exists() {
-                    avp_bin_paths.push(local);
+            if let Some(canon_dir) = &canon_project_dir {
+                if let Ok(canon_cand) = std::fs::canonicalize(&candidate)
+                    && canon_cand.starts_with(canon_dir)
+                    && canon_cand.is_file()
+                {
+                    avp_bin_paths.push(canon_cand);
+                    continue;
+                }
+                if let Some(fname) = candidate.file_name() {
+                    let local = project_dir.join(fname);
+                    if let Ok(canon_local) = std::fs::canonicalize(&local)
+                        && canon_local.starts_with(canon_dir)
+                        && canon_local.is_file()
+                    {
+                        avp_bin_paths.push(canon_local);
+                    }
                 }
             }
         }
@@ -159,7 +170,7 @@ pub fn read_avid_project(path: &Path) -> NleResult<Project> {
     } else {
         let mut found = Vec::new();
         let mut seen: HashSet<PathBuf> = HashSet::new();
-        collect_avb_files(&project_dir, &project_dir, &mut found, &mut seen);
+        collect_avb_files(&project_dir, &project_dir, &mut found, &mut seen, 0);
         // Also add any `.avp`-referenced bins that weren't inside project_dir
         for p in avp_bin_paths {
             let canon = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
@@ -360,11 +371,22 @@ fn collect_avb_files(
     dir: &Path,
     out: &mut Vec<(PathBuf, Option<String>)>,
     seen: &mut HashSet<PathBuf>,
+    depth: usize,
 ) {
+    const MAX_AVB_SCAN_DEPTH: usize = 32;
+    if depth > MAX_AVB_SCAN_DEPTH {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let p = entry.path();
         let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
             continue;
@@ -372,7 +394,7 @@ fn collect_avb_files(
         if fname.starts_with('.') {
             continue;
         }
-        if p.is_dir() {
+        if ft.is_dir() {
             let lower = fname.to_ascii_lowercase();
             if matches!(
                 lower.as_str(),
@@ -380,11 +402,11 @@ fn collect_avb_files(
             ) {
                 continue;
             }
-            collect_avb_files(root, &p, out, seen);
-        } else if p
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("avb"))
+            collect_avb_files(root, &p, out, seen, depth + 1);
+        } else if ft.is_file()
+            && p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("avb"))
         {
             let canon = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
             if seen.insert(canon) {
@@ -481,20 +503,33 @@ fn parse_avb_into_parts(
 }
 
 fn find_first_sclp_in_comp(doc: &AObjDoc, comp_ref: u32) -> Option<SclpObj> {
+    let mut visited = HashSet::new();
+    find_first_sclp_in_comp_inner(doc, comp_ref, &mut visited, 0)
+}
+
+fn find_first_sclp_in_comp_inner(
+    doc: &AObjDoc,
+    comp_ref: u32,
+    visited: &mut HashSet<u32>,
+    depth: usize,
+) -> Option<SclpObj> {
+    const MAX_AVID_COMP_DEPTH: usize = 64;
+    if depth >= MAX_AVID_COMP_DEPTH || !visited.insert(comp_ref) {
+        return None;
+    }
     let obj = doc.get(comp_ref)?;
-    match &obj.class_id {
+    let res = match &obj.class_id {
         b"SCLP" => parse_sclp(&obj.body, doc.endian).ok(),
         b"SEQU" => {
             let sequ = parse_sequ(&obj.body, doc.endian).ok()?;
-            for &cr in &sequ.components {
-                if let Some(sc) = find_first_sclp_in_comp(doc, cr) {
-                    return Some(sc);
-                }
-            }
-            None
+            sequ.components
+                .iter()
+                .find_map(|&cr| find_first_sclp_in_comp_inner(doc, cr, visited, depth + 1))
         }
         _ => None,
-    }
+    };
+    visited.remove(&comp_ref);
+    res
 }
 
 fn extract_mob_file_path(doc: &AObjDoc, mob: &CmpoObj) -> Option<String> {
@@ -919,8 +954,24 @@ fn unwrap_segment(
     seq_fps: f64,
     fx_counter: &mut usize,
 ) -> Option<UnwrappedSegment> {
+    let mut visited = HashSet::new();
+    unwrap_segment_inner(doc, comp_ref, seq_fps, fx_counter, &mut visited, 0)
+}
+
+fn unwrap_segment_inner(
+    doc: &AObjDoc,
+    comp_ref: u32,
+    seq_fps: f64,
+    fx_counter: &mut usize,
+    visited: &mut HashSet<u32>,
+    depth: usize,
+) -> Option<UnwrappedSegment> {
+    const MAX_AVID_SEG_DEPTH: usize = 64;
+    if depth >= MAX_AVID_SEG_DEPTH || !visited.insert(comp_ref) {
+        return None;
+    }
     let obj = doc.get(comp_ref)?;
-    match &obj.class_id {
+    let res = match &obj.class_id {
         b"SCLP" => {
             let sc = parse_sclp(&obj.body, doc.endian).ok()?;
             Some(UnwrappedSegment {
@@ -943,7 +994,16 @@ fn unwrap_segment(
                 .tracks
                 .iter()
                 .filter(|t| t.control_track_ref == 0 && t.component_ref != 0)
-                .find_map(|t| unwrap_segment_from_track_comp(doc, t.component_ref, seq_fps, fx_counter))?;
+                .find_map(|t| {
+                    unwrap_segment_from_track_comp(
+                        doc,
+                        t.component_ref,
+                        seq_fps,
+                        fx_counter,
+                        visited,
+                        depth + 1,
+                    )
+                })?;
             inner.length = len.max(inner.length);
             inner.volume_db = audio.volume_db;
             inner.volume_keyframes = audio.volume_keyframes;
@@ -957,6 +1017,7 @@ fn unwrap_segment(
             // Check if this TKFX is an Avid Titler+ / Title generator
             if is_title_effect(doc, &tkfx) {
                 let title = parse_titler_plus(doc, &tkfx);
+                visited.remove(&comp_ref);
                 return Some(UnwrappedSegment {
                     length: len,
                     sclp: None,
@@ -975,7 +1036,16 @@ fn unwrap_segment(
                 .tracks
                 .iter()
                 .filter(|t| t.component_ref != 0)
-                .find_map(|t| unwrap_segment_from_track_comp(doc, t.component_ref, seq_fps, fx_counter))
+                .find_map(|t| {
+                    unwrap_segment_from_track_comp(
+                        doc,
+                        t.component_ref,
+                        seq_fps,
+                        fx_counter,
+                        visited,
+                        depth + 1,
+                    )
+                })
                 .unwrap_or(UnwrappedSegment {
                     length: len,
                     sclp: None,
@@ -995,7 +1065,9 @@ fn unwrap_segment(
             Some(inner)
         }
         _ => None,
-    }
+    };
+    visited.remove(&comp_ref);
+    res
 }
 
 fn unwrap_segment_from_track_comp(
@@ -1003,22 +1075,30 @@ fn unwrap_segment_from_track_comp(
     comp_ref: u32,
     seq_fps: f64,
     fx_counter: &mut usize,
+    visited: &mut HashSet<u32>,
+    depth: usize,
 ) -> Option<UnwrappedSegment> {
-    let obj = doc.get(comp_ref)?;
-    if &obj.class_id == b"SEQU" {
-        let sequ = parse_sequ(&obj.body, doc.endian).ok()?;
-        for &cr in &sequ.components {
-            if let Some(co) = doc.get(cr)
-                && &co.class_id != b"FILL"
-                && let Some(seg) = unwrap_segment(doc, cr, seq_fps, fx_counter)
-            {
-                return Some(seg);
-            }
-        }
-        None
-    } else {
-        unwrap_segment(doc, comp_ref, seq_fps, fx_counter)
+    const MAX_AVID_SEG_DEPTH: usize = 64;
+    if depth >= MAX_AVID_SEG_DEPTH || !visited.insert(comp_ref) {
+        return None;
     }
+    let obj = doc.get(comp_ref)?;
+    let res = if &obj.class_id == b"SEQU" {
+        let sequ = parse_sequ(&obj.body, doc.endian).ok()?;
+        sequ.components.iter().find_map(|&cr| {
+            let co = doc.get(cr)?;
+            if &co.class_id != b"FILL" {
+                unwrap_segment_inner(doc, cr, seq_fps, fx_counter, visited, depth + 1)
+            } else {
+                None
+            }
+        })
+    } else {
+        visited.remove(&comp_ref);
+        return unwrap_segment_inner(doc, comp_ref, seq_fps, fx_counter, visited, depth + 1);
+    };
+    visited.remove(&comp_ref);
+    res
 }
 
 fn attach_tkfx_effect(

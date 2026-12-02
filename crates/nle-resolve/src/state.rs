@@ -944,11 +944,18 @@ fn patch_proto_varints(data: &[u8], updates: &BTreeMap<u32, u64>) -> NleResult<V
             0 => {
                 let _ = read_varint(data, &mut pos)?;
             }
-            1 => pos += 8,
+            1 => {
+                pos = pos
+                    .checked_add(8)
+                    .ok_or_else(|| NleError::InvalidFormat("SetupBA field overflow".into()))?;
+            }
             2 => {
-                let len = read_varint(data, &mut pos)? as usize;
+                let len = usize::try_from(read_varint(data, &mut pos)?)
+                    .map_err(|_| NleError::InvalidFormat("SetupBA field length overflow".into()))?;
                 let payload_start = pos;
-                pos += len;
+                pos = pos
+                    .checked_add(len)
+                    .ok_or_else(|| NleError::InvalidFormat("SetupBA field overflow".into()))?;
                 if pos > data.len() {
                     return Err(NleError::InvalidFormat("Truncated SetupBA field".into()));
                 }
@@ -967,7 +974,11 @@ fn patch_proto_varints(data: &[u8], updates: &BTreeMap<u32, u64>) -> NleResult<V
                 out.extend_from_slice(&data[start..pos]);
                 continue;
             }
-            5 => pos += 4,
+            5 => {
+                pos = pos
+                    .checked_add(4)
+                    .ok_or_else(|| NleError::InvalidFormat("SetupBA field overflow".into()))?;
+            }
             _ => return Err(NleError::InvalidFormat("Invalid SetupBA wire type".into())),
         }
         if pos > data.len() {

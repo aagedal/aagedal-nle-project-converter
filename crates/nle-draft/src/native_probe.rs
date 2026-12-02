@@ -191,23 +191,28 @@ fn iter_boxes(data: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
 }
 
 fn read_u16_be(data: &[u8], off: usize) -> Option<u16> {
-    Some(u16::from_be_bytes(data.get(off..off + 2)?.try_into().ok()?))
+    let end = off.checked_add(2)?;
+    Some(u16::from_be_bytes(data.get(off..end)?.try_into().ok()?))
 }
 
 fn read_u32_be(data: &[u8], off: usize) -> Option<u32> {
-    Some(u32::from_be_bytes(data.get(off..off + 4)?.try_into().ok()?))
+    let end = off.checked_add(4)?;
+    Some(u32::from_be_bytes(data.get(off..end)?.try_into().ok()?))
 }
 
 fn read_i32_be(data: &[u8], off: usize) -> Option<i32> {
-    Some(i32::from_be_bytes(data.get(off..off + 4)?.try_into().ok()?))
+    let end = off.checked_add(4)?;
+    Some(i32::from_be_bytes(data.get(off..end)?.try_into().ok()?))
 }
 
 fn read_u64_be(data: &[u8], off: usize) -> Option<u64> {
-    Some(u64::from_be_bytes(data.get(off..off + 8)?.try_into().ok()?))
+    let end = off.checked_add(8)?;
+    Some(u64::from_be_bytes(data.get(off..end)?.try_into().ok()?))
 }
 
 fn read_f64_be(data: &[u8], off: usize) -> Option<f64> {
-    Some(f64::from_be_bytes(data.get(off..off + 8)?.try_into().ok()?))
+    let end = off.checked_add(8)?;
+    Some(f64::from_be_bytes(data.get(off..end)?.try_into().ok()?))
 }
 
 fn fourcc_to_string(bytes: &[u8]) -> Option<String> {
@@ -324,13 +329,18 @@ pub fn probe_isobmff_reader<R: Read + Seek>(
             saw_valid_box = true;
         }
         if kind == b"moov" {
-            let payload_len = (box_size - header_len) as usize;
-            if payload_len > MAX_MOOV_BYTES {
+            let payload_len_u64 = box_size - header_len;
+            if payload_len_u64 > MAX_MOOV_BYTES as u64 {
                 return Err(DraftError::Probe(format!(
                     "NativeProber: moov box in '{rel_path}' exceeds {} MB safety limit",
                     MAX_MOOV_BYTES / (1024 * 1024)
                 )));
             }
+            let payload_len = usize::try_from(payload_len_u64).map_err(|_| {
+                DraftError::Probe(format!(
+                    "NativeProber: moov box in '{rel_path}' exceeds addressable memory"
+                ))
+            })?;
             let mut buf = vec![0u8; payload_len];
             reader.read_exact(&mut buf)?;
             moov_bytes = Some(buf);
@@ -428,7 +438,7 @@ pub fn probe_isobmff_reader<R: Read + Seek>(
             metadata.insert("Tape Name".into(), reel);
         }
         if let Some(off) = tc.chunk_offset
-            && off + 4 <= file_len
+            && off.checked_add(4).is_some_and(|end| end <= file_len)
             && reader.seek(SeekFrom::Start(off)).is_ok()
         {
             let mut tc_bytes = [0u8; 4];
@@ -688,7 +698,7 @@ fn parse_trak_box(
             if ainfo.channels == 0 {
                 ainfo.channels = 2;
             }
-            *total_audio_channels += ainfo.channels;
+            *total_audio_channels = total_audio_channels.saturating_add(ainfo.channels);
             if *audio_sample_rate == 0 {
                 *audio_sample_rate = ainfo.sample_rate;
             }
@@ -881,7 +891,7 @@ pub fn probe_wav_reader<R: Read + Seek>(
         }
 
         // RIFF chunks are word-aligned (padded to even byte boundary)
-        let padded = effective_size + (effective_size & 1);
+        let padded = effective_size.saturating_add(effective_size & 1);
         pos = pos.saturating_add(8).saturating_add(padded);
     }
 
@@ -1117,7 +1127,8 @@ fn parse_exif_orientation_deg(app1: &[u8]) -> Option<u16> {
         _ => return None,
     };
     let u16_at = |off: usize| -> Option<u16> {
-        let b: [u8; 2] = tiff.get(off..off + 2)?.try_into().ok()?;
+        let end = off.checked_add(2)?;
+        let b: [u8; 2] = tiff.get(off..end)?.try_into().ok()?;
         Some(if little {
             u16::from_le_bytes(b)
         } else {
@@ -1125,7 +1136,8 @@ fn parse_exif_orientation_deg(app1: &[u8]) -> Option<u16> {
         })
     };
     let u32_at = |off: usize| -> Option<u32> {
-        let b: [u8; 4] = tiff.get(off..off + 4)?.try_into().ok()?;
+        let end = off.checked_add(4)?;
+        let b: [u8; 4] = tiff.get(off..end)?.try_into().ok()?;
         Some(if little {
             u32::from_le_bytes(b)
         } else {
@@ -1135,12 +1147,12 @@ fn parse_exif_orientation_deg(app1: &[u8]) -> Option<u16> {
     if u16_at(2)? != 42 {
         return None;
     }
-    let ifd0 = u32_at(4)? as usize;
+    let ifd0 = usize::try_from(u32_at(4)?).ok()?;
     let count = u16_at(ifd0)? as usize;
     for i in 0..count {
-        let entry = ifd0 + 2 + i * 12;
+        let entry = ifd0.checked_add(2)?.checked_add(i.checked_mul(12)?)?;
         if u16_at(entry)? == 0x0112 {
-            let orient = u16_at(entry + 8)?;
+            let orient = u16_at(entry.checked_add(8)?)?;
             return match orient {
                 3 => Some(180),
                 6 => Some(90),

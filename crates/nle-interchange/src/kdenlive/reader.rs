@@ -2666,6 +2666,7 @@ fn parse_guide_categories(raw_json: &str, colors: &mut HashMap<i64, String>) {
 fn hex_to_marker_color_name(hex: &str) -> String {
     let h = hex.trim().trim_start_matches('#');
     if h.len() == 6
+        && h.is_ascii()
         && let (Ok(r), Ok(g), Ok(b)) = (
             u8::from_str_radix(&h[0..2], 16),
             u8::from_str_radix(&h[2..4], 16),
@@ -2972,7 +2973,15 @@ fn load_sequence_subtitles(
         if !loaded_paths.insert(sub_path.clone()) {
             continue;
         }
-        let Ok(content) = fs::read_to_string(&sub_path) else {
+        const MAX_SUBTITLE_SIDECAR_BYTES: usize = 16 * 1024 * 1024;
+        let Ok(mut sub_file) = fs::File::open(&sub_path) else {
+            continue;
+        };
+        let Ok(content) = nle_core::read_to_string_bounded(
+            &mut sub_file,
+            MAX_SUBTITLE_SIDECAR_BYTES,
+            "Kdenlive subtitle sidecar",
+        ) else {
             continue;
         };
         let ext = sub_path
@@ -3009,21 +3018,32 @@ fn resolve_subtitle_sidecar(
     project_dir: Option<&Path>,
     mlt_root_dir: Option<&Path>,
 ) -> Option<PathBuf> {
+    let canon_project_dir = project_dir.and_then(|d| fs::canonicalize(d).ok())?;
     let mut candidates: Vec<PathBuf> = Vec::new();
     let trimmed = raw_file.trim();
     if !trimmed.is_empty() {
         let p = PathBuf::from(trimmed);
         if p.is_absolute() {
-            candidates.push(p.clone());
-            if let (Some(dir), Some(fname)) = (project_dir, p.file_name()) {
-                candidates.push(dir.join(fname));
+            // Only look up absolute sidecar references by filename within project_dir
+            // (or directly if already inside project_dir) to prevent arbitrary local file reads.
+            if let Ok(canon) = fs::canonicalize(&p)
+                && canon.starts_with(&canon_project_dir)
+            {
+                candidates.push(canon);
             }
-        } else {
-            if let Some(dir) = project_dir {
-                candidates.push(dir.join(trimmed));
+            if let Some(fname) = p.file_name() {
+                candidates.push(canon_project_dir.join(fname));
             }
-            if let Some(root) = mlt_root_dir {
-                candidates.push(root.join(trimmed));
+        } else if !p
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            candidates.push(canon_project_dir.join(&p));
+            if let Some(root) = mlt_root_dir
+                && let Ok(canon_root) = fs::canonicalize(root)
+                && canon_root.starts_with(&canon_project_dir)
+            {
+                candidates.push(canon_root.join(&p));
             }
         }
     }
@@ -3034,7 +3054,29 @@ fn resolve_subtitle_sidecar(
         candidates.push(PathBuf::from(format!("{base}.srt")));
     }
 
-    candidates.into_iter().find(|c| c.is_file())
+    for c in candidates {
+        let Ok(meta) = fs::metadata(&c) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let Ok(canon) = fs::canonicalize(&c) else {
+            continue;
+        };
+        if !canon.starts_with(&canon_project_dir) {
+            continue;
+        }
+        let ext = canon
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if matches!(ext.as_str(), "ass" | "ssa" | "srt") {
+            return Some(canon);
+        }
+    }
+    None
 }
 
 /// Parse an ASS/SSA v4+ subtitle file into a default `TextStyle` and timed `SubtitleCue`s.

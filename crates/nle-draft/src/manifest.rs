@@ -585,8 +585,12 @@ pub fn scan_media_folder(
     media_files.sort_by(|a, b| a.1.cmp(&b.1));
     transcript_files.sort_by(|a, b| a.1.cmp(&b.1));
 
-    // Probe files in parallel using scoped threads
-    let worker_count = options.max_threads.max(1).min(media_files.len().max(1));
+    // Probe files in parallel using scoped threads (capped to prevent thread/process exhaustion)
+    const MAX_SCAN_THREADS: usize = 32;
+    let worker_count = options
+        .max_threads
+        .clamp(1, MAX_SCAN_THREADS)
+        .min(media_files.len().max(1));
     let mut probed: Vec<(usize, Result<AssetEntry, String>)> = Vec::with_capacity(media_files.len());
 
     if worker_count <= 1 || media_files.len() <= 2 {

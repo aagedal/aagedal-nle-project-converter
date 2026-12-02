@@ -20,18 +20,152 @@ use std::path::{Path, PathBuf};
 const SERVER_NAME: &str = "aagedal-nle-mcp";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
+const MAX_MCP_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_MCP_HEADER_LINE_BYTES: usize = 16 * 1024;
+const MAX_MCP_HEADERS: usize = 32;
+const MAX_SCAN_THREADS: usize = 32;
 
-/// Run the MCP server on process stdin/stdout until EOF.
+/// Server-side configuration for `nle-mcp`.
+///
+/// Security-sensitive settings (such as the `ffprobe` executable path and optional
+/// filesystem root restrictions) are configured exclusively by the host process, never
+/// by untrusted MCP tool arguments.
+#[derive(Debug, Clone)]
+pub struct McpServerConfig {
+    pub ffprobe_bin: PathBuf,
+    /// When non-empty, all filesystem paths read or written by MCP tools must resolve
+    /// inside one of these root directories.
+    pub allowed_roots: Vec<PathBuf>,
+}
+
+impl Default for McpServerConfig {
+    fn default() -> Self {
+        Self {
+            ffprobe_bin: PathBuf::from("ffprobe"),
+            allowed_roots: Vec::new(),
+        }
+    }
+}
+
+impl McpServerConfig {
+    /// Build configuration from environment variables (`NLE_MCP_FFPROBE`, `NLE_MCP_ALLOWED_ROOT`).
+    pub fn from_env() -> Self {
+        let mut cfg = Self::default();
+        if let Some(bin) = std::env::var_os("NLE_MCP_FFPROBE")
+            && !bin.is_empty()
+        {
+            cfg.ffprobe_bin = PathBuf::from(bin);
+        }
+        if let Some(roots) = std::env::var_os("NLE_MCP_ALLOWED_ROOT") {
+            for root in std::env::split_paths(&roots) {
+                if !root.as_os_str().is_empty() {
+                    cfg.allowed_roots.push(root);
+                }
+            }
+        }
+        cfg
+    }
+
+    fn validate_path(&self, raw: &Path, is_write: bool) -> Result<PathBuf, String> {
+        if self.allowed_roots.is_empty() {
+            return Ok(raw.to_path_buf());
+        }
+        let canon_roots: Vec<PathBuf> = self
+            .allowed_roots
+            .iter()
+            .filter_map(|r| std::fs::canonicalize(r).ok())
+            .collect();
+        if canon_roots.is_empty() {
+            return Err("No valid --allowed-root directories exist on disk".into());
+        }
+
+        let resolved = resolve_path_for_containment(raw, is_write)?;
+        if canon_roots.iter().any(|root| resolved.starts_with(root)) {
+            Ok(resolved)
+        } else {
+            Err(format!(
+                "Path '{}' is outside the configured allowed root directories",
+                raw.display()
+            ))
+        }
+    }
+}
+
+fn resolve_path_for_containment(raw: &Path, is_write: bool) -> Result<PathBuf, String> {
+    if raw.exists() {
+        return std::fs::canonicalize(raw)
+            .map_err(|e| format!("Failed to resolve path '{}': {e}", raw.display()));
+    }
+    if !is_write {
+        return Err(format!("Path does not exist: '{}'", raw.display()));
+    }
+
+    let abs = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("Failed to resolve current directory: {e}"))?
+            .join(raw)
+    };
+
+    let mut existing = abs.as_path();
+    let mut tail_components = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            return Err(format!(
+                "Cannot resolve parent directory for '{}'",
+                raw.display()
+            ));
+        };
+        tail_components.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            return Err(format!(
+                "Cannot resolve parent directory for '{}'",
+                raw.display()
+            ));
+        };
+        existing = parent;
+    }
+
+    let mut resolved = std::fs::canonicalize(existing)
+        .map_err(|e| format!("Failed to resolve '{}': {e}", existing.display()))?;
+    for comp in tail_components.into_iter().rev() {
+        if comp == ".." {
+            return Err(format!(
+                "Parent directory traversal ('..') is not allowed in '{}'",
+                raw.display()
+            ));
+        }
+        resolved.push(comp);
+    }
+    Ok(resolved)
+}
+
+/// Run the MCP server on process stdin/stdout until EOF using default config.
 pub fn run_stdio() -> io::Result<()> {
+    run_stdio_with_config(&McpServerConfig::from_env())
+}
+
+/// Run the MCP server on process stdin/stdout until EOF with explicit configuration.
+pub fn run_stdio_with_config(config: &McpServerConfig) -> io::Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut reader = BufReader::new(stdin.lock());
     let mut writer = BufWriter::new(stdout.lock());
-    run_with_io(&mut reader, &mut writer)
+    run_with_io_and_config(&mut reader, &mut writer, config)
 }
 
 /// Run the MCP server loop over arbitrary buffered reader/writer streams (ideal for tests).
 pub fn run_with_io<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result<()> {
+    run_with_io_and_config(reader, writer, &McpServerConfig::default())
+}
+
+/// Run the MCP server loop with explicit server configuration.
+pub fn run_with_io_and_config<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    config: &McpServerConfig,
+) -> io::Result<()> {
     let mut use_content_length_framing = false;
 
     while let Some((msg_bytes, was_framed)) = read_mcp_message(reader)? {
@@ -58,7 +192,7 @@ pub fn run_with_io<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::
             }
         };
 
-        if let Some(resp) = handle_jsonrpc_message(&parsed) {
+        if let Some(resp) = handle_jsonrpc_message_with_config(&parsed, config) {
             write_mcp_message(writer, &resp, use_content_length_framing)?;
         }
     }
@@ -66,13 +200,57 @@ pub fn run_with_io<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::
     Ok(())
 }
 
+/// Read a single UTF-8 line up to `max_bytes`, preventing unbounded memory growth on missing newlines.
+fn read_line_bounded<R: BufRead>(
+    reader: &mut R,
+    buf: &mut String,
+    max_bytes: usize,
+) -> io::Result<usize> {
+    buf.clear();
+    let mut raw = Vec::new();
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if raw.len().saturating_add(take) > max_bytes {
+                reader.consume(take);
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("MCP input line exceeded maximum size of {max_bytes} bytes"),
+                ));
+            }
+            raw.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            break;
+        } else {
+            let take = available.len();
+            if raw.len().saturating_add(take) > max_bytes {
+                reader.consume(take);
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("MCP input line exceeded maximum size of {max_bytes} bytes"),
+                ));
+            }
+            raw.extend_from_slice(available);
+            reader.consume(take);
+        }
+    }
+    let text = String::from_utf8(raw)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("Invalid UTF-8: {e}")))?;
+    let len = text.len();
+    *buf = text;
+    Ok(len)
+}
+
 /// Reads either a newline-delimited JSON-RPC message (MCP stdio standard) or a
 /// `Content-Length: N` framed message (LSP-compatible fallback).
 fn read_mcp_message<R: BufRead>(reader: &mut R) -> io::Result<Option<(String, bool)>> {
     let mut first_line = String::new();
     loop {
-        first_line.clear();
-        let n = reader.read_line(&mut first_line)?;
+        let n = read_line_bounded(reader, &mut first_line, MAX_MCP_MESSAGE_BYTES)?;
         if n == 0 {
             return Ok(None);
         }
@@ -89,15 +267,22 @@ fn read_mcp_message<R: BufRead>(reader: &mut R) -> io::Result<Option<(String, bo
     // Parse Content-Length headers
     let mut content_length: Option<usize> = parse_content_length_header(trimmed);
     let mut hdr_line = String::new();
+    let mut header_count = 1usize;
     loop {
-        hdr_line.clear();
-        let n = reader.read_line(&mut hdr_line)?;
+        let n = read_line_bounded(reader, &mut hdr_line, MAX_MCP_HEADER_LINE_BYTES)?;
         if n == 0 {
             return Ok(None);
         }
         let t = hdr_line.trim();
         if t.is_empty() {
             break;
+        }
+        header_count += 1;
+        if header_count > MAX_MCP_HEADERS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("MCP header count exceeded maximum of {MAX_MCP_HEADERS}"),
+            ));
         }
         if content_length.is_none() {
             content_length = parse_content_length_header(t);
@@ -107,6 +292,14 @@ fn read_mcp_message<R: BufRead>(reader: &mut R) -> io::Result<Option<(String, bo
     let Some(len) = content_length else {
         return Ok(Some((first_line, false)));
     };
+    if len > MAX_MCP_MESSAGE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "MCP Content-Length ({len} bytes) exceeds maximum allowed size of {MAX_MCP_MESSAGE_BYTES} bytes"
+            ),
+        ));
+    }
     let mut buf = vec![0u8; len];
     reader.read_exact(&mut buf)?;
     let text = String::from_utf8(buf)
@@ -140,6 +333,11 @@ fn write_mcp_message<W: Write>(
 
 /// Handle a single JSON-RPC 2.0 request/notification. Returns `None` for notifications.
 pub fn handle_jsonrpc_message(msg: &Value) -> Option<Value> {
+    handle_jsonrpc_message_with_config(msg, &McpServerConfig::default())
+}
+
+/// Handle a single JSON-RPC 2.0 request/notification with explicit server configuration.
+pub fn handle_jsonrpc_message_with_config(msg: &Value, config: &McpServerConfig) -> Option<Value> {
     let id = msg.get("id").cloned();
     let method = msg.get("method").and_then(|m| m.as_str());
 
@@ -194,7 +392,7 @@ pub fn handle_jsonrpc_message(msg: &Value) -> Option<Value> {
                 .cloned()
                 .unwrap_or_else(|| json!({}));
 
-            match dispatch_tool_call(name, &args) {
+            match dispatch_tool_call(name, &args, config) {
                 Ok(result_value) => {
                     let text = serde_json::to_string_pretty(&result_value)
                         .unwrap_or_else(|_| result_value.to_string());
@@ -270,8 +468,7 @@ pub fn list_tools() -> Vec<Value> {
                     "include_hidden": { "type": "boolean", "default": false },
                     "extensions": { "type": "array", "items": { "type": "string" }, "description": "Optional file extension filter (e.g. ['mov', 'mp4', 'wav'])." },
                     "prober": { "type": "string", "enum": ["auto", "ffprobe", "native"], "default": "auto" },
-                    "ffprobe": { "type": "string", "default": "ffprobe" },
-                    "threads": { "type": "integer", "minimum": 1, "default": 8 }
+                    "threads": { "type": "integer", "minimum": 1, "maximum": 32, "default": 8 }
                 }
             }
         }),
@@ -292,8 +489,7 @@ pub fn list_tools() -> Vec<Value> {
                     "include_stills": { "type": "boolean", "default": false },
                     "include_audio": { "type": "boolean", "default": false },
                     "include_subtitles": { "type": "boolean", "default": true },
-                    "prober": { "type": "string", "enum": ["auto", "ffprobe", "native"], "default": "auto" },
-                    "ffprobe": { "type": "string", "default": "ffprobe" }
+                    "prober": { "type": "string", "enum": ["auto", "ffprobe", "native"], "default": "auto" }
                 }
             }
         }),
@@ -310,8 +506,7 @@ pub fn list_tools() -> Vec<Value> {
                     "project_name": { "type": "string" },
                     "clamp": { "type": "boolean", "default": false },
                     "strict": { "type": "boolean", "default": false },
-                    "prober": { "type": "string", "enum": ["auto", "ffprobe", "native"], "default": "auto" },
-                    "ffprobe": { "type": "string", "default": "ffprobe" }
+                    "prober": { "type": "string", "enum": ["auto", "ffprobe", "native"], "default": "auto" }
                 }
             }
         }),
@@ -335,8 +530,7 @@ pub fn list_tools() -> Vec<Value> {
                     "include_unused_media": { "type": "boolean", "default": true },
                     "include_markers": { "type": "boolean", "default": true },
                     "include_clip_colors": { "type": "boolean", "default": true },
-                    "prober": { "type": "string", "enum": ["auto", "ffprobe", "native"], "default": "auto" },
-                    "ffprobe": { "type": "string", "default": "ffprobe" }
+                    "prober": { "type": "string", "enum": ["auto", "ffprobe", "native"], "default": "auto" }
                 }
             }
         }),
@@ -404,8 +598,7 @@ pub fn list_tools() -> Vec<Value> {
                     "clamp": { "type": "boolean", "default": false },
                     "strict": { "type": "boolean", "default": false },
                     "validate_only": { "type": "boolean", "default": false },
-                    "prober": { "type": "string", "enum": ["auto", "ffprobe", "native"], "default": "auto" },
-                    "ffprobe": { "type": "string", "default": "ffprobe" }
+                    "prober": { "type": "string", "enum": ["auto", "ffprobe", "native"], "default": "auto" }
                 }
             }
         }),
@@ -422,15 +615,35 @@ pub fn list_tools() -> Vec<Value> {
     ]
 }
 
-fn dispatch_tool_call(name: &str, args: &Value) -> Result<Value, ToolDispatchError> {
+fn reject_untrusted_ffprobe_arg(args: &Value) -> Result<(), String> {
+    if args.get("ffprobe").is_some_and(|v| !v.is_null()) {
+        return Err(
+            "The 'ffprobe' tool parameter is disabled for security; configure via --ffprobe or NLE_MCP_FFPROBE"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+fn dispatch_tool_call(
+    name: &str,
+    args: &Value,
+    config: &McpServerConfig,
+) -> Result<Value, ToolDispatchError> {
     match name {
-        "scan_media_folder" => tool_scan_media_folder(args).map_err(ToolDispatchError::Execution),
-        "init_draft" => tool_init_draft(args).map_err(ToolDispatchError::Execution),
-        "validate_draft" => tool_validate_draft(args).map_err(ToolDispatchError::Execution),
-        "assemble_draft" => tool_assemble_draft(args).map_err(ToolDispatchError::Execution),
-        "inspect_project" => tool_inspect_project(args).map_err(ToolDispatchError::Execution),
-        "convert_project" => tool_convert_project(args).map_err(ToolDispatchError::Execution),
-        "patch_project" => tool_patch_project(args).map_err(ToolDispatchError::Execution),
+        "scan_media_folder" => {
+            tool_scan_media_folder(args, config).map_err(ToolDispatchError::Execution)
+        }
+        "init_draft" => tool_init_draft(args, config).map_err(ToolDispatchError::Execution),
+        "validate_draft" => tool_validate_draft(args, config).map_err(ToolDispatchError::Execution),
+        "assemble_draft" => tool_assemble_draft(args, config).map_err(ToolDispatchError::Execution),
+        "inspect_project" => {
+            tool_inspect_project(args, config).map_err(ToolDispatchError::Execution)
+        }
+        "convert_project" => {
+            tool_convert_project(args, config).map_err(ToolDispatchError::Execution)
+        }
+        "patch_project" => tool_patch_project(args, config).map_err(ToolDispatchError::Execution),
         "get_schema" => tool_get_schema(args).map_err(ToolDispatchError::Execution),
         other => Err(ToolDispatchError::UnknownTool(other.to_string())),
     }
@@ -590,7 +803,9 @@ fn resolve_selected_sequences(project: &Project, selectors: &[String]) -> Result
 
 fn load_draft_spec_and_manifest(
     args: &Value,
+    config: &McpServerConfig,
 ) -> Result<(DraftSpec, String, MediaManifest, PathBuf), String> {
+    reject_untrusted_ffprobe_arg(args)?;
     let (draft_spec, spec_text, spec_parent): (DraftSpec, String, Option<PathBuf>) =
         if let Some(inline) = args.get("spec") {
             let text = serde_json::to_string_pretty(inline).map_err(|e| e.to_string())?;
@@ -598,7 +813,7 @@ fn load_draft_spec_and_manifest(
                 serde_json::from_value(inline.clone()).map_err(|e| format!("Invalid DraftSpec: {e}"))?;
             (parsed, text, None)
         } else if let Some(sp) = str_arg(args, "spec_path") {
-            let p = PathBuf::from(sp);
+            let p = config.validate_path(Path::new(sp), false)?;
             let text = std::fs::read_to_string(&p)
                 .map_err(|e| format!("Failed to read spec_path '{}': {e}", p.display()))?;
             let parsed: DraftSpec =
@@ -612,12 +827,16 @@ fn load_draft_spec_and_manifest(
             return Err("Provide either 'spec' (inline DraftSpec object) or 'spec_path'".into());
         };
 
-    let media_root_override = str_arg(args, "media_root").map(PathBuf::from);
+    let media_root_override = match str_arg(args, "media_root") {
+        Some(r) => Some(config.validate_path(Path::new(r), false)?),
+        None => None,
+    };
     let prober_mode = parse_prober_mode(str_arg(args, "prober"))?;
-    let ffprobe_bin = PathBuf::from(str_arg(args, "ffprobe").unwrap_or("ffprobe"));
+    let ffprobe_bin = config.ffprobe_bin.clone();
 
     let (manifest, resolved_root) = if let Some(mf_path) = str_arg(args, "manifest_path") {
-        let text = std::fs::read_to_string(mf_path)
+        let mf_p = config.validate_path(Path::new(mf_path), false)?;
+        let text = std::fs::read_to_string(&mf_p)
             .map_err(|e| format!("Failed to read manifest_path '{mf_path}': {e}"))?;
         let mf: MediaManifest =
             serde_json::from_str(&text).map_err(|e| format!("Invalid MediaManifest JSON: {e}"))?;
@@ -625,12 +844,14 @@ fn load_draft_spec_and_manifest(
             .or_else(|| draft_spec.media_root.as_deref().map(PathBuf::from))
             .or_else(|| (!mf.media_root.is_empty()).then(|| PathBuf::from(&mf.media_root)))
             .unwrap_or_else(|| PathBuf::from("."));
+        let root = config.validate_path(&root, false)?;
         (mf, root)
     } else {
         let root = media_root_override
             .or_else(|| draft_spec.media_root.as_deref().map(PathBuf::from))
             .or(spec_parent)
             .unwrap_or_else(|| PathBuf::from("."));
+        let root = config.validate_path(&root, false)?;
         let prober = FallbackProber::new(ffprobe_bin, prober_mode).map_err(|e| e.to_string())?;
         let mf = scan_media_folder(&root, &prober, &ScanOptions::default())
             .map_err(|e| e.to_string())?;
@@ -640,11 +861,13 @@ fn load_draft_spec_and_manifest(
     Ok((draft_spec, spec_text, manifest, resolved_root))
 }
 
-fn tool_scan_media_folder(args: &Value) -> Result<Value, String> {
+fn tool_scan_media_folder(args: &Value, config: &McpServerConfig) -> Result<Value, String> {
+    reject_untrusted_ffprobe_arg(args)?;
     let dir = str_arg(args, "dir").ok_or("Missing required argument 'dir'")?;
+    let dir_path = config.validate_path(Path::new(dir), false)?;
     let prober_mode = parse_prober_mode(str_arg(args, "prober"))?;
-    let ffprobe_bin = PathBuf::from(str_arg(args, "ffprobe").unwrap_or("ffprobe"));
-    let prober = FallbackProber::new(ffprobe_bin, prober_mode).map_err(|e| e.to_string())?;
+    let prober =
+        FallbackProber::new(config.ffprobe_bin.clone(), prober_mode).map_err(|e| e.to_string())?;
 
     let extensions = args.get("extensions").and_then(|v| v.as_array()).map(|arr| {
         arr.iter()
@@ -656,7 +879,7 @@ fn tool_scan_media_folder(args: &Value) -> Result<Value, String> {
     let threads = args
         .get("threads")
         .and_then(|v| v.as_u64())
-        .map(|n| n.max(1) as usize)
+        .map(|n| (n.min(MAX_SCAN_THREADS as u64) as usize).clamp(1, MAX_SCAN_THREADS))
         .unwrap_or(8);
     let opts = ScanOptions {
         recursive: bool_arg(args, "recursive", true),
@@ -665,40 +888,52 @@ fn tool_scan_media_folder(args: &Value) -> Result<Value, String> {
         max_threads: threads,
     };
 
-    let manifest = scan_media_folder(Path::new(dir), &prober, &opts).map_err(|e| e.to_string())?;
-    if let Some(out_path) = str_arg(args, "output_path") {
-        let p = Path::new(out_path);
+    let out_path = match str_arg(args, "output_path") {
+        Some(p) => Some(config.validate_path(Path::new(p), true)?),
+        None => None,
+    };
+
+    let manifest = scan_media_folder(&dir_path, &prober, &opts).map_err(|e| e.to_string())?;
+    if let Some(p) = out_path {
         if let Some(parent) = p.parent()
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let serialized = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
-        std::fs::write(p, serialized).map_err(|e| e.to_string())?;
+        std::fs::write(&p, serialized).map_err(|e| e.to_string())?;
     }
 
     serde_json::to_value(manifest).map_err(|e| e.to_string())
 }
 
-fn tool_init_draft(args: &Value) -> Result<Value, String> {
+fn tool_init_draft(args: &Value, config: &McpServerConfig) -> Result<Value, String> {
+    reject_untrusted_ffprobe_arg(args)?;
+    let out_path = match str_arg(args, "output_path") {
+        Some(p) => Some(config.validate_path(Path::new(p), true)?),
+        None => None,
+    };
+
     let manifest = if let Some(mf_path) = str_arg(args, "manifest_path") {
-        let text = std::fs::read_to_string(mf_path)
+        let mf_p = config.validate_path(Path::new(mf_path), false)?;
+        let text = std::fs::read_to_string(&mf_p)
             .map_err(|e| format!("Failed to read manifest_path '{mf_path}': {e}"))?;
         let mut mf: MediaManifest =
             serde_json::from_str(&text).map_err(|e| format!("Invalid MediaManifest JSON: {e}"))?;
         if let Some(dir) = str_arg(args, "dir") {
-            let p = Path::new(dir);
-            let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            let p = config.validate_path(Path::new(dir), false)?;
+            let canon = std::fs::canonicalize(&p).unwrap_or(p);
             mf.media_root = canon.to_string_lossy().into_owned();
         }
         mf
     } else {
         let dir = str_arg(args, "dir")
             .ok_or("Provide either 'dir' (folder to scan) or 'manifest_path'")?;
+        let dir_path = config.validate_path(Path::new(dir), false)?;
         let prober_mode = parse_prober_mode(str_arg(args, "prober"))?;
-        let ffprobe_bin = PathBuf::from(str_arg(args, "ffprobe").unwrap_or("ffprobe"));
-        let prober = FallbackProber::new(ffprobe_bin, prober_mode).map_err(|e| e.to_string())?;
-        scan_media_folder(Path::new(dir), &prober, &ScanOptions::default())
+        let prober = FallbackProber::new(config.ffprobe_bin.clone(), prober_mode)
+            .map_err(|e| e.to_string())?;
+        scan_media_folder(&dir_path, &prober, &ScanOptions::default())
             .map_err(|e| e.to_string())?
     };
 
@@ -725,22 +960,21 @@ fn tool_init_draft(args: &Value) -> Result<Value, String> {
     };
 
     let draft_spec = init_draft_from_manifest(&manifest, &opts);
-    if let Some(out_path) = str_arg(args, "output_path") {
-        let p = Path::new(out_path);
+    if let Some(p) = out_path {
         if let Some(parent) = p.parent()
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let serialized = serde_json::to_string_pretty(&draft_spec).map_err(|e| e.to_string())?;
-        std::fs::write(p, serialized).map_err(|e| e.to_string())?;
+        std::fs::write(&p, serialized).map_err(|e| e.to_string())?;
     }
 
     serde_json::to_value(draft_spec).map_err(|e| e.to_string())
 }
 
-fn tool_validate_draft(args: &Value) -> Result<Value, String> {
-    let (draft_spec, _, manifest, resolved_root) = load_draft_spec_and_manifest(args)?;
+fn tool_validate_draft(args: &Value, config: &McpServerConfig) -> Result<Value, String> {
+    let (draft_spec, _, manifest, resolved_root) = load_draft_spec_and_manifest(args, config)?;
     let clamp = bool_arg(args, "clamp", false);
     let strict = bool_arg(args, "strict", false);
     let project_name = str_arg(args, "project_name");
@@ -766,9 +1000,9 @@ fn tool_validate_draft(args: &Value) -> Result<Value, String> {
     }))
 }
 
-fn tool_assemble_draft(args: &Value) -> Result<Value, String> {
+fn tool_assemble_draft(args: &Value, config: &McpServerConfig) -> Result<Value, String> {
     let out_str = str_arg(args, "output_path").ok_or("Missing required argument 'output_path'")?;
-    let out_path = PathBuf::from(out_str);
+    let out_path = config.validate_path(Path::new(out_str), true)?;
     let out_ext = out_path.extension().and_then(|s| s.to_str()).unwrap_or("");
     let target_fmt = writable_format_from_ext(out_ext).ok_or_else(|| {
         format!(
@@ -776,7 +1010,8 @@ fn tool_assemble_draft(args: &Value) -> Result<Value, String> {
         )
     })?;
 
-    let (draft_spec, spec_text, manifest, resolved_root) = load_draft_spec_and_manifest(args)?;
+    let (draft_spec, spec_text, manifest, resolved_root) =
+        load_draft_spec_and_manifest(args, config)?;
     let clamp = bool_arg(args, "clamp", false);
     let strict = bool_arg(args, "strict", false);
     let project_name = str_arg(args, "project_name").map(str::to_string);
@@ -868,9 +1103,10 @@ fn tool_assemble_draft(args: &Value) -> Result<Value, String> {
     }))
 }
 
-fn tool_inspect_project(args: &Value) -> Result<Value, String> {
+fn tool_inspect_project(args: &Value, config: &McpServerConfig) -> Result<Value, String> {
     let path_str = str_arg(args, "path").ok_or("Missing required argument 'path'")?;
-    let project = load_any_project(Path::new(path_str))?;
+    let path = config.validate_path(Path::new(path_str), false)?;
+    let project = load_any_project(&path)?;
     let inspection = ProjectInspection::from_project(&project);
 
     let target_fmt = match str_arg(args, "target") {
@@ -905,10 +1141,11 @@ fn tool_inspect_project(args: &Value) -> Result<Value, String> {
     Ok(payload)
 }
 
-fn tool_convert_project(args: &Value) -> Result<Value, String> {
+fn tool_convert_project(args: &Value, config: &McpServerConfig) -> Result<Value, String> {
     let input_str = str_arg(args, "input_path").ok_or("Missing required argument 'input_path'")?;
     let output_str = str_arg(args, "output_path").ok_or("Missing required argument 'output_path'")?;
-    let output_path = PathBuf::from(output_str);
+    let input_path = config.validate_path(Path::new(input_str), false)?;
+    let output_path = config.validate_path(Path::new(output_str), true)?;
     let out_ext = output_path
         .extension()
         .and_then(|s| s.to_str())
@@ -919,7 +1156,7 @@ fn tool_convert_project(args: &Value) -> Result<Value, String> {
         )
     })?;
 
-    let mut project = load_any_project(Path::new(input_str))?;
+    let mut project = load_any_project(&input_path)?;
 
     let seq_selectors: Vec<String> = args
         .get("sequences")
@@ -1014,11 +1251,15 @@ fn tool_convert_project(args: &Value) -> Result<Value, String> {
     serde_json::to_value(report).map_err(|e| e.to_string())
 }
 
-fn tool_patch_project(args: &Value) -> Result<Value, String> {
+fn tool_patch_project(args: &Value, config: &McpServerConfig) -> Result<Value, String> {
+    reject_untrusted_ffprobe_arg(args)?;
     let input_str = str_arg(args, "input_path").ok_or("Missing required argument 'input_path'")?;
-    let input_path = PathBuf::from(input_str);
+    let input_path = config.validate_path(Path::new(input_str), false)?;
     let validate_only = bool_arg(args, "validate_only", false);
-    let output_path = str_arg(args, "output_path").map(PathBuf::from);
+    let output_path = match str_arg(args, "output_path") {
+        Some(p) => Some(config.validate_path(Path::new(p), true)?),
+        None => None,
+    };
     if !validate_only && output_path.is_none() {
         return Err("Missing required 'output_path' (or set validate_only=true)".into());
     }
@@ -1036,7 +1277,8 @@ fn tool_patch_project(args: &Value) -> Result<Value, String> {
     let patch_spec: PatchSpec = if let Some(inline) = args.get("patch") {
         serde_json::from_value(inline.clone()).map_err(|e| format!("Invalid PatchSpec: {e}"))?
     } else if let Some(pp) = str_arg(args, "patch_path") {
-        let text = std::fs::read_to_string(pp)
+        let patch_p = config.validate_path(Path::new(pp), false)?;
+        let text = std::fs::read_to_string(&patch_p)
             .map_err(|e| format!("Failed to read patch_path '{pp}': {e}"))?;
         serde_json::from_str(&text).map_err(|e| format!("Invalid PatchSpec JSON: {e}"))?
     } else {
@@ -1058,7 +1300,8 @@ fn tool_patch_project(args: &Value) -> Result<Value, String> {
         };
 
     let loaded_manifest = if let Some(mf_path) = str_arg(args, "manifest_path") {
-        let text = std::fs::read_to_string(mf_path)
+        let mf_p = config.validate_path(Path::new(mf_path), false)?;
+        let text = std::fs::read_to_string(&mf_p)
             .map_err(|e| format!("Failed to read manifest_path '{mf_path}': {e}"))?;
         Some(
             serde_json::from_str::<MediaManifest>(&text)
@@ -1083,9 +1326,13 @@ fn tool_patch_project(args: &Value) -> Result<Value, String> {
                 .filter(|p| !p.as_os_str().is_empty())
                 .map(Path::to_path_buf)
         });
+    let resolved_root = match resolved_root {
+        Some(r) => Some(config.validate_path(&r, false)?),
+        None => None,
+    };
 
     let prober_mode = parse_prober_mode(str_arg(args, "prober"))?;
-    let ffprobe_bin = PathBuf::from(str_arg(args, "ffprobe").unwrap_or("ffprobe"));
+    let ffprobe_bin = config.ffprobe_bin.clone();
     let prober_impl = FallbackProber::new(ffprobe_bin, prober_mode).ok();
     let prober_ref: Option<&dyn nle_draft::MediaProber> = prober_impl
         .as_ref()
@@ -1249,5 +1496,73 @@ mod tests {
         let (_, json_part) = out_str.split_once("\r\n\r\n").unwrap();
         let resp: Value = serde_json::from_str(json_part).unwrap();
         assert_eq!(resp["id"], 9);
+    }
+
+    #[test]
+    fn rejects_untrusted_ffprobe_arg_and_oversized_content_length_and_enforces_allowed_roots() {
+        // 1. No tool schema exposes `ffprobe`
+        for tool in list_tools() {
+            let props = tool["inputSchema"]["properties"].as_object();
+            assert!(
+                props.is_none_or(|p| !p.contains_key("ffprobe")),
+                "tool {} must not expose untrusted ffprobe parameter",
+                tool["name"]
+            );
+        }
+
+        // 2. Passing `ffprobe` argument is rejected cleanly
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "scan_media_folder",
+                "arguments": { "dir": ".", "ffprobe": "/bin/sh" }
+            }
+        });
+        let resp = handle_jsonrpc_message(&req).unwrap();
+        assert_eq!(resp["result"]["isError"], true);
+        assert!(
+            resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("disabled for security")
+        );
+
+        // 3. Oversized Content-Length fails without OOM allocation
+        let huge = b"Content-Length: 999999999999\r\n\r\n{}".to_vec();
+        let mut reader = io::Cursor::new(huge);
+        let mut out_buf = Vec::new();
+        let err = run_with_io(&mut reader, &mut out_buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // 4. allowed_roots blocks paths outside the sandbox
+        let allowed_dir = std::env::temp_dir().join(format!(
+            "nle_mcp_allowed_root_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&allowed_dir).unwrap();
+        let cfg = McpServerConfig {
+            ffprobe_bin: PathBuf::from("ffprobe"),
+            allowed_roots: vec![allowed_dir.clone()],
+        };
+        let outside_req = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "inspect_project",
+                "arguments": { "path": "/etc/hosts" }
+            }
+        });
+        let resp = handle_jsonrpc_message_with_config(&outside_req, &cfg).unwrap();
+        assert_eq!(resp["result"]["isError"], true);
+        assert!(
+            resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("outside the configured allowed root")
+        );
+        let _ = std::fs::remove_dir_all(&allowed_dir);
     }
 }

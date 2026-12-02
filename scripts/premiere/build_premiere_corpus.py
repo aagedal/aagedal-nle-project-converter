@@ -14,13 +14,16 @@ Requires PlayerDebugMode=1 for com.adobe.CSXS.12 and no unsaved projects open in
 
 import argparse
 import json
+import os
 import shutil
+import signal
 import subprocess
+import sys
+import tempfile
 import time
 from pathlib import Path
 
 EXT_DIR = Path.home() / "Library/Application Support/Adobe/CEP/extensions/com.aagedal.nlecorpus"
-BRIDGE_DIR = Path("/tmp/aagedal_ppro_bridge")
 
 MANIFEST_XML = """<?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <ExtensionManifest Version="6.0" ExtensionBundleId="com.aagedal.nlecorpus" ExtensionBundleVersion="0.1.0" ExtensionBundleName="Aagedal NLE Corpus Bridge" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
@@ -59,13 +62,17 @@ MANIFEST_XML = """<?xml version="1.0" encoding="UTF-8" standalone="no"?>
 </ExtensionManifest>
 """
 
-INDEX_HTML = """<!doctype html>
+INDEX_HTML_TEMPLATE = """<!doctype html>
 <html><head><meta charset="utf-8"></head><body><script>
 const fs = require("fs");
 const path = require("path");
-const BRIDGE = "/tmp/aagedal_ppro_bridge";
-fs.mkdirSync(BRIDGE, { recursive: true });
-fs.writeFileSync(path.join(BRIDGE, "ready.txt"), String(Date.now()));
+const BRIDGE = __BRIDGE_DIR__;
+function writeAtomic(filePath, content) {
+  const tmp = filePath + ".tmp." + process.pid;
+  fs.writeFileSync(tmp, content, { mode: 0o600 });
+  fs.renameSync(tmp, filePath);
+}
+writeAtomic(path.join(BRIDGE, "ready.txt"), String(Date.now()));
 let busy = false;
 setInterval(() => {
   if (busy) return;
@@ -77,10 +84,10 @@ setInterval(() => {
   const doneFile = path.join(BRIDGE, "result.txt");
   try {
     window.__adobe_cep__.evalScript(script, (res) => {
-      try { fs.writeFileSync(doneFile, String(res === undefined ? "" : res)); } finally { busy = false; }
+      try { writeAtomic(doneFile, String(res === undefined ? "" : res)); } finally { busy = false; }
     });
   } catch (e) {
-    fs.writeFileSync(doneFile, "BRIDGE_ERR: " + String(e));
+    writeAtomic(doneFile, "BRIDGE_ERR: " + String(e));
     busy = false;
   }
 }, 300);
@@ -315,23 +322,39 @@ def main():
     parser.add_argument("--app-path", type=str, default="/Applications/Adobe Premiere Pro 2026/Adobe Premiere Pro 2026.app")
     args = parser.parse_args()
 
-    args.output_dir.mkdir(parents=True, exist_ok=True)
+    out_dir = args.output_dir.resolve()
+    media_dir = args.media_dir.resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
     if EXT_DIR.exists():
         shutil.rmtree(EXT_DIR)
-    if BRIDGE_DIR.exists():
-        shutil.rmtree(BRIDGE_DIR)
+
+    bridge_dir = Path(tempfile.mkdtemp(prefix="aagedal_ppro_bridge_"))
+    os.chmod(bridge_dir, 0o700)
+
+    def _cleanup():
+        if EXT_DIR.exists():
+            shutil.rmtree(EXT_DIR, ignore_errors=True)
+        if bridge_dir.exists():
+            shutil.rmtree(bridge_dir, ignore_errors=True)
+
+    def _handle_signal(signum, _frame):
+        _cleanup()
+        sys.exit(128 + signum)
+
+    signal.signal(signal.SIGINT, _handle_signal)
+    signal.signal(signal.SIGTERM, _handle_signal)
 
     try:
         (EXT_DIR / "CSXS").mkdir(parents=True, exist_ok=True)
-        BRIDGE_DIR.mkdir(parents=True, exist_ok=True)
         (EXT_DIR / "CSXS" / "manifest.xml").write_text(MANIFEST_XML)
-        (EXT_DIR / "index.html").write_text(INDEX_HTML)
+        index_html = INDEX_HTML_TEMPLATE.replace("__BRIDGE_DIR__", json.dumps(str(bridge_dir)))
+        (EXT_DIR / "index.html").write_text(index_html)
 
         subprocess.run(["killall", "Adobe Premiere Pro 2026"], stderr=subprocess.DEVNULL)
         time.sleep(2.0)
         subprocess.run(["open", "-g", "-a", args.app_path], check=True)
 
-        ready = BRIDGE_DIR / "ready.txt"
+        ready = bridge_dir / "ready.txt"
         for _ in range(60):
             if ready.exists():
                 break
@@ -341,13 +364,15 @@ def main():
 
         jsx = (
             JSX_TEMPLATE
-            .replace("__OUT_DIR__", json.dumps(str(args.output_dir)))
-            .replace("__MEDIA_DIR__", json.dumps(str(args.media_dir)))
+            .replace("__OUT_DIR__", json.dumps(str(out_dir)))
+            .replace("__MEDIA_DIR__", json.dumps(str(media_dir)))
         )
-        res = BRIDGE_DIR / "result.txt"
+        res = bridge_dir / "result.txt"
         if res.exists():
             res.unlink()
-        (BRIDGE_DIR / "job.jsx").write_text(jsx)
+        job_tmp = bridge_dir / "job.jsx.tmp"
+        job_tmp.write_text(jsx)
+        os.replace(job_tmp, bridge_dir / "job.jsx")
         for _ in range(120):
             if res.exists():
                 print(res.read_text())
@@ -355,10 +380,7 @@ def main():
             time.sleep(0.5)
         raise RuntimeError("Timed out waiting for ExtendScript completion")
     finally:
-        if EXT_DIR.exists():
-            shutil.rmtree(EXT_DIR)
-        if BRIDGE_DIR.exists():
-            shutil.rmtree(BRIDGE_DIR)
+        _cleanup()
 
 
 if __name__ == "__main__":

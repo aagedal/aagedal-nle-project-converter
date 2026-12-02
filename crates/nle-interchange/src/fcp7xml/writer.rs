@@ -141,6 +141,7 @@ pub fn write_fcp7_xml_file(
                 children_by_parent.entry(parent_key).or_default().push(bin);
             }
             if let Some(roots) = children_by_parent.get(&None) {
+                let mut visiting_bins: HashSet<&str> = HashSet::new();
                 for bin in roots {
                     render_bin_xml(
                         bin,
@@ -148,6 +149,7 @@ pub fn write_fcp7_xml_file(
                         &children_by_parent,
                         &seq_by_id,
                         &mut emitted_seq_ids,
+                        &mut visiting_bins,
                         options,
                         &assets_by_id,
                         &assets_by_path,
@@ -213,20 +215,26 @@ fn bin_has_exportable_sequences<'a>(
     bin: &'a ProjectBin,
     children_by_parent: &HashMap<Option<&'a str>, Vec<&'a ProjectBin>>,
     seq_by_id: &HashMap<&str, &Sequence>,
+    visiting: &mut HashSet<&'a str>,
 ) -> bool {
-    if bin
+    if !visiting.insert(bin.id.as_str()) {
+        return false;
+    }
+    let found = if bin
         .sequence_ids
         .iter()
         .any(|sid| seq_by_id.contains_key(sid.as_str()))
     {
-        return true;
-    }
-    if let Some(sub_bins) = children_by_parent.get(&Some(bin.id.as_str())) {
-        return sub_bins
+        true
+    } else if let Some(sub_bins) = children_by_parent.get(&Some(bin.id.as_str())) {
+        sub_bins
             .iter()
-            .any(|sb| bin_has_exportable_sequences(sb, children_by_parent, seq_by_id));
-    }
-    false
+            .any(|sb| bin_has_exportable_sequences(sb, children_by_parent, seq_by_id, visiting))
+    } else {
+        false
+    };
+    visiting.remove(bin.id.as_str());
+    found
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -236,6 +244,7 @@ fn render_bin_xml<'a>(
     children_by_parent: &HashMap<Option<&'a str>, Vec<&'a ProjectBin>>,
     seq_by_id: &HashMap<&'a str, &'a Sequence>,
     emitted_seq_ids: &mut HashSet<&'a str>,
+    visiting_bins: &mut HashSet<&'a str>,
     options: &ConversionOptions,
     assets_by_id: &HashMap<&str, &MediaAsset>,
     assets_by_path: &HashMap<&str, &MediaAsset>,
@@ -247,7 +256,12 @@ fn render_bin_xml<'a>(
     bins_created: &mut usize,
     xml: &mut String,
 ) {
-    if !bin_has_exportable_sequences(bin, children_by_parent, seq_by_id) {
+    if visiting_bins.len() >= 64 || !visiting_bins.insert(bin.id.as_str()) {
+        return;
+    }
+    let mut check_visiting = HashSet::new();
+    if !bin_has_exportable_sequences(bin, children_by_parent, seq_by_id, &mut check_visiting) {
+        visiting_bins.remove(bin.id.as_str());
         return;
     }
     let bin_xml_id = format!("bin-{}", *id_counter);
@@ -266,6 +280,7 @@ fn render_bin_xml<'a>(
                 children_by_parent,
                 seq_by_id,
                 emitted_seq_ids,
+                visiting_bins,
                 options,
                 assets_by_id,
                 assets_by_path,
@@ -301,6 +316,7 @@ fn render_bin_xml<'a>(
     }
 
     xml.push_str(&format!("{indent}  </children>\n{indent}</bin>\n"));
+    visiting_bins.remove(bin.id.as_str());
 }
 
 #[allow(clippy::too_many_arguments)]

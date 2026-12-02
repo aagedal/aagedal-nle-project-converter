@@ -1,12 +1,11 @@
 use crate::binary::{
-    ProtoField, ProtoValue, decode_protobuf, encode_protobuf, hex_decode, hex_encode,
+    ProtoField, ProtoValue, decode_flag_prefixed_hex, decode_protobuf, encode_protobuf, hex_encode,
 };
 use nle_core::{
     ColorCurvePoint, ColorCurves, ColorSliceData, ColorSliceEntry, ColorWheel, HdrGradeData,
     HdrZoneData, LumetriData,
 };
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -1220,20 +1219,7 @@ pub fn build_grade_and_effects_body(
 }
 
 fn unwrap_drx_body(body_hex: &str) -> Option<Vec<u8>> {
-    let raw = hex_decode(body_hex).ok()?;
-    if raw.len() < 2 {
-        return None;
-    }
-    match raw[0] {
-        0x80 => Some(raw[1..].to_vec()),
-        0x81 => {
-            let mut dec = ruzstd::StreamingDecoder::new(&raw[1..]).ok()?;
-            let mut out = Vec::new();
-            dec.read_to_end(&mut out).ok()?;
-            Some(out)
-        }
-        _ => None,
-    }
+    decode_flag_prefixed_hex(body_hex).ok()
 }
 
 /// Decode a Resolve `<pLmVerTable><Body>` hex string (`0x80` raw or `0x81` zstd) once into

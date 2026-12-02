@@ -167,8 +167,9 @@ pub fn decode_ozml_channel_plist(b64_ozml: &str) -> Option<PlistValue> {
     if raw.len() < 17 {
         return None;
     }
-    let plen = u64::from_be_bytes(raw[0..8].try_into().ok()?) as usize;
-    let bp = raw.get(9..9 + plen)?;
+    let plen = usize::try_from(u64::from_be_bytes(raw[0..8].try_into().ok()?)).ok()?;
+    let end = 9usize.checked_add(plen)?;
+    let bp = raw.get(9..end)?;
     parse_bplist_nskeyed(bp)
 }
 

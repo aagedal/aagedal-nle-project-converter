@@ -34,24 +34,30 @@ impl Rational {
 
     pub fn new(num: i64, den: i64) -> Self {
         assert!(den != 0, "Rational denominator cannot be zero");
-        let (n, d) = if den < 0 { (-num, -den) } else { (num, den) };
+        let (mut n, mut d) = (num as i128, den as i128);
+        if d < 0 {
+            n = -n;
+            d = -d;
+        }
         if n == 0 {
             return Self::ZERO;
         }
-        let g = gcd(n.unsigned_abs(), d.unsigned_abs()) as i64;
-        Self {
-            num: n / g,
-            den: d / g,
-        }
+        let g = gcd_u128(n.unsigned_abs(), d.unsigned_abs()) as i128;
+        let rn = (n / g).clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+        let rd = (d / g).clamp(1, i64::MAX as i128) as i64;
+        Self { num: rn, den: rd }
     }
 
     pub fn as_f64(self) -> f64 {
+        if self.den == 0 {
+            return 0.0;
+        }
         self.num as f64 / self.den as f64
     }
 
     /// Snap a floating-point FPS (or Adobe tick duration) to the nearest canonical rational FPS.
     pub fn from_fps_approx(fps: f64) -> Self {
-        if !fps.is_finite() || fps <= 0.0 {
+        if !fps.is_finite() || !(0.001..=1000.0).contains(&fps) {
             return Self::FPS_30;
         }
         const KNOWN: &[Rational] = &[
@@ -75,7 +81,11 @@ impl Rational {
                 return rate;
             }
         }
-        Self::new((fps * 1000.0).round() as i64, 1000)
+        let scaled = (fps * 1000.0).round() as i64;
+        if scaled <= 0 {
+            return Self::FPS_30;
+        }
+        Self::new(scaled, 1000)
     }
 
     /// Convert an Adobe Premiere `FrameRate` tick duration (ticks per frame) into an exact `Rational` FPS.
@@ -89,20 +99,29 @@ impl Rational {
 
     /// Convert Adobe pproTicks to frame count at this FPS (using 128-bit integer arithmetic).
     pub fn adobe_ticks_to_frames(self, ticks: i64) -> i64 {
-        if ticks <= 0 {
+        if ticks <= 0 || self.num <= 0 || self.den <= 0 {
             return 0;
         }
         // frames = round(ticks / ADOBE_TICKS_PER_SECOND * (num / den))
         let numerator = (ticks as i128) * (self.num as i128);
         let denominator = (ADOBE_TICKS_PER_SECOND as i128) * (self.den as i128);
-        ((numerator + denominator / 2) / denominator) as i64
+        ((numerator + denominator / 2) / denominator).clamp(i64::MIN as i128, i64::MAX as i128)
+            as i64
     }
 
     /// Convert frame count at this FPS back to Adobe pproTicks.
     pub fn frames_to_adobe_ticks(self, frames: i64) -> i64 {
+        if self.num <= 0 || self.den <= 0 {
+            return 0;
+        }
         let numerator = (frames as i128) * (ADOBE_TICKS_PER_SECOND as i128) * (self.den as i128);
         let denominator = self.num as i128;
-        ((numerator + denominator / 2) / denominator) as i64
+        let rounded = if numerator >= 0 {
+            (numerator + denominator / 2) / denominator
+        } else {
+            (numerator - denominator / 2) / denominator
+        };
+        rounded.clamp(i64::MIN as i128, i64::MAX as i128) as i64
     }
 
     /// Whether this frame rate is an NTSC 1000/1001 fractional rate (23.976, 29.97, 59.94, etc.).
@@ -112,24 +131,38 @@ impl Rational {
 
     /// Integer timebase (e.g. 24 for 23.976, 30 for 29.97, 25 for 25).
     pub fn timebase(self) -> i64 {
-        self.as_f64().round() as i64
+        if self.num <= 0 || self.den <= 0 {
+            return 30;
+        }
+        let v = self.as_f64();
+        if !v.is_finite() || v <= 0.0 {
+            return 30;
+        }
+        (v.round() as i64).clamp(1, 10_000)
     }
 
     /// Duration of a single frame as a rational number of seconds (inverse of FPS).
     pub fn frame_duration(self) -> Self {
+        if self.num <= 0 || self.den <= 0 {
+            return Self::new(1, 30);
+        }
         Self::new(self.den, self.num)
     }
 
     /// Convert a frame count at this FPS into FCPXML rational time string (e.g. `"1001/24000s"` or `"0s"`).
     pub fn frames_to_fcpxml(self, frames: i64) -> String {
-        if frames == 0 {
+        if frames == 0 || self.num <= 0 || self.den <= 0 {
             return "0s".to_string();
         }
-        let sec = Self::new(frames * self.den, self.num);
-        if sec.den == 1 {
-            format!("{}s", sec.num)
+        let num = (frames as i128) * (self.den as i128);
+        let den = self.num as i128;
+        let g = gcd_u128(num.unsigned_abs(), den.unsigned_abs()) as i128;
+        let rn = num / g;
+        let rd = den / g;
+        if rd == 1 {
+            format!("{rn}s")
         } else {
-            format!("{}/{}s", sec.num, sec.den)
+            format!("{rn}/{rd}s")
         }
     }
 
@@ -162,14 +195,14 @@ impl fmt::Display for Rational {
 
 /// Format an absolute frame count as SMPTE timecode (`HH:MM:SS:FF` or drop-frame `HH;MM;SS;FF`).
 pub fn frames_to_timecode(total_frames: i64, fps: Rational) -> String {
-    let total_frames = total_frames.max(0);
-    let display_fps = fps.timebase().max(1);
+    let total_frames = total_frames.max(0) as i128;
+    let display_fps = fps.timebase().max(1) as i128;
     let is_ntsc = fps.is_ntsc();
     let is_dropframe = is_ntsc && matches!(display_fps, 30 | 60);
     let sep = if is_dropframe { ';' } else { ':' };
 
     let display_frames = if is_dropframe {
-        let drop_frames = if display_fps == 60 { 4 } else { 2 };
+        let drop_frames: i128 = if display_fps == 60 { 4 } else { 2 };
         let frames_per_minute = display_fps * 60;
         let frames_per_10min = 10 * frames_per_minute - 9 * drop_frames;
 
@@ -185,10 +218,12 @@ pub fn frames_to_timecode(total_frames: i64, fps: Rational) -> String {
         total_frames
     };
 
-    let hours = display_frames / (3600 * display_fps);
-    let rem = display_frames % (3600 * display_fps);
-    let minutes = rem / (60 * display_fps);
-    let rem = rem % (60 * display_fps);
+    let frames_per_hour = 3600 * display_fps;
+    let frames_per_min = 60 * display_fps;
+    let hours = display_frames / frames_per_hour;
+    let rem = display_frames % frames_per_hour;
+    let minutes = rem / frames_per_min;
+    let rem = rem % frames_per_min;
     let seconds = rem / display_fps;
     let frames = rem % display_fps;
     format!("{hours:02}{sep}{minutes:02}{sep}{seconds:02}{sep}{frames:02}")
@@ -214,18 +249,22 @@ pub fn timecode_to_frames(tc: &str, fps: Rational) -> Option<i64> {
         return None;
     }
     let display_fps = fps.timebase().max(1);
-    let total_minutes = h * 60 + m;
-    let raw_frames = ((h * 3600 + m * 60 + s) * display_fps) + f;
+    let total_minutes = h.checked_mul(60)?.checked_add(m)?;
+    let total_seconds = h
+        .checked_mul(3600)?
+        .checked_add(m.checked_mul(60)?)?
+        .checked_add(s)?;
+    let raw_frames = total_seconds.checked_mul(display_fps)?.checked_add(f)?;
     if is_drop && matches!(display_fps, 30 | 60) {
-        let drop_frames = if display_fps == 60 { 4 } else { 2 };
-        let dropped = drop_frames * (total_minutes - (total_minutes / 10));
-        Some((raw_frames - dropped).max(0))
+        let drop_frames: i64 = if display_fps == 60 { 4 } else { 2 };
+        let dropped = drop_frames.checked_mul(total_minutes - (total_minutes / 10))?;
+        Some(raw_frames.saturating_sub(dropped).max(0))
     } else {
         Some(raw_frames.max(0))
     }
 }
 
-fn gcd(mut a: u64, mut b: u64) -> u64 {
+fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
     while b != 0 {
         let t = b;
         b = a % b;
@@ -328,5 +367,38 @@ mod tests {
         assert_eq!(Rational::FPS_24.frames_to_fcpxml(0), "0s");
         assert_eq!(Rational::FPS_24.frames_to_fcpxml(24), "1s");
         assert_eq!(Rational::FPS_23_976.frames_to_fcpxml(10), "1001/2400s");
+        assert_eq!(Rational::ZERO.frames_to_fcpxml(10), "0s");
+    }
+
+    #[test]
+    fn rational_hardening_against_zero_negative_and_overflow() {
+        // Huge Adobe frame ticks must never produce Rational::ZERO
+        let r = Rational::from_adobe_frame_ticks(1_000_000_000_000_000);
+        assert!(r.num > 0 && r.den > 0);
+        let _ = r.frames_to_adobe_ticks(10);
+        let _ = r.frame_duration();
+        let _ = r.frames_to_fcpxml(10);
+
+        // Zero / invalid deserialized rationals must not panic
+        let bad = Rational { num: 0, den: 0 };
+        assert_eq!(bad.adobe_ticks_to_frames(1000), 0);
+        assert_eq!(bad.frames_to_adobe_ticks(10), 0);
+        assert_eq!(bad.frame_duration(), Rational::new(1, 30));
+        assert_eq!(bad.frames_to_fcpxml(10), "0s");
+        assert_eq!(frames_to_timecode(100, bad), "00:00:03:10");
+
+        // Negative frames round symmetrically
+        assert_eq!(Rational::FPS_25.frames_to_adobe_ticks(-1), -10_160_640_000);
+        assert_eq!(Rational::FPS_25.frames_to_adobe_ticks(-25), -ADOBE_TICKS_PER_SECOND);
+
+        // Overflowing timecode strings return None instead of panicking
+        assert_eq!(
+            timecode_to_frames("9999999999999999:00:00:00", Rational::FPS_25),
+            None
+        );
+
+        // i64::MIN in Rational::new must not panic
+        let _ = Rational::new(i64::MIN, -1);
+        let _ = Rational::new(1, i64::MIN);
     }
 }

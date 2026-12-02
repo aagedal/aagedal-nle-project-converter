@@ -1924,9 +1924,13 @@ impl ParseContext {
         };
 
         if is_video {
-            tb.place_video_clip(lane.max(0) as usize, clip);
+            tb.place_video_clip(lane.clamp(0, 256) as usize, clip);
         } else {
-            let pref_a = if lane < 0 { ((-lane) - 1) as usize } else { 0 };
+            let pref_a = if lane < 0 {
+                (lane.unsigned_abs().saturating_sub(1)).min(256) as usize
+            } else {
+                0
+            };
             tb.place_audio_clip(pref_a, clip, asset.audio_channels.max(1));
         }
 
@@ -2621,7 +2625,11 @@ impl ParseContext {
 
         if let Some(af) = audio_filter {
             let (fx_name, fx_id) = self.resolve_effect_ref(af, "Constant Power");
-            let track_idx = if lane < 0 { ((-lane) - 1) as usize } else { 0 };
+            let track_idx = if lane < 0 {
+                (lane.unsigned_abs().saturating_sub(1)).min(256) as usize
+            } else {
+                0
+            };
             tb.add_audio_transition(
                 track_idx,
                 Transition {
@@ -3509,8 +3517,9 @@ impl TrackBuilder {
         entry.cues.push(cue);
     }
 
-    fn ensure_video_track(&mut self, idx: usize) {
-        while self.video_tracks.len() <= idx {
+    fn ensure_video_track(&mut self, idx: usize) -> usize {
+        let clamped = idx.min(256);
+        while self.video_tracks.len() <= clamped {
             let n = self.video_tracks.len() + 1;
             self.video_tracks.push(Track {
                 index: n,
@@ -3529,10 +3538,12 @@ impl TrackBuilder {
                 markers: Vec::new(),
             });
         }
+        clamped
     }
 
-    fn ensure_audio_track(&mut self, idx: usize, channels: u32) {
-        while self.audio_tracks.len() <= idx {
+    fn ensure_audio_track(&mut self, idx: usize, channels: u32) -> usize {
+        let clamped = idx.min(256);
+        while self.audio_tracks.len() <= clamped {
             let n = self.audio_tracks.len() + 1;
             self.audio_tracks.push(Track {
                 index: n,
@@ -3551,51 +3562,52 @@ impl TrackBuilder {
                 markers: Vec::new(),
             });
         }
+        clamped
     }
 
     fn place_video_clip(&mut self, preferred_idx: usize, clip: Clip) {
-        let mut idx = preferred_idx;
+        let mut idx = preferred_idx.min(256);
         loop {
-            self.ensure_video_track(idx);
-            let overlaps = self.video_tracks[idx]
+            let slot = self.ensure_video_track(idx);
+            let overlaps = self.video_tracks[slot]
                 .clips
                 .iter()
                 .any(|c| c.start_frame < clip.end_frame && clip.start_frame < c.end_frame);
-            if !overlaps {
-                self.video_tracks[idx].clips.push(clip);
+            if !overlaps || slot >= 256 {
+                self.video_tracks[slot].clips.push(clip);
                 break;
             }
-            idx += 1;
+            idx = slot + 1;
         }
     }
 
     fn place_audio_clip(&mut self, preferred_idx: usize, clip: Clip, channels: u32) {
-        let mut idx = preferred_idx;
+        let mut idx = preferred_idx.min(256);
         loop {
-            self.ensure_audio_track(idx, channels);
-            let overlaps = self.audio_tracks[idx]
+            let slot = self.ensure_audio_track(idx, channels);
+            let overlaps = self.audio_tracks[slot]
                 .clips
                 .iter()
                 .any(|c| c.start_frame < clip.end_frame && clip.start_frame < c.end_frame);
-            if !overlaps {
-                if self.audio_tracks[idx].clips.is_empty() {
-                    self.audio_tracks[idx].audio_channels = channels.max(1);
+            if !overlaps || slot >= 256 {
+                if self.audio_tracks[slot].clips.is_empty() {
+                    self.audio_tracks[slot].audio_channels = channels.max(1);
                 }
-                self.audio_tracks[idx].clips.push(clip);
+                self.audio_tracks[slot].clips.push(clip);
                 break;
             }
-            idx += 1;
+            idx = slot + 1;
         }
     }
 
     fn add_video_transition(&mut self, track_idx: usize, tr: Transition) {
-        self.ensure_video_track(track_idx);
-        self.video_tracks[track_idx].transitions.push(tr);
+        let idx = self.ensure_video_track(track_idx);
+        self.video_tracks[idx].transitions.push(tr);
     }
 
     fn add_audio_transition(&mut self, track_idx: usize, tr: Transition) {
-        self.ensure_audio_track(track_idx, 2);
-        self.audio_tracks[track_idx].transitions.push(tr);
+        let idx = self.ensure_audio_track(track_idx, 2);
+        self.audio_tracks[idx].transitions.push(tr);
     }
 
     fn finish(mut self) -> (Vec<Track>, Vec<Track>, Vec<SubtitleTrack>) {

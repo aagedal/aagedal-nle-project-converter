@@ -14,7 +14,56 @@ pub use time::{ADOBE_TICKS_PER_SECOND, Rational, frames_to_timecode, timecode_to
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::io::{Read, Write};
 use std::path::Path;
+
+/// Read all bytes from `reader` up to `limit` bytes, failing with `NleError::Archive` if the
+/// stream produces more than `limit` bytes (defending against decompression bombs).
+pub fn read_to_end_bounded<R: Read>(
+    reader: &mut R,
+    limit: usize,
+    context: &str,
+) -> NleResult<Vec<u8>> {
+    let mut out = Vec::new();
+    let take_cap = (limit as u64).saturating_add(1);
+    reader.take(take_cap).read_to_end(&mut out)?;
+    if out.len() > limit {
+        return Err(NleError::Archive(format!(
+            "{context} exceeded maximum allowed decompressed size of {limit} bytes"
+        )));
+    }
+    Ok(out)
+}
+
+/// Read UTF-8 text from `reader` up to `limit` bytes, failing with `NleError::Archive` if the
+/// stream produces more than `limit` bytes.
+pub fn read_to_string_bounded<R: Read>(
+    reader: &mut R,
+    limit: usize,
+    context: &str,
+) -> NleResult<String> {
+    let bytes = read_to_end_bounded(reader, limit, context)?;
+    String::from_utf8(bytes)
+        .map_err(|e| NleError::Archive(format!("{context} is not valid UTF-8: {e}")))
+}
+
+/// Copy at most `limit` bytes from `reader` into `writer`, returning `NleError::Archive` if
+/// `reader` yields more than `limit` bytes.
+pub fn copy_bounded<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    limit: u64,
+    context: &str,
+) -> NleResult<u64> {
+    let mut limited = reader.take(limit.saturating_add(1));
+    let copied = std::io::copy(&mut limited, writer)?;
+    if copied > limit {
+        return Err(NleError::Archive(format!(
+            "{context} exceeded maximum allowed extracted size of {limit} bytes"
+        )));
+    }
+    Ok(copied)
+}
 
 /// Single-pass XML 1.0 text/attribute escaping that avoids allocation when the input
 /// contains no special characters and strips invalid XML 1.0 control characters (`< 0x20`
@@ -199,10 +248,11 @@ pub fn parse_mov_mp4_rotation_from_reader<R: std::io::Read + std::io::Seek>(
             break;
         }
         if kind == b"moov" {
-            let payload_len = (box_size - header_len) as usize;
-            if payload_len > 64 * 1024 * 1024 {
+            let payload_len_u64 = box_size - header_len;
+            if payload_len_u64 > 64 * 1024 * 1024 {
                 return None;
             }
+            let payload_len = usize::try_from(payload_len_u64).ok()?;
             let mut buf = vec![0u8; payload_len];
             reader.read_exact(&mut buf).ok()?;
             moov_bytes = Some(buf);
@@ -266,7 +316,9 @@ fn parse_moov_video_rotation(moov: &[u8]) -> Option<u16> {
             continue;
         }
         if let Some(tkhd) = tkhd_payload {
-            let version = *tkhd.first()?;
+            let Some(&version) = tkhd.first() else {
+                continue;
+            };
             let matrix_off = match version {
                 0 => 40usize,
                 1 => 52usize,

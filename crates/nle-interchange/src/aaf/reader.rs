@@ -176,6 +176,7 @@ pub fn parse_aaf_bytes(bytes: &[u8], default_name: &str) -> NleResult<Project> {
         media_assets: Vec::new(),
         asset_idx_by_key: HashMap::new(),
         next_clip_id: 1,
+        active_segments: HashSet::new(),
     };
 
     // Order top-level CompositionMobs first, then nested ones
@@ -309,6 +310,7 @@ struct AafBuildCtx<'a> {
     media_assets: Vec<MediaAsset>,
     asset_idx_by_key: HashMap<String, usize>,
     next_clip_id: usize,
+    active_segments: HashSet<usize>,
 }
 
 impl<'a> AafBuildCtx<'a> {
@@ -535,6 +537,39 @@ impl<'a> AafBuildCtx<'a> {
 
     #[allow(clippy::too_many_arguments)]
     fn walk_segment(
+        &mut self,
+        seg_sid: usize,
+        track_kind: TrackKind,
+        slot_rate: Rational,
+        seq_fps: Rational,
+        cursor: &mut i64,
+        clips: &mut Vec<Clip>,
+        transitions: &mut Vec<Transition>,
+        inherited_speed: Option<(f64, bool)>,
+        inherited_volume_db: Option<f64>,
+        inherited_effects: &[EffectInstance],
+    ) {
+        const MAX_AAF_SEG_DEPTH: usize = 64;
+        if self.active_segments.len() >= MAX_AAF_SEG_DEPTH || !self.active_segments.insert(seg_sid) {
+            return;
+        }
+        self.walk_segment_inner(
+            seg_sid,
+            track_kind,
+            slot_rate,
+            seq_fps,
+            cursor,
+            clips,
+            transitions,
+            inherited_speed,
+            inherited_volume_db,
+            inherited_effects,
+        );
+        self.active_segments.remove(&seg_sid);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_segment_inner(
         &mut self,
         seg_sid: usize,
         track_kind: TrackKind,
@@ -1311,6 +1346,22 @@ impl<'a> AafBuildCtx<'a> {
         seq_fps: Rational,
         markers: &mut Vec<Marker>,
     ) {
+        let mut visited = HashSet::new();
+        self.collect_event_markers_inner(seg_sid, slot_rate, seq_fps, markers, &mut visited, 0);
+    }
+
+    fn collect_event_markers_inner(
+        &self,
+        seg_sid: usize,
+        slot_rate: Rational,
+        seq_fps: Rational,
+        markers: &mut Vec<Marker>,
+        visited: &mut HashSet<usize>,
+        depth: usize,
+    ) {
+        if depth >= 64 || !visited.insert(seg_sid) {
+            return;
+        }
         let Some(entry) = self.cfb.entry(seg_sid) else {
             return;
         };
@@ -1322,7 +1373,14 @@ impl<'a> AafBuildCtx<'a> {
             for comp_sid in
                 resolve_strong_ref_collection(self.cfb, seg_sid, &props, PID_SEQ_COMPONENTS)
             {
-                self.collect_event_markers(comp_sid, slot_rate, seq_fps, markers);
+                self.collect_event_markers_inner(
+                    comp_sid,
+                    slot_rate,
+                    seq_fps,
+                    markers,
+                    visited,
+                    depth + 1,
+                );
             }
             return;
         }
@@ -1500,11 +1558,21 @@ fn classify_segment_media_kind(
 
 fn parse_essence_descriptor(cfb: &CfbFile<'_>, desc_sid: usize) -> ParsedDescriptor {
     let mut out = ParsedDescriptor::default();
-    collect_descriptor_into(cfb, desc_sid, &mut out);
+    let mut visited = HashSet::new();
+    collect_descriptor_into(cfb, desc_sid, &mut out, &mut visited, 0);
     out
 }
 
-fn collect_descriptor_into(cfb: &CfbFile<'_>, desc_sid: usize, out: &mut ParsedDescriptor) {
+fn collect_descriptor_into(
+    cfb: &CfbFile<'_>,
+    desc_sid: usize,
+    out: &mut ParsedDescriptor,
+    visited: &mut HashSet<usize>,
+    depth: usize,
+) {
+    if depth >= 32 || !visited.insert(desc_sid) {
+        return;
+    }
     let Some(entry) = cfb.entry(desc_sid) else {
         return;
     };
@@ -1573,11 +1641,24 @@ fn collect_descriptor_into(cfb: &CfbFile<'_>, desc_sid: usize, out: &mut ParsedD
 
     // Recurse into MultipleDescriptor sub-descriptors
     for sub_sid in resolve_strong_ref_collection(cfb, desc_sid, &props, PID_MULTI_DESC_FILE_DESCS) {
-        collect_descriptor_into(cfb, sub_sid, out);
+        collect_descriptor_into(cfb, sub_sid, out, visited, depth + 1);
     }
 }
 
 fn extract_timecode_segment(cfb: &CfbFile<'_>, seg_sid: usize) -> Option<(i64, Rational)> {
+    let mut visited = HashSet::new();
+    extract_timecode_segment_inner(cfb, seg_sid, &mut visited, 0)
+}
+
+fn extract_timecode_segment_inner(
+    cfb: &CfbFile<'_>,
+    seg_sid: usize,
+    visited: &mut HashSet<usize>,
+    depth: usize,
+) -> Option<(i64, Rational)> {
+    if depth >= 64 || !visited.insert(seg_sid) {
+        return None;
+    }
     let entry = cfb.entry(seg_sid)?;
     let props = read_obj_properties(cfb, seg_sid).ok()?;
     let code = smpte_class_code(&entry.clsid).unwrap_or(0);
@@ -1586,7 +1667,7 @@ fn extract_timecode_segment(cfb: &CfbFile<'_>, seg_sid: usize) -> Option<(i64, R
         let fps_base = props.get_u16(PID_TIMECODE_FPS).unwrap_or(25) as i64;
         let drop = props.get_u8(PID_TIMECODE_DROP).unwrap_or(0) != 0;
         let fps = if drop {
-            Rational::new(fps_base * 1000, 1001)
+            Rational::new(fps_base.max(1) * 1000, 1001)
         } else {
             Rational::new(fps_base.max(1), 1)
         };
@@ -1594,7 +1675,7 @@ fn extract_timecode_segment(cfb: &CfbFile<'_>, seg_sid: usize) -> Option<(i64, R
     }
     if code == CLASS_SEQUENCE {
         for comp_sid in resolve_strong_ref_collection(cfb, seg_sid, &props, PID_SEQ_COMPONENTS) {
-            if let Some(res) = extract_timecode_segment(cfb, comp_sid) {
+            if let Some(res) = extract_timecode_segment_inner(cfb, comp_sid, visited, depth + 1) {
                 return Some(res);
             }
         }
@@ -1603,6 +1684,19 @@ fn extract_timecode_segment(cfb: &CfbFile<'_>, seg_sid: usize) -> Option<(i64, R
 }
 
 fn find_first_source_clip(cfb: &CfbFile<'_>, seg_sid: usize) -> Option<([u8; 32], u32, i64, i64)> {
+    let mut visited = HashSet::new();
+    find_first_source_clip_inner(cfb, seg_sid, &mut visited, 0)
+}
+
+fn find_first_source_clip_inner(
+    cfb: &CfbFile<'_>,
+    seg_sid: usize,
+    visited: &mut HashSet<usize>,
+    depth: usize,
+) -> Option<([u8; 32], u32, i64, i64)> {
+    if depth >= 64 || !visited.insert(seg_sid) {
+        return None;
+    }
     let entry = cfb.entry(seg_sid)?;
     let props = read_obj_properties(cfb, seg_sid).ok()?;
     let code = smpte_class_code(&entry.clsid).unwrap_or(0);
@@ -1615,7 +1709,7 @@ fn find_first_source_clip(cfb: &CfbFile<'_>, seg_sid: usize) -> Option<([u8; 32]
     }
     if code == CLASS_SEQUENCE {
         for comp_sid in resolve_strong_ref_collection(cfb, seg_sid, &props, PID_SEQ_COMPONENTS) {
-            if let Some(res) = find_first_source_clip(cfb, comp_sid) {
+            if let Some(res) = find_first_source_clip_inner(cfb, comp_sid, visited, depth + 1) {
                 return Some(res);
             }
         }

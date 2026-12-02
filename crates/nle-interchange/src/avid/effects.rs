@@ -809,8 +809,9 @@ fn apply_tracker_to_mask(
     clip_fps: f64,
     clip_len_frames: i64,
 ) -> (MaskGeometry, Vec<MaskKeyframe>) {
+    const MAX_AVID_TRACKER_FRAMES: i64 = 1_000_000;
     let fps = clip_fps.max(1.0);
-    let len = clip_len_frames.max(1);
+    let len = clip_len_frames.clamp(1, MAX_AVID_TRACKER_FRAMES);
     let Some(x_ref) = tracker.x_curve.first().map(|p| p.value) else {
         return (base_geom, Vec::new());
     };
@@ -826,7 +827,7 @@ fn apply_tracker_to_mask(
     let geom_at_0 = translate_geometry(&base_geom, dx0, dy0);
     let (cx0, cy0, rx0, ry0, rot0) = geom_at_0.bounding_center_and_radii();
 
-    let mut keyframes = Vec::with_capacity(len as usize);
+    let mut keyframes = Vec::with_capacity((len as usize).min(4096));
     for f in 0..len {
         let ff = f as f64;
         let Some(xf) = sample_prcl(&tracker.x_curve, ff) else {

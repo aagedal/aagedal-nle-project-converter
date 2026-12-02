@@ -1,6 +1,5 @@
 use nle_core::{NleError, NleResult};
 use std::collections::BTreeMap;
-use std::io::Read;
 
 /// Encode bytes as lowercase hex string.
 pub fn hex_encode(bytes: &[u8]) -> String {
@@ -221,6 +220,8 @@ pub fn encode_protobuf(fields: &[ProtoField]) -> Vec<u8> {
     out
 }
 
+const MAX_RESOLVE_BLOB_BYTES: usize = 64 * 1024 * 1024;
+
 /// Unwrap Resolve's 9-byte envelope (`[version: u32be][len: u32be][flag][payload...]`).
 /// Supports both `0x80` (uncompressed protobuf) and `0x81` (Resolve 21.2 zstd-compressed protobuf).
 pub fn decode_wrapper_bytes(raw: &[u8]) -> NleResult<Vec<u8>> {
@@ -234,11 +235,11 @@ pub fn decode_wrapper_bytes(raw: &[u8]) -> NleResult<Vec<u8>> {
         0x81 => {
             let mut decoder = ruzstd::StreamingDecoder::new(&raw[9..])
                 .map_err(|e| NleError::Archive(format!("Resolve 0x81 zstd init failed: {e}")))?;
-            let mut out = Vec::new();
-            decoder
-                .read_to_end(&mut out)
-                .map_err(|e| NleError::Archive(format!("Resolve 0x81 zstd decode failed: {e}")))?;
-            Ok(out)
+            nle_core::read_to_end_bounded(
+                &mut decoder,
+                MAX_RESOLVE_BLOB_BYTES,
+                "Resolve 0x81 zstd blob",
+            )
         }
         flag => Err(NleError::InvalidFormat(format!(
             "Unsupported Resolve blob envelope flag 0x{flag:02x}"
@@ -317,11 +318,11 @@ pub fn decode_flag_prefixed_bytes(raw: &[u8]) -> NleResult<Vec<u8>> {
         0x81 => {
             let mut decoder = ruzstd::StreamingDecoder::new(&raw[1..])
                 .map_err(|e| NleError::Archive(format!("Resolve 0x81 zstd init failed: {e}")))?;
-            let mut out = Vec::new();
-            decoder
-                .read_to_end(&mut out)
-                .map_err(|e| NleError::Archive(format!("Resolve 0x81 zstd decode failed: {e}")))?;
-            Ok(out)
+            nle_core::read_to_end_bounded(
+                &mut decoder,
+                MAX_RESOLVE_BLOB_BYTES,
+                "Resolve 0x81 flag-prefixed zstd blob",
+            )
         }
         flag => Err(NleError::InvalidFormat(format!(
             "Unsupported Resolve flag-prefixed blob flag 0x{flag:02x}"

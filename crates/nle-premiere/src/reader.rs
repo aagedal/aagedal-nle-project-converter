@@ -40,7 +40,6 @@ fn is_synthetic_media_node(media: Node<'_, '_>) -> bool {
 use roxmltree::{Document, Node};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
-use std::io::Read;
 use std::path::Path;
 
 pub struct PremiereReader;
@@ -57,17 +56,13 @@ impl ProjectReader for PremiereReader {
 
 /// Read an Adobe Premiere Pro `.prproj` file (gzip-compressed or plain XML) directly into the canonical `Project` IR.
 pub fn read_prproj_file(path: &Path) -> NleResult<Project> {
+    const MAX_PRPROJ_XML_BYTES: usize = 512 * 1024 * 1024;
     let mut file = File::open(path)?;
-    let mut raw = Vec::new();
-    file.read_to_end(&mut raw)?;
+    let raw = nle_core::read_to_end_bounded(&mut file, MAX_PRPROJ_XML_BYTES, ".prproj file")?;
 
     let xml_bytes = if raw.len() >= 2 && raw[0] == 0x1F && raw[1] == 0x8B {
         let mut decoder = GzDecoder::new(&raw[..]);
-        let mut out = Vec::new();
-        decoder
-            .read_to_end(&mut out)
-            .map_err(|e| NleError::Archive(format!("Failed to gunzip .prproj: {e}")))?;
-        out
+        nle_core::read_to_end_bounded(&mut decoder, MAX_PRPROJ_XML_BYTES, "gzipped .prproj XML")?
     } else {
         raw
     };

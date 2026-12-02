@@ -761,10 +761,14 @@ impl ConverterApp {
 
         let mut default_actions = BTreeMap::new();
         for fx in &payload.effect_plan.effects {
-            let action = match settings.default_effect_policy {
-                DefaultEffectPolicy::Recommended => fx.default_action.clone(),
-                DefaultEffectPolicy::MarkerOnly => MappingAction::PlaceMarkerOnly,
-                DefaultEffectPolicy::SkipAll => MappingAction::Skip,
+            let action = if fx.fidelity == MappingFidelity::NativeAutomatic {
+                fx.default_action.clone()
+            } else {
+                match settings.default_effect_policy {
+                    DefaultEffectPolicy::Recommended => fx.default_action.clone(),
+                    DefaultEffectPolicy::MarkerOnly => MappingAction::PlaceMarkerOnly,
+                    DefaultEffectPolicy::SkipAll => MappingAction::Skip,
+                }
             };
             default_actions.insert(fx.key.clone(), action);
         }
@@ -844,10 +848,14 @@ impl ConverterApp {
         let mut next_actions = BTreeMap::new();
         for fx in &new_plan.effects {
             let valid_items = effect_action_items(fx);
-            let default_for_policy = match settings.default_effect_policy {
-                DefaultEffectPolicy::Recommended => fx.default_action.clone(),
-                DefaultEffectPolicy::MarkerOnly => MappingAction::PlaceMarkerOnly,
-                DefaultEffectPolicy::SkipAll => MappingAction::Skip,
+            let default_for_policy = if fx.fidelity == MappingFidelity::NativeAutomatic {
+                fx.default_action.clone()
+            } else {
+                match settings.default_effect_policy {
+                    DefaultEffectPolicy::Recommended => fx.default_action.clone(),
+                    DefaultEffectPolicy::MarkerOnly => MappingAction::PlaceMarkerOnly,
+                    DefaultEffectPolicy::SkipAll => MappingAction::Skip,
+                }
             };
             let chosen = self
                 .decisions
@@ -874,10 +882,14 @@ impl ConverterApp {
             return;
         };
         for fx in &loaded.effect_plan.effects {
-            let action = match mode {
-                BulkEffectMode::Recommended => fx.default_action.clone(),
-                BulkEffectMode::MarkerOnly => MappingAction::PlaceMarkerOnly,
-                BulkEffectMode::SkipAll => MappingAction::Skip,
+            let action = if fx.fidelity == MappingFidelity::NativeAutomatic {
+                fx.default_action.clone()
+            } else {
+                match mode {
+                    BulkEffectMode::Recommended => fx.default_action.clone(),
+                    BulkEffectMode::MarkerOnly => MappingAction::PlaceMarkerOnly,
+                    BulkEffectMode::SkipAll => MappingAction::Skip,
+                }
             };
             if let Some(sel) = self.effect_selects.get(&fx.key) {
                 sel.update(cx, |state, cx| {

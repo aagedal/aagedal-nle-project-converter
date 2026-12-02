@@ -672,11 +672,17 @@ pub fn parse_filter_masks<'a>(
             .collect();
 
         let geometry = if mask_type == 1 && transformed_verts.len() == 4 {
-            // Ellipse: recover center & radii directly from the 4 cardinal Bezier vertices
+            // Ellipse: recover center & rotation-invariant radii in pixel space from the 4 cardinal vertices
             let cx = transformed_verts.iter().map(|v| v.x).sum::<f64>() * 0.25;
             let cy = transformed_verts.iter().map(|v| v.y).sum::<f64>() * 0.25;
-            let rx = ((transformed_verts[1].x - transformed_verts[3].x).abs() * 0.5).max(1e-4);
-            let ry = ((transformed_verts[2].y - transformed_verts[0].y).abs() * 0.5).max(1e-4);
+            let fw = frame_w.max(1.0);
+            let fh = frame_h.max(1.0);
+            let dx1 = (transformed_verts[1].x - transformed_verts[3].x) * fw;
+            let dy1 = (transformed_verts[1].y - transformed_verts[3].y) * fh;
+            let dx2 = (transformed_verts[2].x - transformed_verts[0].x) * fw;
+            let dy2 = (transformed_verts[2].y - transformed_verts[0].y) * fh;
+            let rx = (dx1.hypot(dy1) * 0.5 / fw).max(1e-4);
+            let ry = (dx2.hypot(dy2) * 0.5 / fh).max(1e-4);
             MaskGeometry::Ellipse {
                 center_x: cx,
                 center_y: cy,
@@ -717,11 +723,19 @@ pub fn parse_filter_masks<'a>(
                 continue;
             };
             last_tracker_ticks = Some(*t);
-            // kf[0] in Premiere often stores identity m1 (= no-op); compute relative homography
-            let is_identity = (tf.m1_row[0] - 1.0).abs() < 1e-6
-                && (tf.m1_row[4] - 1.0).abs() < 1e-6
-                && tf.m1_row[2].abs() < 1e-6
-                && tf.m1_row[5].abs() < 1e-6;
+            // kf[0] in Premiere often stores identity m1 (= no-op); compute relative homography.
+            // Check all 9 entries (normalized by m[8]) so pure-shear / perspective frames aren't dropped.
+            let m8 = tf.m1_row[8];
+            let is_identity = m8.is_finite()
+                && m8.abs() > 1e-9
+                && (tf.m1_row[0] / m8 - 1.0).abs() < 1e-6
+                && (tf.m1_row[1] / m8).abs() < 1e-6
+                && (tf.m1_row[2] / m8).abs() < 1e-6
+                && (tf.m1_row[3] / m8).abs() < 1e-6
+                && (tf.m1_row[4] / m8 - 1.0).abs() < 1e-6
+                && (tf.m1_row[5] / m8).abs() < 1e-6
+                && (tf.m1_row[6] / m8).abs() < 1e-6
+                && (tf.m1_row[7] / m8).abs() < 1e-6;
             let h_rel = if is_identity {
                 [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
             } else {

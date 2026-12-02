@@ -535,7 +535,11 @@ pub(crate) fn parse_node_windows(
             continue;
         }
 
-        if cid != DRX_LINEAR_WINDOW_CORRECTOR_ID && cid != DRX_CIRCLE_WINDOW_CORRECTOR_ID {
+        if cid != DRX_LINEAR_WINDOW_CORRECTOR_ID
+            && cid != DRX_CIRCLE_WINDOW_CORRECTOR_ID
+            && cid != DRX_POLYGON_WINDOW_CORRECTOR_ID
+            && cid != DRX_CURVE_WINDOW_CORRECTOR_ID
+        {
             continue;
         }
 

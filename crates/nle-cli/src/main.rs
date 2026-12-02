@@ -693,6 +693,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             let mut project = load_project(&input)?;
+            // Validate --sequence and --preset before extracting potentially large .otioz bundles
+            let selected_sequence_ids = resolve_selected_sequences(&project, &sequences)?;
+            let loaded_preset_decisions: Option<(
+                UserEffectDecisions,
+                Option<ConversionMessage>,
+            )> = if let Some(preset_path) = preset {
+                let text = std::fs::read_to_string(&preset_path)?;
+                if let Ok(full_preset) = serde_json::from_str::<EffectMappingPreset>(&text) {
+                    let mismatch_msg = (full_preset.target_format != target_fmt).then(|| {
+                        ConversionMessage {
+                            severity: Severity::Warning,
+                            code: "PRESET_TARGET_MISMATCH".into(),
+                            sequence: None,
+                            clip: None,
+                            message: format!(
+                                "Preset '{}' targets {} but output format is {}; applying matching keys.",
+                                full_preset.name,
+                                full_preset.target_format.short_name(),
+                                target_fmt.short_name()
+                            ),
+                        }
+                    });
+                    Some((full_preset.decisions, mismatch_msg))
+                } else {
+                    let parsed = UserEffectDecisions::from_json_str(&text)?;
+                    Some((parsed, None))
+                }
+            } else {
+                None
+            };
+
             if extract_bundle_media
                 && input
                     .extension()
@@ -700,11 +731,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .is_some_and(|e| e.eq_ignore_ascii_case("otioz"))
                 && project.metadata.contains_key("otioz_embedded_media_count")
             {
-                let out_parent = output
+                let abs_output = if output.is_absolute() {
+                    output.clone()
+                } else {
+                    std::env::current_dir()?.join(&output)
+                };
+                let out_parent = abs_output
                     .parent()
                     .filter(|p| !p.as_os_str().is_empty())
                     .unwrap_or_else(|| Path::new("."));
-                let out_stem = output
+                let out_stem = abs_output
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .filter(|s| !s.is_empty())
@@ -751,7 +787,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
-            let selected_sequence_ids = resolve_selected_sequences(&project, &sequences)?;
 
             let mut options = ConversionOptions {
                 target_format: target_fmt,
@@ -798,6 +833,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut decisions = UserEffectDecisions::default();
             if effect_policy != EffectPolicyArg::Recommended {
                 for fx in &plan.effects {
+                    // `--effect-policy skip`/`markers` targets non-native effects only; preserve NativeAutomatic (Motion, Lumetri).
+                    if fx.fidelity == nle_effects::MappingFidelity::NativeAutomatic {
+                        continue;
+                    }
                     let action = match effect_policy {
                         EffectPolicyArg::Recommended => fx.default_action.clone(),
                         EffectPolicyArg::Markers => MappingAction::PlaceMarkerOnly,
@@ -806,28 +845,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     decisions.actions.insert(fx.key.clone(), action);
                 }
             }
-            if let Some(preset_path) = preset {
-                let text = std::fs::read_to_string(&preset_path)?;
-                if let Ok(full_preset) = serde_json::from_str::<EffectMappingPreset>(&text) {
-                    if full_preset.target_format != target_fmt {
-                        pre_messages.push(ConversionMessage {
-                            severity: Severity::Warning,
-                            code: "PRESET_TARGET_MISMATCH".into(),
-                            sequence: None,
-                            clip: None,
-                            message: format!(
-                                "Preset '{}' targets {} but output format is {}; applying matching keys.",
-                                full_preset.name,
-                                full_preset.target_format.short_name(),
-                                target_fmt.short_name()
-                            ),
-                        });
-                    }
-                    decisions.actions.extend(full_preset.decisions.actions);
-                } else {
-                    let parsed = UserEffectDecisions::from_json_str(&text)?;
-                    decisions.actions.extend(parsed.actions);
+            if let Some((preset_decisions, mismatch_msg)) = loaded_preset_decisions {
+                if let Some(msg) = mismatch_msg {
+                    pre_messages.push(msg);
                 }
+                decisions.actions.extend(preset_decisions.actions);
             }
             let fx_summary = apply_effect_decisions(
                 &mut project,

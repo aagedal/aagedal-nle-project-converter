@@ -58,7 +58,10 @@ impl MediaProber for NativeProber {
             }
             "wav" | "bwf" => probe_wav_reader(&mut file, abs_path, rel_path),
             "png" => probe_png_reader(&mut file, abs_path, rel_path),
-            "jpg" | "jpeg" => probe_jpeg_reader(&mut file, abs_path, rel_path),
+            "jpg" | "jpeg" => {
+                let mut buffered = std::io::BufReader::new(file);
+                probe_jpeg_reader(&mut buffered, abs_path, rel_path)
+            }
             _ => Err(DraftError::Probe(format!(
                 "NativeProber does not support '.{ext}' ('{rel_path}'); install ffprobe for full format coverage."
             ))),
@@ -482,15 +485,34 @@ pub fn probe_isobmff_reader<R: Read + Seek>(
 }
 
 fn format_tmcd_timecode(frame: i64, fps: Rational, drop_frame: bool) -> String {
-    let base = frames_to_timecode(frame, fps);
-    if drop_frame
-        && let Some(idx) = base.rfind(':')
-    {
-        let mut s = base;
-        s.replace_range(idx..idx + 1, ";");
-        return s;
-    }
-    base
+    let total_frames = frame.max(0) as i128;
+    let display_fps = fps.timebase().max(1) as i128;
+    let is_df = drop_frame && matches!(display_fps, 30 | 60);
+    let sep = if is_df { ';' } else { ':' };
+    let display_frames = if is_df {
+        let drop_frames: i128 = if display_fps == 60 { 4 } else { 2 };
+        let frames_per_minute = display_fps * 60;
+        let frames_per_10min = 10 * frames_per_minute - 9 * drop_frames;
+        let d = total_frames / frames_per_10min;
+        let m = total_frames % frames_per_10min;
+        let extra = if m < drop_frames {
+            0
+        } else {
+            drop_frames * ((m - drop_frames) / (frames_per_minute - drop_frames))
+        };
+        total_frames + drop_frames * 9 * d + extra
+    } else {
+        total_frames
+    };
+    let frames_per_hour = 3600 * display_fps;
+    let frames_per_min = 60 * display_fps;
+    let hours = display_frames / frames_per_hour;
+    let rem = display_frames % frames_per_hour;
+    let minutes = rem / frames_per_min;
+    let rem = rem % frames_per_min;
+    let seconds = rem / display_fps;
+    let frames = rem % display_fps;
+    format!("{hours:02}{sep}{minutes:02}{sep}{seconds:02}{sep}{frames:02}")
 }
 
 fn parse_mvhd_duration(payload: &[u8]) -> Option<f64> {
@@ -678,15 +700,19 @@ fn parse_trak_box(
                 if let Some(fc) = fourcc_to_string(&entry_kind) {
                     ainfo.codec = Some(normalize_isobmff_audio_codec(&fc));
                 }
+                // QuickTime SoundDescription v2 payload layout (after 8-byte box header):
+                // [0..6] reserved, [6..8] dataRefIndex, [8..10] version(2), [10..32] legacy fields,
+                // [32..40] audioSampleRate (f64 BE), [40..44] numAudioChannels (u32 BE),
+                // [44..48] always7F000000, [48..52] constBitsPerChannel.
                 let sound_ver = read_u16_be(entry_data, 8).unwrap_or(0);
-                if sound_ver == 2 && entry_data.len() >= 52 {
-                    if let Some(sr) = read_f64_be(entry_data, 40)
+                if sound_ver == 2 && entry_data.len() >= 44 {
+                    if let Some(sr) = read_f64_be(entry_data, 32)
                         && sr.is_finite()
                         && sr > 0.0
                     {
                         ainfo.sample_rate = sr.round() as u32;
                     }
-                    ainfo.channels = read_u32_be(entry_data, 48).unwrap_or(0);
+                    ainfo.channels = read_u32_be(entry_data, 40).unwrap_or(0);
                 } else if entry_data.len() >= 28 {
                     ainfo.channels = read_u16_be(entry_data, 16).unwrap_or(0) as u32;
                     ainfo.sample_rate = read_u32_be(entry_data, 24).unwrap_or(0) >> 16;
@@ -1032,15 +1058,17 @@ pub fn probe_jpeg_reader<R: Read + Seek>(
         if b[0] != 0xFF {
             continue;
         }
-        // Skip fill 0xFF bytes
+        // Skip fill 0xFF bytes (bounded to prevent DoS on crafted files)
         let mut marker = [0u8; 1];
         loop {
-            if reader.read_exact(&mut marker).is_err() {
+            if safety >= 4096 || reader.read_exact(&mut marker).is_err() {
+                marker[0] = 0xD9;
                 break;
             }
             if marker[0] != 0xFF {
                 break;
             }
+            safety += 1;
         }
         let m = marker[0];
         if m == 0xD9 || m == 0xDA || m == 0x00 {
@@ -1235,13 +1263,15 @@ mod tests {
         let mut v_trak = box_bytes(b"tkhd", &v_tkhd);
         v_trak.extend_from_slice(&box_bytes(b"mdia", &v_mdia));
 
-        // Audio trak: QuickTime v2 SoundDescription (4ch, 48kHz PCM)
+        // Audio trak: QuickTime v2 SoundDescription (4ch, 48kHz, 24-bit PCM)
         let mut a_hdlr = vec![0u8; 24];
         a_hdlr[8..12].copy_from_slice(b"soun");
         let mut lpcm_entry = vec![0u8; 56];
         lpcm_entry[8..10].copy_from_slice(&2u16.to_be_bytes()); // version 2
-        lpcm_entry[40..48].copy_from_slice(&48_000.0f64.to_be_bytes());
-        lpcm_entry[48..52].copy_from_slice(&4u32.to_be_bytes());
+        lpcm_entry[32..40].copy_from_slice(&48_000.0f64.to_be_bytes()); // audioSampleRate
+        lpcm_entry[40..44].copy_from_slice(&4u32.to_be_bytes()); // numAudioChannels
+        lpcm_entry[44..48].copy_from_slice(&0x7F00_0000u32.to_be_bytes()); // always7F000000
+        lpcm_entry[48..52].copy_from_slice(&24u32.to_be_bytes()); // constBitsPerChannel
         let mut a_stsd = vec![0u8; 8];
         a_stsd[4..8].copy_from_slice(&1u32.to_be_bytes());
         a_stsd.extend_from_slice(&box_bytes(b"lpcm", &lpcm_entry));

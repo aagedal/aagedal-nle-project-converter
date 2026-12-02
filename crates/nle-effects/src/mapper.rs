@@ -569,6 +569,12 @@ pub fn apply_effect_decisions(
 ) -> EffectApplicationSummary {
     let mut summary = EffectApplicationSummary::default();
 
+    // Normalize decision keys to lowercase so user-edited preset JSON with mixed-case match_names matches.
+    let lower_decisions: HashMap<String, MappingAction> = decisions
+        .actions
+        .iter()
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.clone()))
+        .collect();
     let resolved: HashMap<String, MappingAction> = plan
         .effects
         .iter()
@@ -576,6 +582,7 @@ pub fn apply_effect_decisions(
             let action = decisions
                 .actions
                 .get(&g.key)
+                .or_else(|| lower_decisions.get(&g.key))
                 .cloned()
                 .unwrap_or_else(|| g.default_action.clone());
             (g.key.clone(), action)
@@ -1871,6 +1878,78 @@ mod tests {
         assert!(
             !effects[1].enabled,
             "plugin mapped effect must stay bypassed"
+        );
+    }
+
+    #[test]
+    fn apply_effect_decisions_matches_mixed_case_user_keys() {
+        let mut project = Project {
+            sequences: vec![Sequence {
+                id: "s-case".into(),
+                name: "CaseSeq".into(),
+                kind: SequenceKind::Timeline,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 50,
+                start_tc_frame: 0,
+                mark_in: None,
+                mark_out: None,
+                video_tracks: vec![Track {
+                    index: 1,
+                    kind: TrackKind::Video,
+                    name: "V1".into(),
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 0,
+                    output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
+                    clips: vec![Clip {
+                        id: "c1".into(),
+                        name: "Shot.mov".into(),
+                        start_frame: 0,
+                        end_frame: 50,
+                        effects: vec![EffectInstance {
+                            id: "e1".into(),
+                            match_name: "AE.Vendor.MixedCaseFX".into(),
+                            display_name: "MixedCaseFX".into(),
+                            category: EffectCategory::Other,
+                            media_kind: TrackKind::Video,
+                            enabled: true,
+                            is_intrinsic: false,
+                            is_animated: false,
+                            parameters: Vec::new(),
+                            masks: Vec::new(),
+                        }],
+                        ..Default::default()
+                    }],
+                    transitions: Vec::new(),
+                    markers: Vec::new(),
+                }],
+                audio_tracks: Vec::new(),
+                subtitle_tracks: Vec::new(),
+                audio_buses: Vec::new(),
+                markers: Vec::new(),
+                metadata: BTreeMap::new(),
+            }],
+            ..Default::default()
+        };
+
+        let plan = analyze_project_effects(&project, &[], NleFormat::DaVinciResolve);
+        let mut decisions = UserEffectDecisions::default();
+        // Deliberately mixed-case key in user decisions map
+        decisions
+            .actions
+            .insert("AE.Vendor.MixedCaseFX".into(), MappingAction::Skip);
+        let summary = apply_effect_decisions(&mut project, &plan, &decisions, true);
+        assert_eq!(summary.markers_injected, 0);
+        assert!(
+            summary.messages.iter().any(|m| m.code == "FX_SKIPPED"),
+            "expected FX_SKIPPED for mixed-case decision key, got: {:?}",
+            summary.messages
         );
     }
 }

@@ -154,6 +154,15 @@ pub fn parse_aaf_bytes(bytes: &[u8], default_name: &str) -> NleResult<Project> {
         );
     }
 
+    // Deduplicate composition mob IDs and drop any overwritten by a non-composition mob.
+    let mut seen_comp_ids: HashSet<[u8; 32]> = HashSet::new();
+    comp_mob_ids.retain(|id| {
+        mobs_by_id
+            .get(id)
+            .is_some_and(|m| m.kind == MobKind::Composition)
+            && seen_comp_ids.insert(*id)
+    });
+
     // Identify which CompositionMobs are referenced as nested clips inside other CompositionMobs
     let mut nested_comp_ids: HashSet<[u8; 32]> = HashSet::new();
     for &cid in &comp_mob_ids {
@@ -1797,17 +1806,24 @@ fn resolve_transition_name(
 }
 
 fn convert_frames(frames: i64, from_fps: Rational, to_fps: Rational) -> i64 {
-    if from_fps == to_fps || frames == 0 {
+    if from_fps == to_fps
+        || frames == 0
+        || from_fps.num <= 0
+        || from_fps.den <= 0
+        || to_fps.num <= 0
+        || to_fps.den <= 0
+    {
         return frames;
     }
     let num = (frames as i128) * (to_fps.num as i128) * (from_fps.den as i128);
     let den = (from_fps.num as i128) * (to_fps.den as i128);
-    if den == 0 {
+    if den <= 0 {
         return frames;
     }
-    if num >= 0 {
-        ((num + den / 2) / den) as i64
+    let scaled = if num >= 0 {
+        (num + den / 2) / den
     } else {
-        -(((-num) + den / 2) / den) as i64
-    }
+        -((-num + den / 2) / den)
+    };
+    scaled.clamp(i64::MIN as i128, i64::MAX as i128) as i64
 }

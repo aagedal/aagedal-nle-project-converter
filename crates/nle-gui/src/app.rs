@@ -655,6 +655,11 @@ impl ConverterApp {
             .collect()
     }
 
+    pub fn enqueue_pending_settings_for_quit(&mut self, cx: &mut Context<Self>) {
+        self.settings_view
+            .update(cx, |view, cx| view.enqueue_pending_settings_sync(cx));
+    }
+
     pub fn toggle_settings(&mut self, cx: &mut Context<Self>) {
         if self.active_page == ActivePage::Settings {
             self.settings_view
@@ -3707,9 +3712,7 @@ impl Render for ConverterApp {
                             .pt(px(20.))
                             .pb(px(32.))
                             .gap(px(16.))
-                            .when(self.active_page == ActivePage::Converter, |col| {
-                                col.children(banners)
-                            })
+                            .children(banners)
                             .child(main_body),
                     ),
             )

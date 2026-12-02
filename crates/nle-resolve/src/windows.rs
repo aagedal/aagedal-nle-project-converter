@@ -1690,13 +1690,19 @@ fn translate_param_to_ofx(plugin_id: &str, p: &EffectParameter) -> Option<(Strin
     if lower_plugin.contains("resolvefx.gaussianblur") {
         if plower == "hstrength" {
             let v: f64 = vtrim.parse().ok()?;
+            if !v.is_finite() {
+                return None;
+            }
             return Some(("HStrength".to_string(), OfxParamVal::F64(v.clamp(0.0, 1.0))));
         }
         if plower == "amount" || plower == "blurriness" {
             let v: f64 = vtrim.parse().ok()?;
+            if !v.is_finite() {
+                return None;
+            }
             // FCP Amount is 0..1, Premiere Amount/Blurriness is 0..100+
             let strength = if v <= 1.0 {
-                v
+                v.clamp(0.0, 1.0)
             } else {
                 (v / 60.0).clamp(0.05, 1.0)
             };

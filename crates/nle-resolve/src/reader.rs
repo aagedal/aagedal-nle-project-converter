@@ -2487,8 +2487,9 @@ fn decode_effect_filters(
         }
     }
 
-    // Finalize ZoomX / ZoomY static & animated scale curves
-    if let Some(zx) = zoom_x {
+    // Finalize ZoomX / ZoomY static & animated scale curves (handle ZoomY-only overrides when ZoomX is default 1.0)
+    if zoom_x.is_some() || zoom_y.is_some() {
+        let zx = zoom_x.unwrap_or(1.0);
         out.motion.scale = zx * 100.0;
         if let Some(zy) = zoom_y
             && (zx - zy).abs() > 1e-4

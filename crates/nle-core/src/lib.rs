@@ -449,6 +449,14 @@ pub fn probe_mov_mp4_rotation(path: &str) -> Option<u16> {
     if !matches!(ext.as_str(), "mov" | "mp4" | "m4v" | "qt" | "3gp" | "3g2") {
         return None;
     }
+    // Avoid opening FIFOs, device nodes, or UNC shares (`\\server\share`) from untrusted project metadata.
+    if fs_path.starts_with("\\\\") || fs_path.starts_with("//") {
+        return None;
+    }
+    let meta = std::fs::metadata(&fs_path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
     let mut file = std::fs::File::open(&fs_path).ok()?;
     parse_mov_mp4_rotation_from_reader(&mut file)
 }

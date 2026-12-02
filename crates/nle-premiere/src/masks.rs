@@ -78,6 +78,9 @@ pub fn decode_aemask2_path(raw: &[u8]) -> Option<(Vec<BezierVertex>, bool)> {
         let in_y = f32::from_le_bytes(raw[off + 16..off + 20].try_into().ok()?) as f64;
         let out_x = f32::from_le_bytes(raw[off + 20..off + 24].try_into().ok()?) as f64;
         let out_y = f32::from_le_bytes(raw[off + 24..off + 28].try_into().ok()?) as f64;
+        if ![x, y, in_x, in_y, out_x, out_y].iter().all(|v| v.is_finite()) {
+            return None;
+        }
         off += 28;
         verts.push(BezierVertex {
             x,
@@ -137,7 +140,11 @@ pub fn decode_aemask2_tracker_frame(raw: &[u8]) -> Option<DecodedPremiereTracker
     let mut flts = [0.0f64; 25];
     for (i, dst) in flts.iter_mut().enumerate() {
         let off = 4 + i * 4;
-        *dst = f32::from_le_bytes(raw[off..off + 4].try_into().ok()?) as f64;
+        let v = f32::from_le_bytes(raw[off..off + 4].try_into().ok()?) as f64;
+        if !v.is_finite() {
+            return None;
+        }
+        *dst = v;
     }
     let m1_col: [f64; 9] = flts[0..9].try_into().ok()?;
     let m2_col: [f64; 9] = flts[9..18].try_into().ok()?;
@@ -212,7 +219,7 @@ fn child_text_trim<'a>(node: Node<'a, 'a>, tag: &str) -> Option<&'a str> {
 fn parse_scalar_start(param: Node<'_, '_>) -> Option<f64> {
     let skf = child_text_trim(param, "StartKeyframe")?;
     let val = skf.split(',').nth(1)?;
-    val.trim().parse::<f64>().ok()
+    val.trim().parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
 fn parse_bool_start(param: Node<'_, '_>) -> Option<bool> {
@@ -231,7 +238,9 @@ fn parse_point_start(param: Node<'_, '_>) -> Option<(f64, f64)> {
     let skf = child_text_trim(param, "StartKeyframe")?;
     let val = skf.split(',').nth(1)?.trim();
     let (xs, ys) = val.split_once(':')?;
-    Some((xs.trim().parse().ok()?, ys.trim().parse().ok()?))
+    let x = xs.trim().parse::<f64>().ok().filter(|v| v.is_finite())?;
+    let y = ys.trim().parse::<f64>().ok().filter(|v| v.is_finite())?;
+    Some((x, y))
 }
 
 fn parse_scalar_keyframes_ticks(param: Node<'_, '_>) -> Vec<(i64, f64)> {
@@ -248,7 +257,9 @@ fn parse_scalar_keyframes_ticks(param: Node<'_, '_>) -> Vec<(i64, f64)> {
         let (Some(ts), Some(vs)) = (it.next(), it.next()) else {
             continue;
         };
-        if let (Ok(t), Ok(v)) = (ts.trim().parse::<i64>(), vs.trim().parse::<f64>()) {
+        if let (Ok(t), Ok(v)) = (ts.trim().parse::<i64>(), vs.trim().parse::<f64>())
+            && v.is_finite()
+        {
             out.push((t, v));
         }
     }
@@ -277,7 +288,9 @@ fn parse_point_keyframes_ticks(param: Node<'_, '_>) -> Vec<(i64, (f64, f64))> {
             ts.trim().parse::<i64>(),
             xs.trim().parse::<f64>(),
             ys.trim().parse::<f64>(),
-        ) {
+        ) && x.is_finite()
+            && y.is_finite()
+        {
             out.push((t, (x, y)));
         }
     }

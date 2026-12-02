@@ -935,6 +935,8 @@ fn parse_color_correction_board_node(node: Node<'_, '_>, display_name: &str) -> 
             let mut parts = raw.split_whitespace();
             if let (Some(h_s), Some(a_s)) = (parts.next(), parts.next())
                 && let (Ok(h), Ok(a)) = (h_s.parse::<f64>(), a_s.parse::<f64>())
+                && h.is_finite()
+                && a.is_finite()
             {
                 hue_deg = (h * 360.0).rem_euclid(360.0);
                 sat = ((a - 0.5).abs() * 2.0).clamp(0.0, 1.0);
@@ -1212,5 +1214,21 @@ mod tests {
         let (pts_lvs, off_lvs) = extract_pae_curve_points(&pl_lvs);
         assert_eq!(pts_lvs.len(), 3);
         assert!(((pts_lvs[1].1 + off_lvs) - 0.22).abs() < 1e-5);
+    }
+
+    #[test]
+    fn color_board_node_ignores_nonfinite_wheel_values() {
+        let xml = r#"
+            <filter-video name="Color Board">
+                <param name="Shadows" key="2003" value="inf NaN"/>
+                <param name="Exposure" key="2008" value="0.75"/>
+            </filter-video>
+        "#;
+        let doc = roxmltree::Document::parse(xml).unwrap();
+        let lum = parse_color_correction_board_node(doc.root_element(), "Color Board")
+            .expect("valid exposure produces LumetriData");
+        // Non-finite shadows wheel must be ignored rather than producing NaN hue
+        assert!(lum.shadows_wheel.is_none());
+        assert!(lum.exposure.is_some_and(|e| e.is_finite()));
     }
 }

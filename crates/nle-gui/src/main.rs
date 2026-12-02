@@ -186,7 +186,13 @@ fn main() {
             cx.set_global(AppSettingsGlobal(AppSettings::load()));
 
             // Global application actions
-            cx.on_action(|_: &Quit, cx| cx.quit());
+            cx.on_action(|_: &Quit, cx| {
+                if let Some(view) = cx.try_global::<MainWindowRef>().map(|m| m.view.clone()) {
+                    view.update(cx, |app, cx| app.enqueue_pending_settings_for_quit(cx));
+                }
+                let _ = settings::flush_queued_settings_save();
+                cx.quit();
+            });
             cx.on_action(|_: &HideApp, cx| cx.hide());
             cx.on_action(|_: &HideOtherApps, cx| cx.hide_other_apps());
             cx.on_action(|_: &OpenAbout, cx| about::open_about_window(cx));

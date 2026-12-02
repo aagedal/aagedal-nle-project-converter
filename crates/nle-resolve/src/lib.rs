@@ -791,10 +791,221 @@ mod tests {
         let v_rev = &main.video_tracks[0].clips[1];
         assert!(v_rev.reversed);
         assert!((v_rev.speed_percent - (-100.0)).abs() < 1e-4);
-        // 500 - 150 = 350 reversed record-in frame
-        assert_eq!(v_rev.source_in_frame, 350);
+        // Canonical source-media range must round-trip cleanly (not remain Resolve's 350 record-in).
+        assert_eq!(v_rev.source_in_frame, 50);
+        assert_eq!(v_rev.source_out_frame, 150);
 
         let _ = std::fs::remove_file(&out_path);
+    }
+
+    #[test]
+    fn roundtrips_retimed_and_reversed_source_ranges_across_multiple_hops() {
+        let project = Project {
+            name: "Retimed Reversed Roundtrip".into(),
+            source_format: NleFormat::DaVinciResolve,
+            media_assets: vec![MediaAsset {
+                id: "m1".into(),
+                name: "Clip.mov".into(),
+                path: "/Media/Clip.mov".into(),
+                proxy_path: None,
+                audio_track_mappings: Vec::new(),
+                media_kind: MediaKind::Video,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 500,
+                source_tc_frame: 0,
+                source_tc_string: "00:00:00:00".into(),
+                audio_channels: 2,
+                audio_sample_rate: 48_000,
+                color_space: None,
+                video_codec: None,
+                audio_codec: None,
+                pixel_aspect_ratio: Some(1.0),
+                alpha_mode: AlphaMode::default(),
+                data_levels: DataLevels::default(),
+                rotation_deg: Some(0),
+                metadata: BTreeMap::new(),
+                custom_metadata: BTreeMap::new(),
+            }],
+            sequences: vec![
+                Sequence {
+                    id: "nested-1".into(),
+                    name: "Inner_Nest".into(),
+                    kind: SequenceKind::CompoundClip,
+                    width: 1920,
+                    height: 1080,
+                    frame_rate: Rational::FPS_25,
+                    duration_frames: 300,
+                    start_tc_frame: 0,
+                    mark_in: None,
+                    mark_out: None,
+                    video_tracks: vec![Track {
+                        name: "V1".into(),
+                        kind: TrackKind::Video,
+                        index: 1,
+                        enabled: true,
+                        audio_channels: 0,
+                        muted: false,
+                        locked: false,
+                        solo: false,
+                        output_bus_id: None,
+                        extra_output_bus_ids: Vec::new(),
+                        send_bus_ids: Vec::new(),
+                        clips: vec![Clip {
+                            id: "nc1".into(),
+                            name: "Clip.mov".into(),
+                            media_id: "m1".into(),
+                            media_path: "/Media/Clip.mov".into(),
+                            media_kind: MediaKind::Video,
+                            source_kind: ClipSourceKind::Media,
+                            start_frame: 0,
+                            end_frame: 300,
+                            source_in_frame: 0,
+                            source_out_frame: 300,
+                            source_fps: Rational::FPS_25,
+                            speed_percent: 100.0,
+                            enabled: true,
+                            ..Default::default()
+                        }],
+                        transitions: Vec::new(),
+                        markers: Vec::new(),
+                    }],
+                    audio_tracks: Vec::new(),
+                    subtitle_tracks: Vec::new(),
+                    audio_buses: Vec::new(),
+                    markers: Vec::new(),
+                    metadata: BTreeMap::new(),
+                },
+                Sequence {
+                    id: "main-1".into(),
+                    name: "Main".into(),
+                    kind: SequenceKind::Timeline,
+                    width: 1920,
+                    height: 1080,
+                    frame_rate: Rational::FPS_25,
+                    duration_frames: 300,
+                    start_tc_frame: 0,
+                    mark_in: None,
+                    mark_out: None,
+                    video_tracks: vec![Track {
+                        name: "V1".into(),
+                        kind: TrackKind::Video,
+                        index: 1,
+                        enabled: true,
+                        audio_channels: 0,
+                        muted: false,
+                        locked: false,
+                        solo: false,
+                        output_bus_id: None,
+                        extra_output_bus_ids: Vec::new(),
+                        send_bus_ids: Vec::new(),
+                        clips: vec![
+                            // 200% speed: 50 timeline frames consuming source 100..200
+                            Clip {
+                                id: "c-fast".into(),
+                                name: "Fast200".into(),
+                                media_id: "m1".into(),
+                                media_path: "/Media/Clip.mov".into(),
+                                media_kind: MediaKind::Video,
+                                source_kind: ClipSourceKind::Media,
+                                start_frame: 0,
+                                end_frame: 50,
+                                source_in_frame: 100,
+                                source_out_frame: 200,
+                                source_fps: Rational::FPS_25,
+                                speed_percent: 200.0,
+                                reversed: false,
+                                enabled: true,
+                                ..Default::default()
+                            },
+                            // -200% reversed: 50 timeline frames consuming source 100..200 of 500f asset
+                            Clip {
+                                id: "c-rev-fast".into(),
+                                name: "RevFast200".into(),
+                                media_id: "m1".into(),
+                                media_path: "/Media/Clip.mov".into(),
+                                media_kind: MediaKind::Video,
+                                source_kind: ClipSourceKind::Media,
+                                start_frame: 50,
+                                end_frame: 100,
+                                source_in_frame: 100,
+                                source_out_frame: 200,
+                                source_fps: Rational::FPS_25,
+                                speed_percent: -200.0,
+                                reversed: true,
+                                enabled: true,
+                                ..Default::default()
+                            },
+                            // Reversed compound clip: 100 timeline frames consuming 40..140 of 300f nest
+                            Clip {
+                                id: "c-rev-nest".into(),
+                                name: "RevNest".into(),
+                                media_id: "nested-1".into(),
+                                media_path: String::new(),
+                                media_kind: MediaKind::Video,
+                                source_kind: ClipSourceKind::CompoundClip,
+                                start_frame: 100,
+                                end_frame: 200,
+                                source_in_frame: 40,
+                                source_out_frame: 140,
+                                source_fps: Rational::FPS_25,
+                                speed_percent: -100.0,
+                                reversed: true,
+                                enabled: true,
+                                ..Default::default()
+                            },
+                        ],
+                        transitions: Vec::new(),
+                        markers: Vec::new(),
+                    }],
+                    audio_tracks: Vec::new(),
+                    subtitle_tracks: Vec::new(),
+                    audio_buses: Vec::new(),
+                    markers: Vec::new(),
+                    metadata: BTreeMap::new(),
+                },
+            ],
+            ..Default::default()
+        };
+
+        let hop1 = std::env::temp_dir().join(format!(
+            "aagedal_resolve_retime_hop1_{}.drp",
+            uuid::Uuid::new_v4()
+        ));
+        let hop2 = std::env::temp_dir().join(format!(
+            "aagedal_resolve_retime_hop2_{}.drp",
+            uuid::Uuid::new_v4()
+        ));
+        write_drp_file(&project, &hop1, &ConversionOptions::default()).expect("write hop1");
+        let r1 = read_drp_file(&hop1).expect("read hop1");
+        write_drp_file(&r1, &hop2, &ConversionOptions::default()).expect("write hop2");
+        let r2 = read_drp_file(&hop2).expect("read hop2");
+
+        for reread in [&r1, &r2] {
+            let main = reread
+                .sequences
+                .iter()
+                .find(|s| s.name == "Main")
+                .expect("Main sequence");
+            let clips = &main.video_tracks[0].clips;
+            assert_eq!(clips[0].source_in_frame, 100);
+            assert_eq!(clips[0].source_out_frame, 200);
+            assert!((clips[0].speed_percent - 200.0).abs() < 1e-3);
+
+            assert!(clips[1].reversed);
+            assert_eq!(clips[1].source_in_frame, 100);
+            assert_eq!(clips[1].source_out_frame, 200);
+            assert!((clips[1].speed_percent - (-200.0)).abs() < 1e-3);
+
+            assert!(clips[2].reversed);
+            assert_eq!(clips[2].source_kind, ClipSourceKind::CompoundClip);
+            assert_eq!(clips[2].source_in_frame, 40);
+            assert_eq!(clips[2].source_out_frame, 140);
+        }
+
+        let _ = std::fs::remove_file(&hop1);
+        let _ = std::fs::remove_file(&hop2);
     }
 
     #[test]

@@ -7,7 +7,7 @@ use nle_core::{
     TitleData, TitleKind, Track, TrackKind, Transition, frames_to_timecode, linear_to_db,
     timecode_to_frames,
 };
-use roxmltree::{Document, Node, ParsingOptions};
+use roxmltree::{Document, Node};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
@@ -40,11 +40,8 @@ pub fn read_fcp7_xml_file(path: &Path) -> NleResult<Project> {
 
 /// Parse an FCP7 XMEML v4/v5 document string into the canonical `Project` IR.
 pub fn parse_fcp7_xml_str(xml: &str, default_name: &str) -> NleResult<Project> {
-    let opts = ParsingOptions {
-        allow_dtd: true,
-        ..Default::default()
-    };
-    let doc = Document::parse_with_options(xml, opts)
+    let cleaned = nle_core::strip_safe_xml_doctype(xml)?;
+    let doc = Document::parse_with_options(&cleaned, crate::SAFE_XML_OPTIONS)
         .map_err(|e| NleError::Xml(format!("Invalid FCP7 XML document: {e}")))?;
 
     let root = doc.root_element();
@@ -145,12 +142,15 @@ struct Fcp7FileInfo {
     metadata: BTreeMap<String, String>,
 }
 
+const MAX_FCP7_DEPTH: usize = 64;
+
 struct Fcp7ParseCtx {
     files_by_id: HashMap<String, Fcp7FileInfo>,
     media_assets: Vec<MediaAsset>,
     asset_idx_by_key: HashMap<String, usize>,
     extra_sequences: Vec<Sequence>,
     next_clip_id: usize,
+    depth: usize,
 }
 
 impl Fcp7ParseCtx {
@@ -161,6 +161,7 @@ impl Fcp7ParseCtx {
             asset_idx_by_key: HashMap::new(),
             extra_sequences: Vec::new(),
             next_clip_id: 1,
+            depth: 0,
         }
     }
 
@@ -200,6 +201,10 @@ impl Fcp7ParseCtx {
         bin_media_paths: &mut Vec<String>,
         bin_seq_ids: &mut Vec<String>,
     ) {
+        if self.depth >= MAX_FCP7_DEPTH {
+            return;
+        }
+        self.depth += 1;
         for child in container.children().filter(|n| n.is_element()) {
             match child.tag_name().name() {
                 "bin" => {
@@ -217,6 +222,7 @@ impl Fcp7ParseCtx {
                 _ => {}
             }
         }
+        self.depth -= 1;
     }
 
     fn parse_bin(
@@ -298,6 +304,20 @@ impl Fcp7ParseCtx {
     }
 
     fn parse_sequence(
+        &mut self,
+        seq_node: Node<'_, '_>,
+        seen_seq_ids: &mut HashSet<String>,
+    ) -> Option<Sequence> {
+        if self.depth >= MAX_FCP7_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        let res = self.parse_sequence_inner(seq_node, seen_seq_ids);
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_sequence_inner(
         &mut self,
         seq_node: Node<'_, '_>,
         seen_seq_ids: &mut HashSet<String>,

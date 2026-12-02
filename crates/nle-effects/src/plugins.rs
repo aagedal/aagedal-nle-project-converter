@@ -1459,26 +1459,38 @@ fn parse_bplist_dict(data: &[u8]) -> Option<XmlPlistDict> {
 }
 
 fn parse_xml_plist(xml: &str) -> Option<XmlPlistDict> {
+    let cleaned = nle_core::strip_safe_xml_doctype(xml).ok()?;
     let opts = ParsingOptions {
-        allow_dtd: true,
-        ..Default::default()
+        allow_dtd: false,
+        nodes_limit: 500_000,
     };
-    let doc = Document::parse_with_options(xml, opts).ok()?;
+    let doc = Document::parse_with_options(&cleaned, opts).ok()?;
     let root_dict = doc
         .root_element()
         .children()
         .find(|n| n.is_element() && n.has_tag_name("dict"))?;
-    Some(parse_plist_dict_node(root_dict))
+    let mut budget = 50_000usize;
+    Some(parse_plist_dict_node(root_dict, 0, &mut budget))
 }
 
-fn parse_plist_dict_node(node: Node<'_, '_>) -> XmlPlistDict {
+const MAX_XML_PLIST_DEPTH: usize = 32;
+
+fn parse_plist_dict_node(
+    node: Node<'_, '_>,
+    depth: usize,
+    budget: &mut usize,
+) -> XmlPlistDict {
     let mut dict = XmlPlistDict::default();
+    if depth >= MAX_XML_PLIST_DEPTH || *budget == 0 {
+        return dict;
+    }
+    *budget = budget.saturating_sub(1);
     let elems: Vec<Node<'_, '_>> = node.children().filter(|n| n.is_element()).collect();
     let mut i = 0;
-    while i + 1 < elems.len() {
+    while i + 1 < elems.len() && *budget > 0 {
         if elems[i].has_tag_name("key") {
             let key = elems[i].text().unwrap_or("").trim().to_string();
-            if let Some(val) = parse_plist_val_node(elems[i + 1]) {
+            if let Some(val) = parse_plist_val_node(elems[i + 1], depth + 1, budget) {
                 dict.entries.insert(key, val);
             }
             i += 2;
@@ -1489,18 +1501,30 @@ fn parse_plist_dict_node(node: Node<'_, '_>) -> XmlPlistDict {
     dict
 }
 
-fn parse_plist_val_node(node: Node<'_, '_>) -> Option<XmlPlistVal> {
+fn parse_plist_val_node(
+    node: Node<'_, '_>,
+    depth: usize,
+    budget: &mut usize,
+) -> Option<XmlPlistVal> {
+    if depth >= MAX_XML_PLIST_DEPTH || *budget == 0 {
+        return None;
+    }
+    *budget = budget.saturating_sub(1);
     match node.tag_name().name() {
         "string" | "integer" | "real" => Some(XmlPlistVal::Str(
             node.text().unwrap_or("").trim().to_string(),
         )),
-        "dict" => Some(XmlPlistVal::Dict(parse_plist_dict_node(node))),
+        "dict" => Some(XmlPlistVal::Dict(parse_plist_dict_node(node, depth, budget))),
         "array" => {
-            let items = node
-                .children()
-                .filter(|n| n.is_element())
-                .filter_map(parse_plist_val_node)
-                .collect();
+            let mut items = Vec::new();
+            for child in node.children().filter(|n| n.is_element()) {
+                if *budget == 0 {
+                    break;
+                }
+                if let Some(v) = parse_plist_val_node(child, depth + 1, budget) {
+                    items.push(v);
+                }
+            }
             Some(XmlPlistVal::Array(items))
         }
         _ => None,
@@ -1510,6 +1534,42 @@ fn parse_plist_val_node(node: Node<'_, '_>) -> Option<XmlPlistVal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xml_plist_parser_bounds_nesting_depth_and_rejects_entity_subsets() {
+        // 1. Moderately deep nesting (100 levels > MAX_XML_PLIST_DEPTH=32, < MAX_XML_NESTING_DEPTH=256)
+        // exercises the recursive plist depth cap cleanly.
+        let mut mid_deep = String::from("<plist version=\"1.0\"><dict><key>k</key>");
+        for _ in 0..100 {
+            mid_deep.push_str("<array>");
+        }
+        mid_deep.push_str("<string>leaf</string>");
+        for _ in 0..100 {
+            mid_deep.push_str("</array>");
+        }
+        mid_deep.push_str("</dict></plist>");
+        assert!(parse_xml_plist(&mid_deep).is_some());
+
+        // 2. Pathologically deep nesting (4000 levels) is rejected before roxmltree can overflow the stack.
+        let mut deep = String::from("<plist version=\"1.0\"><dict><key>k</key>");
+        for _ in 0..4000 {
+            deep.push_str("<array>");
+        }
+        deep.push_str("<string>leaf</string>");
+        for _ in 0..4000 {
+            deep.push_str("</array>");
+        }
+        deep.push_str("</dict></plist>");
+        assert!(parse_xml_plist(&deep).is_none());
+
+        let dtd_bomb = r#"<?xml version="1.0"?>
+<!DOCTYPE plist [
+  <!ENTITY a "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA">
+  <!ENTITY b "&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;">
+]>
+<plist version="1.0"><dict><key>k</key><string>&b;</string></dict></plist>"#;
+        assert!(parse_xml_plist(dtd_bomb).is_none());
+    }
 
     #[test]
     fn parses_adobe_pipl_8bim_records() {

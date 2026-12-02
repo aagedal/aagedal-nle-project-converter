@@ -174,6 +174,15 @@ impl FfprobeProber {
     }
 }
 
+/// Format a local filesystem path for `ffprobe -i` with an explicit `file:` prefix so FFmpeg
+/// never confuses relative paths containing colons, leading `file:`, or literal `"-"` for another
+/// protocol or stdin.
+fn ffprobe_file_input_arg(abs_path: &Path) -> std::ffi::OsString {
+    let mut arg = std::ffi::OsString::from("file:");
+    arg.push(abs_path.as_os_str());
+    arg
+}
+
 impl MediaProber for FfprobeProber {
     fn probe(&self, abs_path: &Path, rel_path: &str) -> DraftResult<AssetEntry> {
         const FFPROBE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -191,7 +200,7 @@ impl MediaProber for FfprobeProber {
                 "-show_streams",
                 "-i",
             ])
-            .arg(abs_path)
+            .arg(ffprobe_file_input_arg(abs_path))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -543,8 +552,14 @@ fn extract_stream_rotation(stream: &serde_json::Value) -> i64 {
     }
     if let Some(side_data) = stream.get("side_data_list").and_then(|v| v.as_array()) {
         for sd in side_data {
-            if let Some(deg) = sd.get("rotation").and_then(|v| v.as_i64()) {
-                return deg.rem_euclid(360);
+            // FFmpeg `av_display_rotation_get` reports counter-clockwise degrees
+            // (e.g. `-90` for a 90° clockwise portrait clip). Convert to clockwise.
+            if let Some(deg) = sd
+                .get("rotation")
+                .and_then(|v| v.as_f64())
+                .filter(|d| d.is_finite())
+            {
+                return (-deg.round() as i64).rem_euclid(360);
             }
         }
     }
@@ -1114,5 +1129,33 @@ mod tests {
         let groups = detect_timecode_sync_groups(&assets);
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].assets.len(), 3);
+    }
+
+    #[test]
+    fn extract_stream_rotation_inverts_display_matrix_ccw_to_cw_and_prefixes_ffprobe_file_arg() {
+        let s_neg90 = serde_json::json!({
+            "side_data_list": [{ "side_data_type": "Display Matrix", "rotation": -90 }]
+        });
+        assert_eq!(extract_stream_rotation(&s_neg90), 90);
+
+        let s_pos90_float = serde_json::json!({
+            "side_data_list": [{ "side_data_type": "Display Matrix", "rotation": 90.0 }]
+        });
+        assert_eq!(extract_stream_rotation(&s_pos90_float), 270);
+
+        let s_180 = serde_json::json!({
+            "side_data_list": [{ "side_data_type": "Display Matrix", "rotation": -180.0 }]
+        });
+        assert_eq!(extract_stream_rotation(&s_180), 180);
+
+        // `file:` prefix protects relative paths with colons or `-`
+        assert_eq!(
+            ffprobe_file_input_arg(Path::new("2026-01-01_12:00.mov")),
+            std::ffi::OsString::from("file:2026-01-01_12:00.mov")
+        );
+        assert_eq!(
+            ffprobe_file_input_arg(Path::new("-")),
+            std::ffi::OsString::from("file:-")
+        );
     }
 }

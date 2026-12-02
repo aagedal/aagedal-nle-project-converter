@@ -319,7 +319,7 @@ where
                     ))
                     || (matches!(
                         target_format,
-                        NleFormat::Fcp7Xml | NleFormat::OpenTimelineIo
+                        NleFormat::Fcp7Xml | NleFormat::OpenTimelineIo | NleFormat::Kdenlive
                     ) && rule.category == EffectCategory::Transform);
 
                 let same_nle_roundtrip =
@@ -828,9 +828,9 @@ pub fn apply_effect_decisions(
                             let resolved_plugin = extract_target_plugin_id(&target_effect_id);
                             if let Some((plugin_kind, native_id)) = resolved_plugin {
                                 // Rewrite effect match_name to the matched target plugin's native ID
-                                // so Premiere / FCPXML writers attach it directly onto the clip!
+                                // so Premiere / FCPXML writers attach it directly onto the clip,
+                                // while preserving the source clip's enabled/bypassed state.
                                 eff.match_name = native_id.to_string();
-                                eff.enabled = true;
                                 if inject_markers && add_review_marker {
                                     let comment = if param_preview.is_empty() {
                                         format!(
@@ -881,7 +881,6 @@ pub fn apply_effect_decisions(
                                     builtin_native_target_match_name(&target_effect_id)
                                 {
                                     eff.match_name = native_target_id.to_string();
-                                    eff.enabled = true;
                                 }
                                 if inject_markers && add_review_marker {
                                     let comment = if param_preview.is_empty() {
@@ -1680,6 +1679,198 @@ mod tests {
         );
         assert!(
             non_avid_cc.is_none_or(|r| r.fidelity != MappingFidelity::NativeAutomatic)
+        );
+    }
+
+    #[test]
+    fn kdenlive_target_preserves_motion_transform_natively() {
+        let mut clip = Clip {
+            id: "c1".into(),
+            name: "A001.mov".into(),
+            start_frame: 0,
+            end_frame: 100,
+            ..Default::default()
+        };
+        clip.motion.scale = 135.0;
+        clip.motion.position_x = 0.42;
+        clip.motion.rotation = 12.5;
+        clip.motion.flip_h = true;
+        clip.effects.push(EffectInstance {
+            id: "e-motion".into(),
+            match_name: "AE.ADBE Motion".into(),
+            display_name: "Motion".into(),
+            category: EffectCategory::Transform,
+            media_kind: TrackKind::Video,
+            enabled: true,
+            is_intrinsic: false,
+            is_animated: false,
+            parameters: Vec::new(),
+            masks: Vec::new(),
+        });
+
+        let mut project = Project {
+            name: "KdenliveMotion".into(),
+            source_format: NleFormat::PremierePro,
+            sequences: vec![Sequence {
+                id: "s1".into(),
+                name: "Main".into(),
+                kind: SequenceKind::Timeline,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 100,
+                start_tc_frame: 0,
+                mark_in: None,
+                mark_out: None,
+                video_tracks: vec![Track {
+                    index: 1,
+                    kind: TrackKind::Video,
+                    name: "V1".into(),
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 0,
+                    output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
+                    clips: vec![clip],
+                    transitions: Vec::new(),
+                    markers: Vec::new(),
+                }],
+                audio_tracks: Vec::new(),
+                subtitle_tracks: Vec::new(),
+                audio_buses: Vec::new(),
+                markers: Vec::new(),
+                metadata: BTreeMap::new(),
+            }],
+            ..Default::default()
+        };
+
+        let plan = analyze_project_effects(&project, &[], NleFormat::Kdenlive);
+        let motion_group = plan
+            .effects
+            .iter()
+            .find(|g| g.key == "ae.adbe motion")
+            .expect("motion group present");
+        assert_eq!(motion_group.fidelity, MappingFidelity::NativeAutomatic);
+        assert_eq!(motion_group.default_action, MappingAction::NativeConvert);
+
+        let summary = apply_effect_decisions(
+            &mut project,
+            &plan,
+            &UserEffectDecisions::default(),
+            true,
+        );
+        assert!(!summary.disable_motion_native);
+        let out_motion = &project.sequences[0].video_tracks[0].clips[0].motion;
+        assert!((out_motion.scale - 135.0).abs() < 1e-6);
+        assert!((out_motion.position_x - 0.42).abs() < 1e-6);
+        assert!((out_motion.rotation - 12.5).abs() < 1e-6);
+        assert!(out_motion.flip_h);
+    }
+
+    #[test]
+    fn map_to_equivalent_preserves_disabled_bypass_state() {
+        let clip = Clip {
+            id: "c1".into(),
+            name: "A001.mov".into(),
+            start_frame: 0,
+            end_frame: 100,
+            effects: vec![
+                EffectInstance {
+                    id: "e1".into(),
+                    match_name: "AE.ADBE Gaussian Blur 2".into(),
+                    display_name: "Gaussian Blur".into(),
+                    category: EffectCategory::Blur,
+                    media_kind: TrackKind::Video,
+                    enabled: false,
+                    is_intrinsic: false,
+                    is_animated: false,
+                    parameters: Vec::new(),
+                    masks: Vec::new(),
+                },
+                EffectInstance {
+                    id: "e2".into(),
+                    match_name: "AE.Vendor.CustomFx".into(),
+                    display_name: "CustomFx".into(),
+                    category: EffectCategory::Other,
+                    media_kind: TrackKind::Video,
+                    enabled: false,
+                    is_intrinsic: false,
+                    is_animated: false,
+                    parameters: Vec::new(),
+                    masks: Vec::new(),
+                },
+            ],
+            ..Default::default()
+        };
+
+        let mut project = Project {
+            name: "BypassPreserve".into(),
+            source_format: NleFormat::PremierePro,
+            sequences: vec![Sequence {
+                id: "s1".into(),
+                name: "Main".into(),
+                kind: SequenceKind::Timeline,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 100,
+                start_tc_frame: 0,
+                mark_in: None,
+                mark_out: None,
+                video_tracks: vec![Track {
+                    index: 1,
+                    kind: TrackKind::Video,
+                    name: "V1".into(),
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 0,
+                    output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
+                    clips: vec![clip],
+                    transitions: Vec::new(),
+                    markers: Vec::new(),
+                }],
+                audio_tracks: Vec::new(),
+                subtitle_tracks: Vec::new(),
+                audio_buses: Vec::new(),
+                markers: Vec::new(),
+                metadata: BTreeMap::new(),
+            }],
+            ..Default::default()
+        };
+
+        let plan = analyze_project_effects(&project, &[], NleFormat::DaVinciResolve);
+        let mut decisions = UserEffectDecisions::default();
+        decisions.actions.insert(
+            "ae.vendor.customfx".into(),
+            MappingAction::MapToEquivalent {
+                target_effect_id: "plugin.resolve.ofx:com.vendor.CustomFx".into(),
+                target_display_name: "CustomFx OFX".into(),
+                add_review_marker: false,
+            },
+        );
+        apply_effect_decisions(&mut project, &plan, &decisions, true);
+
+        let effects = &project.sequences[0].video_tracks[0].clips[0].effects;
+        assert_eq!(effects.len(), 2);
+        assert_eq!(
+            effects[0].match_name,
+            "com.blackmagicdesign.resolvefx.gaussianblur"
+        );
+        assert!(
+            !effects[0].enabled,
+            "builtin mapped effect must stay bypassed"
+        );
+        assert_eq!(effects[1].match_name, "com.vendor.CustomFx");
+        assert!(
+            !effects[1].enabled,
+            "plugin mapped effect must stay bypassed"
         );
     }
 }

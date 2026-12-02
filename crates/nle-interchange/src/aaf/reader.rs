@@ -177,6 +177,7 @@ pub fn parse_aaf_bytes(bytes: &[u8], default_name: &str) -> NleResult<Project> {
         asset_idx_by_key: HashMap::new(),
         next_clip_id: 1,
         active_segments: HashSet::new(),
+        seg_steps: 0,
     };
 
     // Order top-level CompositionMobs first, then nested ones
@@ -311,6 +312,7 @@ struct AafBuildCtx<'a> {
     asset_idx_by_key: HashMap<String, usize>,
     next_clip_id: usize,
     active_segments: HashSet<usize>,
+    seg_steps: usize,
 }
 
 impl<'a> AafBuildCtx<'a> {
@@ -550,9 +552,14 @@ impl<'a> AafBuildCtx<'a> {
         inherited_effects: &[EffectInstance],
     ) {
         const MAX_AAF_SEG_DEPTH: usize = 64;
-        if self.active_segments.len() >= MAX_AAF_SEG_DEPTH || !self.active_segments.insert(seg_sid) {
+        const MAX_AAF_SEG_STEPS: usize = 200_000;
+        if self.seg_steps >= MAX_AAF_SEG_STEPS
+            || self.active_segments.len() >= MAX_AAF_SEG_DEPTH
+            || !self.active_segments.insert(seg_sid)
+        {
             return;
         }
+        self.seg_steps += 1;
         self.walk_segment_inner(
             seg_sid,
             track_kind,
@@ -1451,8 +1458,13 @@ fn resolve_strong_ref_collection(
             }
             _ => parse_strong_ref_vector_index(&idx_bytes, props.little_endian),
         };
-        let mut out = Vec::with_capacity(keys.len());
-        for k in keys {
+        const MAX_REF_COLLECTION_ITEMS: usize = 65_536;
+        let mut out = Vec::with_capacity(keys.len().min(MAX_REF_COLLECTION_ITEMS));
+        let mut seen_keys = HashSet::new();
+        for k in keys.into_iter().take(MAX_REF_COLLECTION_ITEMS) {
+            if !seen_keys.insert(k) {
+                continue;
+            }
             let child_name = format!("{base_name}{{{k:x}}}");
             if let Some(cid) = cfb.find_child(parent_sid, &child_name) {
                 out.push(cid);

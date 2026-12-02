@@ -7,7 +7,6 @@ use nle_core::{
 };
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs;
 use std::path::Path;
 
 const FCP_CROSS_DISSOLVE_UID: &str = "FxPlug:4731E73A-8DAC-4113-9A30-AE85B1761265";
@@ -276,12 +275,7 @@ pub fn write_fcpxml_file(
     xml.push_str("  </library>\n");
     xml.push_str("</fcpxml>\n");
 
-    if let Some(parent) = output_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(output_path, xml)?;
+    nle_core::atomic_write_bytes(output_path, xml.as_bytes())?;
 
     Ok(ConversionReport {
         output_path: output_path.to_string_lossy().into_owned(),

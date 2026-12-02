@@ -149,6 +149,15 @@ pub struct ProjectInspection {
 
 impl ProjectInspection {
     pub fn from_project(project: &Project) -> Self {
+        Self::from_project_with_exists_check(project, |p| p.exists())
+    }
+
+    /// Build a [`ProjectInspection`] using a caller-supplied existence check predicate
+    /// (allowing sandboxed hosts like `nle-mcp` to avoid probing paths outside allowed roots).
+    pub fn from_project_with_exists_check<F>(project: &Project, mut check_exists: F) -> Self
+    where
+        F: FnMut(&Path) -> bool,
+    {
         let sequences = project
             .sequences
             .iter()
@@ -243,7 +252,7 @@ impl ProjectInspection {
             .media_assets
             .iter()
             .map(|asset| {
-                let exists = !asset.path.is_empty() && Path::new(&asset.path).exists();
+                let exists = !asset.path.is_empty() && check_exists(Path::new(&asset.path));
                 if !exists {
                     missing_media_count += 1;
                 }

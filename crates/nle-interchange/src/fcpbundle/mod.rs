@@ -12,7 +12,7 @@ use nle_core::{
     TextAlignment, TextStyle, TitleData, TitleKind, Track, TrackKind, Transition,
     eval_speed_curve, frames_to_timecode, linear_to_db, slice_speed_curve,
 };
-use roxmltree::{Document, ParsingOptions};
+use roxmltree::Document;
 use sqlite::{SqlValue, SqliteDb};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -1431,9 +1431,13 @@ fn walk_bundle_spine_items(
     inline_compounds: &mut Vec<Sequence>,
     next_id: &mut usize,
 ) {
-    if builder.active_pks.len() >= 64 || !builder.active_pks.insert(parent_pk) {
+    if builder.walk_steps >= 200_000
+        || builder.active_pks.len() >= 64
+        || !builder.active_pks.insert(parent_pk)
+    {
         return;
     }
+    builder.walk_steps += 1;
     let spine_items = graph.named_child_items(parent_pk, "containedItems");
     let mut cursor = start_offset;
     for (idx, &item_pk) in spine_items.iter().enumerate() {
@@ -3135,9 +3139,10 @@ fn walk_bundle_anchored_items(
     inline_compounds: &mut Vec<Sequence>,
     next_id: &mut usize,
 ) {
-    if tb.active_pks.len() >= 64 || !tb.active_pks.insert(parent_pk) {
+    if tb.walk_steps >= 200_000 || tb.active_pks.len() >= 64 || !tb.active_pks.insert(parent_pk) {
         return;
     }
+    tb.walk_steps += 1;
     let anchored = graph.named_child_items(parent_pk, "anchoredItems");
     for child_pk in anchored {
         let Some(child) = graph.nodes.get(&child_pk) else {
@@ -3337,14 +3342,8 @@ fn parse_ozml_retiming(
     xml_bytes: &[u8],
 ) -> Option<(Vec<SpeedKeyframe>, RetimeInterpolation, Option<bool>)> {
     let text = std::str::from_utf8(xml_bytes).ok()?;
-    let doc = Document::parse_with_options(
-        text,
-        ParsingOptions {
-            allow_dtd: true,
-            ..Default::default()
-        },
-    )
-    .ok()?;
+    let cleaned = nle_core::strip_safe_xml_doctype(text).ok()?;
+    let doc = Document::parse_with_options(&cleaned, crate::SAFE_XML_OPTIONS).ok()?;
 
     let mut raw_pts: Vec<(f64, f64, Option<f64>, Option<f64>)> = Vec::new();
     let mut interp = RetimeInterpolation::Default;
@@ -3768,11 +3767,9 @@ fn parse_fcp_shape_mask_ozml(
     let mut scale_y_kfs = Vec::new();
 
     let xml = String::from_utf8_lossy(xml_bytes);
-    let opts = ParsingOptions {
-        allow_dtd: true,
-        ..Default::default()
-    };
-    if let Ok(doc) = Document::parse_with_options(&xml, opts) {
+    if let Ok(cleaned) = nle_core::strip_safe_xml_doctype(&xml)
+        && let Ok(doc) = Document::parse_with_options(&cleaned, crate::SAFE_XML_OPTIONS)
+    {
         // Only walk direct children under the root mask parameter (skip nested "Tracking Data")
         for param in doc
             .descendants()
@@ -3934,11 +3931,10 @@ fn parse_ozml_motion_effect_values(graph: &EventGraph, fx_pk: i64) -> Vec<Effect
             continue;
         };
         let xml = String::from_utf8_lossy(xml_bytes);
-        let opts = ParsingOptions {
-            allow_dtd: true,
-            ..Default::default()
+        let Ok(cleaned) = nle_core::strip_safe_xml_doctype(&xml) else {
+            continue;
         };
-        let Ok(doc) = Document::parse_with_options(&xml, opts) else {
+        let Ok(doc) = Document::parse_with_options(&cleaned, crate::SAFE_XML_OPTIONS) else {
             continue;
         };
         for p in doc
@@ -4157,13 +4153,10 @@ fn parse_bundle_mask_node(
             let mut subject_hint = None;
             if let Some(xml_bytes) = pl.get("channelData").and_then(PlistValue::as_bytes) {
                 let xml = String::from_utf8_lossy(xml_bytes);
-                if let Ok(doc) = Document::parse_with_options(
-                    &xml,
-                    ParsingOptions {
-                        allow_dtd: true,
-                        ..Default::default()
-                    },
-                ) {
+                if let Ok(cleaned) = nle_core::strip_safe_xml_doctype(&xml)
+                    && let Ok(doc) =
+                        Document::parse_with_options(&cleaned, crate::SAFE_XML_OPTIONS)
+                {
                     for p in doc
                         .descendants()
                         .filter(|n| n.is_element() && n.has_tag_name("parameter"))
@@ -4238,12 +4231,15 @@ fn extract_bundle_effects(
                 &mut effects,
                 next_id,
                 &mut visited,
+                0,
             );
         }
     }
 
     (motion, opacity, blend_mode, volume_db, effects)
 }
+
+const MAX_BUNDLE_EFFECT_DEPTH: usize = 64;
 
 #[allow(clippy::too_many_arguments)]
 fn process_bundle_effect_node(
@@ -4260,7 +4256,11 @@ fn process_bundle_effect_node(
     effects: &mut Vec<EffectInstance>,
     next_id: &mut usize,
     visited: &mut HashSet<i64>,
+    depth: usize,
 ) {
+    if depth >= MAX_BUNDLE_EFFECT_DEPTH {
+        return;
+    }
     let Some(node) = graph.nodes.get(&fx_pk) else {
         return;
     };
@@ -4349,6 +4349,7 @@ fn process_bundle_effect_node(
                         effects,
                         next_id,
                         visited,
+                        depth + 1,
                     );
                 }
             }
@@ -4378,6 +4379,7 @@ fn process_bundle_effect_node(
                         effects,
                         next_id,
                         visited,
+                        depth + 1,
                     );
                 }
             }
@@ -4446,11 +4448,10 @@ fn parse_ozml_transform(
     motion: &mut MotionTransform,
 ) {
     let xml = String::from_utf8_lossy(xml_bytes);
-    let opts = ParsingOptions {
-        allow_dtd: true,
-        ..Default::default()
+    let Ok(cleaned) = nle_core::strip_safe_xml_doctype(&xml) else {
+        return;
     };
-    let Ok(doc) = Document::parse_with_options(&xml, opts) else {
+    let Ok(doc) = Document::parse_with_options(&cleaned, crate::SAFE_XML_OPTIONS) else {
         return;
     };
     let aspect = if seq_width > 0 && seq_height > 0 {
@@ -4511,11 +4512,10 @@ fn parse_ozml_crop(
     motion: &mut MotionTransform,
 ) {
     let xml = String::from_utf8_lossy(xml_bytes);
-    let opts = ParsingOptions {
-        allow_dtd: true,
-        ..Default::default()
+    let Ok(cleaned) = nle_core::strip_safe_xml_doctype(&xml) else {
+        return;
     };
-    let Ok(doc) = Document::parse_with_options(&xml, opts) else {
+    let Ok(doc) = Document::parse_with_options(&cleaned, crate::SAFE_XML_OPTIONS) else {
         return;
     };
     let aspect = if seq_width > 0 && seq_height > 0 {
@@ -4553,11 +4553,10 @@ fn parse_ozml_crop(
 
 fn parse_ozml_audio_gain(xml_bytes: &[u8], volume_db: &mut f64) {
     let xml = String::from_utf8_lossy(xml_bytes);
-    let opts = ParsingOptions {
-        allow_dtd: true,
-        ..Default::default()
+    let Ok(cleaned) = nle_core::strip_safe_xml_doctype(&xml) else {
+        return;
     };
-    let Ok(doc) = Document::parse_with_options(&xml, opts) else {
+    let Ok(doc) = Document::parse_with_options(&cleaned, crate::SAFE_XML_OPTIONS) else {
         return;
     };
     for param in doc
@@ -4587,11 +4586,10 @@ fn parse_ozml_blend(
     next_id: &mut usize,
 ) {
     let xml = String::from_utf8_lossy(xml_bytes);
-    let opts = ParsingOptions {
-        allow_dtd: true,
-        ..Default::default()
+    let Ok(cleaned) = nle_core::strip_safe_xml_doctype(&xml) else {
+        return;
     };
-    let Ok(doc) = Document::parse_with_options(&xml, opts) else {
+    let Ok(doc) = Document::parse_with_options(&cleaned, crate::SAFE_XML_OPTIONS) else {
         return;
     };
 
@@ -4709,11 +4707,8 @@ fn parse_ozml_audio_level_channel(
     seq_fps: Rational,
 ) -> Option<(f64, Vec<ScalarKeyframe>, i64, i64)> {
     let xml = String::from_utf8_lossy(xml_bytes);
-    let opts = ParsingOptions {
-        allow_dtd: true,
-        ..Default::default()
-    };
-    let doc = Document::parse_with_options(&xml, opts).ok()?;
+    let cleaned = nle_core::strip_safe_xml_doctype(&xml).ok()?;
+    let doc = Document::parse_with_options(&cleaned, crate::SAFE_XML_OPTIONS).ok()?;
     let fps_f = seq_fps.as_f64().max(1.0);
 
     for param in doc
@@ -5257,11 +5252,10 @@ fn extract_bundle_title_data(
 }
 
 fn parse_ozml_title_xml(xml: &str, text_out: &mut Option<String>, style: &mut TextStyle) {
-    let opts = ParsingOptions {
-        allow_dtd: true,
-        ..Default::default()
+    let Ok(cleaned) = nle_core::strip_safe_xml_doctype(xml) else {
+        return;
     };
-    let Ok(doc) = Document::parse_with_options(xml, opts) else {
+    let Ok(doc) = Document::parse_with_options(&cleaned, crate::SAFE_XML_OPTIONS) else {
         return;
     };
 
@@ -5363,6 +5357,7 @@ struct BundleTrackBuilder {
     audio_tracks: Vec<Track>,
     subtitle_tracks: Vec<(String, SubtitleTrack)>,
     active_pks: HashSet<i64>,
+    walk_steps: usize,
 }
 
 impl BundleTrackBuilder {
@@ -5376,6 +5371,7 @@ impl BundleTrackBuilder {
             audio_tracks: Vec::new(),
             subtitle_tracks: Vec::new(),
             active_pks: HashSet::new(),
+            walk_steps: 0,
         }
     }
 

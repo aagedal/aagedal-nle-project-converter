@@ -31,7 +31,6 @@ use nle_core::{
 };
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
-use std::fs::File;
 use std::io::{BufWriter, Cursor, Read, Write};
 use std::path::Path;
 use std::sync::OnceLock;
@@ -1687,20 +1686,22 @@ pub fn write_drp_file(
     members.insert("project.xml".into(), project_xml.into_bytes());
 
     // Write final .drp ZIP archive
-    if let Some(parent) = output_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    let file = BufWriter::new(File::create(output_path)?);
-    let mut zip = ZipWriter::new(file);
-    let zip_opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-    for (name, data) in &members {
-        zip.start_file(name, zip_opts)
+    nle_core::atomic_write_with(output_path, |file| -> NleResult<()> {
+        let buf = BufWriter::new(file);
+        let mut zip = ZipWriter::new(buf);
+        let zip_opts =
+            SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        for (name, data) in &members {
+            zip.start_file(name, zip_opts)
+                .map_err(|e| NleError::Archive(e.to_string()))?;
+            zip.write_all(data)?;
+        }
+        let mut buf = zip
+            .finish()
             .map_err(|e| NleError::Archive(e.to_string()))?;
-        zip.write_all(data)?;
-    }
-    zip.finish().map_err(|e| NleError::Archive(e.to_string()))?;
+        buf.flush()?;
+        Ok(())
+    })?;
 
     Ok(ConversionReport {
         output_path: output_path.to_string_lossy().into_owned(),

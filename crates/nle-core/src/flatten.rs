@@ -272,6 +272,9 @@ fn expand_container_clip(
             "exceeded maximum nesting depth ({MAX_FLATTEN_DEPTH})"
         ));
     }
+    if outer.end_frame <= outer.start_frame {
+        return Ok(Vec::new());
+    }
     if outer.media_id.is_empty() {
         return Err("missing target sequence reference".into());
     }
@@ -387,15 +390,15 @@ fn expand_container_clip(
                 let rel_from_end_end =
                     (win_end_inner - overlap_start) / (outer_abs_speed * fps_ratio);
                 (
-                    outer.start_frame + rel_from_end_start.round() as i64,
-                    outer.start_frame + rel_from_end_end.round() as i64,
+                    outer.start_frame.saturating_add(rel_from_end_start.round() as i64),
+                    outer.start_frame.saturating_add(rel_from_end_end.round() as i64),
                 )
             } else {
                 let rel_start = (overlap_start - win_start_inner) / (outer_abs_speed * fps_ratio);
                 let rel_end = (overlap_end - win_start_inner) / (outer_abs_speed * fps_ratio);
                 (
-                    outer.start_frame + rel_start.round() as i64,
-                    outer.start_frame + rel_end.round() as i64,
+                    outer.start_frame.saturating_add(rel_start.round() as i64),
+                    outer.start_frame.saturating_add(rel_end.round() as i64),
                 )
             };
 
@@ -603,23 +606,48 @@ fn expand_container_clip(
                 if let Some(sliced) =
                     crate::slice_speed_curve(&inner.speed_keyframes, inner_t_start, slice_dur_inner)
                 {
-                    let mut remapped_kfs = sliced.speed_keyframes;
-                    if (outer_abs_speed - 1.0).abs() > 1e-4 {
-                        for kf in &mut remapped_kfs {
-                            kf.timeline_sec /= outer_abs_speed;
-                            kf.ease_in_sec /= outer_abs_speed;
-                            kf.ease_out_sec /= outer_abs_speed;
+                    let inner_src_fps_f = inner.source_fps.as_f64().max(1.0);
+                    if let Some(hold_sec) = sliced.freeze_hold_sec {
+                        let h = (hold_sec.max(0.0) * inner_src_fps_f).round() as i64;
+                        flat.source_in_frame = h;
+                        flat.source_out_frame = h.saturating_add(1);
+                        flat.speed_percent = 0.0;
+                        flat.reversed = false;
+                        flat.speed_keyframes.clear();
+                    } else {
+                        let s_in = (sliced.source_min_sec.max(0.0) * inner_src_fps_f).round() as i64;
+                        let s_out = ((sliced
+                            .source_max_sec
+                            .max(sliced.source_min_sec)
+                            * inner_src_fps_f)
+                            .round() as i64)
+                            .max(s_in.saturating_add(1));
+                        flat.source_in_frame = s_in;
+                        flat.source_out_frame = s_out;
+                        let sliced_rev = sliced.reversed ^ outer.reversed;
+                        let sliced_mag =
+                            (sliced.speed_percent.abs() * outer_abs_speed).clamp(0.1, 10_000.0);
+                        flat.reversed = sliced_rev;
+                        flat.speed_percent = if sliced_rev { -sliced_mag } else { sliced_mag };
+
+                        let mut remapped_kfs = sliced.speed_keyframes;
+                        if (outer_abs_speed - 1.0).abs() > 1e-4 {
+                            for kf in &mut remapped_kfs {
+                                kf.timeline_sec /= outer_abs_speed;
+                                kf.ease_in_sec /= outer_abs_speed;
+                                kf.ease_out_sec /= outer_abs_speed;
+                            }
                         }
-                    }
-                    if outer.reversed && !remapped_kfs.is_empty() {
-                        let total_t = slice_dur_inner / outer_abs_speed;
-                        for kf in &mut remapped_kfs {
-                            kf.timeline_sec = (total_t - kf.timeline_sec).max(0.0);
-                            std::mem::swap(&mut kf.ease_in_sec, &mut kf.ease_out_sec);
+                        if outer.reversed && !remapped_kfs.is_empty() {
+                            let total_t = slice_dur_inner / outer_abs_speed;
+                            for kf in &mut remapped_kfs {
+                                kf.timeline_sec = (total_t - kf.timeline_sec).max(0.0);
+                                std::mem::swap(&mut kf.ease_in_sec, &mut kf.ease_out_sec);
+                            }
+                            remapped_kfs.reverse();
                         }
-                        remapped_kfs.reverse();
+                        flat.speed_keyframes = remapped_kfs;
                     }
-                    flat.speed_keyframes = remapped_kfs;
                 }
             }
             flat.enabled = outer.enabled && inner.enabled;
@@ -1577,5 +1605,137 @@ mod tests {
         assert_eq!(clips[1].end_frame, 75);
         assert_eq!(clips[1].source_in_frame, 42);
         assert_eq!(clips[1].speed_percent, 0.0);
+    }
+
+    #[test]
+    fn flatten_inverted_outer_range_does_not_panic_and_speed_ramp_slice_updates_source_and_speed() {
+        use crate::SpeedKeyframe;
+
+        // Inner clip at 25fps: 0..200f (0s..8s) with a ramp:
+        //   0s..4s: 100% (source 0s..4s)
+        //   4s..8s: 200% (source 4s..12s)
+        // Average speed on the clip is 150%, while slicing 4s..8s falls strictly inside the 200% segment.
+        let mut ramp_clip = Clip {
+            id: "inner-ramp".into(),
+            name: "RampClip".into(),
+            media_id: "m1".into(),
+            media_path: "/Media/Ramp.mov".into(),
+            media_kind: MediaKind::Video,
+            source_kind: ClipSourceKind::Media,
+            start_frame: 0,
+            end_frame: 200,
+            source_in_frame: 0,
+            source_out_frame: 300,
+            source_fps: Rational::FPS_25,
+            speed_percent: 150.0,
+            speed_keyframes: vec![
+                SpeedKeyframe {
+                    timeline_sec: 0.0,
+                    source_sec: 0.0,
+                    ..Default::default()
+                },
+                SpeedKeyframe {
+                    timeline_sec: 4.0,
+                    source_sec: 4.0,
+                    ..Default::default()
+                },
+                SpeedKeyframe {
+                    timeline_sec: 8.0,
+                    source_sec: 12.0,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        ramp_clip.enabled = true;
+
+        let inner_seq = Sequence {
+            id: "inner-seq".into(),
+            name: "InnerSeq".into(),
+            kind: SequenceKind::Timeline,
+            width: 1920,
+            height: 1080,
+            frame_rate: Rational::FPS_25,
+            duration_frames: 200,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![make_track(1, "V1", TrackKind::Video, vec![ramp_clip])],
+            audio_tracks: Vec::new(),
+            subtitle_tracks: Vec::new(),
+            audio_buses: Vec::new(),
+            markers: Vec::new(),
+            metadata: BTreeMap::new(),
+        };
+
+        // Outer 1: malformed inverted clip (end_frame < start_frame) must not panic
+        let inverted_outer = Clip {
+            id: "outer-inverted".into(),
+            name: "Inverted".into(),
+            media_id: "inner-seq".into(),
+            source_kind: ClipSourceKind::NestedSequence,
+            start_frame: 50,
+            end_frame: 10,
+            source_in_frame: 0,
+            source_out_frame: 50,
+            source_fps: Rational::FPS_25,
+            speed_percent: 100.0,
+            enabled: true,
+            ..Default::default()
+        };
+
+        // Outer 2: slices inner 100..200 (4s..8s, the 200% segment -> source 100..300)
+        let ramp_slice_outer = Clip {
+            id: "outer-slice".into(),
+            name: "Slice".into(),
+            media_id: "inner-seq".into(),
+            source_kind: ClipSourceKind::NestedSequence,
+            start_frame: 0,
+            end_frame: 100,
+            source_in_frame: 100,
+            source_out_frame: 200,
+            source_fps: Rational::FPS_25,
+            speed_percent: 100.0,
+            enabled: true,
+            ..Default::default()
+        };
+
+        let parent_seq = Sequence {
+            id: "parent-seq".into(),
+            name: "Parent".into(),
+            kind: SequenceKind::Timeline,
+            width: 1920,
+            height: 1080,
+            frame_rate: Rational::FPS_25,
+            duration_frames: 100,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![make_track(
+                1,
+                "V1",
+                TrackKind::Video,
+                vec![inverted_outer, ramp_slice_outer],
+            )],
+            audio_tracks: Vec::new(),
+            subtitle_tracks: Vec::new(),
+            audio_buses: Vec::new(),
+            markers: Vec::new(),
+            metadata: BTreeMap::new(),
+        };
+
+        let mut project = Project {
+            sequences: vec![inner_seq, parent_seq],
+            ..Default::default()
+        };
+
+        flatten_nested_and_multicam_clips(&mut project);
+        let parent = project.sequences.iter().find(|s| s.id == "parent-seq").unwrap();
+        let clips = &parent.video_tracks[0].clips;
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].source_in_frame, 100, "4s at 25fps = frame 100");
+        assert_eq!(clips[0].source_out_frame, 300, "12s at 25fps = frame 300");
+        assert!((clips[0].speed_percent - 200.0).abs() < 1e-3);
+        assert!(clips[0].speed_keyframes.is_empty());
     }
 }

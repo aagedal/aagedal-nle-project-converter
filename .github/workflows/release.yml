@@ -17,8 +17,30 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  verify:
+    name: Verify tag & tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify release tag matches Cargo.toml version
+        env:
+          TAG_NAME: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          VERSION="$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' Cargo.toml)"
+          if [[ "$TAG_NAME" != "v${VERSION}" ]]; then
+            echo "Release tag '${TAG_NAME}' does not match Cargo.toml version 'v${VERSION}'" >&2
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-verify
+      - name: Run workspace test suite (non-GUI)
+        run: cargo test --workspace --exclude nle-gui
+
   package-macos:
     name: macOS (${{ matrix.target }})
+    needs: [verify]
     strategy:
       fail-fast: false
       matrix:
@@ -49,7 +71,8 @@ jobs:
             dist/*.zip
 
   package-cli:
-    name: CLI (${{ matrix.target }})
+    name: CLI & MCP (${{ matrix.target }})
+    needs: [verify]
     strategy:
       fail-fast: false
       matrix:
@@ -69,9 +92,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-cli-${{ matrix.target }}
-      - name: Build CLI release binary
-        run: cargo build --release -p nle-cli --target ${{ matrix.target }}
-      - name: Archive CLI release (Linux)
+      - name: Build CLI & MCP release binaries
+        run: cargo build --release -p nle-cli -p nle-mcp --target ${{ matrix.target }}
+      - name: Archive CLI & MCP release (Linux)
         if: runner.os == 'Linux'
         shell: bash
         run: |
@@ -79,9 +102,10 @@ jobs:
           STAGE="dist/nle-convert-${VERSION}-${{ matrix.target }}"
           mkdir -p "$STAGE"
           cp "target/${{ matrix.target }}/release/nle-convert" "$STAGE/"
+          cp "target/${{ matrix.target }}/release/nle-mcp" "$STAGE/"
           cp LICENSE THIRD_PARTY_NOTICES.md README.md "$STAGE/"
           tar -czf "dist/nle-convert-${VERSION}-${{ matrix.target }}.tar.gz" -C dist "$(basename "$STAGE")"
-      - name: Archive CLI release (Windows)
+      - name: Archive CLI & MCP release (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -89,6 +113,7 @@ jobs:
           $stage = "dist\nle-convert-$version-${{ matrix.target }}"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "target\${{ matrix.target }}\release\nle-convert.exe" $stage
+          Copy-Item "target\${{ matrix.target }}\release\nle-mcp.exe" $stage
           Copy-Item LICENSE, THIRD_PARTY_NOTICES.md, README.md $stage
           Compress-Archive -Path "$stage\*" -DestinationPath "dist\nle-convert-$version-${{ matrix.target }}.zip" -Force
       - name: Upload CLI artifacts

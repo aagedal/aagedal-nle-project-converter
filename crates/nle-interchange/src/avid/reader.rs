@@ -518,7 +518,9 @@ fn find_first_sclp_in_comp_inner(
         return None;
     }
     let obj = doc.get(comp_ref)?;
-    let res = match &obj.class_id {
+    // Keep `comp_ref` permanently in `visited` when returning `None` (negative memoization)
+    // so DAG-shared `SEQU` graphs cannot cause exponential $2^N$ backtracking.
+    match &obj.class_id {
         b"SCLP" => parse_sclp(&obj.body, doc.endian).ok(),
         b"SEQU" => {
             let sequ = parse_sequ(&obj.body, doc.endian).ok()?;
@@ -527,9 +529,7 @@ fn find_first_sclp_in_comp_inner(
                 .find_map(|&cr| find_first_sclp_in_comp_inner(doc, cr, visited, depth + 1))
         }
         _ => None,
-    };
-    visited.remove(&comp_ref);
-    res
+    }
 }
 
 fn extract_mob_file_path(doc: &AObjDoc, mob: &CmpoObj) -> Option<String> {
@@ -1017,7 +1017,6 @@ fn unwrap_segment_inner(
             // Check if this TKFX is an Avid Titler+ / Title generator
             if is_title_effect(doc, &tkfx) {
                 let title = parse_titler_plus(doc, &tkfx);
-                visited.remove(&comp_ref);
                 return Some(UnwrappedSegment {
                     length: len,
                     sclp: None,
@@ -1066,7 +1065,7 @@ fn unwrap_segment_inner(
         }
         _ => None,
     };
-    visited.remove(&comp_ref);
+    // Keep `comp_ref` permanently in `visited` to prevent exponential DAG backtracking.
     res
 }
 
@@ -1079,11 +1078,12 @@ fn unwrap_segment_from_track_comp(
     depth: usize,
 ) -> Option<UnwrappedSegment> {
     const MAX_AVID_SEG_DEPTH: usize = 64;
-    if depth >= MAX_AVID_SEG_DEPTH || !visited.insert(comp_ref) {
+    if depth >= MAX_AVID_SEG_DEPTH || visited.contains(&comp_ref) {
         return None;
     }
     let obj = doc.get(comp_ref)?;
-    let res = if &obj.class_id == b"SEQU" {
+    if &obj.class_id == b"SEQU" {
+        visited.insert(comp_ref);
         let sequ = parse_sequ(&obj.body, doc.endian).ok()?;
         sequ.components.iter().find_map(|&cr| {
             let co = doc.get(cr)?;
@@ -1094,11 +1094,8 @@ fn unwrap_segment_from_track_comp(
             }
         })
     } else {
-        visited.remove(&comp_ref);
-        return unwrap_segment_inner(doc, comp_ref, seq_fps, fx_counter, visited, depth + 1);
-    };
-    visited.remove(&comp_ref);
-    res
+        unwrap_segment_inner(doc, comp_ref, seq_fps, fx_counter, visited, depth + 1)
+    }
 }
 
 fn attach_tkfx_effect(

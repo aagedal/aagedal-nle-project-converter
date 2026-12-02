@@ -14,7 +14,6 @@ use nle_core::{
 };
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::File;
 use std::io::Write;
 use std::path::Path;
 use uuid::Uuid;
@@ -73,20 +72,16 @@ pub fn write_prproj_file(
     let (xml, mut report) = build_prproj_xml(project, options)?;
     report.output_path = output_path.to_string_lossy().into_owned();
 
-    if let Some(parent) = output_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-
-    let file = File::create(output_path)?;
-    let mut encoder = GzEncoder::new(file, Compression::default());
-    encoder
-        .write_all(xml.as_bytes())
-        .map_err(|e| NleError::Archive(format!("Failed to gzip .prproj: {e}")))?;
-    encoder
-        .finish()
-        .map_err(|e| NleError::Archive(format!("Failed to finish gzip .prproj: {e}")))?;
+    nle_core::atomic_write_with(output_path, |file| -> NleResult<()> {
+        let mut encoder = GzEncoder::new(file, Compression::default());
+        encoder
+            .write_all(xml.as_bytes())
+            .map_err(|e| NleError::Archive(format!("Failed to gzip .prproj: {e}")))?;
+        encoder
+            .finish()
+            .map_err(|e| NleError::Archive(format!("Failed to finish gzip .prproj: {e}")))?;
+        Ok(())
+    })?;
 
     Ok(report)
 }
@@ -195,7 +190,6 @@ struct SeqHandle {
 
 struct PrprojBuilder<'a> {
     options: &'a ConversionOptions,
-    source_format: NleFormat,
     next_id: u64,
     xml_out: String,
     /// Media lookup by asset ID, and fallback lookup by normalized path.
@@ -209,14 +203,13 @@ struct PrprojBuilder<'a> {
 }
 
 impl<'a> PrprojBuilder<'a> {
-    fn new(project: &Project, options: &'a ConversionOptions) -> Self {
+    fn new(_project: &Project, options: &'a ConversionOptions) -> Self {
         let mut xml_out = String::with_capacity(64 * 1024);
         xml_out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n");
         xml_out.push_str("<PremiereData Version=\"3\">\n");
         xml_out.push_str("\t<Project ObjectRef=\"1\" />\n");
         Self {
             options,
-            source_format: project.source_format,
             next_id: 2, // ObjectID 1 is reserved for <Project ObjectID="1">
             xml_out,
             media_by_id: HashMap::new(),
@@ -3486,7 +3479,7 @@ impl<'a> PrprojBuilder<'a> {
         clip: &Clip,
         seq_fps: Rational,
         timeline_dur_ticks: i64,
-        asset_dur_ticks: i64,
+        _asset_dur_ticks: i64,
     ) -> (i64, i64, String, String) {
         let is_reversed = clip.reversed || clip.speed_percent < 0.0;
         let abs_speed = clip.speed_percent.abs();
@@ -3519,11 +3512,8 @@ impl<'a> PrprojBuilder<'a> {
         let source_span = ((timeline_dur_ticks as f64) * speed_factor)
             .round()
             .max(1.0) as i64;
-        let resolve_record_domain_in = self.source_format == NleFormat::DaVinciResolve
-            && !is_freeze
-            && clip.speed_keyframes.is_empty();
-        // `nle-resolve/src/reader.rs` already scales Resolve's `<In>` into `clip.source_fps` frames,
-        // so always convert `clip.source_in_frame` at `clip.source_fps` when valid.
+        // All format readers (including `nle-resolve`) normalize `clip.source_in_frame` into
+        // canonical source-media frames at `clip.source_fps`.
         let in_rate = if clip.source_fps.num > 0 && clip.source_fps.den > 0 {
             clip.source_fps
         } else {
@@ -3531,23 +3521,7 @@ impl<'a> PrprojBuilder<'a> {
         };
         let raw_in_ticks = in_rate.frames_to_adobe_ticks(clip.source_in_frame.max(0));
 
-        // Resolve stores <In> in record-domain frames for constant-speed retimed clips and from-end
-        // for reversed clips. Freeze frames and sliced speed-ramp curves already decoded their exact
-        // source media frame in `source_in_frame`.
-        let (in_ticks, out_ticks) = if resolve_record_domain_in {
-            let scaled_in = ((raw_in_ticks as f64) * speed_factor).round() as i64;
-            if is_reversed && asset_dur_ticks > 0 {
-                let out_t = (asset_dur_ticks - scaled_in).max(source_span);
-                let in_t = (out_t - source_span).max(0);
-                (in_t, out_t)
-            } else {
-                (scaled_in.max(0), scaled_in.max(0) + source_span)
-            }
-        } else {
-            (raw_in_ticks, raw_in_ticks + source_span)
-        };
-
-        (in_ticks, out_ticks, speed_xml, reverse_xml)
+        (raw_in_ticks, raw_in_ticks.saturating_add(source_span), speed_xml, reverse_xml)
     }
 
     fn clip_label_xml(&self, clip: &Clip, is_container: bool) -> String {

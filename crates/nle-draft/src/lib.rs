@@ -342,4 +342,483 @@ mod tests {
         assert_eq!(clamped.report.warning_count, 1);
         assert_eq!(clamped.project.sequences[0].duration_frames, 750);
     }
+
+    #[test]
+    fn non_25fps_audio_only_asset_rescales_duration_and_multicam_tc() {
+        // 30fps video + audio-only BWF WAV whose manifest entry has `fps: None` and 25fps fields
+        let manifest = MediaManifest {
+            schema_version: 1,
+            media_root: "/shoot30".into(),
+            assets: vec![
+                AssetEntry {
+                    path: "CamA.mov".into(),
+                    absolute_path: Some("/shoot30/CamA.mov".into()),
+                    kind: MediaKind::Video,
+                    duration_sec: 120.0,
+                    duration_frames: 3600,
+                    fps: Some("30".into()),
+                    width: 1920,
+                    height: 1080,
+                    pixel_aspect_ratio: Some(1.0),
+                    rotation_deg: None,
+                    start_tc: Some("01:00:00:00".into()),
+                    start_tc_frame: 108_000, // 3600s @ 30fps
+                    has_embedded_tc: true,
+                    audio_channels: 2,
+                    audio_sample_rate: 48_000,
+                    video_codec: Some("prores".into()),
+                    audio_codec: Some("pcm".into()),
+                    color_space: None,
+                    is_vfr: false,
+                    transcript: None,
+                    metadata: BTreeMap::new(),
+                },
+                AssetEntry {
+                    path: "Zoom.wav".into(),
+                    absolute_path: Some("/shoot30/Zoom.wav".into()),
+                    kind: MediaKind::Audio,
+                    duration_sec: 120.0,
+                    duration_frames: 3000, // 120s @ hardcoded 25fps from prober
+                    fps: None,
+                    width: 0,
+                    height: 0,
+                    pixel_aspect_ratio: None,
+                    rotation_deg: None,
+                    start_tc: Some("01:00:00:00".into()),
+                    start_tc_frame: 90_000, // 3600s @ hardcoded 25fps from prober
+                    has_embedded_tc: true,
+                    audio_channels: 2,
+                    audio_sample_rate: 48_000,
+                    video_codec: None,
+                    audio_codec: Some("Linear PCM".into()),
+                    color_space: None,
+                    is_vfr: false,
+                    transcript: None,
+                    metadata: BTreeMap::new(),
+                },
+            ],
+            unpaired_transcripts: Vec::new(),
+            timecode_sync_groups: Vec::new(),
+            warnings: Vec::new(),
+        };
+
+        let spec_json = r#"{
+            "schema_version": 1,
+            "multicams": [{
+                "id": "mc_30",
+                "name": "MC30",
+                "sync": "timecode",
+                "default_audio_angle": "Zoom",
+                "angles": [
+                    { "name": "Cam A", "media": "CamA.mov" },
+                    { "name": "Zoom", "media": "Zoom.wav", "video": false, "audio": true }
+                ]
+            }],
+            "sequences": [{
+                "name": "Main30",
+                "spine": [
+                    { "multicam": "mc_30", "angle": "Cam A", "in": 105.0, "out": 115.0 }
+                ]
+            }]
+        }"#;
+        let spec: DraftSpec = serde_json::from_str(spec_json).unwrap();
+        let compiled = compile_draft(
+            &spec,
+            &manifest,
+            Path::new("/shoot30"),
+            CompileOptions::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            compiled.report.error_count, 0,
+            "diagnostics: {:?}",
+            compiled.report.diagnostics
+        );
+
+        let wav_asset = compiled
+            .project
+            .media_assets
+            .iter()
+            .find(|a| a.name == "Zoom.wav")
+            .unwrap();
+        assert_eq!(wav_asset.frame_rate, Rational::FPS_30);
+        assert_eq!(wav_asset.duration_frames, 3600);
+        assert_eq!(wav_asset.source_tc_frame, 108_000);
+
+        // Both angles started at 01:00:00:00 -> both must align at frame 0 in the multicam!
+        let mc = compiled
+            .project
+            .sequences
+            .iter()
+            .find(|s| s.id == "mc_30")
+            .unwrap();
+        assert_eq!(mc.video_tracks[0].clips[0].start_frame, 0);
+        let zoom_track = mc
+            .audio_tracks
+            .iter()
+            .find(|t| t.name == "Zoom")
+            .unwrap();
+        assert_eq!(zoom_track.clips[0].start_frame, 0);
+        assert_eq!(zoom_track.clips[0].end_frame, 3600);
+    }
+
+    #[test]
+    fn multicam_auto_subtitles_preserve_transcribed_angle_lead_in_offset() {
+        let dir = std::env::temp_dir().join(format!(
+            "aagedal_draft_mc_sub_offset_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Transcribed audio begins speaking at 0.0s..2.0s of its own WAV file.
+        let srt_path = dir.join("Zoom.srt");
+        std::fs::write(
+            &srt_path,
+            "1\n00:00:00,000 --> 00:00:02,000\nHello delayed world\n",
+        )
+        .unwrap();
+
+        // CamA starts at 01:00:00:00 (frame 90_000 @ 25fps); Zoom WAV starts 5s LATER at 01:00:05:00 (90_125).
+        let manifest = MediaManifest {
+            schema_version: 1,
+            media_root: dir.to_string_lossy().into_owned(),
+            assets: vec![
+                AssetEntry {
+                    path: "CamA.mov".into(),
+                    absolute_path: Some(dir.join("CamA.mov").to_string_lossy().into_owned()),
+                    kind: MediaKind::Video,
+                    duration_sec: 30.0,
+                    duration_frames: 750,
+                    fps: Some("25".into()),
+                    width: 1920,
+                    height: 1080,
+                    pixel_aspect_ratio: Some(1.0),
+                    rotation_deg: None,
+                    start_tc: Some("01:00:00:00".into()),
+                    start_tc_frame: 90_000,
+                    has_embedded_tc: true,
+                    audio_channels: 2,
+                    audio_sample_rate: 48_000,
+                    video_codec: None,
+                    audio_codec: None,
+                    color_space: None,
+                    is_vfr: false,
+                    transcript: None,
+                    metadata: BTreeMap::new(),
+                },
+                AssetEntry {
+                    path: "Zoom.wav".into(),
+                    absolute_path: Some(dir.join("Zoom.wav").to_string_lossy().into_owned()),
+                    kind: MediaKind::Audio,
+                    duration_sec: 25.0,
+                    duration_frames: 625,
+                    fps: None,
+                    width: 0,
+                    height: 0,
+                    pixel_aspect_ratio: None,
+                    rotation_deg: None,
+                    start_tc: Some("01:00:05:00".into()),
+                    start_tc_frame: 90_125,
+                    has_embedded_tc: true,
+                    audio_channels: 2,
+                    audio_sample_rate: 48_000,
+                    video_codec: None,
+                    audio_codec: None,
+                    color_space: None,
+                    is_vfr: false,
+                    transcript: Some("Zoom.srt".into()),
+                    metadata: BTreeMap::new(),
+                },
+            ],
+            unpaired_transcripts: Vec::new(),
+            timecode_sync_groups: vec![TimecodeSyncGroup {
+                group_id: "sg-1".into(),
+                start_tc: "01:00:00:00".into(),
+                end_tc: "01:00:30:00".into(),
+                assets: vec!["CamA.mov".into(), "Zoom.wav".into()],
+            }],
+            warnings: Vec::new(),
+        };
+
+        // 1. Starter DraftSpec from `init_draft_from_manifest` exposes the angle's transcript
+        // and `compile_multicam` must still apply the angle's +5s synced multicam offset.
+        let init_spec = init_draft_from_manifest(&manifest, &InitDraftOptions::default());
+        assert_eq!(init_spec.multicams.len(), 1);
+        assert_eq!(
+            init_spec.multicams[0].transcript.as_deref(),
+            Some("Zoom.srt")
+        );
+
+        let compiled_init =
+            compile_draft(&init_spec, &manifest, &dir, CompileOptions::default(), None).unwrap();
+        assert_eq!(compiled_init.report.error_count, 0);
+        let init_seq = compiled_init
+            .project
+            .sequences
+            .iter()
+            .find(|s| s.kind == SequenceKind::Timeline)
+            .unwrap();
+        let cue = &init_seq.subtitle_tracks[0].cues[0];
+        // Zoom starts +5s (frame 125) into the multicam, so a 0..2s WAV cue must land at frames 125..175!
+        assert_eq!(cue.start_frame, 125);
+        assert_eq!(cue.end_frame, 175);
+
+        // 2. Explicit `video_tracks` V1 placement must also honor the +5s multicam transcript offset
+        let vt_spec_json = r#"{
+            "schema_version": 1,
+            "multicams": [{
+                "id": "mc_1",
+                "name": "MC1",
+                "sync": "timecode",
+                "default_audio_angle": "Zoom",
+                "angles": [
+                    { "name": "CamA", "media": "CamA.mov" },
+                    { "name": "Zoom", "media": "Zoom.wav", "video": false, "audio": true }
+                ]
+            }],
+            "sequences": [{
+                "name": "ExplicitVT",
+                "video_tracks": [{
+                    "index": 1,
+                    "clips": [{ "multicam": "mc_1", "angle": "CamA", "at": 0.0, "in": 0.0, "out": 20.0 }]
+                }],
+                "subtitles": [{ "name": "Subs", "auto_from_transcripts": true }]
+            }]
+        }"#;
+        let vt_spec: DraftSpec = serde_json::from_str(vt_spec_json).unwrap();
+        let compiled_vt =
+            compile_draft(&vt_spec, &manifest, &dir, CompileOptions::default(), None).unwrap();
+        assert_eq!(compiled_vt.report.error_count, 0);
+        let vt_seq = compiled_vt
+            .project
+            .sequences
+            .iter()
+            .find(|s| s.name == "ExplicitVT")
+            .unwrap();
+        assert_eq!(vt_seq.subtitle_tracks[0].cues[0].start_frame, 125);
+        assert_eq!(vt_seq.subtitle_tracks[0].cues[0].end_frame, 175);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compile_fixes_duplicate_seq_ids_multicam_offsets_cuts_synthetic_markers_and_freeze() {
+        let manifest = MediaManifest {
+            schema_version: 1,
+            media_root: "/shoot".into(),
+            assets: vec![
+                AssetEntry {
+                    path: "CamA.mov".into(),
+                    absolute_path: Some("/shoot/CamA.mov".into()),
+                    kind: MediaKind::Video,
+                    duration_sec: 10.0,
+                    duration_frames: 250,
+                    fps: Some("25".into()),
+                    width: 1920,
+                    height: 1080,
+                    pixel_aspect_ratio: None,
+                    rotation_deg: None,
+                    start_tc: Some("01:00:00:00".into()),
+                    start_tc_frame: 90_000,
+                    has_embedded_tc: true,
+                    audio_channels: 2,
+                    audio_sample_rate: 48_000,
+                    video_codec: None,
+                    audio_codec: None,
+                    color_space: None,
+                    is_vfr: false,
+                    transcript: None,
+                    metadata: BTreeMap::new(),
+                },
+                AssetEntry {
+                    path: "CamB.mov".into(),
+                    absolute_path: Some("/shoot/CamB.mov".into()),
+                    kind: MediaKind::Video,
+                    duration_sec: 10.0,
+                    duration_frames: 250,
+                    fps: Some("25".into()),
+                    width: 1920,
+                    height: 1080,
+                    pixel_aspect_ratio: None,
+                    rotation_deg: None,
+                    start_tc: Some("01:00:00:00".into()),
+                    start_tc_frame: 90_000,
+                    has_embedded_tc: true,
+                    audio_channels: 2,
+                    audio_sample_rate: 48_000,
+                    video_codec: None,
+                    audio_codec: None,
+                    color_space: None,
+                    is_vfr: false,
+                    transcript: None,
+                    metadata: BTreeMap::new(),
+                },
+                AssetEntry {
+                    path: "Voice.wav".into(),
+                    absolute_path: Some("/shoot/Voice.wav".into()),
+                    kind: MediaKind::Audio,
+                    duration_sec: 10.0,
+                    duration_frames: 250,
+                    fps: None,
+                    width: 0,
+                    height: 0,
+                    pixel_aspect_ratio: None,
+                    rotation_deg: None,
+                    start_tc: Some("01:00:00:00".into()),
+                    start_tc_frame: 90_000,
+                    has_embedded_tc: true,
+                    audio_channels: 2,
+                    audio_sample_rate: 48_000,
+                    video_codec: None,
+                    audio_codec: None,
+                    color_space: None,
+                    is_vfr: false,
+                    transcript: None,
+                    metadata: BTreeMap::new(),
+                },
+            ],
+            unpaired_transcripts: Vec::new(),
+            timecode_sync_groups: Vec::new(),
+            warnings: Vec::new(),
+        };
+
+        let spec_json = r#"{
+            "schema_version": 1,
+            "multicams": [{
+                "id": "mc_sync",
+                "name": "SyncMC",
+                "sync": "offset",
+                "default_audio_angle": "Voice",
+                "angles": [
+                    { "name": "CamA", "clips": [{ "media": "CamA.mov", "offset": -2.0 }] },
+                    { "name": "CamB", "clips": [{ "media": "CamB.mov", "offset": 0.0 }] },
+                    { "name": "Voice", "video": false, "audio": true, "clips": [{ "media": "Voice.wav", "offset": 0.0 }] }
+                ]
+            }],
+            "sequences": [
+                {
+                    "id": "main_seq",
+                    "name": "Main",
+                    "fps": 25,
+                    "spine": [
+                        {
+                            "multicam": "mc_sync",
+                            "angle": "CamA",
+                            "in": 0.0,
+                            "out": 6.0,
+                            "cuts": [{ "at": 3.0, "angle": "CamB", "audio_angle": "CamB" }]
+                        },
+                        {
+                            "media": "Voice.wav",
+                            "in": 0.0,
+                            "out": 2.0,
+                            "note": "AudioOnlyNote",
+                            "markers": [{ "at": 1.0, "name": "AudioMk" }]
+                        },
+                        {
+                            "media": "CamA.mov",
+                            "in": 9.96,
+                            "duration": 3.0,
+                            "speed": 0.0
+                        }
+                    ],
+                    "video_tracks": [
+                        {
+                            "index": 2,
+                            "clips": [
+                                {
+                                    "at": 0.0,
+                                    "duration": 2.0,
+                                    "title": { "text": "Hello" },
+                                    "markers": [{ "at": 0.5, "name": "TitleMk" }],
+                                    "transition_in": { "kind": "cross_dissolve", "duration": 0.4 }
+                                },
+                                {
+                                    "at": 3.0,
+                                    "duration": 2.0,
+                                    "adjustment": true,
+                                    "markers": [{ "at": 0.5, "name": "AdjMk" }],
+                                    "transition_in": { "kind": "cross_dissolve", "duration": 0.4 }
+                                },
+                                {
+                                    "at": 6.0,
+                                    "multicam": "mc_sync",
+                                    "angle": "CamA",
+                                    "in": 0.0,
+                                    "out": 2.0,
+                                    "audio": true,
+                                    "audio_track": 2
+                                }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "id": "main_seq",
+                    "name": "DuplicateId"
+                }
+            ]
+        }"#;
+
+        let spec: DraftSpec = serde_json::from_str(spec_json).unwrap();
+        let compiled =
+            compile_draft(&spec, &manifest, Path::new("/shoot"), CompileOptions::default(), None)
+                .unwrap();
+
+        // Duplicate sequence ID reported as DUPLICATE_SEQUENCE_ID error (and only 1 error total!)
+        assert_eq!(compiled.report.error_count, 1, "diags: {:?}", compiled.report.diagnostics);
+        assert!(
+            compiled
+                .report
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "DUPLICATE_SEQUENCE_ID")
+        );
+
+        // Multicam negative offset shifted all angles uniformly by +2s (+50 frames)
+        let mc = compiled
+            .project
+            .sequences
+            .iter()
+            .find(|s| s.id == "mc_sync")
+            .unwrap();
+        assert_eq!(mc.video_tracks[0].clips[0].start_frame, 0);
+        assert_eq!(mc.video_tracks[1].clips[0].start_frame, 50);
+        assert_eq!(mc.audio_tracks[2].clips[0].start_frame, 50);
+
+        let main = compiled
+            .project
+            .sequences
+            .iter()
+            .find(|s| s.id == "main_seq")
+            .unwrap();
+
+        // Multicam cuts first segment inherits default_audio_angle ("Voice"), second switches to "CamB"
+        assert_eq!(main.audio_tracks[0].clips[0].active_angle.as_deref(), Some("Voice"));
+        assert_eq!(main.audio_tracks[0].clips[1].active_angle.as_deref(), Some("CamB"));
+
+        // Audio-only spine clip carries note + marker
+        let audio_only = &main.audio_tracks[0].clips[2];
+        assert!(audio_only.markers.iter().any(|m| m.name == "AudioOnlyNote"));
+        assert!(audio_only.markers.iter().any(|m| m.name == "AudioMk"));
+
+        // Freeze frame at last frame (9.96s = frame 249 of 250) with duration 3.0s succeeded with src_span = 1
+        let freeze = main.video_tracks[0].clips.last().unwrap();
+        assert_eq!(freeze.source_in_frame, 249);
+        assert_eq!(freeze.source_out_frame, 250);
+        assert_eq!(freeze.end_frame - freeze.start_frame, 75);
+
+        // Title and AdjustmentLayer emitted markers and transitions
+        let v2 = &main.video_tracks[1];
+        assert_eq!(v2.clips[0].markers.len(), 1);
+        assert_eq!(v2.clips[0].markers[0].name, "TitleMk");
+        assert_eq!(v2.clips[1].markers.len(), 1);
+        assert_eq!(v2.clips[1].markers[0].name, "AdjMk");
+        assert_eq!(v2.transitions.len(), 2);
+
+        // VideoClipSpec multicam audio:true used default_audio_angle ("Voice") instead of video angle ("CamA")
+        let a2 = main.audio_tracks.iter().find(|t| t.index == 2).unwrap();
+        assert_eq!(a2.clips[0].active_angle.as_deref(), Some("Voice"));
+    }
 }

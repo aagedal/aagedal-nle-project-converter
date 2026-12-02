@@ -6,7 +6,7 @@ use nle_core::{
     SubtitleTrack, TextAlignment, TextStyle, TitleData, TitleKind, Track, TrackKind, Transition,
     frames_to_timecode, slice_speed_curve, timecode_to_frames,
 };
-use roxmltree::{Document, Node, ParsingOptions};
+use roxmltree::{Document, Node};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -48,11 +48,8 @@ pub(crate) fn parse_kdenlive_str_with_base(
     default_name: &str,
     project_file_path: Option<&Path>,
 ) -> NleResult<Project> {
-    let opts = ParsingOptions {
-        allow_dtd: true,
-        ..Default::default()
-    };
-    let doc = Document::parse_with_options(xml, opts)
+    let cleaned = nle_core::strip_safe_xml_doctype(xml)?;
+    let doc = Document::parse_with_options(&cleaned, crate::SAFE_XML_OPTIONS)
         .map_err(|e| NleError::Xml(format!("Invalid Kdenlive MLT XML document: {e}")))?;
 
     let root = doc.root_element();
@@ -761,11 +758,14 @@ fn parse_producer_node(
         .or_else(|| out_frames.map(|o| (o + 1).max(0)))
         .unwrap_or(0);
 
-    // Stream inspection (video/audio codecs, total audio channels, sample rate)
+    // Stream inspection (video/audio codecs, total audio channels, sample rate).
+    // Cap `nb_streams` to prevent a crafted `<property name="meta.media.nb_streams">u64::MAX` CPU hang.
     let nb_streams = props
         .get("meta.media.nb_streams")
         .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .min(props.len())
+        .min(256);
 
     let mut has_video_stream = false;
     let mut has_audio_stream = false;
@@ -1432,7 +1432,7 @@ fn parse_sequence_tractor(
             continue;
         };
         let start_frame = in_f.max(0);
-        let end_frame = (out_f + 1).max(start_frame);
+        let end_frame = out_f.saturating_add(1).max(start_frame);
         if end_frame <= start_frame {
             continue;
         }
@@ -1625,15 +1625,15 @@ fn parse_track_tractor(
             continue;
         };
         let start_frame = in_f.max(0);
-        let end_frame = (out_f + 1).max(start_frame);
+        let end_frame = out_f.saturating_add(1).max(start_frame);
         if end_frame <= start_frame {
             continue;
         }
         let cut_offset = tprops
             .get("kdenlive:mixcut")
             .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or((end_frame - start_frame) / 2);
-        let cut_frame = (start_frame + cut_offset).clamp(start_frame, end_frame);
+            .unwrap_or(end_frame.saturating_sub(start_frame) / 2);
+        let cut_frame = start_frame.saturating_add(cut_offset).clamp(start_frame, end_frame);
         mix_cuts.push((start_frame, end_frame, cut_frame));
 
         let mlt_svc = tprops.get("mlt_service").map(String::as_str).unwrap_or("");
@@ -1757,7 +1757,7 @@ fn parse_playlist_clips(
                 if let Some(len_str) = child.attribute("length")
                     && let Some(len_f) = parse_mlt_time_to_frames(len_str, seq_fps)
                 {
-                    cursor_frame += len_f.max(0);
+                    cursor_frame = cursor_frame.saturating_add(len_f.max(0));
                 }
             }
             "entry" => {
@@ -1775,13 +1775,13 @@ fn parse_playlist_clips(
                     .and_then(|s| parse_mlt_time_to_frames(s, seq_fps))
                     .or_else(|| pinfo_opt.and_then(|p| p.out_frames))
                     .unwrap_or(in_f);
-                let dur_f = (out_f - in_f + 1).max(0);
+                let dur_f = out_f.saturating_sub(in_f).saturating_add(1).max(0);
                 if dur_f == 0 {
                     continue;
                 }
 
                 let start_frame = cursor_frame;
-                let end_frame = start_frame + dur_f;
+                let end_frame = start_frame.saturating_add(dur_f);
                 cursor_frame = end_frame;
 
                 let entry_props = collect_props(child);

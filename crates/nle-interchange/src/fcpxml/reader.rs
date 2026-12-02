@@ -8,7 +8,7 @@ use nle_core::{
     TextAlignment, TextStyle, TitleData, TitleKind, Track, TrackKind, Transition,
     frames_to_timecode,
 };
-use roxmltree::{Document, Node, ParsingOptions};
+use roxmltree::{Document, Node};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -97,11 +97,8 @@ fn resolve_fcpxml_input(path: &Path) -> NleResult<(PathBuf, String)> {
 
 /// Parse an FCPXML (1.8–1.13+) document string into the canonical `Project` IR.
 pub fn parse_fcpxml_str(xml: &str, default_name: &str) -> NleResult<Project> {
-    let opts = ParsingOptions {
-        allow_dtd: true,
-        ..Default::default()
-    };
-    let doc = Document::parse_with_options(xml, opts)
+    let cleaned = nle_core::strip_safe_xml_doctype(xml)?;
+    let doc = Document::parse_with_options(&cleaned, crate::SAFE_XML_OPTIONS)
         .map_err(|e| NleError::Xml(format!("Invalid FCPXML document: {e}")))?;
 
     let root = doc.root_element();
@@ -882,6 +879,10 @@ impl ParseContext {
         tb: &mut TrackBuilder,
         markers: &mut Vec<Marker>,
     ) {
+        if tb.depth >= MAX_FCPXML_DEPTH {
+            return;
+        }
+        tb.depth += 1;
         let children: Vec<Node<'_, '_>> =
             spine_node.children().filter(|n| n.is_element()).collect();
         let is_secondary = spine_lane != 0;
@@ -928,6 +929,7 @@ impl ParseContext {
                 cursor = elem_offset + elem_dur;
             }
         }
+        tb.depth -= 1;
     }
 
     fn parse_timeline_item(
@@ -938,6 +940,10 @@ impl ParseContext {
         tb: &mut TrackBuilder,
         markers: &mut Vec<Marker>,
     ) {
+        if tb.depth >= MAX_FCPXML_DEPTH {
+            return;
+        }
+        tb.depth += 1;
         let tag = node.tag_name().name();
         match tag {
             "audition" => {
@@ -996,6 +1002,7 @@ impl ParseContext {
             }
             _ => {}
         }
+        tb.depth -= 1;
     }
 
     fn walk_connected_children(
@@ -1178,7 +1185,11 @@ impl ParseContext {
         }
 
         if emit_audio {
-            let pref_a = if lane < 0 { ((-lane) - 1) as usize } else { 0 };
+            let pref_a = if lane < 0 {
+                lane.unsigned_abs().saturating_sub(1) as usize
+            } else {
+                0
+            };
             let audio_env_start = node
                 .attribute("audioStart")
                 .and_then(FcpTime::parse)
@@ -3468,6 +3479,8 @@ impl ParseContext {
 
 // ── Track Placement Builder ─────────────────────────────────────────────
 
+const MAX_FCPXML_DEPTH: usize = 64;
+
 struct TrackBuilder {
     seq_width: u32,
     seq_height: u32,
@@ -3476,6 +3489,7 @@ struct TrackBuilder {
     video_tracks: Vec<Track>,
     audio_tracks: Vec<Track>,
     subtitle_tracks: BTreeMap<String, SubtitleTrack>,
+    depth: usize,
 }
 
 impl TrackBuilder {
@@ -3488,6 +3502,7 @@ impl TrackBuilder {
             video_tracks: Vec::new(),
             audio_tracks: Vec::new(),
             subtitle_tracks: BTreeMap::new(),
+            depth: 0,
         }
     }
 

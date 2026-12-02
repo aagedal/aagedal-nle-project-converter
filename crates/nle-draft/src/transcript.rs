@@ -96,15 +96,29 @@ pub fn load_transcript_file(path: &Path) -> DraftResult<Transcript> {
 
 /// Parse SubRip (`.srt`) content into a canonical `Transcript`.
 pub fn parse_srt(input: &str) -> Result<Transcript, String> {
-    let cleaned = input.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+    let cleaned = input
+        .trim_start_matches('\u{feff}')
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
     let mut segments = Vec::new();
 
-    for block in cleaned.split("\n\n") {
-        let lines: Vec<&str> = block
-            .lines()
-            .map(str::trim_end)
-            .filter(|l| !l.trim().is_empty())
-            .collect();
+    // Split on any blank/whitespace-only line (handles trailing spaces on blank separators).
+    let mut blocks: Vec<Vec<&str>> = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+    for line in cleaned.split('\n') {
+        if line.trim().is_empty() {
+            if !current.is_empty() {
+                blocks.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(line.trim_end());
+        }
+    }
+    if !current.is_empty() {
+        blocks.push(current);
+    }
+
+    for lines in blocks {
         if lines.is_empty() {
             continue;
         }
@@ -169,41 +183,7 @@ pub fn parse_whisper_json(input: &str) -> Result<Transcript, String> {
     let mut segments = Vec::new();
 
     if let Some(arr) = val.get("segments").and_then(|v| v.as_array()) {
-        for seg in arr {
-            let Some(start) = seg.get("start").and_then(json_num) else {
-                continue;
-            };
-            let Some(end) = seg.get("end").and_then(json_num) else {
-                continue;
-            };
-            let text = seg
-                .get("text")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let mut words = Vec::new();
-            if let Some(w_arr) = seg.get("words").and_then(|v| v.as_array()) {
-                for w in w_arr {
-                    if let Some(parsed) = parse_word_obj(w) {
-                        words.push(parsed);
-                    }
-                }
-            }
-            if end > start && (!text.is_empty() || !words.is_empty()) {
-                let effective_text = if text.is_empty() {
-                    join_words(&words)
-                } else {
-                    text
-                };
-                segments.push(TranscriptSegment {
-                    start_sec: start,
-                    end_sec: end,
-                    text: effective_text,
-                    words,
-                });
-            }
-        }
+        parse_whisper_segments(arr, &mut segments);
     } else if let Some(arr) = val.get("transcription").and_then(|v| v.as_array()) {
         // whisper.cpp JSON format
         for item in arr {
@@ -269,14 +249,68 @@ pub fn parse_whisper_json(input: &str) -> Result<Transcript, String> {
                 words,
             });
         }
+    } else if let Some(arr) = val.as_array() {
+        let looks_like_words = arr.iter().any(|item| item.get("word").is_some())
+            && !arr.iter().any(|item| item.get("words").is_some());
+        if looks_like_words {
+            let words: Vec<TranscriptWord> = arr.iter().filter_map(parse_word_obj).collect();
+            if let (Some(first), Some(last)) = (words.first(), words.last()) {
+                segments.push(TranscriptSegment {
+                    start_sec: first.start_sec,
+                    end_sec: last.end_sec,
+                    text: join_words(&words),
+                    words,
+                });
+            }
+        } else {
+            parse_whisper_segments(arr, &mut segments);
+        }
     } else {
         return Err(
-            "Unrecognized Whisper JSON structure (expected 'segments', 'transcription', or 'words')"
+            "Unrecognized Whisper JSON structure (expected 'segments', 'transcription', 'words', or top-level array)"
                 .into(),
         );
     }
 
     Ok(Transcript { language, segments })
+}
+
+fn parse_whisper_segments(arr: &[serde_json::Value], segments: &mut Vec<TranscriptSegment>) {
+    for seg in arr {
+        let Some(start) = seg.get("start").and_then(json_num) else {
+            continue;
+        };
+        let Some(end) = seg.get("end").and_then(json_num) else {
+            continue;
+        };
+        let text = seg
+            .get("text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let mut words = Vec::new();
+        if let Some(w_arr) = seg.get("words").and_then(|v| v.as_array()) {
+            for w in w_arr {
+                if let Some(parsed) = parse_word_obj(w) {
+                    words.push(parsed);
+                }
+            }
+        }
+        if end > start && (!text.is_empty() || !words.is_empty()) {
+            let effective_text = if text.is_empty() {
+                join_words(&words)
+            } else {
+                text
+            };
+            segments.push(TranscriptSegment {
+                start_sec: start,
+                end_sec: end,
+                text: effective_text,
+                words,
+            });
+        }
+    }
 }
 
 fn parse_word_obj(w: &serde_json::Value) -> Option<TranscriptWord> {
@@ -655,5 +689,34 @@ for the rough cut.
         );
         // Word rounds right onto timeline_end_frame=25; must not panic on clamp(26, 25).
         assert!(cues.is_empty());
+    }
+
+    #[test]
+    fn parses_srt_with_space_blank_lines_and_whisper_top_level_arrays() {
+        // Blank separator line containing spaces + bare CR line endings
+        let srt = "1\r00:00:01,000 --> 00:00:02,500\rFirst cue\r   \r2\r00:00:03,000 --> 00:00:04,500\rSecond cue\r";
+        let tr = parse_srt(srt).unwrap();
+        assert_eq!(tr.segments.len(), 2);
+        assert_eq!(tr.segments[0].text, "First cue");
+        assert_eq!(tr.segments[1].text, "Second cue");
+
+        // Top-level word array
+        let word_arr = r#"[
+            { "start": 0.0, "end": 0.5, "word": "Hello" },
+            { "start": 0.5, "end": 1.0, "word": "world" }
+        ]"#;
+        let tr_w = parse_whisper_json(word_arr).unwrap();
+        assert_eq!(tr_w.segments.len(), 1);
+        assert_eq!(tr_w.segments[0].text, "Hello world");
+        assert_eq!(tr_w.segments[0].words.len(), 2);
+
+        // Top-level segment array
+        let seg_arr = r#"[
+            { "start": 0.0, "end": 2.0, "text": "Part one" },
+            { "start": 2.5, "end": 4.0, "text": "Part two" }
+        ]"#;
+        let tr_s = parse_whisper_json(seg_arr).unwrap();
+        assert_eq!(tr_s.segments.len(), 2);
+        assert_eq!(tr_s.segments[1].text, "Part two");
     }
 }

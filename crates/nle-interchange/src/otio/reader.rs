@@ -349,16 +349,37 @@ pub fn extract_otioz_media(
                 "Unsafe embedded path '{rel_path}' in .otioz bundle"
             )));
         }
-        let target = canon_dest.join(rel);
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
-            let canon_parent = fs::canonicalize(parent)?;
+        // Walk parent directory components one by one, refusing to traverse or create
+        // directories through any pre-existing symlink inside `canon_dest`.
+        let mut cur_dir = canon_dest.clone();
+        if let Some(rel_parent) = rel.parent() {
+            for comp in rel_parent.components() {
+                let Component::Normal(seg) = comp else {
+                    continue;
+                };
+                cur_dir.push(seg);
+                match fs::symlink_metadata(&cur_dir) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                            return Err(NleError::InvalidFormat(format!(
+                                "Symlink or non-directory component detected while extracting '{rel_path}'"
+                            )));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        fs::create_dir(&cur_dir)?;
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            let canon_parent = fs::canonicalize(&cur_dir)?;
             if !canon_parent.starts_with(&canon_dest) {
                 return Err(NleError::InvalidFormat(format!(
                     "Symlink escape detected while extracting '{rel_path}'"
                 )));
             }
         }
+        let target = canon_dest.join(rel);
         if let Ok(meta) = fs::symlink_metadata(&target)
             && meta.file_type().is_symlink()
         {
@@ -2367,19 +2388,26 @@ fn map_otio_transition(raw_name: &str, tr_type: &str, track_kind: TrackKind) -> 
 }
 
 fn convert_frames(frames: i64, from_fps: Rational, to_fps: Rational) -> i64 {
-    if from_fps == to_fps || frames == 0 {
+    if from_fps == to_fps
+        || frames == 0
+        || from_fps.num <= 0
+        || from_fps.den <= 0
+        || to_fps.num <= 0
+        || to_fps.den <= 0
+    {
         return frames;
     }
     let num = (frames as i128) * (to_fps.num as i128) * (from_fps.den as i128);
     let den = (from_fps.num as i128) * (to_fps.den as i128);
-    if den == 0 {
+    if den <= 0 {
         return frames;
     }
-    if num >= 0 {
-        ((num + den / 2) / den) as i64
+    let scaled = if num >= 0 {
+        (num + den / 2) / den
     } else {
-        -(((-num) + den / 2) / den) as i64
-    }
+        -((-num + den / 2) / den)
+    };
+    scaled.clamp(i64::MIN as i128, i64::MAX as i128) as i64
 }
 
 fn guess_effect_category(match_name: &str, display_name: &str, kind: TrackKind) -> EffectCategory {
@@ -2411,5 +2439,76 @@ fn guess_effect_category(match_name: &str, display_name: &str, kind: TrackKind) 
         EffectCategory::Title
     } else {
         EffectCategory::Other
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn convert_frames_clamps_overflow_and_rejects_nonpositive_fps() {
+        assert_eq!(
+            convert_frames(i64::MAX, Rational::new(1, 1), Rational::new(1000, 1)),
+            i64::MAX
+        );
+        assert_eq!(
+            convert_frames(i64::MIN, Rational::new(1, 1), Rational::new(1000, 1)),
+            i64::MIN
+        );
+        assert_eq!(
+            convert_frames(50, Rational::new(0, 1), Rational::FPS_25),
+            50
+        );
+        assert_eq!(
+            convert_frames(50, Rational::new(-25, 1), Rational::FPS_25),
+            50
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn otioz_extract_rejects_preexisting_dir_symlink_before_creating_subdir() {
+        use std::io::Write;
+
+        let base = std::env::temp_dir().join(format!(
+            "nle_otioz_symlink_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let outside = base.join("outside");
+        let dest = base.join("dest");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+
+        // Pre-existing symlink `dest/media -> outside`
+        std::os::unix::fs::symlink(&outside, dest.join("media")).unwrap();
+
+        // Create a minimal .otioz archive containing `media/escape/evil.txt`
+        let zip_path = base.join("bundle.otioz");
+        {
+            let file = fs::File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("content.otio", opts).unwrap();
+            zw.write_all(b"{}").unwrap();
+            zw.start_file("media/escape/evil.txt", opts).unwrap();
+            zw.write_all(b"pwned").unwrap();
+            zw.finish().unwrap();
+        }
+
+        let err = extract_otioz_media(&zip_path, &dest).unwrap_err();
+        assert!(
+            err.to_string().contains("Symlink"),
+            "expected symlink error, got: {err}"
+        );
+        assert!(
+            !outside.join("escape").exists(),
+            "must NOT create subdirectory outside dest via pre-existing symlink"
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 }

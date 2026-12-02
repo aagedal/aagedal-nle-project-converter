@@ -46,9 +46,17 @@ pub struct SqliteDb {
     table_roots: HashMap<String, u32>,
 }
 
+/// Maximum SQLite database or WAL file size read into memory (256 MiB).
+const MAX_SQLITE_FILE_BYTES: usize = 256 * 1024 * 1024;
+
 impl SqliteDb {
     pub fn open(path: &Path) -> NleResult<Self> {
-        let bytes = fs::read(path)?;
+        let mut file = fs::File::open(path)?;
+        let bytes = nle_core::read_to_end_bounded(
+            &mut file,
+            MAX_SQLITE_FILE_BYTES,
+            &path.display().to_string(),
+        )?;
         if bytes.len() < 100 || &bytes[0..16] != b"SQLite format 3\0" {
             return Err(NleError::InvalidFormat(format!(
                 "'{}' is not a valid SQLite 3 database",
@@ -112,8 +120,16 @@ impl SqliteDb {
         if let Some(wal_page) = self.wal_pages.get(&page_no) {
             return Ok(wal_page.as_slice());
         }
-        let start = ((page_no as usize) - 1) * self.page_size;
-        let end = start + self.page_size;
+        let Some(start) = ((page_no as usize) - 1).checked_mul(self.page_size) else {
+            return Err(NleError::InvalidFormat(format!(
+                "SQLite page {page_no} offset overflow"
+            )));
+        };
+        let Some(end) = start.checked_add(self.page_size) else {
+            return Err(NleError::InvalidFormat(format!(
+                "SQLite page {page_no} offset overflow"
+            )));
+        };
         if end > self.bytes.len() {
             return Err(NleError::InvalidFormat(format!(
                 "SQLite page {page_no} out of range (file size {})",
@@ -223,27 +239,28 @@ impl SqliteDb {
                     let payload = if payload_len <= max_local {
                         let end = payload_start.saturating_add(payload_len).min(page.len());
                         let slice = &page[payload_start..end];
-                        if slice.len() > *payload_budget {
+                        let cost = slice.len().max(1);
+                        if cost > *payload_budget {
                             break;
                         }
-                        *payload_budget -= slice.len();
+                        *payload_budget -= cost;
                         slice.to_vec()
                     } else {
                         let k = min_local
                             + ((payload_len.saturating_sub(min_local))
                                 % self.usable_size.saturating_sub(4).max(1));
                         let local_len = if k <= max_local { k } else { min_local };
-                        let capped_len = payload_len.min(*payload_budget);
-                        let mut buf = Vec::with_capacity(capped_len.min(self.bytes.len()));
                         let local_end = payload_start
                             .saturating_add(local_len)
                             .min(page.len());
                         let local_slice = &page[payload_start..local_end];
-                        if local_slice.len() > *payload_budget {
+                        let local_cost = local_slice.len().max(1);
+                        if local_cost > *payload_budget {
                             break;
                         }
+                        let mut buf = Vec::with_capacity(local_slice.len().min(65_536));
                         buf.extend_from_slice(local_slice);
-                        *payload_budget -= local_slice.len();
+                        *payload_budget -= local_cost;
 
                         if local_end + 4 <= page.len() {
                             let mut ovf = u32::from_be_bytes([
@@ -295,7 +312,12 @@ impl SqliteDb {
 
 fn load_wal_pages(wal_path: &Path, expected_page_size: usize) -> HashMap<u32, Vec<u8>> {
     let mut committed = HashMap::new();
-    let Ok(data) = fs::read(wal_path) else {
+    let Ok(mut file) = fs::File::open(wal_path) else {
+        return committed;
+    };
+    let Ok(data) =
+        nle_core::read_to_end_bounded(&mut file, MAX_SQLITE_FILE_BYTES, &wal_path.display().to_string())
+    else {
         return committed;
     };
     if data.len() < 32 {

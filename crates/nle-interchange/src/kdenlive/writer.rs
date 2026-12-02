@@ -7,7 +7,6 @@ use nle_core::{
 };
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs;
 use std::path::Path;
 use uuid::Uuid;
 
@@ -1158,15 +1157,10 @@ pub fn write_kdenlive_file(
         xml_escape(&primary_uuid)
     ));
 
-    // Write output file + any companion `.ass` subtitle files
-    if let Some(parent) = output_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(output_path, xml)?;
+    // Atomically write output file + any companion `.ass` subtitle files
+    nle_core::atomic_write_bytes(output_path, xml.as_bytes())?;
     for (ass_path, ass_content) in companion_subtitle_files {
-        fs::write(&ass_path, ass_content)?;
+        nle_core::atomic_write_bytes(&ass_path, ass_content.as_bytes())?;
     }
 
     Ok(ConversionReport {

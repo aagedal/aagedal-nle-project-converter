@@ -460,6 +460,10 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
         .collect();
 
     let mut sequences = Vec::new();
+    // Reversed nested/compound/multicam clips need the referenced inner sequence's duration
+    // (which may appear later in `SeqContainer/*.xml`) to invert Resolve's from-end `<In>`.
+    // Tuple: (seq_idx, is_video, track_idx, clip_idx, scaled_in_frames, source_dur_frames)
+    let mut pending_nested_reversals: Vec<(usize, bool, usize, usize, i64, i64)> = Vec::new();
     for (member_name, xml) in &members {
         if !member_name.starts_with("SeqContainer/") {
             continue;
@@ -485,6 +489,7 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
         let fps = meta.map(|m| m.fps).unwrap_or(Rational::FPS_25);
         let start_tc_frame = meta.map(|m| m.start_tc_frame).unwrap_or(0);
 
+        let seq_idx = sequences.len();
         let video_tracks = parse_resolve_tracks(
             root,
             "VideoTrackVec",
@@ -498,6 +503,8 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
             &clip_markers_by_id,
             &clip_color_by_id,
             &mut media_assets,
+            seq_idx,
+            &mut pending_nested_reversals,
         );
         let mut audio_tracks = parse_resolve_tracks(
             root,
@@ -512,6 +519,8 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
             &clip_markers_by_id,
             &clip_color_by_id,
             &mut media_assets,
+            seq_idx,
+            &mut pending_nested_reversals,
         );
 
         let mut audio_buses = Vec::new();
@@ -571,6 +580,33 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
         });
     }
 
+    if !pending_nested_reversals.is_empty() {
+        let seq_dur_by_id: HashMap<String, i64> = sequences
+            .iter()
+            .map(|s| (s.id.clone(), s.duration_frames))
+            .collect();
+        for (seq_idx, is_video, track_idx, clip_idx, scaled_in, s_dur) in pending_nested_reversals {
+            if let Some(seq) = sequences.get_mut(seq_idx) {
+                let tracks = if is_video {
+                    &mut seq.video_tracks
+                } else {
+                    &mut seq.audio_tracks
+                };
+                if let Some(clip) = tracks
+                    .get_mut(track_idx)
+                    .and_then(|t| t.clips.get_mut(clip_idx))
+                    && let Some(&inner_dur) = seq_dur_by_id.get(&clip.media_id)
+                    && inner_dur > 0
+                {
+                    let s_out = inner_dur.saturating_sub(scaled_in).max(s_dur);
+                    let s_in = s_out.saturating_sub(s_dur).max(0);
+                    clip.source_in_frame = s_in;
+                    clip.source_out_frame = s_out;
+                }
+            }
+        }
+    }
+
     let mut custom_metadata_schema = BTreeMap::new();
     for asset in media_assets.values() {
         for key in asset.custom_metadata.keys() {
@@ -608,6 +644,8 @@ fn parse_resolve_tracks(
     clip_markers_by_id: &HashMap<String, Vec<Marker>>,
     clip_color_by_id: &HashMap<String, u32>,
     media_assets: &mut BTreeMap<String, MediaAsset>,
+    seq_idx: usize,
+    pending_nested_reversals: &mut Vec<(usize, bool, usize, usize, i64, i64)>,
 ) -> Vec<Track> {
     let Some(vec_el) = root.children().find(|n| n.has_tag_name(vec_tag)) else {
         return Vec::new();
@@ -782,10 +820,13 @@ fn parse_resolve_tracks(
                 let raw_start = child_text(cnode, "Start")
                     .and_then(|s| s.trim().parse::<i64>().ok())
                     .unwrap_or(0);
-                let start = (raw_start - start_tc_frame).max(0);
+                let start = raw_start.saturating_sub(start_tc_frame).max(0);
                 let dur = child_text(cnode, "Duration")
                     .and_then(|s| s.trim().parse::<i64>().ok())
                     .unwrap_or(0);
+                if dur <= 0 {
+                    continue;
+                }
                 let in_raw = child_text(cnode, "In");
                 let in_frame_f64 = in_raw
                     .as_deref()
@@ -888,14 +929,43 @@ fn parse_resolve_tracks(
                     } else {
                         1.0
                     };
-                    let s_in = ((in_frame_f64.max(0.0)) * fps_ratio).round() as i64;
                     let spd = if speed_percent.is_finite() && speed_percent.abs() > 1e-3 {
                         speed_percent.abs() / 100.0
                     } else {
                         1.0
                     };
+                    // Resolve stores `<In>` in record-domain frames (`source / source_fps / |speed| * seq_fps`,
+                    // and measured backwards from media end when `reversed == true`). Normalize back into
+                    // canonical source-media frames here so all downstream writers see a uniform IR.
+                    let scaled_in = ((in_frame_f64.max(0.0)) * fps_ratio * spd).round() as i64;
                     let s_dur = ((dur.max(1) as f64) * fps_ratio * spd).round().max(1.0) as i64;
-                    (s_in, s_in + s_dur)
+                    if reversed {
+                        if source_kind.is_nested_container() {
+                            pending_nested_reversals.push((
+                                seq_idx,
+                                kind == TrackKind::Video,
+                                tracks.len(),
+                                clips.len(),
+                                scaled_in,
+                                s_dur,
+                            ));
+                            (scaled_in, scaled_in.saturating_add(s_dur))
+                        } else {
+                            let asset_dur = media_assets
+                                .get(&media_id)
+                                .map(|a| a.duration_frames)
+                                .unwrap_or(0);
+                            if asset_dur > 0 {
+                                let s_out = asset_dur.saturating_sub(scaled_in).max(s_dur);
+                                let s_in = s_out.saturating_sub(s_dur).max(0);
+                                (s_in, s_out)
+                            } else {
+                                (scaled_in, scaled_in.saturating_add(s_dur))
+                            }
+                        }
+                    } else {
+                        (scaled_in, scaled_in.saturating_add(s_dur))
+                    }
                 };
 
                 let (active_angle, link_group_id) = child_text(cnode, "FieldsBlob")
@@ -1067,7 +1137,7 @@ fn parse_resolve_tracks(
                     source_kind,
                     active_angle,
                     start_frame: start,
-                    end_frame: start + dur,
+                    end_frame: start.saturating_add(dur),
                     source_in_frame: effective_in_frame,
                     source_out_frame: effective_out_frame,
                     source_in_ticks: None,
@@ -1250,7 +1320,7 @@ fn parse_resolve_subtitle_tracks(root: Node<'_, '_>, start_tc_frame: i64) -> Vec
                         .map(str::to_string)
                         .unwrap_or_else(|| format!("sub-{}-{}", idx + 1, cues.len() + 1)),
                     start_frame: start,
-                    end_frame: start + dur,
+                    end_frame: start.saturating_add(dur),
                     text,
                     enabled: (g_flags & 2) == 0,
                     style_override: None,
@@ -2417,8 +2487,9 @@ fn decode_effect_filters(
         }
     }
 
-    // Finalize ZoomX / ZoomY static & animated scale curves
-    if let Some(zx) = zoom_x {
+    // Finalize ZoomX / ZoomY static & animated scale curves (handle ZoomY-only overrides when ZoomX is default 1.0)
+    if zoom_x.is_some() || zoom_y.is_some() {
+        let zx = zoom_x.unwrap_or(1.0);
         out.motion.scale = zx * 100.0;
         if let Some(zy) = zoom_y
             && (zx - zy).abs() > 1e-4

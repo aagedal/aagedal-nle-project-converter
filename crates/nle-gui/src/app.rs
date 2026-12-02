@@ -205,6 +205,7 @@ pub struct ConverterApp {
 
     // Status & Report
     busy: bool,
+    analyzing_effects: bool,
     busy_label: Option<SharedString>,
     error_msg: Option<String>,
     status_toast: Option<String>,
@@ -383,6 +384,7 @@ impl ConverterApp {
             _base_subscriptions: vec![target_sub, settings_sub, seq_search_obs, effect_search_obs],
             effect_subscriptions: Vec::new(),
             busy: false,
+            analyzing_effects: false,
             busy_label: None,
             error_msg: None,
             status_toast: None,
@@ -414,21 +416,42 @@ impl ConverterApp {
         .detach();
     }
 
-    fn record_recent_project(&self, path: &Path, cx: &mut Context<Self>) {
+    fn persist_settings_coalesced(updated: AppSettings, cx: &mut Context<Self>) {
+        crate::settings::enqueue_settings_save(updated);
+        cx.background_executor()
+            .spawn(async move {
+                let _ = crate::settings::flush_queued_settings_save();
+            })
+            .detach();
+    }
+
+    /// Atomically update both `last_directory` and `recent_projects` in a single settings save
+    /// when a project is opened, avoiding back-to-back racing writes.
+    fn record_opened_project_path(&self, path: &Path, cx: &mut Context<Self>) {
         if !cx.has_global::<AppSettingsGlobal>() {
             return;
         }
-        let changed = {
+        let dir_candidate = path
+            .parent()
+            .filter(|p| p.is_dir())
+            .map(|p| p.to_string_lossy().into_owned());
+        let (changed, updated) = {
             let g = cx.global_mut::<AppSettingsGlobal>();
-            g.0.record_recent_project(path)
+            let mut dirty = false;
+            if g.0.remember_last_directory
+                && let Some(dir_str) = dir_candidate
+                && g.0.last_directory.as_deref() != Some(dir_str.as_str())
+            {
+                g.0.last_directory = Some(dir_str);
+                dirty = true;
+            }
+            if g.0.record_recent_project(path) {
+                dirty = true;
+            }
+            (dirty, g.0.clone())
         };
         if changed {
-            let updated = cx.global::<AppSettingsGlobal>().0.clone();
-            cx.background_executor()
-                .spawn(async move {
-                    let _ = updated.save();
-                })
-                .detach();
+            Self::persist_settings_coalesced(updated, cx);
         }
     }
 
@@ -441,11 +464,7 @@ impl ConverterApp {
             g.0.recent_projects.clear();
             g.0.clone()
         };
-        cx.background_executor()
-            .spawn(async move {
-                let _ = updated.save();
-            })
-            .detach();
+        Self::persist_settings_coalesced(updated, cx);
         cx.notify();
     }
 
@@ -511,11 +530,7 @@ impl ConverterApp {
             g.0.last_directory = Some(dir_str);
             g.0.clone()
         };
-        cx.background_executor()
-            .spawn(async move {
-                let _ = updated.save();
-            })
-            .detach();
+        Self::persist_settings_coalesced(updated, cx);
     }
 
     fn apply_defaults_from_settings(
@@ -640,6 +655,11 @@ impl ConverterApp {
             .collect()
     }
 
+    pub fn enqueue_pending_settings_for_quit(&mut self, cx: &mut Context<Self>) {
+        self.settings_view
+            .update(cx, |view, cx| view.enqueue_pending_settings_sync(cx));
+    }
+
     pub fn toggle_settings(&mut self, cx: &mut Context<Self>) {
         if self.active_page == ActivePage::Settings {
             self.settings_view
@@ -687,6 +707,7 @@ impl ConverterApp {
         let settings = self.current_settings(cx);
         self.project_epoch = self.project_epoch.wrapping_add(1);
         self.analysis_epoch = self.analysis_epoch.wrapping_add(1);
+        self.analyzing_effects = false;
         self.loaded = None;
         self.selected_seq_ids.clear();
         self.decisions.clear();
@@ -793,6 +814,7 @@ impl ConverterApp {
         let settings = self.current_settings(cx);
         self.project_epoch = self.project_epoch.wrapping_add(1);
         self.analysis_epoch = self.analysis_epoch.wrapping_add(1);
+        self.analyzing_effects = false;
         let seq_set: HashSet<String> = payload
             .inspection
             .sequences
@@ -869,6 +891,7 @@ impl ConverterApp {
         self.analysis_epoch = self.analysis_epoch.wrapping_add(1);
         let epoch = self.analysis_epoch;
         let Some(loaded) = self.loaded.as_ref() else {
+            self.analyzing_effects = false;
             return;
         };
         if self.selected_seq_ids.is_empty() && !loaded.project.sequences.is_empty() {
@@ -881,13 +904,16 @@ impl ConverterApp {
                 needs_user_review_count: 0,
                 unmapped_count: 0,
             };
+            self.analyzing_effects = false;
             self.apply_reanalyzed_effect_plan(empty_plan, window, cx);
             return;
         }
 
+        self.analyzing_effects = true;
         let project_clone = loaded.project.clone();
         let seqs: Vec<String> = self.selected_seq_ids.iter().cloned().collect();
         let target_format = self.target_format;
+        cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
             let new_plan = cx
@@ -898,6 +924,7 @@ impl ConverterApp {
                 if this.analysis_epoch != epoch {
                     return;
                 }
+                this.analyzing_effects = false;
                 this.apply_reanalyzed_effect_plan(new_plan, window, cx);
             });
         })
@@ -950,6 +977,9 @@ impl ConverterApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.analyzing_effects {
+            return;
+        }
         let Some(loaded) = self.loaded.as_ref() else {
             return;
         };
@@ -1047,8 +1077,7 @@ impl ConverterApp {
                 this.busy_label = None;
                 match result {
                     Ok(payload) => {
-                        this.remember_directory(&remembered_path, cx);
-                        this.record_recent_project(&remembered_path, cx);
+                        this.record_opened_project_path(&remembered_path, cx);
                         this.apply_loaded_project(payload, window, cx);
                         if let Some(msg) = post_toast {
                             this.set_toast(msg, cx);
@@ -1161,8 +1190,7 @@ impl ConverterApp {
                 this.busy_label = None;
                 match result {
                     Ok(payload) => {
-                        this.remember_directory(&remembered_path, cx);
-                        this.record_recent_project(&remembered_path, cx);
+                        this.record_opened_project_path(&remembered_path, cx);
                         this.apply_loaded_project(payload, window, cx);
                     }
                     Err(err) => {
@@ -1216,8 +1244,7 @@ impl ConverterApp {
                 this.busy_label = None;
                 match result {
                     Ok(payload) => {
-                        this.remember_directory(&remembered_path, cx);
-                        this.record_recent_project(&remembered_path, cx);
+                        this.record_opened_project_path(&remembered_path, cx);
                         this.apply_loaded_project(payload, window, cx);
                     }
                     Err(err) => {
@@ -1262,7 +1289,7 @@ impl ConverterApp {
     }
 
     fn on_convert(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy || self.analyzing_effects {
             return;
         }
         let Some(loaded) = self.loaded.as_ref() else {
@@ -1329,10 +1356,15 @@ impl ConverterApp {
         cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
+            let expected_exts: &[&str] = match target_format {
+                NleFormat::NleProject => &["nleproject", "nleprojz"],
+                NleFormat::DaVinciResolve => &["drp"],
+                _ => &[ext],
+            };
             let mut dialog = rfd::AsyncFileDialog::new()
                 .set_title("Save Converted Project")
                 .set_file_name(&default_name)
-                .add_filter(filter_name, &[ext]);
+                .add_filter(filter_name, expected_exts);
             if let Some(dir) = last_dir {
                 dialog = dialog.set_directory(dir);
             }
@@ -1347,11 +1379,6 @@ impl ConverterApp {
                 return;
             };
 
-            let expected_exts: &[&str] = match target_format {
-                NleFormat::NleProject => &["nleproject", "nleprojz"],
-                NleFormat::DaVinciResolve => &["drp", "drt"],
-                _ => &[ext],
-            };
             let output_path = ensure_file_extension(handle.path().to_path_buf(), expected_exts, ext);
             let remembered_path = output_path.clone();
 
@@ -1412,7 +1439,7 @@ impl ConverterApp {
     }
 
     fn on_save_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy || self.analyzing_effects {
             return;
         }
         let Some(loaded) = self.loaded.as_ref() else {
@@ -1473,10 +1500,11 @@ impl ConverterApp {
     }
 
     fn on_load_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || self.loaded.is_none() {
+        if self.busy || self.analyzing_effects || self.loaded.is_none() {
             return;
         }
         let epoch = self.project_epoch;
+        let analysis_epoch = self.analysis_epoch;
         let last_dir = self.current_settings(cx).last_dir_path();
         cx.spawn_in(window, async move |this, cx| {
             let mut dialog = rfd::AsyncFileDialog::new()
@@ -1498,7 +1526,10 @@ impl ConverterApp {
                 .await;
 
             let _ = this.update_in(cx, |this, window, cx| {
-                if this.project_epoch != epoch {
+                if this.project_epoch != epoch
+                    || this.analysis_epoch != analysis_epoch
+                    || this.analyzing_effects
+                {
                     return;
                 }
                 match result {
@@ -1601,6 +1632,8 @@ impl ConverterApp {
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, window, cx| {
                         if this.active_page == ActivePage::Settings {
+                            this.settings_view
+                                .update(cx, |view, cx| view.flush_pending_settings(cx));
                             this.active_page = ActivePage::Converter;
                             window.focus(&this.focus_handle, cx);
                             cx.notify();
@@ -1663,6 +1696,8 @@ impl ConverterApp {
                                 .icon(IconName::ArrowLeft)
                                 .label("Back to Converter")
                                 .on_click(cx.listener(|this, _, window, cx| {
+                                    this.settings_view
+                                        .update(cx, |view, cx| view.flush_pending_settings(cx));
                                     this.active_page = ActivePage::Converter;
                                     window.focus(&this.focus_handle, cx);
                                     cx.notify();
@@ -2381,7 +2416,9 @@ impl ConverterApp {
                                             .primary()
                                             .label(convert_label)
                                             .disabled(
-                                                self.busy || self.selected_seq_ids.is_empty(),
+                                                self.busy
+                                                    || self.analyzing_effects
+                                                    || self.selected_seq_ids.is_empty(),
                                             )
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.on_convert(window, cx);
@@ -3675,9 +3712,7 @@ impl Render for ConverterApp {
                             .pt(px(20.))
                             .pb(px(32.))
                             .gap(px(16.))
-                            .when(self.active_page == ActivePage::Converter, |col| {
-                                col.children(banners)
-                            })
+                            .children(banners)
                             .child(main_body),
                     ),
             )

@@ -153,6 +153,7 @@ pub struct SettingsView {
     show_all_plugins: bool,
     all_plugins: Option<Vec<CrossNlePluginSummary>>,
     total_plugin_installations: usize,
+    save_seq: u64,
 
     default_target_select: Entity<SelectState<Vec<TargetOption>>>,
     default_policy_select: Entity<SelectState<Vec<PolicyOption>>>,
@@ -268,6 +269,7 @@ impl SettingsView {
             show_all_plugins: false,
             all_plugins: None,
             total_plugin_installations: 0,
+            save_seq: 0,
             default_target_select,
             default_policy_select,
             relink_from_input,
@@ -350,13 +352,28 @@ impl SettingsView {
         self.save_settings_async(updated, cx);
     }
 
+    pub fn enqueue_pending_settings_sync(&mut self, cx: &mut Context<Self>) {
+        if !self.dirty_settings {
+            return;
+        }
+        self.dirty_settings = false;
+        let updated = cx.global::<AppSettingsGlobal>().0.clone();
+        crate::settings::enqueue_settings_save(updated);
+    }
+
     fn save_settings_async(&mut self, updated: AppSettings, cx: &mut Context<Self>) {
+        self.save_seq = self.save_seq.wrapping_add(1);
+        let seq = self.save_seq;
+        crate::settings::enqueue_settings_save(updated);
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { updated.save() })
+                .spawn(async move { crate::settings::flush_queued_settings_save() })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                if this.save_seq != seq {
+                    return;
+                }
                 match res {
                     Ok(_) => this.save_error = None,
                     Err(err) => {

@@ -410,7 +410,9 @@ fn plugin_matches_source(
 ) -> bool {
     let raw_lower = raw_match_name.to_ascii_lowercase();
     let nid_lower = src.native_id.to_ascii_lowercase();
-    if !nid_lower.is_empty() && (raw_lower == nid_lower || raw_lower.contains(&nid_lower)) {
+    if !nid_lower.is_empty()
+        && (raw_lower == nid_lower || (nid_lower.len() >= 6 && raw_lower.contains(&nid_lower)))
+    {
         return true;
     }
     if let Some(bid) = &src.bundle_id {
@@ -667,11 +669,15 @@ pub fn parse_pipl_rsrc(data: &[u8]) -> Option<PiplMetadata> {
         let tag = &data[pos + 4..pos + 8];
         let prop_len = u32::from_be_bytes(data[pos + 12..pos + 16].try_into().ok()?) as usize;
         let val_start = pos + 16;
-        if val_start + prop_len > data.len() {
+        let Some(val_end) = val_start.checked_add(prop_len) else {
+            idx = pos + 4;
+            continue;
+        };
+        if val_end > data.len() {
             idx = pos + 4;
             continue;
         }
-        let val = &data[val_start..val_start + prop_len];
+        let val = &data[val_start..val_end];
         match tag {
             b"kind" if val.len() == 4 => {
                 meta.kind = Some(String::from_utf8_lossy(val).into_owned());
@@ -697,11 +703,37 @@ pub fn parse_pipl_rsrc(data: &[u8]) -> Option<PiplMetadata> {
             }
             _ => {}
         }
-        let padded = (prop_len + 3) & !3;
-        idx = val_start + padded;
+        let Some(padded) = prop_len.checked_add(3).map(|v| v & !3) else {
+            break;
+        };
+        let Some(next_idx) = val_start.checked_add(padded) else {
+            break;
+        };
+        idx = next_idx;
     }
 
     if found_any { Some(meta) } else { None }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn is_bundle_or_package_ext(ext_lower: &str) -> bool {
+    matches!(
+        ext_lower,
+        "app"
+            | "bundle"
+            | "framework"
+            | "plugin"
+            | "component"
+            | "vst3"
+            | "vst"
+            | "fxplug"
+            | "appex"
+            | "pluginkit"
+            | "dpm"
+            | "aaxplugin"
+            | "kext"
+            | "xpc"
+    )
 }
 
 fn decode_pascal_string(val: &[u8]) -> Option<String> {
@@ -738,7 +770,7 @@ fn scan_premiere_mediacore_dir_depth(dir: &Path, depth: usize, out: &mut Vec<Ins
             .unwrap_or("")
             .to_ascii_lowercase();
         if ext != "plugin" {
-            if path.is_dir() && ext.is_empty() {
+            if path.is_dir() && !is_bundle_or_package_ext(&ext) {
                 scan_premiere_mediacore_dir_depth(&path, depth + 1, out);
             }
             continue;
@@ -852,10 +884,7 @@ fn scan_ofx_dir(dir: &Path, depth: usize, out: &mut Vec<InstalledPlugin>) {
         let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
         if fname.to_ascii_lowercase().ends_with(".ofx.bundle") {
             let plist = read_xml_plist_file(&path.join("Contents/Info.plist"));
-            let stem = fname
-                .strip_suffix(".ofx.bundle")
-                .or_else(|| fname.strip_suffix(".OFX.bundle"))
-                .unwrap_or(fname);
+            let stem = &fname[..fname.len() - ".ofx.bundle".len()];
             let raw_name = plist
                 .as_ref()
                 .and_then(|p| {
@@ -1146,7 +1175,12 @@ fn scan_audio_plugins_dir_depth(
             .and_then(|s| s.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case(expected_ext))
         {
-            if path.is_dir() && path.extension().is_none() {
+            let ext_lower = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if path.is_dir() && !is_bundle_or_package_ext(&ext_lower) {
                 scan_audio_plugins_dir_depth(&path, expected_ext, format, depth + 1, out);
             }
             continue;
@@ -1247,13 +1281,181 @@ impl XmlPlistDict {
 }
 
 fn read_xml_plist_file(path: &Path) -> Option<XmlPlistDict> {
+    const MAX_PLIST_BYTES: u64 = 16 * 1024 * 1024;
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_PLIST_BYTES {
+        return None;
+    }
     let bytes = fs::read(path).ok()?;
+    if bytes.starts_with(b"bplist00") {
+        return parse_bplist_dict(&bytes);
+    }
     if bytes.starts_with(b"bplist") {
-        // Binary plists are skipped cleanly (Apple bundle Info.plists in MediaCore/OFX/FxPlug are XML)
         return None;
     }
     let text = std::str::from_utf8(&bytes).ok()?;
     parse_xml_plist(text)
+}
+
+/// Minimal pure-Rust `bplist00` decoder for macOS binary `Info.plist` files (e.g. FxPlug4 `.appex`).
+fn parse_bplist_dict(data: &[u8]) -> Option<XmlPlistDict> {
+    if data.len() < 40 || &data[0..8] != b"bplist00" {
+        return None;
+    }
+    let trailer = &data[data.len() - 32..];
+    let off_size = trailer[6] as usize;
+    let ref_size = trailer[7] as usize;
+    let num_objects = usize::try_from(u64::from_be_bytes(trailer[8..16].try_into().ok()?)).ok()?;
+    let top_object = usize::try_from(u64::from_be_bytes(trailer[16..24].try_into().ok()?)).ok()?;
+    let off_table = usize::try_from(u64::from_be_bytes(trailer[24..32].try_into().ok()?)).ok()?;
+
+    if off_size == 0 || off_size > 8 || ref_size == 0 || ref_size > 8 || top_object >= num_objects {
+        return None;
+    }
+    let table_end = off_table.checked_add(num_objects.checked_mul(off_size)?)?;
+    if table_end > data.len() - 32 {
+        return None;
+    }
+    let read_be = |slice: &[u8]| -> u64 {
+        slice.iter().fold(0u64, |acc, &b| (acc << 8) | (b as u64))
+    };
+    let mut offsets = Vec::with_capacity(num_objects.min(65_536));
+    for i in 0..num_objects {
+        let s = off_table + i * off_size;
+        offsets.push(usize::try_from(read_be(&data[s..s + off_size])).ok()?);
+    }
+
+    fn read_len(data: &[u8], off: usize, info: u8) -> Option<(usize, usize)> {
+        if info < 0x0f {
+            return Some((info as usize, off.checked_add(1)?));
+        }
+        let m = *data.get(off.checked_add(1)?)?;
+        if (m >> 4) != 0x1 {
+            return None;
+        }
+        let nbytes = 1usize.checked_shl((m & 0x0f) as u32)?;
+        let start = off.checked_add(2)?;
+        let end = start.checked_add(nbytes)?;
+        let slice = data.get(start..end)?;
+        let v = slice.iter().fold(0u64, |acc, &b| (acc << 8) | (b as u64));
+        Some((usize::try_from(v).ok()?, end))
+    }
+
+    fn parse_val(
+        data: &[u8],
+        offsets: &[usize],
+        ref_size: usize,
+        idx: usize,
+        visiting: &mut HashSet<usize>,
+        depth: usize,
+        budget: &mut usize,
+    ) -> Option<XmlPlistVal> {
+        if depth >= 32 || *budget == 0 {
+            return None;
+        }
+        *budget -= 1;
+        let off = *offsets.get(idx)?;
+        if off >= data.len() || !visiting.insert(idx) {
+            return None;
+        }
+        let res = (|| -> Option<XmlPlistVal> {
+            let marker = *data.get(off)?;
+            let kind = marker >> 4;
+            let info = marker & 0x0f;
+            let read_be = |slice: &[u8]| -> usize {
+                slice.iter().fold(0usize, |acc, &b| (acc << 8) | (b as usize))
+            };
+            match kind {
+                0x5 => {
+                    let (len, start) = read_len(data, off, info)?;
+                    let slice = data.get(start..start.checked_add(len)?)?;
+                    Some(XmlPlistVal::Str(String::from_utf8_lossy(slice).into_owned()))
+                }
+                0x6 => {
+                    let (units, start) = read_len(data, off, info)?;
+                    let bytes = data.get(start..start.checked_add(units.checked_mul(2)?)?)?;
+                    let u16s: Vec<u16> = bytes
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| u16::from_be_bytes(*c))
+                        .collect();
+                    Some(XmlPlistVal::Str(String::from_utf16_lossy(&u16s)))
+                }
+                0xA | 0xC => {
+                    let (count, start) = read_len(data, off, info)?;
+                    let end = start.checked_add(count.checked_mul(ref_size)?)?;
+                    if end > data.len() {
+                        return None;
+                    }
+                    let mut arr = Vec::with_capacity(count.min(*budget));
+                    for i in 0..count {
+                        if *budget == 0 {
+                            break;
+                        }
+                        let r_off = start + i * ref_size;
+                        let r_idx = read_be(data.get(r_off..r_off + ref_size)?);
+                        if let Some(v) =
+                            parse_val(data, offsets, ref_size, r_idx, visiting, depth + 1, budget)
+                        {
+                            arr.push(v);
+                        }
+                    }
+                    Some(XmlPlistVal::Array(arr))
+                }
+                0xD => {
+                    let (count, start) = read_len(data, off, info)?;
+                    let section = count.checked_mul(ref_size)?;
+                    let vals_start = start.checked_add(section)?;
+                    if vals_start.checked_add(section)? > data.len() {
+                        return None;
+                    }
+                    let mut dict = XmlPlistDict::default();
+                    for i in 0..count {
+                        if *budget == 0 {
+                            break;
+                        }
+                        let k_idx = read_be(data.get(start + i * ref_size..start + (i + 1) * ref_size)?);
+                        let v_idx =
+                            read_be(data.get(vals_start + i * ref_size..vals_start + (i + 1) * ref_size)?);
+                        if let Some(XmlPlistVal::Str(k)) =
+                            parse_val(data, offsets, ref_size, k_idx, visiting, depth + 1, budget)
+                            && let Some(v) = parse_val(
+                                data,
+                                offsets,
+                                ref_size,
+                                v_idx,
+                                visiting,
+                                depth + 1,
+                                budget,
+                            )
+                        {
+                            dict.entries.insert(k, v);
+                        }
+                    }
+                    Some(XmlPlistVal::Dict(dict))
+                }
+                _ => None,
+            }
+        })();
+        visiting.remove(&idx);
+        res
+    }
+
+    let mut visiting = HashSet::new();
+    let mut budget = 10_000usize;
+    match parse_val(
+        data,
+        &offsets,
+        ref_size,
+        top_object,
+        &mut visiting,
+        0,
+        &mut budget,
+    )? {
+        XmlPlistVal::Dict(d) => Some(d),
+        _ => None,
+    }
 }
 
 fn parse_xml_plist(xml: &str) -> Option<XmlPlistDict> {

@@ -3522,9 +3522,9 @@ impl<'a> PrprojBuilder<'a> {
         let resolve_record_domain_in = self.source_format == NleFormat::DaVinciResolve
             && !is_freeze
             && clip.speed_keyframes.is_empty();
-        let in_rate = if resolve_record_domain_in {
-            seq_fps
-        } else if clip.source_fps.num > 0 && clip.source_fps.den > 0 {
+        // `nle-resolve/src/reader.rs` already scales Resolve's `<In>` into `clip.source_fps` frames,
+        // so always convert `clip.source_in_frame` at `clip.source_fps` when valid.
+        let in_rate = if clip.source_fps.num > 0 && clip.source_fps.den > 0 {
             clip.source_fps
         } else {
             seq_fps

@@ -154,11 +154,18 @@ pub fn run_conversion_owned(
             .is_some_and(|e| e.eq_ignore_ascii_case("otioz"))
         && project.metadata.contains_key("otioz_embedded_media_count")
     {
-        let out_parent = output_path
+        let abs_output = if output_path.is_absolute() {
+            output_path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map_err(|e| e.to_string())?
+                .join(output_path)
+        };
+        let out_parent = abs_output
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let out_stem = output_path
+        let out_stem = abs_output
             .file_stem()
             .and_then(|s| s.to_str())
             .filter(|s| !s.is_empty())

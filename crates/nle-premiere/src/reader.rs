@@ -2064,8 +2064,9 @@ fn parse_clip(
                 if let Some(ps) = child_text(inner, "PlaybackSpeed")
                     .or_else(|| child_text(clip_el, "PlaybackSpeed"))
                     .and_then(|s| s.trim().parse::<f64>().ok())
+                    .filter(|v| v.is_finite())
                 {
-                    speed_percent = if ps.abs() <= 10.0 { ps * 100.0 } else { ps };
+                    speed_percent = ps * 100.0;
                 }
                 if child_text(inner, "PlayBackwards")
                     .or_else(|| child_text(clip_el, "PlayBackwards"))

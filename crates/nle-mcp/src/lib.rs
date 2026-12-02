@@ -1541,7 +1541,12 @@ mod tests {
             "nle_mcp_allowed_root_{}",
             std::process::id()
         ));
+        let outside_file = std::env::temp_dir().join(format!(
+            "nle_mcp_outside_file_{}.txt",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&allowed_dir).unwrap();
+        std::fs::write(&outside_file, b"outside").unwrap();
         let cfg = McpServerConfig {
             ffprobe_bin: PathBuf::from("ffprobe"),
             allowed_roots: vec![allowed_dir.clone()],
@@ -1552,7 +1557,7 @@ mod tests {
             "method": "tools/call",
             "params": {
                 "name": "inspect_project",
-                "arguments": { "path": "/etc/hosts" }
+                "arguments": { "path": outside_file.to_string_lossy() }
             }
         });
         let resp = handle_jsonrpc_message_with_config(&outside_req, &cfg).unwrap();
@@ -1563,6 +1568,7 @@ mod tests {
                 .unwrap()
                 .contains("outside the configured allowed root")
         );
+        let _ = std::fs::remove_file(&outside_file);
         let _ = std::fs::remove_dir_all(&allowed_dir);
     }
 }

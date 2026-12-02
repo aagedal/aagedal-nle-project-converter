@@ -249,7 +249,7 @@ fn render_single_edl_sequence(
     let rec_offset = seq.start_tc_frame.max(0);
 
     let mut out = String::new();
-    out.push_str(&format!("TITLE: {}\n", seq.name));
+    out.push_str(&format!("TITLE: {}\n", sanitize_edl_line(&seq.name)));
     out.push_str(&format!(
         "FCM: {}\n",
         if is_df {
@@ -303,7 +303,10 @@ fn render_single_edl_sequence(
             };
 
             // Emit BL gap if there is an empty space before this clip
-            if incoming_tr.is_none() && clip.start_frame > cursor {
+            // (only skip when an incoming transition directly abuts cursor)
+            if clip.start_frame > cursor
+                && (incoming_tr.is_none() || (clip.start_frame - cursor).abs() > 1)
+            {
                 let gap_dur = clip.start_frame - cursor;
                 out.push_str(&format!(
                     "{:03}  BL       V     C        {} {} {} {}\n\n",
@@ -384,19 +387,21 @@ fn render_single_edl_sequence(
             if options.include_markers {
                 for m in &seq.markers {
                     if m.frame >= clip.start_frame && m.frame < clip.end_frame {
-                        let color_up = m.color.to_ascii_uppercase();
-                        let comment = if m.comment.is_empty() {
+                        let color_up = sanitize_edl_pipe_field(&m.color.to_ascii_uppercase());
+                        let comment = sanitize_edl_pipe_field(if m.comment.is_empty() {
                             m.name.as_str()
                         } else {
                             m.comment.as_str()
-                        };
+                        });
+                        let m_name = sanitize_edl_pipe_field(&m.name);
+                        let cap_color = sanitize_edl_pipe_field(&capitalize_color(&m.color));
                         out.push_str(&format!(
                             "* LOC: {} {:<7} {} |C:ResolveColor{} |M:{} |D:{}\n",
                             frames_to_timecode(rec_offset + m.frame.max(0), fps),
                             color_up,
                             comment,
-                            capitalize_color(&m.color),
-                            m.name,
+                            cap_color,
+                            m_name,
                             m.duration_frames.max(1)
                         ));
                         total_markers += 1;
@@ -483,15 +488,15 @@ fn render_single_edl_sequence(
         for m in &seq.markers {
             let covered = v1_clips.iter().any(|&(s, e)| m.frame >= s && m.frame < e);
             if !covered {
-                let text = if m.comment.is_empty() {
+                let text = sanitize_edl_line(if m.comment.is_empty() {
                     m.name.as_str()
                 } else {
                     m.comment.as_str()
-                };
+                });
                 out.push_str(&format!(
                     "* LOC: {} {:<7} {}\n",
                     frames_to_timecode(rec_offset + m.frame.max(0), fps),
-                    m.color.to_ascii_uppercase(),
+                    sanitize_edl_line(&m.color.to_ascii_uppercase()),
                     text
                 ));
                 total_markers += 1;
@@ -542,13 +547,32 @@ fn emit_m2_and_comments(
             frames_to_timecode(src_in, fps)
         ));
     }
-    out.push_str(&format!("* FROM CLIP NAME: {}\n", clip.name));
+    out.push_str(&format!("* FROM CLIP NAME: {}\n", sanitize_edl_line(&clip.name)));
     if !clip.media_path.is_empty() && clip.media_path != clip.name {
-        out.push_str(&format!("* SOURCE FILE: {}\n", clip.media_path));
+        out.push_str(&format!(
+            "* SOURCE FILE: {}\n",
+            sanitize_edl_line(&clip.media_path)
+        ));
     }
     if include_clip_colors && let Some(lbl) = clip.label_name.as_deref().filter(|s| !s.is_empty()) {
-        out.push_str(&format!("* RESOLVE COLOR: {lbl}\n"));
+        out.push_str(&format!("* RESOLVE COLOR: {}\n", sanitize_edl_line(lbl)));
     }
+}
+
+fn sanitize_edl_line(s: &str) -> String {
+    s.chars()
+        .map(|c| if matches!(c, '\r' | '\n') { ' ' } else { c })
+        .collect()
+}
+
+fn sanitize_edl_pipe_field(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '\r' | '\n' => ' ',
+            '|' => '/',
+            other => other,
+        })
+        .collect()
 }
 
 fn derive_reel_name(clip: &Clip, asset: Option<&MediaAsset>) -> String {

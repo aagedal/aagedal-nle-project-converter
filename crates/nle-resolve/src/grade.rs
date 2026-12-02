@@ -250,6 +250,7 @@ fn encode_drx_curve_val(points: &[ColorCurvePoint]) -> Vec<u8> {
     // (`3*(N-1) + 1` points) preceded by a (-1024, -1024) sentinel.
     let mut anchors: Vec<(f64, f64)> = points
         .iter()
+        .filter(|p| p.x.is_finite() && p.y.is_finite())
         .map(|p| (p.x.clamp(0.0, 1.0), p.y.clamp(0.0, 1.0)))
         .collect();
     anchors.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -287,6 +288,7 @@ fn decode_drx_curve_val(val_msg: &[u8]) -> Vec<ColorCurvePoint> {
 fn encode_drx_hue_sat_curve_val(points: &[ColorCurvePoint], cyclic: bool) -> Vec<u8> {
     let mut base: Vec<(f64, f64)> = points
         .iter()
+        .filter(|p| p.x.is_finite() && p.y.is_finite())
         .map(|p| {
             let x = if cyclic {
                 p.x.rem_euclid(1.0)
@@ -507,6 +509,9 @@ fn decode_drx_color_slices_val(val_msg: &[u8]) -> Vec<ColorSliceEntry> {
 
 /// Pure-hue RGB triplet in `[0.0, 1.0]^3` for standard HSL hue angle (`0°=R, 120°=G, 240°=B`).
 fn hsl_pure_hue_rgb(hue_deg: f64) -> (f64, f64, f64) {
+    if !hue_deg.is_finite() {
+        return (1.0, 0.0, 0.0);
+    }
     let h = hue_deg.rem_euclid(360.0) / 60.0;
     let x = 1.0 - (h % 2.0 - 1.0).abs();
     match h.floor() as i32 {
@@ -526,9 +531,22 @@ pub fn wheel_hsl_to_yrgb_delta(
     chroma_scale: f64,
     luma_scale: f64,
 ) -> (f64, f64, f64, f64) {
-    let dy = (wheel.luma.clamp(0.0, 1.0) - 0.5) * luma_scale;
-    let sat = wheel.saturation.clamp(0.0, 1.0);
-    if sat < 1e-9 {
+    let safe_luma = if wheel.luma.is_finite() {
+        wheel.luma.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let dy = if luma_scale.is_finite() {
+        (safe_luma - 0.5) * luma_scale
+    } else {
+        0.0
+    };
+    let sat = if wheel.saturation.is_finite() {
+        wheel.saturation.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if sat < 1e-9 || !chroma_scale.is_finite() {
         return (dy, dy, dy, dy);
     }
     let (r0, g0, b0) = hsl_pure_hue_rgb(wheel.hue_deg);
@@ -552,14 +570,21 @@ pub fn yrgb_delta_to_wheel(
     chroma_scale: f64,
     luma_scale: f64,
 ) -> ColorWheel {
-    let luma = (0.5 + dy / luma_scale).clamp(0.0, 1.0);
+    if !dr.is_finite() || !dg.is_finite() || !db.is_finite() || !dy.is_finite() {
+        return ColorWheel::default();
+    }
+    let luma = if luma_scale.is_finite() && luma_scale.abs() > 1e-9 {
+        (0.5 + dy / luma_scale).clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
     let cr = dr - dy;
     let cg = dg - dy;
     let cb = db - dy;
     let cmax = cr.max(cg).max(cb);
     let cmin = cr.min(cg).min(cb);
     let delta = cmax - cmin;
-    if delta < 1e-6 {
+    if delta < 1e-6 || !chroma_scale.is_finite() || chroma_scale.abs() <= 1e-9 {
         return ColorWheel {
             hue_deg: 0.0,
             luma,
@@ -574,7 +599,11 @@ pub fn yrgb_delta_to_wheel(
         60.0 * (((cr - cg) / delta) + 4.0)
     };
     ColorWheel {
-        hue_deg: hue_deg.rem_euclid(360.0),
+        hue_deg: if hue_deg.is_finite() {
+            hue_deg.rem_euclid(360.0)
+        } else {
+            0.0
+        },
         luma,
         saturation: (delta / chroma_scale).clamp(0.0, 1.0),
     }

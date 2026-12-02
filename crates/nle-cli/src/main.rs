@@ -436,6 +436,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     match cli.command {
         Commands::Demo { output } => {
+            if let Some(parent) = output.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
             nle_premiere::write_sample_prproj(&output)?;
             println!("Wrote demo Premiere Pro project to {}", output.display());
         }
@@ -515,12 +520,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     target_format: target_fmt,
                     decisions: UserEffectDecisions { actions },
                 };
-                if let Some(parent) = preset_path.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::write(&preset_path, serde_json::to_string_pretty(&preset)?)?;
+                let json_bytes = serde_json::to_vec_pretty(&preset)?;
+                nle_core::atomic_write_bytes(&preset_path, &json_bytes)?;
                 if !json {
                     println!("Saved effect mapping preset to {}", preset_path.display());
                 }
@@ -955,12 +956,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let serialized = serde_json::to_string_pretty(&draft_spec)?;
 
             if let Some(out_path) = &output {
-                if let Some(parent) = out_path.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::write(out_path, &serialized)?;
+                nle_core::atomic_write_bytes(out_path, serialized.as_bytes())?;
             }
 
             if json || output.is_none() {
@@ -1043,12 +1039,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            let (mut project, mut preserved_extensions) =
+            let (mut project, mut preserved_extensions, preserved_sidecars) =
                 if matches!(input_ext.as_str(), "nleproject" | "nleprojz") {
                     let doc = nle_interchange::read_nleproject_document(&input)?;
-                    (doc.project, doc.extensions)
+                    let sidecars = if input_ext == "nleprojz" {
+                        nle_interchange::read_nleprojz_sidecars(&input)
+                    } else {
+                        Vec::new()
+                    };
+                    (doc.project, doc.extensions, sidecars)
                 } else {
-                    (load_project(&input)?, std::collections::BTreeMap::new())
+                    (
+                        load_project(&input)?,
+                        std::collections::BTreeMap::new(),
+                        Vec::new(),
+                    )
                 };
 
             let loaded_manifest = if let Some(mf_path) = &manifest {
@@ -1074,10 +1079,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .map(Path::to_path_buf)
                 });
 
-            let prober_impl = FallbackProber::new(ffprobe, prober.into()).ok();
-            let prober_ref: Option<&dyn nle_draft::MediaProber> = prober_impl
-                .as_ref()
-                .map(|p| p as &dyn nle_draft::MediaProber);
+            let prober_impl = FallbackProber::new(ffprobe, prober.into())?;
+            let prober_ref: Option<&dyn nle_draft::MediaProber> =
+                Some(&prober_impl as &dyn nle_draft::MediaProber);
 
             let patch_report = apply_patch_to_project(
                 &mut project,
@@ -1179,7 +1183,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &out_path,
                     &options,
                     preserved_extensions,
-                    &[],
+                    &preserved_sidecars,
                 )?
             } else {
                 write_project_file(&project, fmt, &out_path, &options)?
@@ -1252,12 +1256,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let serialized = serde_json::to_string_pretty(&manifest)?;
 
             if let Some(out_path) = &output {
-                if let Some(parent) = out_path.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::write(out_path, &serialized)?;
+                nle_core::atomic_write_bytes(out_path, serialized.as_bytes())?;
             }
 
             if json {
@@ -1456,12 +1455,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             if let Some(ir_path) = &dump_ir {
-                if let Some(parent) = ir_path.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::write(ir_path, serde_json::to_string_pretty(&compiled.project)?)?;
+                let ir_bytes = serde_json::to_vec_pretty(&compiled.project)?;
+                nle_core::atomic_write_bytes(ir_path, &ir_bytes)?;
             }
 
             if validate_only {

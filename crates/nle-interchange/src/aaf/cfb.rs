@@ -566,18 +566,25 @@ pub fn write_cfb_v3(root: &CfbStorageNode) -> Vec<u8> {
         // Sort siblings by MS-CFB canonical order
         child_ids.sort_by(|&a, &b| cfb_name_cmp(&entries[a].name_u16, &entries[b].name_u16));
 
-        fn build_bst(ids: &[usize], entries: &mut [FlatDirEntry], depth: usize) -> u32 {
+        let max_depth = child_ids.len().ilog2() as usize;
+
+        fn build_bst(
+            ids: &[usize],
+            entries: &mut [FlatDirEntry],
+            depth: usize,
+            max_depth: usize,
+        ) -> u32 {
             if ids.is_empty() {
                 return NOSTREAM;
             }
             let mid = ids.len() / 2;
             let root = ids[mid];
-            let left = build_bst(&ids[..mid], entries, depth + 1);
-            let right = build_bst(&ids[mid + 1..], entries, depth + 1);
+            let left = build_bst(&ids[..mid], entries, depth + 1, max_depth);
+            let right = build_bst(&ids[mid + 1..], entries, depth + 1, max_depth);
             entries[root].left = left;
             entries[root].right = right;
-            // Color deepest level red when uneven or keep black balanced tree (valid RB tree for balanced split)
-            entries[root].color = if depth > 0 && left == NOSTREAM && right == NOSTREAM {
+            // Color only the deepest level red so every root-to-NIL path has equal black-height
+            entries[root].color = if depth > 0 && depth == max_depth {
                 0
             } else {
                 1
@@ -585,7 +592,7 @@ pub fn write_cfb_v3(root: &CfbStorageNode) -> Vec<u8> {
             root as u32
         }
 
-        entries[parent_id].child = build_bst(&child_ids, entries, 0);
+        entries[parent_id].child = build_bst(&child_ids, entries, 0, max_depth);
     }
 
     flatten_children(root, 0, &mut entries);

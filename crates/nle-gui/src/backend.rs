@@ -306,8 +306,8 @@ pub fn run_conversion_owned(
 }
 
 pub fn save_effect_preset(path: &Path, preset: &EffectMappingPreset) -> Result<(), String> {
-    let json = serde_json::to_string_pretty(preset).map_err(|e| e.to_string())?;
-    std::fs::write(path, json).map_err(|e| e.to_string())
+    let json = serde_json::to_vec_pretty(preset).map_err(|e| e.to_string())?;
+    nle_core::atomic_write_bytes(path, &json).map_err(|e| e.to_string())
 }
 
 pub fn load_effect_preset(path: &Path) -> Result<EffectMappingPreset, String> {

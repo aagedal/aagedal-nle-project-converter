@@ -2717,7 +2717,7 @@ impl ParseContext {
                 (seq_width.max(1) as f64, seq_height.max(1) as f64)
             }
         };
-        let aspect = if seq_height > 0 {
+        let aspect = if seq_width > 0 && seq_height > 0 {
             seq_width as f64 / seq_height as f64
         } else {
             16.0 / 9.0

@@ -1272,8 +1272,10 @@ fn parse_resolve_subtitle_tracks(root: Node<'_, '_>, start_tc_frame: i64) -> Vec
 }
 
 fn sanitize_resolve_xml(xml: &str) -> String {
-    xml.replace("ListMgt::", "ListMgt__")
-        .replace("Gallery::", "Gallery__")
+    xml.replace("<ListMgt::", "<ListMgt__")
+        .replace("</ListMgt::", "</ListMgt__")
+        .replace("<Gallery::", "<Gallery__")
+        .replace("</Gallery::", "</Gallery__")
 }
 
 fn extract_simple_tag(xml: &str, tag: &str) -> Option<String> {

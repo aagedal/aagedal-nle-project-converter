@@ -338,7 +338,7 @@ pub fn mat3_inv(m: &[f64; 9]) -> Option<[f64; 9]> {
         return None;
     }
     let inv = 1.0 / det;
-    Some([
+    let out = [
         c00 * inv,
         c10 * inv,
         c20 * inv,
@@ -348,7 +348,8 @@ pub fn mat3_inv(m: &[f64; 9]) -> Option<[f64; 9]> {
         c02 * inv,
         c12 * inv,
         c22 * inv,
-    ])
+    ];
+    out.iter().all(|v| v.is_finite()).then_some(out)
 }
 
 /// Transpose a 3×3 matrix (converts between row-major and column-major layout).
@@ -401,9 +402,22 @@ pub fn decompose_homography_for_ellipse(
 ) -> (f64, f64, f64, f64, f64) {
     let w = frame_w.max(1.0);
     let h = frame_h.max(1.0);
-    let (cx, cy) = mat3_apply_point(h_norm, cx0, cy0);
-    let (px_r, py_r) = mat3_apply_point(h_norm, cx0 + rx0, cy0);
-    let (px_b, py_b) = mat3_apply_point(h_norm, cx0, cy0 + ry0);
+    let eval = |x: f64, y: f64| -> Option<(f64, f64)> {
+        let wp = h_norm[6] * x + h_norm[7] * y + h_norm[8];
+        if !wp.is_finite() || wp.abs() <= 1e-9 {
+            return None;
+        }
+        let xp = (h_norm[0] * x + h_norm[1] * y + h_norm[2]) / wp;
+        let yp = (h_norm[3] * x + h_norm[4] * y + h_norm[5]) / wp;
+        (xp.is_finite() && yp.is_finite()).then_some((xp, yp))
+    };
+    let (Some((cx, cy)), Some((px_r, py_r)), Some((px_b, py_b))) = (
+        eval(cx0, cy0),
+        eval(cx0 + rx0, cy0),
+        eval(cx0, cy0 + ry0),
+    ) else {
+        return (cx0, cy0, rx0.max(1e-4), ry0.max(1e-4), 0.0);
+    };
     let dx_r_px = (px_r - cx) * w;
     let dy_r_px = (py_r - cy) * h;
     let dx_b_px = (px_b - cx) * w;
@@ -411,6 +425,9 @@ pub fn decompose_homography_for_ellipse(
     let rx = (dx_r_px.hypot(dy_r_px) / w).max(1e-4);
     let ry = (dx_b_px.hypot(dy_b_px) / h).max(1e-4);
     let rot_deg = dy_r_px.atan2(dx_r_px).to_degrees();
+    if !rx.is_finite() || !ry.is_finite() || !rot_deg.is_finite() {
+        return (cx0, cy0, rx0.max(1e-4), ry0.max(1e-4), 0.0);
+    }
     (cx, cy, rx, ry, rot_deg)
 }
 

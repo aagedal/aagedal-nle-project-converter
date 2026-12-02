@@ -209,6 +209,9 @@ pub struct ConverterApp {
     error_msg: Option<String>,
     status_toast: Option<String>,
     toast_seq: u64,
+    project_epoch: u64,
+    analysis_epoch: u64,
+    plugins_epoch: u64,
     report: Option<ConversionReport>,
     cross_plugins: Option<Vec<CrossNlePluginSummary>>,
 }
@@ -320,6 +323,7 @@ impl ConverterApp {
                     this.set_toast("Applied default settings to current project.", cx);
                 }
                 SettingsViewEvent::PluginsRescanned(cross) => {
+                    this.plugins_epoch = this.plugins_epoch.wrapping_add(1);
                     this.cross_plugins = Some(cross.clone());
                     if this.loaded.is_some() {
                         this.reanalyze_effects(window, cx);
@@ -335,14 +339,17 @@ impl ConverterApp {
         );
 
         // Warm up the installed-plugin registry off the UI thread so startup stays instant.
+        let initial_plugins_epoch = 0u64;
         cx.spawn_in(window, async move |this, cx| {
             let plugins = cx
                 .background_executor()
                 .spawn(async move { InstalledPluginRegistry::system().grouped_plugins(2) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.cross_plugins = Some(plugins);
-                cx.notify();
+                if this.plugins_epoch == initial_plugins_epoch {
+                    this.cross_plugins = Some(plugins);
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -380,6 +387,9 @@ impl ConverterApp {
             error_msg: None,
             status_toast: None,
             toast_seq: 0,
+            project_epoch: 0,
+            analysis_epoch: 0,
+            plugins_epoch: 0,
             report: None,
             cross_plugins: None,
         }
@@ -414,7 +424,11 @@ impl ConverterApp {
         };
         if changed {
             let updated = cx.global::<AppSettingsGlobal>().0.clone();
-            let _ = updated.save();
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = updated.save();
+                })
+                .detach();
         }
     }
 
@@ -427,7 +441,11 @@ impl ConverterApp {
             g.0.recent_projects.clear();
             g.0.clone()
         };
-        let _ = updated.save();
+        cx.background_executor()
+            .spawn(async move {
+                let _ = updated.save();
+            })
+            .detach();
         cx.notify();
     }
 
@@ -435,6 +453,7 @@ impl ConverterApp {
         let Some((_, to_input)) = self.relink_rows.get(idx).cloned() else {
             return;
         };
+        let epoch = self.project_epoch;
         let current_val = to_input.read(cx).value().trim().to_string();
         let initial_dir = if !current_val.is_empty() && Path::new(&current_val).is_dir() {
             Some(PathBuf::from(current_val))
@@ -442,7 +461,7 @@ impl ConverterApp {
             self.current_settings(cx).last_dir_path()
         };
 
-        cx.spawn_in(window, async move |_this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let mut dialog = rfd::AsyncFileDialog::new()
                 .set_title("Choose Destination Media Folder (To Prefix)");
             if let Some(dir) = initial_dir {
@@ -452,8 +471,13 @@ impl ConverterApp {
                 return;
             };
             let picked = handle.path().to_string_lossy().into_owned();
-            let _ = to_input.update_in(cx, |input, window, cx| {
-                input.set_value(picked, window, cx);
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.project_epoch != epoch {
+                    return;
+                }
+                to_input.update(cx, |input, cx| {
+                    input.set_value(picked, window, cx);
+                });
             });
         })
         .detach();
@@ -487,7 +511,11 @@ impl ConverterApp {
             g.0.last_directory = Some(dir_str);
             g.0.clone()
         };
-        let _ = updated.save();
+        cx.background_executor()
+            .spawn(async move {
+                let _ = updated.save();
+            })
+            .detach();
     }
 
     fn apply_defaults_from_settings(
@@ -513,16 +541,21 @@ impl ConverterApp {
         }
 
         if s.auto_fill_relink
+            && (!s.default_relink_from.trim().is_empty() || !s.default_relink_to.trim().is_empty())
             && let Some((first_from, first_to)) = self.relink_rows.first()
         {
-            let from_val = s.default_relink_from.clone();
-            let to_val = s.default_relink_to.clone();
-            first_from.update(cx, |input, cx| {
-                input.set_value(from_val, window, cx);
-            });
-            first_to.update(cx, |input, cx| {
-                input.set_value(to_val, window, cx);
-            });
+            if !s.default_relink_from.trim().is_empty() {
+                let from_val = s.default_relink_from.clone();
+                first_from.update(cx, |input, cx| {
+                    input.set_value(from_val, window, cx);
+                });
+            }
+            if !s.default_relink_to.trim().is_empty() {
+                let to_val = s.default_relink_to.clone();
+                first_to.update(cx, |input, cx| {
+                    input.set_value(to_val, window, cx);
+                });
+            }
         }
     }
 
@@ -608,6 +641,10 @@ impl ConverterApp {
     }
 
     pub fn toggle_settings(&mut self, cx: &mut Context<Self>) {
+        if self.active_page == ActivePage::Settings {
+            self.settings_view
+                .update(cx, |view, cx| view.flush_pending_settings(cx));
+        }
         self.active_page = match self.active_page {
             ActivePage::Converter => ActivePage::Settings,
             ActivePage::Settings => ActivePage::Converter,
@@ -648,6 +685,8 @@ impl ConverterApp {
             return;
         }
         let settings = self.current_settings(cx);
+        self.project_epoch = self.project_epoch.wrapping_add(1);
+        self.analysis_epoch = self.analysis_epoch.wrapping_add(1);
         self.loaded = None;
         self.selected_seq_ids.clear();
         self.decisions.clear();
@@ -674,6 +713,7 @@ impl ConverterApp {
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.effect_search_input
             .update(cx, |state, cx| state.set_value("", window, cx));
+        self.clear_relink_rows(window, cx);
         self.report = None;
         self.error_msg = None;
         self.status_toast = None;
@@ -751,6 +791,8 @@ impl ConverterApp {
         cx: &mut Context<Self>,
     ) {
         let settings = self.current_settings(cx);
+        self.project_epoch = self.project_epoch.wrapping_add(1);
+        self.analysis_epoch = self.analysis_epoch.wrapping_add(1);
         let seq_set: HashSet<String> = payload
             .inspection
             .sequences
@@ -824,12 +866,13 @@ impl ConverterApp {
     }
 
     fn reanalyze_effects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let settings = self.current_settings(cx);
-        let Some(loaded) = self.loaded.as_mut() else {
+        self.analysis_epoch = self.analysis_epoch.wrapping_add(1);
+        let epoch = self.analysis_epoch;
+        let Some(loaded) = self.loaded.as_ref() else {
             return;
         };
-        let new_plan = if self.selected_seq_ids.is_empty() && !loaded.project.sequences.is_empty() {
-            nle_effects::EffectMappingPlan {
+        if self.selected_seq_ids.is_empty() && !loaded.project.sequences.is_empty() {
+            let empty_plan = nle_effects::EffectMappingPlan {
                 source_format: loaded.project.source_format,
                 target_format: self.target_format,
                 selected_sequence_ids: Vec::new(),
@@ -837,10 +880,39 @@ impl ConverterApp {
                 native_auto_count: 0,
                 needs_user_review_count: 0,
                 unmapped_count: 0,
-            }
-        } else {
-            let seqs: Vec<String> = self.selected_seq_ids.iter().cloned().collect();
-            analyze_project_effects(&loaded.project, &seqs, self.target_format)
+            };
+            self.apply_reanalyzed_effect_plan(empty_plan, window, cx);
+            return;
+        }
+
+        let project_clone = loaded.project.clone();
+        let seqs: Vec<String> = self.selected_seq_ids.iter().cloned().collect();
+        let target_format = self.target_format;
+
+        cx.spawn_in(window, async move |this, cx| {
+            let new_plan = cx
+                .background_executor()
+                .spawn(async move { analyze_project_effects(&project_clone, &seqs, target_format) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.analysis_epoch != epoch {
+                    return;
+                }
+                this.apply_reanalyzed_effect_plan(new_plan, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn apply_reanalyzed_effect_plan(
+        &mut self,
+        new_plan: nle_effects::EffectMappingPlan,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let settings = self.current_settings(cx);
+        let Some(loaded) = self.loaded.as_mut() else {
+            return;
         };
 
         // Preserve existing user decisions whenever the saved action is still valid for the new plan
@@ -944,6 +1016,16 @@ impl ConverterApp {
     }
 
     fn open_project_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_project_path_with_toast(path, None, window, cx);
+    }
+
+    fn open_project_path_with_toast(
+        &mut self,
+        path: PathBuf,
+        post_toast: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.busy {
             return;
         }
@@ -968,6 +1050,9 @@ impl ConverterApp {
                         this.remember_directory(&remembered_path, cx);
                         this.record_recent_project(&remembered_path, cx);
                         this.apply_loaded_project(payload, window, cx);
+                        if let Some(msg) = post_toast {
+                            this.set_toast(msg, cx);
+                        }
                     }
                     Err(err) => {
                         this.error_msg = Some(err);
@@ -1262,10 +1347,12 @@ impl ConverterApp {
                 return;
             };
 
-            let mut output_path = handle.path().to_path_buf();
-            if output_path.extension().is_none() {
-                output_path.set_extension(ext);
-            }
+            let expected_exts: &[&str] = match target_format {
+                NleFormat::NleProject => &["nleproject", "nleprojz"],
+                NleFormat::DaVinciResolve => &["drp", "drt"],
+                _ => &[ext],
+            };
+            let output_path = ensure_file_extension(handle.path().to_path_buf(), expected_exts, ext);
             let remembered_path = output_path.clone();
 
             // Clone `Project` only after the user confirms a save destination, and hand
@@ -1340,6 +1427,7 @@ impl ConverterApp {
             },
         };
 
+        let epoch = self.project_epoch;
         let last_dir = self.current_settings(cx).last_dir_path();
         cx.spawn_in(window, async move |this, cx| {
             let mut dialog = rfd::AsyncFileDialog::new()
@@ -1354,7 +1442,7 @@ impl ConverterApp {
             let Some(handle) = saved else {
                 return;
             };
-            let path = handle.path().to_path_buf();
+            let path = ensure_file_extension(handle.path().to_path_buf(), &["json"], "json");
             let remembered_path = path.clone();
             let path_display = path.to_string_lossy().into_owned();
             let result = cx
@@ -1363,6 +1451,9 @@ impl ConverterApp {
                 .await;
 
             let _ = this.update(cx, |this, cx| {
+                if this.project_epoch != epoch {
+                    return;
+                }
                 match result {
                     Ok(()) => {
                         this.remember_directory(&remembered_path, cx);
@@ -1385,6 +1476,7 @@ impl ConverterApp {
         if self.busy || self.loaded.is_none() {
             return;
         }
+        let epoch = self.project_epoch;
         let last_dir = self.current_settings(cx).last_dir_path();
         cx.spawn_in(window, async move |this, cx| {
             let mut dialog = rfd::AsyncFileDialog::new()
@@ -1406,6 +1498,9 @@ impl ConverterApp {
                 .await;
 
             let _ = this.update_in(cx, |this, window, cx| {
+                if this.project_epoch != epoch {
+                    return;
+                }
                 match result {
                     Ok(preset) => {
                         this.remember_directory(&remembered_path, cx);
@@ -3531,6 +3626,8 @@ impl Render for ConverterApp {
             }))
             .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
                 if this.active_page == ActivePage::Settings {
+                    this.settings_view
+                        .update(cx, |view, cx| view.flush_pending_settings(cx));
                     this.active_page = ActivePage::Converter;
                     window.focus(&this.focus_handle, cx);
                     cx.notify();
@@ -3544,18 +3641,20 @@ impl Render for ConverterApp {
             .on_action(|_: &MinimizeWindow, window, _| window.minimize_window())
             .on_action(|_: &ZoomWindow, window, _| window.zoom_window())
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                if this.busy {
+                    return;
+                }
                 let list = paths.paths();
                 if let Some(first) = list.first() {
-                    if list.len() > 1 {
-                        this.set_toast(
-                            format!(
-                                "Dropped {} items — opening first project (one project at a time).",
-                                list.len()
-                            ),
-                            cx,
-                        );
-                    }
-                    this.open_project_path(first.clone(), window, cx);
+                    let post_toast = if list.len() > 1 {
+                        Some(format!(
+                            "Dropped {} items — opening first project (one project at a time).",
+                            list.len()
+                        ))
+                    } else {
+                        None
+                    };
+                    this.open_project_path_with_toast(first.clone(), post_toast, window, cx);
                 }
             }))
             .child(self.render_topbar(cx))
@@ -3582,5 +3681,41 @@ impl Render for ConverterApp {
                             .child(main_body),
                     ),
             )
+    }
+}
+
+fn ensure_file_extension(path: PathBuf, expected_exts: &[&str], default_ext: &str) -> PathBuf {
+    let matches_expected = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|cur| expected_exts.iter().any(|exp| cur.eq_ignore_ascii_case(exp)));
+    if matches_expected {
+        return path;
+    }
+    let mut os = path.into_os_string();
+    os.push(".");
+    os.push(default_ext);
+    PathBuf::from(os)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ensure_file_extension;
+    use std::path::PathBuf;
+
+    #[test]
+    fn ensure_file_extension_appends_to_dotted_filenames() {
+        assert_eq!(
+            ensure_file_extension(PathBuf::from("/tmp/Episode_v1.2"), &["drp", "drt"], "drp"),
+            PathBuf::from("/tmp/Episode_v1.2.drp")
+        );
+        assert_eq!(
+            ensure_file_extension(PathBuf::from("/tmp/Episode_v1.2.DRP"), &["drp", "drt"], "drp"),
+            PathBuf::from("/tmp/Episode_v1.2.DRP")
+        );
+        assert_eq!(
+            ensure_file_extension(PathBuf::from("/tmp/Preset_v2.1"), &["json"], "json"),
+            PathBuf::from("/tmp/Preset_v2.1.json")
+        );
     }
 }

@@ -658,7 +658,8 @@ fn build_track_slot(
 
     for (ci, clip) in sorted_clips.iter().enumerate() {
         // Check if a transition bridges the previous clip and this clip at clip.start_frame
-        let incoming_tr = if ci > 0 {
+        // (only when this clip abuts the previous clip at `cursor` within 1 frame)
+        let incoming_tr = if ci > 0 && (clip.start_frame - cursor).abs() <= 1 {
             sorted_tr
                 .iter()
                 .enumerate()
@@ -974,5 +975,11 @@ fn extend_component_length(node: &mut CfbStorageNode, extra_frames: i64) {
             pb.add_raw(p.pid, p.stored_form, p.data);
         }
         *prop_bytes = pb.finish();
+    }
+    // Also extend nested InputSegments (e.g. OperationGroup wrapping a SourceClip)
+    for child in &mut node.storages {
+        if child.name.starts_with("InputSegments-b02") {
+            extend_component_length(child, extra_frames);
+        }
     }
 }

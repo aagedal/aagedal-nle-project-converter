@@ -1893,7 +1893,7 @@ fn parse_playlist_clips(
 
                 // Constant speed (`timewarp`)
                 if let Some(spd) = pinfo.warp_speed {
-                    speed_percent = spd * 100.0;
+                    speed_percent = spd.abs() * 100.0;
                     reversed = spd < 0.0;
                     let abs_spd = spd.abs();
                     if abs_spd > 1e-6 {

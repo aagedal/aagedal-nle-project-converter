@@ -375,8 +375,11 @@ pub fn remap_transcripts_to_cues(
             for (rel_start, rel_end, text) in grouped {
                 let start_f = (span.timeline_start_frame + (rel_start * fps_f).round() as i64)
                     .clamp(span.timeline_start_frame, span.timeline_end_frame);
+                if start_f >= span.timeline_end_frame {
+                    continue;
+                }
                 let mut end_f = (span.timeline_start_frame + (rel_end * fps_f).round() as i64)
-                    .clamp(start_f + 1, span.timeline_end_frame);
+                    .clamp(start_f, span.timeline_end_frame);
                 if end_f <= start_f {
                     end_f = (start_f + 1).min(span.timeline_end_frame);
                 }
@@ -619,5 +622,38 @@ for the rough cut.
         assert_eq!(tr.segments.len(), 1);
         assert!((tr.segments[0].start_sec - 1.5).abs() < 1e-6);
         assert_eq!(tr.segments[0].text, "Hei verden");
+    }
+
+    #[test]
+    fn remap_transcripts_handles_word_on_cut_out_boundary_without_panicking() {
+        let json = r#"{
+            "language": "en",
+            "segments": [
+                {
+                    "id": 0,
+                    "start": 0.0,
+                    "end": 1.0,
+                    "text": "edge",
+                    "words": [
+                        { "word": "edge", "start": 0.99, "end": 1.0 }
+                    ]
+                }
+            ]
+        }"#;
+        let tr = parse_whisper_json(json).unwrap();
+        let cues = remap_transcripts_to_cues(
+            &[CutTranscriptSpan {
+                timeline_start_frame: 0,
+                timeline_end_frame: 25,
+                source_in_sec: 0.0,
+                source_out_sec: 1.0,
+                speed_factor: 1.0,
+                transcript: tr,
+            }],
+            Rational::FPS_25,
+            SubtitleRemapConfig::default(),
+        );
+        // Word rounds right onto timeline_end_frame=25; must not panic on clamp(26, 25).
+        assert!(cues.is_empty());
     }
 }

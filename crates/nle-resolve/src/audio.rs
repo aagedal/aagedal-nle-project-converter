@@ -4,7 +4,7 @@ use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use nle_core::{AudioBus, AudioTrackMapping, NleError, NleResult};
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::Write;
 
 /// Map Resolve Fairlight FlexBus format enum (`Sec0 0xBA` / `Sec7 0x1B4`) to channel count.
 /// Verified on DaVinci Resolve Studio 21.2: `1` = Mono, `2` = Stereo, `13` = 5.1 Surround.
@@ -130,12 +130,11 @@ pub fn decode_virtual_audio_tracks_map(hex: &str) -> Vec<AudioTrackMapping> {
                     enabled = iv[0] != 0;
                 }
                 "ChannelsBA" if iv.len() >= 8 => {
-                    let count = u32::from_be_bytes(iv[4..8].try_into().unwrap()) as usize;
+                    let max_entries = (iv.len() - 8) / 4;
+                    let count = (u32::from_be_bytes(iv[4..8].try_into().unwrap()) as usize)
+                        .min(max_entries);
                     for i in 0..count {
                         let off = 8 + i * 4;
-                        if off + 4 > iv.len() {
-                            break;
-                        }
                         let word = u32::from_be_bytes(iv[off..off + 4].try_into().unwrap());
                         source_channels.push(unpack_resolve_channel_word(word));
                     }
@@ -358,6 +357,8 @@ enum RowValues {
     Names(Vec<String>),
 }
 
+const MAX_FAIRLIGHT_MODEL_BYTES: usize = 64 * 1024 * 1024;
+
 /// Decode Fairlight FlexBus buses and track-to-bus routing from `Sm2Sequence.FieldsBlob` raw bytes.
 pub fn decode_fairlight_mixer(fields_blob: &[u8]) -> Option<FairlightMixerData> {
     let fields = decode_keyed_fields(fields_blob).ok()?;
@@ -366,8 +367,12 @@ pub fn decode_fairlight_mixer(fields_blob: &[u8]) -> Option<FairlightMixerData> 
         return None;
     }
     let mut decoder = ZlibDecoder::new(&wrapped[4..]);
-    let mut data = Vec::new();
-    decoder.read_to_end(&mut data).ok()?;
+    let data = nle_core::read_to_end_bounded(
+        &mut decoder,
+        MAX_FAIRLIGHT_MODEL_BYTES,
+        "FLStudioModelBA",
+    )
+    .ok()?;
 
     let last_client = find_bytes(&data, b"LastClient", 0)?;
     if last_client < 16 {
@@ -579,11 +584,17 @@ pub fn rebuild_fairlight_track_model(
         ));
     }
     let expected_len = u32::from_be_bytes(wrapped[0..4].try_into().unwrap()) as usize;
+    if expected_len > MAX_FAIRLIGHT_MODEL_BYTES {
+        return Err(NleError::Archive(format!(
+            "FLStudioModelBA declared size ({expected_len} bytes) exceeds limit"
+        )));
+    }
     let mut decoder = ZlibDecoder::new(&wrapped[4..]);
-    let mut payload = Vec::new();
-    decoder
-        .read_to_end(&mut payload)
-        .map_err(|e| NleError::Archive(format!("Failed to inflate FLStudioModelBA: {e}")))?;
+    let payload = nle_core::read_to_end_bounded(
+        &mut decoder,
+        MAX_FAIRLIGHT_MODEL_BYTES,
+        "FLStudioModelBA",
+    )?;
     if payload.len() != expected_len {
         return Err(NleError::InvalidFormat(
             "FLStudioModelBA decompressed size mismatch".into(),

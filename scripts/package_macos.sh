@@ -48,6 +48,10 @@ while [[ $# -gt 0 ]]; do
 done
 
 VERSION="$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' Cargo.toml)"
+if [[ -z "$VERSION" ]]; then
+  echo "Failed to extract workspace version from Cargo.toml" >&2
+  exit 1
+fi
 SHORT_VERSION="${VERSION%%-*}"
 APP_NAME="Aagedal NLE Project Converter"
 BUNDLE_ID="me.aagedal.nle-project-converter"
@@ -66,7 +70,7 @@ fi
 
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
   echo "Building release binaries ($VERSION)..."
-  cargo build --release -p nle-gui -p nle-cli "${CARGO_TARGET_ARGS[@]}"
+  cargo build --release -p nle-gui -p nle-cli ${CARGO_TARGET_ARGS[@]+"${CARGO_TARGET_ARGS[@]}"}
 fi
 
 if [[ ! -x "$BIN_DIR/$GUI_BIN" ]]; then
@@ -199,7 +203,9 @@ EOF
 SIGN_ID="${CODESIGN_IDENTITY:--}"
 echo "Signing app bundle with identity: $SIGN_ID"
 if [[ "$SIGN_ID" == "-" ]]; then
-  codesign --force --deep --sign "-" "$APP_DIR"
+  codesign --force --sign "-" "$MACOS_DIR/$CLI_BIN"
+  codesign --force --sign "-" "$MACOS_DIR/$GUI_BIN"
+  codesign --force --sign "-" "$APP_DIR"
 else
   # Sign inner executables first, then the outer .app bundle with Hardened Runtime + secure timestamp.
   codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$MACOS_DIR/$CLI_BIN"
@@ -230,12 +236,12 @@ fi
 echo "Created $ZIP_PATH"
 
 if [[ "$BUILD_DMG" -eq 1 ]]; then
-  DMG_STAGE="$DIST_DIR/.dmg-stage"
+  mkdir -p "$DIST_DIR"
+  DMG_STAGE="$(mktemp -d "$DIST_DIR/.dmg-stage-${ARCH_LABEL}.XXXXXX")"
   DMG_PATH="$DIST_DIR/aagedal-nle-project-converter-${VERSION}-${ARCH_LABEL}.dmg"
   trap 'rm -rf "$DMG_STAGE"' EXIT
-  rm -rf "$DMG_STAGE" "$DMG_PATH"
-  mkdir -p "$DMG_STAGE"
-  cp -R "$APP_DIR" "$DMG_STAGE/"
+  rm -f "$DMG_PATH"
+  ditto "$APP_DIR" "$DMG_STAGE/$APP_NAME.app"
   ln -s /Applications "$DMG_STAGE/Applications"
   hdiutil create \
     -volname "$APP_NAME" \

@@ -1431,6 +1431,9 @@ fn walk_bundle_spine_items(
     inline_compounds: &mut Vec<Sequence>,
     next_id: &mut usize,
 ) {
+    if builder.active_pks.len() >= 64 || !builder.active_pks.insert(parent_pk) {
+        return;
+    }
     let spine_items = graph.named_child_items(parent_pk, "containedItems");
     let mut cursor = start_offset;
     for (idx, &item_pk) in spine_items.iter().enumerate() {
@@ -1488,9 +1491,10 @@ fn walk_bundle_spine_items(
                     alignment: alignment.to_string(),
                 };
                 if lane < 0 {
-                    builder.add_audio_transition((-lane - 1) as usize, tr);
+                    let a_idx = (lane.unsigned_abs().saturating_sub(1)).min(256) as usize;
+                    builder.add_audio_transition(a_idx, tr);
                 } else {
-                    builder.add_video_transition(lane as usize, tr);
+                    builder.add_video_transition((lane as usize).min(256), tr);
                 }
             }
             continue;
@@ -1512,6 +1516,7 @@ fn walk_bundle_spine_items(
             cursor = cursor + item_dur;
         }
     }
+    builder.active_pks.remove(&parent_pk);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3130,6 +3135,9 @@ fn walk_bundle_anchored_items(
     inline_compounds: &mut Vec<Sequence>,
     next_id: &mut usize,
 ) {
+    if tb.active_pks.len() >= 64 || !tb.active_pks.insert(parent_pk) {
+        return;
+    }
     let anchored = graph.named_child_items(parent_pk, "anchoredItems");
     for child_pk in anchored {
         let Some(child) = graph.nodes.get(&child_pk) else {
@@ -3138,13 +3146,14 @@ fn walk_bundle_anchored_items(
         let Some(pl) = &child.plist else {
             continue;
         };
-        let lane = pl
+        let raw_lane = pl
             .get("anchoredLane")
             .and_then(PlistValue::as_i64)
-            .unwrap_or(1) as i32;
-        if lane == 999999 {
+            .unwrap_or(1);
+        if raw_lane == 999999 {
             continue;
         }
+        let lane = raw_lane.clamp(-256, 256) as i32;
         let child_clipped_start = pl
             .get("clippedRange")
             .and_then(PlistValue::as_str)
@@ -3176,6 +3185,7 @@ fn walk_bundle_anchored_items(
             next_id,
         );
     }
+    tb.active_pks.remove(&parent_pk);
 }
 
 // ── Bundle Markers & Retiming Decoders ──────────────────────────────────
@@ -5352,6 +5362,7 @@ struct BundleTrackBuilder {
     video_tracks: Vec<Track>,
     audio_tracks: Vec<Track>,
     subtitle_tracks: Vec<(String, SubtitleTrack)>,
+    active_pks: HashSet<i64>,
 }
 
 impl BundleTrackBuilder {
@@ -5364,6 +5375,7 @@ impl BundleTrackBuilder {
             video_tracks: Vec::new(),
             audio_tracks: Vec::new(),
             subtitle_tracks: Vec::new(),
+            active_pks: HashSet::new(),
         }
     }
 
@@ -5396,8 +5408,9 @@ impl BundleTrackBuilder {
         ));
     }
 
-    fn ensure_video_track(&mut self, idx: usize) {
-        while self.video_tracks.len() <= idx {
+    fn ensure_video_track(&mut self, idx: usize) -> usize {
+        let clamped = idx.min(256);
+        while self.video_tracks.len() <= clamped {
             let n = self.video_tracks.len() + 1;
             self.video_tracks.push(Track {
                 index: n,
@@ -5416,10 +5429,12 @@ impl BundleTrackBuilder {
                 markers: Vec::new(),
             });
         }
+        clamped
     }
 
-    fn ensure_audio_track(&mut self, idx: usize, channels: u32) {
-        while self.audio_tracks.len() <= idx {
+    fn ensure_audio_track(&mut self, idx: usize, channels: u32) -> usize {
+        let clamped = idx.min(256);
+        while self.audio_tracks.len() <= clamped {
             let n = self.audio_tracks.len() + 1;
             self.audio_tracks.push(Track {
                 index: n,
@@ -5438,50 +5453,51 @@ impl BundleTrackBuilder {
                 markers: Vec::new(),
             });
         }
+        clamped
     }
 
     fn add_video_transition(&mut self, track_idx: usize, tr: Transition) {
-        self.ensure_video_track(track_idx);
-        self.video_tracks[track_idx].transitions.push(tr);
+        let idx = self.ensure_video_track(track_idx);
+        self.video_tracks[idx].transitions.push(tr);
     }
 
     fn add_audio_transition(&mut self, track_idx: usize, tr: Transition) {
-        self.ensure_audio_track(track_idx, 2);
-        self.audio_tracks[track_idx].transitions.push(tr);
+        let idx = self.ensure_audio_track(track_idx, 2);
+        self.audio_tracks[idx].transitions.push(tr);
     }
 
     fn place_video_clip(&mut self, preferred_idx: usize, clip: Clip) {
-        let mut idx = preferred_idx;
+        let mut idx = preferred_idx.min(256);
         loop {
-            self.ensure_video_track(idx);
-            let overlaps = self.video_tracks[idx]
+            let slot = self.ensure_video_track(idx);
+            let overlaps = self.video_tracks[slot]
                 .clips
                 .iter()
                 .any(|c| c.start_frame < clip.end_frame && clip.start_frame < c.end_frame);
-            if !overlaps {
-                self.video_tracks[idx].clips.push(clip);
+            if !overlaps || slot >= 256 {
+                self.video_tracks[slot].clips.push(clip);
                 break;
             }
-            idx += 1;
+            idx = slot + 1;
         }
     }
 
     fn place_audio_clip(&mut self, preferred_idx: usize, clip: Clip, channels: u32) {
-        let mut idx = preferred_idx;
+        let mut idx = preferred_idx.min(256);
         loop {
-            self.ensure_audio_track(idx, channels);
-            let overlaps = self.audio_tracks[idx]
+            let slot = self.ensure_audio_track(idx, channels);
+            let overlaps = self.audio_tracks[slot]
                 .clips
                 .iter()
                 .any(|c| c.start_frame < clip.end_frame && clip.start_frame < c.end_frame);
-            if !overlaps {
-                if self.audio_tracks[idx].clips.is_empty() {
-                    self.audio_tracks[idx].audio_channels = channels.max(1);
+            if !overlaps || slot >= 256 {
+                if self.audio_tracks[slot].clips.is_empty() {
+                    self.audio_tracks[slot].audio_channels = channels.max(1);
                 }
-                self.audio_tracks[idx].clips.push(clip);
+                self.audio_tracks[slot].clips.push(clip);
                 break;
             }
-            idx += 1;
+            idx = slot + 1;
         }
     }
 

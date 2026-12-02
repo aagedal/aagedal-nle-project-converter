@@ -6,7 +6,7 @@ use nle_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
 pub const NLEPROJECT_FORMAT_ID: &str = "nleproject";
@@ -117,7 +117,13 @@ pub fn parse_nleproject_str(input: &str) -> NleResult<Project> {
 
 /// Read an `.nleproject` (plain JSON) or `.nleprojz` (ZIP bundle) file into an `NleProjectDocument`.
 pub fn read_nleproject_document(path: &Path) -> NleResult<NleProjectDocument> {
-    let raw_bytes = std::fs::read(path)?;
+    const MAX_NLEPROJECT_JSON_BYTES: usize = 256 * 1024 * 1024;
+    let mut file = std::fs::File::open(path)?;
+    let raw_bytes = nle_core::read_to_end_bounded(
+        &mut file,
+        MAX_NLEPROJECT_JSON_BYTES,
+        ".nleproject / .nleprojz file",
+    )?;
     let is_zip = raw_bytes.len() >= 4 && &raw_bytes[..4] == b"PK\x03\x04";
 
     let mut doc = if is_zip {
@@ -131,8 +137,11 @@ pub fn read_nleproject_document(path: &Path) -> NleResult<NleProjectDocument> {
                 NLEPROJZ_MAIN_ENTRY
             ))
         })?;
-        let mut text = String::new();
-        entry.read_to_string(&mut text)?;
+        let text = nle_core::read_to_string_bounded(
+            &mut entry,
+            MAX_NLEPROJECT_JSON_BYTES,
+            ".nleprojz project.json",
+        )?;
         parse_nleproject_document_str(&text)?
     } else {
         let text = String::from_utf8(raw_bytes)
@@ -184,6 +193,9 @@ fn auto_relink_portable_media(
         let Some(rel) = &pref.relative_path else {
             continue;
         };
+        if Path::new(rel).is_absolute() {
+            continue;
+        }
         let candidate = normalize_lexical_path(&base_dir.join(rel));
         if candidate.exists() {
             let new_path = std::fs::canonicalize(&candidate)

@@ -124,9 +124,11 @@ impl SqliteDb {
     }
 
     fn read_table_by_root(&self, root_page: u32) -> NleResult<Vec<(i64, Vec<SqlValue>)>> {
+        const MAX_TABLE_PAYLOAD_BYTES: usize = 256 * 1024 * 1024;
         let mut out = Vec::new();
         let mut visited = std::collections::HashSet::new();
-        self.walk_table_btree(root_page, &mut visited, &mut out)?;
+        let mut payload_budget = MAX_TABLE_PAYLOAD_BYTES;
+        self.walk_table_btree(root_page, &mut visited, 0, &mut payload_budget, &mut out)?;
         Ok(out)
     }
 
@@ -134,9 +136,12 @@ impl SqliteDb {
         &self,
         page_no: u32,
         visited: &mut std::collections::HashSet<u32>,
+        depth: usize,
+        payload_budget: &mut usize,
         out: &mut Vec<(i64, Vec<SqlValue>)>,
     ) -> NleResult<()> {
-        if !visited.insert(page_no) {
+        const MAX_BTREE_DEPTH: usize = 64;
+        if depth >= MAX_BTREE_DEPTH || !visited.insert(page_no) {
             return Ok(());
         }
         let page = self.get_page(page_no)?;
@@ -176,9 +181,9 @@ impl SqliteDb {
                         page[cell_off + 2],
                         page[cell_off + 3],
                     ]);
-                    self.walk_table_btree(left_child, visited, out)?;
+                    self.walk_table_btree(left_child, visited, depth + 1, payload_budget, out)?;
                 }
-                self.walk_table_btree(right_child, visited, out)?;
+                self.walk_table_btree(right_child, visited, depth + 1, payload_budget, out)?;
             }
             // Leaf table B-tree page
             0x0d => {
@@ -186,14 +191,18 @@ impl SqliteDb {
                 let max_local = self.usable_size.saturating_sub(35);
                 let min_local =
                     ((self.usable_size.saturating_sub(12)) * 32 / 255).saturating_sub(23);
+                let mut seen_cells = std::collections::HashSet::with_capacity(cell_count.min(256));
 
                 for i in 0..cell_count {
+                    if *payload_budget == 0 {
+                        break;
+                    }
                     let p_off = ptrs_start + i * 2;
                     if p_off + 2 > page.len() {
                         break;
                     }
                     let cell_off = u16::from_be_bytes([page[p_off], page[p_off + 1]]) as usize;
-                    if cell_off >= page.len() {
+                    if cell_off >= page.len() || !seen_cells.insert(cell_off) {
                         continue;
                     }
                     let (payload_len_u64, n1) = read_varint(&page[cell_off..]);
@@ -213,15 +222,28 @@ impl SqliteDb {
 
                     let payload = if payload_len <= max_local {
                         let end = payload_start.saturating_add(payload_len).min(page.len());
-                        page[payload_start..end].to_vec()
+                        let slice = &page[payload_start..end];
+                        if slice.len() > *payload_budget {
+                            break;
+                        }
+                        *payload_budget -= slice.len();
+                        slice.to_vec()
                     } else {
                         let k = min_local
                             + ((payload_len.saturating_sub(min_local))
                                 % self.usable_size.saturating_sub(4).max(1));
                         let local_len = if k <= max_local { k } else { min_local };
-                        let mut buf = Vec::with_capacity(payload_len.min(self.bytes.len()));
-                        let local_end = payload_start.saturating_add(local_len).min(page.len());
-                        buf.extend_from_slice(&page[payload_start..local_end]);
+                        let capped_len = payload_len.min(*payload_budget);
+                        let mut buf = Vec::with_capacity(capped_len.min(self.bytes.len()));
+                        let local_end = payload_start
+                            .saturating_add(local_len)
+                            .min(page.len());
+                        let local_slice = &page[payload_start..local_end];
+                        if local_slice.len() > *payload_budget {
+                            break;
+                        }
+                        buf.extend_from_slice(local_slice);
+                        *payload_budget -= local_slice.len();
 
                         if local_end + 4 <= page.len() {
                             let mut ovf = u32::from_be_bytes([
@@ -230,8 +252,14 @@ impl SqliteDb {
                                 page[local_end + 2],
                                 page[local_end + 3],
                             ]);
+                            let mut seen_ovf = std::collections::HashSet::new();
                             let mut guard = 0usize;
-                            while ovf != 0 && buf.len() < payload_len && guard < 10_000 {
+                            while ovf != 0
+                                && buf.len() < payload_len
+                                && *payload_budget > 0
+                                && guard < 10_000
+                                && seen_ovf.insert(ovf)
+                            {
                                 guard += 1;
                                 let Ok(opage) = self.get_page(ovf) else {
                                     break;
@@ -243,8 +271,11 @@ impl SqliteDb {
                                     u32::from_be_bytes([opage[0], opage[1], opage[2], opage[3]]);
                                 let chunk_max =
                                     self.usable_size.saturating_sub(4).min(opage.len() - 4);
-                                let take = (payload_len - buf.len()).min(chunk_max);
+                                let take = (payload_len - buf.len())
+                                    .min(chunk_max)
+                                    .min(*payload_budget);
                                 buf.extend_from_slice(&opage[4..4 + take]);
+                                *payload_budget -= take;
                                 ovf = next_ovf;
                             }
                         }

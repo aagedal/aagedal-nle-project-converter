@@ -36,7 +36,7 @@ impl FcpTime {
     pub const ZERO: Self = Self { num: 0, den: 1 };
 
     pub fn new(num: i128, den: i128) -> Self {
-        if den == 0 || num == 0 {
+        if den == 0 || num == 0 || num == i128::MIN || den == i128::MIN {
             return Self::ZERO;
         }
         let (n, d) = if den < 0 { (-num, -den) } else { (num, den) };
@@ -93,19 +93,25 @@ impl FcpTime {
 
     /// Convert this rational time into the nearest integer frame count at `fps`.
     pub fn to_frames(self, fps: Rational) -> i64 {
-        if self.num == 0 {
+        if self.num == 0 || self.den == 0 || fps.num <= 0 || fps.den <= 0 {
             return 0;
         }
-        let num = self.num * (fps.num as i128);
-        let den = self.den * (fps.den as i128);
+        let Some(num) = self.num.checked_mul(fps.num as i128) else {
+            return if self.num > 0 { i64::MAX } else { i64::MIN };
+        };
+        let Some(den) = self.den.checked_mul(fps.den as i128) else {
+            return 0;
+        };
         if den == 0 {
             return 0;
         }
-        if num >= 0 {
-            ((num + den / 2) / den) as i64
+        let half = den / 2;
+        let rounded = if num >= 0 {
+            num.saturating_add(half) / den
         } else {
-            -(((-num) + den / 2) / den) as i64
-        }
+            -(num.saturating_neg().saturating_add(half) / den)
+        };
+        rounded.clamp(i64::MIN as i128, i64::MAX as i128) as i64
     }
 
     pub fn as_f64(self) -> f64 {
@@ -151,8 +157,18 @@ impl Add for FcpTime {
         let g = gcd_u128(self.den.unsigned_abs(), rhs.den.unsigned_abs()) as i128;
         let l_den = self.den / g;
         let r_den = rhs.den / g;
-        let num = self.num * r_den + rhs.num * l_den;
-        let den = l_den * rhs.den;
+        let Some(lhs_term) = self.num.checked_mul(r_den) else {
+            return Self::ZERO;
+        };
+        let Some(rhs_term) = rhs.num.checked_mul(l_den) else {
+            return Self::ZERO;
+        };
+        let Some(num) = lhs_term.checked_add(rhs_term) else {
+            return Self::ZERO;
+        };
+        let Some(den) = l_den.checked_mul(rhs.den) else {
+            return Self::ZERO;
+        };
         Self::new(num, den)
     }
 }
@@ -160,9 +176,13 @@ impl Add for FcpTime {
 impl Sub for FcpTime {
     type Output = Self;
 
+    #[allow(clippy::suspicious_arithmetic_impl)]
     fn sub(self, rhs: Self) -> Self::Output {
+        let Some(neg_num) = rhs.num.checked_neg() else {
+            return Self::ZERO;
+        };
         self + Self {
-            num: -rhs.num,
+            num: neg_num,
             den: rhs.den,
         }
     }
@@ -175,13 +195,16 @@ pub fn parse_frame_duration_to_fps(raw: &str) -> Option<Rational> {
     if t.num <= 0 || t.den <= 0 {
         return None;
     }
-    let exact = Rational::new(t.den as i64, t.num as i64);
-    // Keep exact rational for standard rates (24000/1001, 25/1, 30000/1001, 24/1, 50/1, 60000/1001, 60/1, etc.)
-    if exact.num > 0 && exact.den > 0 {
-        Some(exact)
-    } else {
-        Some(Rational::from_fps_approx(t.den as f64 / t.num as f64))
+    if let (Ok(den64), Ok(num64)) = (i64::try_from(t.den), i64::try_from(t.num))
+        && den64 > 0
+        && num64 > 0
+    {
+        let exact = Rational::new(den64, num64);
+        if exact.num > 0 && exact.den > 0 {
+            return Some(exact);
+        }
     }
+    Some(Rational::from_fps_approx(t.den as f64 / t.num as f64))
 }
 
 /// Decode a `file://` URL from FCPXML `<media-rep src="...">` into a local filesystem path.

@@ -61,43 +61,48 @@ pub fn premiere_binary_hash_b64(b64: &str) -> String {
 // ── FlatBuffer low-level readers ────────────────────────────────────────────
 
 fn read_u16le(buf: &[u8], off: usize) -> Option<u16> {
-    let s = buf.get(off..off + 2)?;
+    let end = off.checked_add(2)?;
+    let s = buf.get(off..end)?;
     Some(u16::from_le_bytes([s[0], s[1]]))
 }
 
 fn read_u32le(buf: &[u8], off: usize) -> Option<u32> {
-    let s = buf.get(off..off + 4)?;
+    let end = off.checked_add(4)?;
+    let s = buf.get(off..end)?;
     Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
 fn read_i32le(buf: &[u8], off: usize) -> Option<i32> {
-    let s = buf.get(off..off + 4)?;
+    let end = off.checked_add(4)?;
+    let s = buf.get(off..end)?;
     Some(i32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
 fn read_f32le(buf: &[u8], off: usize) -> Option<f32> {
-    let s = buf.get(off..off + 4)?;
+    let end = off.checked_add(4)?;
+    let s = buf.get(off..end)?;
     Some(f32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
 fn read_u64le(buf: &[u8], off: usize) -> Option<u64> {
-    let s = buf.get(off..off + 8)?;
+    let end = off.checked_add(8)?;
+    let s = buf.get(off..end)?;
     Some(u64::from_le_bytes(s.try_into().ok()?))
 }
 
 fn fb_field_pos(buf: &[u8], table_off: usize, field_idx: usize) -> Option<usize> {
     let vrel = read_i32le(buf, table_off)?;
-    let voff = (table_off as isize).checked_sub(vrel as isize)?;
+    let voff = isize::try_from(table_off).ok()?.checked_sub(vrel as isize)?;
     if voff < 0 {
         return None;
     }
     let voff = voff as usize;
     let vsize = read_u16le(buf, voff)? as usize;
-    let slot_off = 4 + field_idx * 2;
-    if slot_off + 2 > vsize {
+    let slot_off = field_idx.checked_mul(2)?.checked_add(4)?;
+    if slot_off.checked_add(2)? > vsize {
         return None;
     }
-    let foff = read_u16le(buf, voff + slot_off)? as usize;
+    let foff = read_u16le(buf, voff.checked_add(slot_off)?)? as usize;
     if foff == 0 {
         return None;
     }
@@ -195,7 +200,9 @@ pub fn decode_premiere_formatted_text_with_box(raw: &[u8]) -> Option<DecodedPrem
         && let Some(count) = read_u32le(fb, vec_off)
     {
         for i in 0..(count as usize).min(64) {
-            let epos = vec_off + 4 + i * 4;
+            let Some(epos) = vec_off.checked_add(4).and_then(|v| v.checked_add(i * 4)) else {
+                break;
+            };
             if let Some(soff) = fb_follow_offset(fb, epos)
                 && let Some(s) = fb_read_string(fb, soff)
             {
@@ -218,7 +225,9 @@ pub fn decode_premiere_formatted_text_with_box(raw: &[u8]) -> Option<DecodedPrem
         && let Some(count) = read_u32le(fb, vec_off)
     {
         for i in 0..(count as usize).min(256) {
-            let epos = vec_off + 4 + i * 4;
+            let Some(epos) = vec_off.checked_add(4).and_then(|v| v.checked_add(i * 4)) else {
+                break;
+            };
             let Some(run_off) = fb_follow_offset(fb, epos) else {
                 continue;
             };

@@ -7,7 +7,9 @@ use flate2::Compression;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use nle_core::{TextAlignment, TextStyle, TitleData, TitleKind};
-use std::io::{Read, Write};
+use std::io::Write;
+
+const MAX_TITLE_DECOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
 
 // ── Qt qCompress / qUncompress helpers ──────────────────────────────────────
 
@@ -16,10 +18,12 @@ fn quncompress(raw: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let expected = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+    if expected > MAX_TITLE_DECOMPRESSED_BYTES {
+        return None;
+    }
     let mut dec = ZlibDecoder::new(&raw[4..]);
-    let mut out = Vec::with_capacity(expected.min(4 * 1024 * 1024));
-    dec.read_to_end(&mut out).ok()?;
-    Some(out)
+    nle_core::read_to_end_bounded(&mut dec, MAX_TITLE_DECOMPRESSED_BYTES, "Qt qUncompress blob")
+        .ok()
 }
 
 fn qcompress(data: &[u8]) -> Vec<u8> {
@@ -330,9 +334,12 @@ pub fn decode_fusion_text_plus_composition(comp_ba_hex: &str) -> Option<TitleDat
         // Layout after marker: [0x00][u32le uncompressed_len][zlib bytes...]
         let inner = if rest.len() > 6 && rest[0] == 0 {
             let mut dec = ZlibDecoder::new(&rest[5..]);
-            let mut buf = String::new();
-            dec.read_to_string(&mut buf).ok()?;
-            buf
+            nle_core::read_to_string_bounded(
+                &mut dec,
+                MAX_TITLE_DECOMPRESSED_BYTES,
+                "Fusion Text+ Lua composition",
+            )
+            .ok()?
         } else {
             return None;
         };

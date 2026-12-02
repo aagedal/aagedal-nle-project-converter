@@ -73,10 +73,12 @@ impl<'a> CfbFile<'a> {
         let num_difat_sectors = read_u32_le(data, 72) as usize;
 
         // 1. Collect FAT sector locations from header DIFAT (109 entries) + extended DIFAT chain
-        let mut fat_sectors: Vec<u32> = Vec::with_capacity(num_fat_sectors.min(4096));
+        let max_file_sectors = data.len() / sector_size;
+        let mut fat_sectors: Vec<u32> = Vec::with_capacity(num_fat_sectors.min(max_file_sectors).min(4096));
+        let mut fat_seen: HashSet<u32> = HashSet::new();
         for i in 0..109 {
             let sid = read_u32_le(data, 76 + i * 4);
-            if sid != FREESECT && sid != ENDOFCHAIN {
+            if sid != FREESECT && sid != ENDOFCHAIN && fat_seen.insert(sid) {
                 fat_sectors.push(sid);
             }
         }
@@ -95,9 +97,15 @@ impl<'a> CfbFile<'a> {
             }
             for i in 0..count {
                 let sid = read_u32_le(sec, i * 4);
-                if sid != FREESECT && sid != ENDOFCHAIN {
+                if sid != FREESECT && sid != ENDOFCHAIN && fat_seen.insert(sid) {
                     fat_sectors.push(sid);
+                    if fat_sectors.len() >= max_file_sectors {
+                        break;
+                    }
                 }
+            }
+            if fat_sectors.len() >= max_file_sectors {
+                break;
             }
             difat_sid = read_u32_le(sec, count * 4);
         }
@@ -105,20 +113,27 @@ impl<'a> CfbFile<'a> {
             fat_sectors.truncate(num_fat_sectors);
         }
 
-        // 2. Build FAT table
+        // 2. Build FAT table (bounded by total sectors in the file to prevent amplification)
         let entries_per_sector = sector_size / 4;
+        let max_fat_entries = max_file_sectors.saturating_add(entries_per_sector);
         let mut fat: Vec<u32> = Vec::with_capacity(
             fat_sectors
                 .len()
                 .saturating_mul(entries_per_sector)
-                .min(data.len() / 4),
+                .min(max_fat_entries),
         );
         for &fsid in &fat_sectors {
+            if fat.len() >= max_fat_entries {
+                break;
+            }
             let Some(sec) = sector_slice(data, sector_size, fsid) else {
                 break;
             };
             let avail = sec.len() / 4;
-            for i in 0..entries_per_sector.min(avail) {
+            let limit = entries_per_sector
+                .min(avail)
+                .min(max_fat_entries - fat.len());
+            for i in 0..limit {
                 fat.push(read_u32_le(sec, i * 4));
             }
         }
@@ -229,21 +244,31 @@ impl<'a> CfbFile<'a> {
         out
     }
 
-    fn collect_bst(&self, id: usize, visited: &mut HashSet<usize>, out: &mut Vec<usize>) {
-        if !visited.insert(id) {
-            return;
-        }
-        let Some(entry) = self.entries.get(id) else {
-            return;
-        };
-        if let Some(l) = entry.left_sibling {
-            self.collect_bst(l, visited, out);
-        }
-        if entry.obj_type != CfbObjType::Unknown {
-            out.push(id);
-        }
-        if let Some(r) = entry.right_sibling {
-            self.collect_bst(r, visited, out);
+    fn collect_bst(&self, root_id: usize, visited: &mut HashSet<usize>, out: &mut Vec<usize>) {
+        // Iterative in-order traversal avoids stack overflow on degenerate sibling chains.
+        let mut stack: Vec<(usize, bool)> = vec![(root_id, false)];
+        while let Some((id, expanded)) = stack.pop() {
+            if expanded {
+                if let Some(entry) = self.entries.get(id)
+                    && entry.obj_type != CfbObjType::Unknown
+                {
+                    out.push(id);
+                }
+                continue;
+            }
+            if !visited.insert(id) {
+                continue;
+            }
+            let Some(entry) = self.entries.get(id) else {
+                continue;
+            };
+            if let Some(r) = entry.right_sibling {
+                stack.push((r, false));
+            }
+            stack.push((id, true));
+            if let Some(l) = entry.left_sibling {
+                stack.push((l, false));
+            }
         }
     }
 

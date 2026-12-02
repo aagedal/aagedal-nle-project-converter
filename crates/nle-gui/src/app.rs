@@ -1021,6 +1021,8 @@ impl ConverterApp {
                             "xml",
                             "edl",
                             "aaf",
+                            "nleproject",
+                            "nleprojz",
                         ],
                     )
                     .add_filter("Premiere Pro Project", &["prproj"])
@@ -1034,7 +1036,8 @@ impl ConverterApp {
                     .add_filter("OpenTimelineIO", &["otio", "otiod", "otioz"])
                     .add_filter("FCP7 XML (XMEML)", &["xml"])
                     .add_filter("CMX 3600 EDL", &["edl"])
-                    .add_filter("AAF (Advanced Authoring Format)", &["aaf"]);
+                    .add_filter("AAF (Advanced Authoring Format)", &["aaf"])
+                    .add_filter("Universal NLE Project", &["nleproject", "nleprojz"]);
                 if let Some(dir) = last_dir {
                     dialog = dialog.set_directory(dir);
                 }

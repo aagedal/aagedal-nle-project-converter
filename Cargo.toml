@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/nle-core",
+    "crates/nle-draft",
     "crates/nle-effects",
     "crates/nle-premiere",
     "crates/nle-resolve",
@@ -17,6 +18,7 @@ license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
 nle-core = { path = "crates/nle-core" }
+nle-draft = { path = "crates/nle-draft" }
 nle-effects = { path = "crates/nle-effects" }
 nle-premiere = { path = "crates/nle-premiere" }
 nle-resolve = { path = "crates/nle-resolve" }

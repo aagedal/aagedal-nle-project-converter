@@ -15,6 +15,7 @@ pub enum NleFormat {
     OpenTimelineIo,
     Edl,
     Aaf,
+    NleProject,
 }
 
 impl NleFormat {
@@ -29,6 +30,7 @@ impl NleFormat {
             Self::OpenTimelineIo => "OpenTimelineIO (.otio)",
             Self::Edl => "CMX 3600 EDL (.edl)",
             Self::Aaf => "AAF (.aaf)",
+            Self::NleProject => "Universal NLE Project (.nleproject)",
         }
     }
 
@@ -43,6 +45,7 @@ impl NleFormat {
             Self::OpenTimelineIo => "OpenTimelineIO",
             Self::Edl => "EDL",
             Self::Aaf => "AAF",
+            Self::NleProject => "NLE Project",
         }
     }
 
@@ -57,6 +60,7 @@ impl NleFormat {
             Self::OpenTimelineIo => "otio",
             Self::Edl => "edl",
             Self::Aaf => "aaf",
+            Self::NleProject => "nleproject",
         }
     }
 
@@ -71,6 +75,7 @@ impl NleFormat {
             "otio" | "otiod" | "otioz" => Some(Self::OpenTimelineIo),
             "edl" => Some(Self::Edl),
             "aaf" => Some(Self::Aaf),
+            "nleproject" | "nleprojz" => Some(Self::NleProject),
             _ => None,
         }
     }

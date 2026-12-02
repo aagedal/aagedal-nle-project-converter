@@ -1,13 +1,28 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use nle_core::{
-    ConversionMessage, ConversionOptions, NleFormat, Project, ProjectInspection, SequenceKind,
-    Severity, flatten_nested_and_multicam_clips,
+    ConversionMessage, ConversionOptions, ConversionReport, NleFormat, Project, ProjectInspection,
+    SequenceKind, Severity, flatten_nested_and_multicam_clips,
+};
+use nle_draft::{
+    CompileOptions, DraftSpec, FfprobeProber, MediaManifest, ScanOptions, compile_draft,
+    draft_spec_json_schema, media_manifest_json_schema, scan_media_folder,
 };
 use nle_effects::{
     EffectMappingPreset, InstalledPluginRegistry, MappingAction, UserEffectDecisions,
     analyze_project_effects, apply_effect_decisions,
 };
+use std::io::Read;
 use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum SchemaKindArg {
+    /// JSON Schema for DraftSpec (`nle-convert assemble`)
+    Draft,
+    /// JSON Schema for MediaManifest (`nle-convert scan --json`)
+    Manifest,
+    /// JSON Schema for Universal NLE Project (`.nleproject`)
+    Nleproject,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum EffectPolicyArg {
@@ -110,6 +125,88 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Scan a folder of media files via ffprobe, pair .srt / Whisper .json transcripts, and detect timecode sync groups
+    Scan {
+        /// Folder containing raw media files (and optional sidecar transcripts)
+        dir: PathBuf,
+        /// Optional output path to write the MediaManifest JSON file
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Emit machine-readable MediaManifest JSON to stdout
+        #[arg(long)]
+        json: bool,
+        /// Only scan the top-level directory (do not recurse into subfolders)
+        #[arg(long)]
+        no_recursive: bool,
+        /// Include hidden files and folders (starting with '.')
+        #[arg(long)]
+        include_hidden: bool,
+        /// Optional comma-separated list of file extensions to include (e.g. "mov,mp4,wav")
+        #[arg(long)]
+        extensions: Option<String>,
+        /// Path to the ffprobe binary (defaults to "ffprobe" on PATH)
+        #[arg(long, default_value = "ffprobe")]
+        ffprobe: PathBuf,
+        /// Maximum number of parallel ffprobe worker threads
+        #[arg(long, default_value_t = 8)]
+        threads: usize,
+    },
+    /// Assemble a DraftSpec JSON file into a native NLE project (.drp, .prproj, .fcpxml, .kdenlive, .otio, .xml, .edl, .aaf)
+    Assemble {
+        /// Path to DraftSpec JSON file (use "-" to read JSON from stdin)
+        spec: PathBuf,
+        /// Output project file path (.drp, .prproj, .fcpxml, .kdenlive, .otio, .xml, .edl, .aaf). Required unless --validate-only is set.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Optional pre-scanned MediaManifest JSON from `nle-convert scan` (avoids re-running ffprobe)
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        /// Override `media_root` from the DraftSpec / manifest
+        #[arg(long)]
+        media_root: Option<PathBuf>,
+        /// Path to the ffprobe binary when probing media on the fly
+        #[arg(long, default_value = "ffprobe")]
+        ffprobe: PathBuf,
+        /// Optional output project name override
+        #[arg(long)]
+        project_name: Option<String>,
+        /// Clamp out-of-bounds source in/out points and short J/L-cut handles with warnings instead of errors
+        #[arg(long)]
+        clamp: bool,
+        /// Treat validation warnings as hard errors
+        #[arg(long)]
+        strict: bool,
+        /// Compile and validate the DraftSpec without writing an output NLE project
+        #[arg(long)]
+        validate_only: bool,
+        /// Flatten multicam and compound clips into direct source clips before writing
+        #[arg(long)]
+        flatten_nested: bool,
+        /// Do not emit project bins / Media Pool folders
+        #[arg(long)]
+        no_bins: bool,
+        /// Do not include unplaced project bin media assets
+        #[arg(long)]
+        no_unused_media: bool,
+        /// Do not include sequence/track/clip markers
+        #[arg(long)]
+        no_markers: bool,
+        /// Do not include clip label colors
+        #[arg(long)]
+        no_clip_colors: bool,
+        /// Optional path to dump the compiled canonical `nle_core::Project` IR JSON
+        #[arg(long)]
+        dump_ir: Option<PathBuf>,
+        /// Emit machine-readable JSON output (DraftReport + optional ConversionReport)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the JSON Schema (Draft 2020-12) for DraftSpec or MediaManifest
+    DraftSchema {
+        /// Which schema to print ("draft" or "manifest")
+        #[arg(long, value_enum, default_value_t = SchemaKindArg::Draft)]
+        kind: SchemaKindArg,
+    },
 }
 
 fn writable_format_from_ext(ext: &str) -> Option<NleFormat> {
@@ -122,6 +219,7 @@ fn writable_format_from_ext(ext: &str) -> Option<NleFormat> {
         "xml" => Some(NleFormat::Fcp7Xml),
         "edl" => Some(NleFormat::Edl),
         "aaf" => Some(NleFormat::Aaf),
+        "nleproject" | "nleprojz" => Some(NleFormat::NleProject),
         _ => None,
     }
 }
@@ -192,11 +290,12 @@ fn load_project(path: &Path) -> Result<Project, Box<dyn std::error::Error>> {
         "xml" => Ok(nle_interchange::read_xml_interchange_file(path)?),
         "edl" => Ok(nle_interchange::read_edl_file(path)?),
         "aaf" => Ok(nle_interchange::read_aaf_file(path)?),
+        "nleproject" | "nleprojz" => Ok(nle_interchange::read_nleproject_file(path)?),
         _ if path.is_dir() && nle_interchange::is_avid_project_dir(path) => {
             Ok(nle_interchange::read_avid_project(path)?)
         }
         _ => Err(format!(
-            "Unsupported input format '.{ext}'. Supported: .prproj, .drp, .drt, .fcpxml, .fcpxmld, .fcpbundle, Avid project folder/.avp/.avb, .kdenlive, .otio, .otiod, .otioz, .xml, .edl, .aaf"
+            "Unsupported input format '.{ext}'. Supported: .prproj, .drp, .drt, .fcpxml, .fcpxmld, .fcpbundle, Avid project folder/.avp/.avb, .kdenlive, .otio, .otiod, .otioz, .xml, .edl, .aaf, .nleproject, .nleprojz"
         )
         .into()),
     }
@@ -601,34 +700,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 options.include_lumetri_grades = false;
             }
 
-            let mut report = match target_fmt {
-                NleFormat::PremierePro => {
-                    nle_premiere::write_prproj_file(&project, &output, &options)?
-                }
-                NleFormat::DaVinciResolve => {
-                    nle_resolve::write_drp_file(&project, &output, &options)?
-                }
-                NleFormat::FinalCutPro => {
-                    nle_interchange::write_fcpxml_file(&project, &output, &options)?
-                }
-                NleFormat::Kdenlive => {
-                    nle_interchange::write_kdenlive_file(&project, &output, &options)?
-                }
-                NleFormat::OpenTimelineIo => {
-                    nle_interchange::write_otio_file(&project, &output, &options)?
-                }
-                NleFormat::Fcp7Xml => {
-                    nle_interchange::write_fcp7_xml_file(&project, &output, &options)?
-                }
-                NleFormat::Edl => nle_interchange::write_edl_file(&project, &output, &options)?,
-                NleFormat::Aaf => nle_interchange::write_aaf_file(&project, &output, &options)?,
-                NleFormat::AvidMediaComposer => {
-                    return Err(
-                        "Writing native Avid .avp/.avb bins is not supported yet; export to .aaf for Avid Media Composer."
-                            .into(),
-                    );
-                }
-            };
+            let mut report = write_project_file(&project, target_fmt, &output, &options)?;
             report.effect_markers_injected = fx_summary.markers_injected;
             pre_messages.append(&mut report.messages);
             pre_messages.extend(fx_summary.messages);
@@ -653,6 +725,416 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+        Commands::DraftSchema { kind } => {
+            let schema = match kind {
+                SchemaKindArg::Draft => draft_spec_json_schema(),
+                SchemaKindArg::Manifest => media_manifest_json_schema(),
+                SchemaKindArg::Nleproject => nle_interchange::nleproject_json_schema(),
+            };
+            println!("{}", serde_json::to_string_pretty(&schema)?);
+        }
+        Commands::Scan {
+            dir,
+            output,
+            json,
+            no_recursive,
+            include_hidden,
+            extensions,
+            ffprobe,
+            threads,
+        } => {
+            let prober = FfprobeProber { binary: ffprobe };
+            prober.check_available()?;
+            let ext_set = extensions.map(|csv| {
+                csv.split(',')
+                    .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            });
+            let opts = ScanOptions {
+                recursive: !no_recursive,
+                include_hidden,
+                extensions: ext_set,
+                max_threads: threads.max(1),
+            };
+            let manifest = scan_media_folder(&dir, &prober, &opts)?;
+            let serialized = serde_json::to_string_pretty(&manifest)?;
+
+            if let Some(out_path) = &output {
+                if let Some(parent) = out_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(out_path, &serialized)?;
+            }
+
+            if json {
+                println!("{serialized}");
+            } else {
+                let videos = manifest
+                    .assets
+                    .iter()
+                    .filter(|a| a.kind == nle_core::MediaKind::Video)
+                    .count();
+                let audios = manifest
+                    .assets
+                    .iter()
+                    .filter(|a| a.kind == nle_core::MediaKind::Audio)
+                    .count();
+                let images = manifest
+                    .assets
+                    .iter()
+                    .filter(|a| a.kind == nle_core::MediaKind::Image)
+                    .count();
+                let paired = manifest
+                    .assets
+                    .iter()
+                    .filter(|a| a.transcript.is_some())
+                    .count();
+                println!(
+                    "Scanned {} — {} asset(s) ({} video, {} audio, {} image) | {} paired transcript(s) | {} TC sync group(s)",
+                    manifest.media_root,
+                    manifest.assets.len(),
+                    videos,
+                    audios,
+                    images,
+                    paired,
+                    manifest.timecode_sync_groups.len()
+                );
+                for a in &manifest.assets {
+                    let fps = a.fps.as_deref().unwrap_or("-");
+                    let tc = a.start_tc.as_deref().unwrap_or("-");
+                    let tr = a
+                        .transcript
+                        .as_deref()
+                        .map(|t| format!(" | transcript: {t}"))
+                        .unwrap_or_default();
+                    println!(
+                        "  • {} [{:?}] {}x{} @ {} fps | {:.2}s | TC {} | {}ch{}",
+                        a.path, a.kind, a.width, a.height, fps, a.duration_sec, tc, a.audio_channels, tr
+                    );
+                }
+                if !manifest.timecode_sync_groups.is_empty() {
+                    println!("\nTimecode Sync Groups (multicam candidates):");
+                    for g in &manifest.timecode_sync_groups {
+                        println!(
+                            "  • {} ({} .. {}): {}",
+                            g.group_id,
+                            g.start_tc,
+                            g.end_tc,
+                            g.assets.join(", ")
+                        );
+                    }
+                }
+                if !manifest.unpaired_transcripts.is_empty() {
+                    println!(
+                        "\nUnpaired Transcripts ({}): {}",
+                        manifest.unpaired_transcripts.len(),
+                        manifest.unpaired_transcripts.join(", ")
+                    );
+                }
+                for w in &manifest.warnings {
+                    println!("  [Warning] {w}");
+                }
+                if let Some(out_path) = output {
+                    println!("\nWrote manifest to {}", out_path.display());
+                }
+            }
+        }
+        Commands::Assemble {
+            spec,
+            output,
+            manifest,
+            media_root,
+            ffprobe,
+            project_name,
+            clamp,
+            strict,
+            validate_only,
+            flatten_nested,
+            no_bins,
+            no_unused_media,
+            no_markers,
+            no_clip_colors,
+            dump_ir,
+            json,
+        } => {
+            if !validate_only && output.is_none() {
+                return Err(
+                    "Missing required --output <path> (or pass --validate-only to validate without writing)."
+                        .into(),
+                );
+            }
+            let target_fmt = if let Some(out_path) = &output {
+                let out_ext = out_path.extension().and_then(|s| s.to_str()).unwrap_or("");
+                Some(writable_format_from_ext(out_ext).ok_or_else(|| {
+                    format!(
+                        "Unsupported output extension '.{out_ext}'. Supported writable outputs: .drp, .prproj, .fcpxml, .kdenlive, .otio, .xml, .edl, .aaf"
+                    )
+                })?)
+            } else {
+                None
+            };
+
+            let spec_text = if spec.as_os_str() == "-" {
+                let mut buf = String::new();
+                std::io::stdin().read_to_string(&mut buf)?;
+                buf
+            } else {
+                std::fs::read_to_string(&spec)?
+            };
+            let draft_spec: DraftSpec = serde_json::from_str(&spec_text)?;
+
+            let (loaded_manifest, resolved_root) = if let Some(mf_path) = &manifest {
+                let mf_text = std::fs::read_to_string(mf_path)?;
+                let mf: MediaManifest = serde_json::from_str(&mf_text)?;
+                let root = media_root
+                    .clone()
+                    .or_else(|| draft_spec.media_root.as_deref().map(PathBuf::from))
+                    .or_else(|| {
+                        if !mf.media_root.is_empty() {
+                            Some(PathBuf::from(&mf.media_root))
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_else(|| PathBuf::from("."));
+                (mf, root)
+            } else {
+                let root = media_root
+                    .clone()
+                    .or_else(|| draft_spec.media_root.as_deref().map(PathBuf::from))
+                    .or_else(|| {
+                        if spec.as_os_str() != "-" {
+                            spec.parent()
+                                .filter(|p| !p.as_os_str().is_empty())
+                                .map(Path::to_path_buf)
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_else(|| PathBuf::from("."));
+                let prober = FfprobeProber { binary: ffprobe };
+                prober.check_available()?;
+                let mf = scan_media_folder(&root, &prober, &ScanOptions::default())?;
+                (mf, root)
+            };
+
+            let mut compiled = compile_draft(
+                &draft_spec,
+                &loaded_manifest,
+                &resolved_root,
+                CompileOptions {
+                    clamp,
+                    strict,
+                    ..Default::default()
+                },
+                project_name.as_deref(),
+            )?;
+
+            let valid = compiled.report.error_count == 0
+                && (!strict || compiled.report.warning_count == 0);
+
+            if !valid {
+                if json {
+                    let payload = serde_json::json!({
+                        "valid": false,
+                        "draft_report": compiled.report,
+                    });
+                    println!("{}", serde_json::to_string_pretty(&payload)?);
+                } else {
+                    eprintln!(
+                        "Draft validation failed ({} error(s), {} warning(s)):",
+                        compiled.report.error_count, compiled.report.warning_count
+                    );
+                    for d in &compiled.report.diagnostics {
+                        let loc = d
+                            .path
+                            .as_deref()
+                            .map(|p| format!(" at {p}"))
+                            .unwrap_or_default();
+                        eprintln!("  [{:?}] {}{} — {}", d.severity, d.code, loc, d.message);
+                    }
+                }
+                return Err(format!(
+                    "DraftSpec validation failed ({} error(s), {} warning(s))",
+                    compiled.report.error_count, compiled.report.warning_count
+                )
+                .into());
+            }
+
+            if let Some(ir_path) = &dump_ir {
+                if let Some(parent) = ir_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(ir_path, serde_json::to_string_pretty(&compiled.project)?)?;
+            }
+
+            if validate_only {
+                if json {
+                    let payload = serde_json::json!({
+                        "valid": true,
+                        "draft_report": compiled.report,
+                    });
+                    println!("{}", serde_json::to_string_pretty(&payload)?);
+                } else {
+                    print_draft_summary(&compiled.report, None);
+                }
+                return Ok(());
+            }
+
+            let out_path = output.expect("checked above");
+            let fmt = target_fmt.expect("checked above");
+
+            let mut pre_messages = Vec::new();
+            if flatten_nested {
+                let flat = flatten_nested_and_multicam_clips(&mut compiled.project);
+                pre_messages.extend(flat.messages);
+            }
+
+            let options = ConversionOptions {
+                target_format: fmt,
+                project_name,
+                selected_sequence_ids: Vec::new(),
+                include_bins: !no_bins,
+                include_unused_media: !no_unused_media && draft_spec.include_unused_media,
+                include_markers: !no_markers,
+                include_clip_colors: !no_clip_colors,
+                include_lumetri_grades: true,
+                inject_effect_review_markers: false,
+                flatten_nested_and_multicam: false,
+                relink_rules: Vec::new(),
+            };
+
+            if let Some(parent) = out_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+
+            let mut conv_report = if fmt == NleFormat::NleProject {
+                let mut exts = std::collections::BTreeMap::new();
+                exts.insert(
+                    "aagedal.draft".to_string(),
+                    serde_json::json!({
+                        "spec": draft_spec,
+                        "report": compiled.report,
+                    }),
+                );
+                let mut sidecars = Vec::new();
+                if out_path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("nleprojz"))
+                {
+                    sidecars.push(("sidecars/draft.json".to_string(), spec_text.into_bytes()));
+                    if let Ok(mf_bytes) = serde_json::to_vec_pretty(&loaded_manifest) {
+                        sidecars.push(("sidecars/manifest.json".to_string(), mf_bytes));
+                    }
+                }
+                nle_interchange::write_nleproject_with_extensions(
+                    &compiled.project,
+                    &out_path,
+                    &options,
+                    exts,
+                    &sidecars,
+                )?
+            } else {
+                write_project_file(&compiled.project, fmt, &out_path, &options)?
+            };
+            pre_messages.append(&mut conv_report.messages);
+            conv_report.messages = pre_messages;
+
+            if json {
+                let payload = serde_json::json!({
+                    "valid": true,
+                    "draft_report": compiled.report,
+                    "conversion_report": conv_report,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                print_draft_summary(&compiled.report, Some(&conv_report));
+            }
+        }
     }
     Ok(())
+}
+
+fn write_project_file(
+    project: &Project,
+    target_fmt: NleFormat,
+    output: &Path,
+    options: &ConversionOptions,
+) -> Result<ConversionReport, Box<dyn std::error::Error>> {
+    match target_fmt {
+        NleFormat::PremierePro => Ok(nle_premiere::write_prproj_file(project, output, options)?),
+        NleFormat::DaVinciResolve => Ok(nle_resolve::write_drp_file(project, output, options)?),
+        NleFormat::FinalCutPro => Ok(nle_interchange::write_fcpxml_file(project, output, options)?),
+        NleFormat::Kdenlive => Ok(nle_interchange::write_kdenlive_file(project, output, options)?),
+        NleFormat::OpenTimelineIo => Ok(nle_interchange::write_otio_file(project, output, options)?),
+        NleFormat::Fcp7Xml => Ok(nle_interchange::write_fcp7_xml_file(project, output, options)?),
+        NleFormat::Edl => Ok(nle_interchange::write_edl_file(project, output, options)?),
+        NleFormat::Aaf => Ok(nle_interchange::write_aaf_file(project, output, options)?),
+        NleFormat::NleProject => Ok(nle_interchange::write_nleproject_file(
+            project, output, options,
+        )?),
+        NleFormat::AvidMediaComposer => Err(
+            "Writing native Avid .avp/.avb bins is not supported yet; export to .aaf for Avid Media Composer."
+                .into(),
+        ),
+    }
+}
+
+fn print_draft_summary(report: &nle_draft::DraftReport, conv: Option<&ConversionReport>) {
+    if let Some(c) = conv {
+        println!(
+            "Assembled '{}' -> {} ({} assets, {} bins, {} sequences, {} video clips, {} audio clips, {} markers)",
+            report.project_name,
+            c.output_path,
+            report.assets_included,
+            report.bins_created,
+            c.sequences_converted,
+            c.video_clips_converted,
+            c.audio_clips_converted,
+            c.markers_written
+        );
+    } else {
+        println!(
+            "Validated '{}' ({} assets, {} bins, {} sequences, {} warnings)",
+            report.project_name,
+            report.assets_included,
+            report.bins_created,
+            report.sequences.len(),
+            report.warning_count
+        );
+    }
+    for s in &report.sequences {
+        println!(
+            "  • {} [{:?}] — {}x{} @ {} fps | {} ({:.2}s) | V:{} ({} clips) A:{} ({} clips) | {} subtitles | {} markers",
+            s.name,
+            s.kind,
+            s.width,
+            s.height,
+            s.fps,
+            s.duration_tc,
+            s.duration_sec,
+            s.video_tracks,
+            s.video_clips,
+            s.audio_tracks,
+            s.audio_clips,
+            s.subtitle_cues,
+            s.markers
+        );
+    }
+    for d in &report.diagnostics {
+        let loc = d
+            .path
+            .as_deref()
+            .map(|p| format!(" at {p}"))
+            .unwrap_or_default();
+        println!("  [{:?}] {}{} — {}", d.severity, d.code, loc, d.message);
+    }
 }

@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 nle-core.workspace = true
+nle-draft.workspace = true
 nle-effects.workspace = true
 nle-premiere.workspace = true
 nle-resolve.workspace = true

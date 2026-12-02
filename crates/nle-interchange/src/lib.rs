@@ -5,6 +5,7 @@ pub mod fcp7xml;
 pub mod fcpbundle;
 pub mod fcpxml;
 pub mod kdenlive;
+pub mod nleproject;
 pub mod otio;
 
 pub use aaf::{AafReader, AafWriter, parse_aaf_bytes, read_aaf_file, write_aaf_file};
@@ -21,6 +22,12 @@ pub use fcpxml::{
 };
 pub use kdenlive::{
     KdenliveReader, KdenliveWriter, parse_kdenlive_str, read_kdenlive_file, write_kdenlive_file,
+};
+pub use nleproject::{
+    NLEPROJECT_FORMAT_ID, NLEPROJECT_SCHEMA_VERSION, NleProjectDocument, NleProjectReader,
+    NleProjectWriter, PortableMediaRef, nleproject_json_schema, parse_nleproject_document_str,
+    parse_nleproject_str, read_nleproject_document, read_nleproject_file, write_nleproject_file,
+    write_nleproject_with_extensions,
 };
 pub use otio::{
     OtioReader, OtioWriter, extract_otioz_media, parse_otio_str, read_otio_file, write_otio_file,

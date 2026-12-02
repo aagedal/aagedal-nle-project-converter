@@ -1,0 +1,12 @@
+[package]
+name = "nle-draft"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Media folder scanning, transcript parsing, and DraftSpec-to-Project timeline assembly for Aagedal NLE Project Converter"
+
+[dependencies]
+nle-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

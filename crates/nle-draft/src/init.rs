@@ -356,9 +356,9 @@ fn build_multicam_from_members(
 
 /// Generate a starter stringout/selects [`DraftSpec`] from a scanned [`MediaManifest`].
 ///
-/// - Automatically wires detected overlapping timecode sync groups (with >= 1 video angle and
-///   >= 2 distinct angles) into `multicams` using timecode sync, naming dedicated audio-only
-///   recorders as `default_audio_angle` and attaching paired transcripts.
+/// - Automatically wires detected overlapping timecode sync groups (with at least 1 video angle
+///   and at least 2 distinct angles) into `multicams` using timecode sync, naming dedicated
+///   audio-only recorders as `default_audio_angle` and attaching paired transcripts.
 /// - Places multicams and remaining video clips sequentially on the starter sequence `spine`
 ///   with clean deterministic `id`s (ready for symbolic `@id` anchors in `video_tracks` /
 ///   `audio_tracks` / `markers`).

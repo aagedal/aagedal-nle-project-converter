@@ -473,12 +473,12 @@ pub fn probe_isobmff_reader<R: Read + Seek>(
 
 fn format_tmcd_timecode(frame: i64, fps: Rational, drop_frame: bool) -> String {
     let base = frames_to_timecode(frame, fps);
-    if drop_frame {
-        if let Some(idx) = base.rfind(':') {
-            let mut s = base;
-            s.replace_range(idx..idx + 1, ";");
-            return s;
-        }
+    if drop_frame
+        && let Some(idx) = base.rfind(':')
+    {
+        let mut s = base;
+        s.replace_range(idx..idx + 1, ";");
+        return s;
     }
     base
 }
@@ -649,11 +649,10 @@ fn parse_trak_box(
             }
             if let Some(stts) = stts_bytes
                 && mdhd_ts > 0
+                && let Some((fps, is_vfr)) = parse_stts_fps(stts, mdhd_ts)
             {
-                if let Some((fps, is_vfr)) = parse_stts_fps(stts, mdhd_ts) {
-                    info.fps = Some(fps);
-                    info.is_vfr = is_vfr;
-                }
+                info.fps = Some(fps);
+                info.is_vfr = is_vfr;
             }
             *video = Some(info);
         }
@@ -1062,7 +1061,7 @@ pub fn probe_jpeg_reader<R: Read + Seek>(
             height = u16::from_be_bytes([sof[1], sof[2]]) as u32;
             width = u16::from_be_bytes([sof[3], sof[4]]) as u32;
             break;
-        } else if m == 0xE1 && rotation_deg.is_none() && payload_len >= 14 && payload_len <= 65536 {
+        } else if m == 0xE1 && rotation_deg.is_none() && (14..=65536).contains(&payload_len) {
             let mut app1 = vec![0u8; payload_len];
             if reader.read_exact(&mut app1).is_ok() {
                 rotation_deg = parse_exif_orientation_deg(&app1);

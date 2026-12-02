@@ -144,9 +144,7 @@ pub fn handle_jsonrpc_message(msg: &Value) -> Option<Value> {
     let method = msg.get("method").and_then(|m| m.as_str());
 
     // Notifications (no `id`) never get a response per JSON-RPC 2.0
-    let Some(id_val) = id else {
-        return None;
-    };
+    let id_val = id?;
 
     let Some(method_name) = method else {
         return Some(jsonrpc_error(id_val, -32600, "Invalid Request: missing 'method'"));

@@ -105,8 +105,12 @@ impl Rational {
         // frames = round(ticks / ADOBE_TICKS_PER_SECOND * (num / den))
         let numerator = (ticks as i128) * (self.num as i128);
         let denominator = (ADOBE_TICKS_PER_SECOND as i128) * (self.den as i128);
-        ((numerator + denominator / 2) / denominator).clamp(i64::MIN as i128, i64::MAX as i128)
-            as i64
+        let rounded = if numerator >= 0 {
+            numerator.saturating_add(denominator / 2) / denominator
+        } else {
+            numerator.saturating_sub(denominator / 2) / denominator
+        };
+        rounded.clamp(i64::MIN as i128, i64::MAX as i128) as i64
     }
 
     /// Convert frame count at this FPS back to Adobe pproTicks.
@@ -114,14 +118,31 @@ impl Rational {
         if self.num <= 0 || self.den <= 0 {
             return 0;
         }
-        let numerator = (frames as i128) * (ADOBE_TICKS_PER_SECOND as i128) * (self.den as i128);
         let denominator = self.num as i128;
-        let rounded = if numerator >= 0 {
-            (numerator + denominator / 2) / denominator
-        } else {
-            (numerator - denominator / 2) / denominator
-        };
-        rounded.clamp(i64::MIN as i128, i64::MAX as i128) as i64
+        if let Some(numerator) = (frames as i128)
+            .checked_mul(ADOBE_TICKS_PER_SECOND as i128)
+            .and_then(|v| v.checked_mul(self.den as i128))
+        {
+            let rounded = if numerator >= 0 {
+                numerator.saturating_add(denominator / 2) / denominator
+            } else {
+                numerator.saturating_sub(denominator / 2) / denominator
+            };
+            return rounded.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+        }
+
+        // Fallback when `frames * ADOBE_TICKS_PER_SECOND * den` exceeds i128 range
+        // (e.g., deserialized extreme Rational values).
+        let approx = (frames as f64)
+            * (ADOBE_TICKS_PER_SECOND as f64)
+            * (self.den as f64)
+            / (self.num as f64);
+        if !approx.is_finite() {
+            return if frames >= 0 { i64::MAX } else { i64::MIN };
+        }
+        approx
+            .round()
+            .clamp(i64::MIN as f64, i64::MAX as f64) as i64
     }
 
     /// Whether this frame rate is an NTSC 1000/1001 fractional rate (23.976, 29.97, 59.94, etc.).
@@ -400,5 +421,18 @@ mod tests {
         // i64::MIN in Rational::new must not panic
         let _ = Rational::new(i64::MIN, -1);
         let _ = Rational::new(1, i64::MIN);
+
+        // Extreme Rational / frame combinations must saturate instead of overflowing i128
+        let huge = Rational {
+            num: 1,
+            den: i64::MAX,
+        };
+        assert_eq!(huge.frames_to_adobe_ticks(100_000_000), i64::MAX);
+        assert_eq!(huge.frames_to_adobe_ticks(-100_000_000), i64::MIN);
+        let huge_unit = Rational {
+            num: i64::MAX,
+            den: i64::MAX,
+        };
+        assert_eq!(huge_unit.frames_to_adobe_ticks(1), ADOBE_TICKS_PER_SECOND);
     }
 }

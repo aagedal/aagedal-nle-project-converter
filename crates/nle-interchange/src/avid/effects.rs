@@ -777,7 +777,7 @@ fn translate_geometry(geom: &MaskGeometry, dx: f64, dy: f64) -> MaskGeometry {
     }
 }
 
-/// Evaluate a sorted `PrclPoint` curve at `frame` via linear interpolation.
+/// Evaluate a sorted `PrclPoint` curve at `frame` via O(log M) binary search + linear interpolation.
 fn sample_prcl(pts: &[PrclPoint], frame: f64) -> Option<f64> {
     if pts.is_empty() {
         return None;
@@ -789,20 +789,24 @@ fn sample_prcl(pts: &[PrclPoint], frame: f64) -> Option<f64> {
     if frame >= last.frame {
         return Some(last.value);
     }
-    for w in pts.windows(2) {
-        if frame >= w[0].frame && frame <= w[1].frame {
-            let dt = w[1].frame - w[0].frame;
-            if dt.abs() < 1e-9 {
-                return Some(w[1].value);
-            }
-            let a = (frame - w[0].frame) / dt;
-            return Some(w[0].value + (w[1].value - w[0].value) * a);
-        }
+    let idx = pts.partition_point(|p| p.frame < frame);
+    if idx == 0 {
+        return Some(pts[0].value);
     }
-    Some(last.value)
+    if idx >= pts.len() {
+        return Some(last.value);
+    }
+    let p0 = pts[idx - 1];
+    let p1 = pts[idx];
+    let dt = p1.frame - p0.frame;
+    if dt.abs() < 1e-9 {
+        return Some(p1.value);
+    }
+    let a = (frame - p0.frame) / dt;
+    Some(p0.value + (p1.value - p0.value) * a)
 }
 
-/// Build per-frame `MaskKeyframe`s and frame-0 geometry from an Avid `TrackerBundle`.
+/// Build `MaskKeyframe`s and frame-0 geometry from an Avid `TrackerBundle`.
 fn apply_tracker_to_mask(
     base_geom: MaskGeometry,
     tracker: &TrackerBundle,
@@ -810,6 +814,7 @@ fn apply_tracker_to_mask(
     clip_len_frames: i64,
 ) -> (MaskGeometry, Vec<MaskKeyframe>) {
     const MAX_AVID_TRACKER_FRAMES: i64 = 1_000_000;
+    const MAX_AVID_TRACKER_KEYFRAMES: i64 = 10_000;
     let fps = clip_fps.max(1.0);
     let len = clip_len_frames.clamp(1, MAX_AVID_TRACKER_FRAMES);
     let Some(x_ref) = tracker.x_curve.first().map(|p| p.value) else {
@@ -827,27 +832,41 @@ fn apply_tracker_to_mask(
     let geom_at_0 = translate_geometry(&base_geom, dx0, dy0);
     let (cx0, cy0, rx0, ry0, rot0) = geom_at_0.bounding_center_and_radii();
 
-    let mut keyframes = Vec::with_capacity((len as usize).min(4096));
-    for f in 0..len {
+    // Bound sampling to the curve's active domain and downsample very long clips to <= 10,000 keyframes
+    // to prevent OOM amplification from crafted `TKFX.length = 1_000_000` headers.
+    let curve_max_f = tracker
+        .x_curve
+        .last()
+        .map(|p| p.frame)
+        .unwrap_or(0.0)
+        .max(tracker.y_curve.last().map(|p| p.frame).unwrap_or(0.0))
+        .ceil()
+        .max(0.0) as i64;
+    let sample_end = len.min(curve_max_f.saturating_add(1).max(1));
+    let step = ((sample_end + MAX_AVID_TRACKER_KEYFRAMES - 1) / MAX_AVID_TRACKER_KEYFRAMES).max(1);
+
+    let mut keyframes = Vec::with_capacity(((sample_end / step) as usize).min(4096));
+    let mut f = 0i64;
+    while f < sample_end {
         let ff = f as f64;
-        let Some(xf) = sample_prcl(&tracker.x_curve, ff) else {
-            continue;
-        };
-        let Some(yf) = sample_prcl(&tracker.y_curve, ff) else {
-            continue;
-        };
-        let rel_dx = xf - x0;
-        let rel_dy = yf - y0;
-        keyframes.push(MaskKeyframe {
-            time_sec: ff / fps,
-            center_x: cx0 + rel_dx,
-            center_y: cy0 + rel_dy,
-            radius_x: rx0,
-            radius_y: ry0,
-            rotation_deg: rot0,
-            feather: None,
-            homography: Some([1.0, 0.0, rel_dx, 0.0, 1.0, rel_dy, 0.0, 0.0, 1.0]),
-        });
+        if let (Some(xf), Some(yf)) = (
+            sample_prcl(&tracker.x_curve, ff),
+            sample_prcl(&tracker.y_curve, ff),
+        ) {
+            let rel_dx = xf - x0;
+            let rel_dy = yf - y0;
+            keyframes.push(MaskKeyframe {
+                time_sec: ff / fps,
+                center_x: cx0 + rel_dx,
+                center_y: cy0 + rel_dy,
+                radius_x: rx0,
+                radius_y: ry0,
+                rotation_deg: rot0,
+                feather: None,
+                homography: Some([1.0, 0.0, rel_dx, 0.0, 1.0, rel_dy, 0.0, 0.0, 1.0]),
+            });
+        }
+        f = f.saturating_add(step);
     }
 
     (geom_at_0, keyframes)

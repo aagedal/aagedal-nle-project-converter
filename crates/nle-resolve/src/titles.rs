@@ -84,7 +84,7 @@ fn write_rich_utf16le_str(s: &str, out: &mut Vec<u8>) {
 
 fn parse_hex_color(s: &str) -> Option<[u8; 3]> {
     let h = s.trim().trim_start_matches('#');
-    if h.len() == 6 {
+    if h.len() == 6 && h.is_ascii() {
         let r = u8::from_str_radix(&h[0..2], 16).ok()?;
         let g = u8::from_str_radix(&h[2..4], 16).ok()?;
         let b = u8::from_str_radix(&h[4..6], 16).ok()?;
@@ -868,5 +868,13 @@ mod tests {
             Some("Has } brace and Value = 999")
         );
         assert_eq!(extract_lua_input_number(lua, "Green1"), Some(0.25));
+    }
+
+    #[test]
+    fn parse_hex_color_rejects_multibyte_utf8_without_panicking() {
+        // 6-byte UTF-8 strings whose byte indices 2/4 land mid-character must return None, not panic.
+        assert_eq!(parse_hex_color("你好"), None);
+        assert_eq!(parse_hex_color("#a😀b"), None);
+        assert_eq!(parse_hex_color("#ff8040"), Some([255, 128, 64]));
     }
 }

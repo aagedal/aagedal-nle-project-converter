@@ -1120,6 +1120,11 @@ pub fn parse_prcl(body: &[u8], endian: Endian) -> NleResult<PrclObj> {
             points.push(PrclPoint { frame, value });
         }
     }
+    points.sort_by(|a, b| {
+        a.frame
+            .partial_cmp(&b.frame)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     Ok(PrclObj {
         length,
         value_type,
@@ -1467,14 +1472,8 @@ pub fn parse_avp_bytes(data: &[u8]) -> NleResult<AvpProjectInfo> {
 /// Parse an Avid `Settings.xml` file for format strings (e.g. `"1080i//50"`) if present.
 pub fn parse_settings_format_hint(xml: &str) -> Option<(u32, u32, f64)> {
     // Look for `<AvProp ... name="OMFI:ATTB:StringAttribute" ...>1080i//50</AvProp>`
-    let doc = roxmltree::Document::parse_with_options(
-        xml,
-        roxmltree::ParsingOptions {
-            allow_dtd: true,
-            ..Default::default()
-        },
-    )
-    .ok()?;
+    let cleaned = nle_core::strip_safe_xml_doctype(xml).ok()?;
+    let doc = roxmltree::Document::parse_with_options(&cleaned, crate::SAFE_XML_OPTIONS).ok()?;
     for node in doc.descendants() {
         if node.tag_name().name() == "AvProp"
             && let Some(text) = node.text()

@@ -6,7 +6,7 @@ use nle_core::{
     SubtitleTrack, TextAlignment, TextStyle, TitleData, TitleKind, Track, TrackKind, Transition,
     frames_to_timecode, slice_speed_curve, timecode_to_frames,
 };
-use roxmltree::{Document, Node, ParsingOptions};
+use roxmltree::{Document, Node};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -48,11 +48,8 @@ pub(crate) fn parse_kdenlive_str_with_base(
     default_name: &str,
     project_file_path: Option<&Path>,
 ) -> NleResult<Project> {
-    let opts = ParsingOptions {
-        allow_dtd: true,
-        ..Default::default()
-    };
-    let doc = Document::parse_with_options(xml, opts)
+    let cleaned = nle_core::strip_safe_xml_doctype(xml)?;
+    let doc = Document::parse_with_options(&cleaned, crate::SAFE_XML_OPTIONS)
         .map_err(|e| NleError::Xml(format!("Invalid Kdenlive MLT XML document: {e}")))?;
 
     let root = doc.root_element();
@@ -761,11 +758,14 @@ fn parse_producer_node(
         .or_else(|| out_frames.map(|o| (o + 1).max(0)))
         .unwrap_or(0);
 
-    // Stream inspection (video/audio codecs, total audio channels, sample rate)
+    // Stream inspection (video/audio codecs, total audio channels, sample rate).
+    // Cap `nb_streams` to prevent a crafted `<property name="meta.media.nb_streams">u64::MAX` CPU hang.
     let nb_streams = props
         .get("meta.media.nb_streams")
         .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .min(props.len())
+        .min(256);
 
     let mut has_video_stream = false;
     let mut has_audio_stream = false;

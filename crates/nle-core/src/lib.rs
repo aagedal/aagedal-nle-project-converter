@@ -65,10 +65,14 @@ pub fn copy_bounded<R: Read, W: Write>(
     Ok(copied)
 }
 
-/// Atomically write `data` to `path` via a unique sibling temporary file followed by `rename`.
-/// Prevents corrupting existing files (including `settings.json` or in-place project overwrites)
-/// if a write fails mid-way.
-pub fn atomic_write_bytes(path: &Path, data: &[u8]) -> std::io::Result<()> {
+/// Atomically write to `path` by creating a unique sibling temporary file, passing it to
+/// `writer_fn`, syncing to disk, and renaming it into place. Removes the temp file on any error
+/// so existing output files are never truncated or corrupted mid-write.
+pub fn atomic_write_with<T, E, F>(path: &Path, writer_fn: F) -> Result<T, E>
+where
+    E: From<std::io::Error>,
+    F: FnOnce(&mut std::fs::File) -> Result<T, E>,
+{
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -92,19 +96,214 @@ pub fn atomic_write_bytes(path: &Path, data: &[u8]) -> std::io::Result<()> {
         ".{stem}.{}.{nonce}.{seq}.tmp",
         std::process::id()
     ));
-    let write_res = (|| -> std::io::Result<()> {
+    let write_res = (|| -> Result<T, E> {
         let mut f = std::fs::File::create(&tmp_path)?;
-        f.write_all(data)?;
+        let out = writer_fn(&mut f)?;
         f.sync_all()?;
-        Ok(())
+        Ok(out)
     })();
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e);
+    match write_res {
+        Ok(val) => {
+            if let Err(e) = std::fs::rename(&tmp_path, path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(e.into());
+            }
+            Ok(val)
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            Err(e)
+        }
     }
-    if let Err(e) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e);
+}
+
+/// Atomically write `data` to `path` via a unique sibling temporary file followed by `rename`.
+/// Prevents corrupting existing files (including `settings.json` or in-place project overwrites)
+/// if a write fails mid-way.
+pub fn atomic_write_bytes(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    atomic_write_with(path, |f| f.write_all(data))
+}
+
+/// Inspect an XML document's prolog and reject any internal DTD subset (`<!DOCTYPE ... [...]>`),
+/// which would otherwise enable XML entity-expansion ("Billion Laughs") memory amplification if
+/// parsed with `allow_dtd: true`.
+///
+/// Bare/external `<!DOCTYPE name ...>` headers (such as `<!DOCTYPE fcpxml>`, `<!DOCTYPE xmeml>`,
+/// `<!DOCTYPE plist PUBLIC ...>`, `<!DOCTYPE ozxmlscene>`) are stripped so callers can safely
+/// parse the returned slice with `roxmltree::ParsingOptions { allow_dtd: false, .. }`.
+/// Returns `Cow::Borrowed(xml)` with zero allocation when no `<!DOCTYPE` is present.
+pub fn strip_safe_xml_doctype(xml: &str) -> NleResult<Cow<'_, str>> {
+    let bytes = xml.as_bytes();
+    let mut i = if xml.starts_with('\u{FEFF}') { 3 } else { 0 };
+    let mut doctype_span: Option<(usize, usize)> = None;
+
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'<' {
+            break;
+        }
+        if bytes[i..].starts_with(b"<?") {
+            let Some(rel_end) = xml[i + 2..].find("?>") else {
+                break;
+            };
+            i += 2 + rel_end + 2;
+        } else if bytes[i..].starts_with(b"<!--") {
+            let Some(rel_end) = xml[i + 4..].find("-->") else {
+                break;
+            };
+            i += 4 + rel_end + 3;
+        } else if bytes[i..].starts_with(b"<!DOCTYPE")
+            && bytes
+                .get(i + 9)
+                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>')
+        {
+            if doctype_span.is_some() {
+                return Err(NleError::Xml(
+                    "XML document contains multiple DOCTYPE declarations".into(),
+                ));
+            }
+            let start = i;
+            let mut j = i + 9;
+            let mut quote: Option<u8> = None;
+            let mut end = None;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if let Some(q) = quote {
+                    if b == q {
+                        quote = None;
+                    }
+                } else {
+                    match b {
+                        b'"' | b'\'' => quote = Some(b),
+                        b'[' => {
+                            return Err(NleError::Xml(
+                                "XML internal DTD subset / ENTITY declarations are not permitted"
+                                    .into(),
+                            ));
+                        }
+                        b'>' => {
+                            end = Some(j + 1);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                j += 1;
+            }
+            let Some(dt_end) = end else {
+                return Err(NleError::Xml("Unterminated XML DOCTYPE declaration".into()));
+            };
+            doctype_span = Some((start, dt_end));
+            i = dt_end;
+        } else {
+            // Reached the root start tag (or other prolog terminator)
+            break;
+        }
+    }
+
+    let res = match doctype_span {
+        None => Cow::Borrowed(xml),
+        Some((start, end)) => {
+            let mut out = String::with_capacity(xml.len() - (end - start));
+            out.push_str(&xml[..start]);
+            out.push_str(&xml[end..]);
+            Cow::Owned(out)
+        }
+    };
+    check_xml_nesting_depth(&res, MAX_XML_NESTING_DEPTH)?;
+    Ok(res)
+}
+
+const MAX_XML_NESTING_DEPTH: usize = 256;
+
+/// O(N) iterative scan that rejects XML with element nesting deeper than `max_depth` before
+/// handing it to `roxmltree` (protecting against parser and DOM-walker stack overflows).
+fn check_xml_nesting_depth(xml: &str, max_depth: usize) -> NleResult<()> {
+    let bytes = xml.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        let Some(rel_lt) = bytes[i..].iter().position(|&b| b == b'<') else {
+            break;
+        };
+        i += rel_lt;
+        if bytes[i..].starts_with(b"<!--") {
+            let Some(rel_end) = xml[i + 4..].find("-->") else {
+                break;
+            };
+            i += 4 + rel_end + 3;
+        } else if bytes[i..].starts_with(b"<![CDATA[") {
+            let Some(rel_end) = xml[i + 9..].find("]]>") else {
+                break;
+            };
+            i += 9 + rel_end + 3;
+        } else if bytes[i..].starts_with(b"<?") {
+            let Some(rel_end) = xml[i + 2..].find("?>") else {
+                break;
+            };
+            i += 2 + rel_end + 2;
+        } else if bytes[i..].starts_with(b"<!") {
+            let mut j = i + 2;
+            let mut quote: Option<u8> = None;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if let Some(q) = quote {
+                    if b == q {
+                        quote = None;
+                    }
+                } else if b == b'"' || b == b'\'' {
+                    quote = Some(b);
+                } else if b == b'>' {
+                    j += 1;
+                    break;
+                }
+                j += 1;
+            }
+            i = j;
+        } else if bytes[i..].starts_with(b"</") {
+            let Some(rel_gt) = bytes[i + 2..].iter().position(|&b| b == b'>') else {
+                break;
+            };
+            depth = depth.saturating_sub(1);
+            i += 2 + rel_gt + 1;
+        } else {
+            // Opening or self-closing tag
+            let mut j = i + 1;
+            let mut quote: Option<u8> = None;
+            let mut prev_non_ws = 0u8;
+            let mut closed = false;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if let Some(q) = quote {
+                    if b == q {
+                        quote = None;
+                    }
+                } else if b == b'"' || b == b'\'' {
+                    quote = Some(b);
+                } else if b == b'>' {
+                    closed = true;
+                    j += 1;
+                    break;
+                } else if !b.is_ascii_whitespace() {
+                    prev_non_ws = b;
+                }
+                j += 1;
+            }
+            if !closed {
+                break;
+            }
+            if prev_non_ws != b'/' {
+                depth += 1;
+                if depth > max_depth {
+                    return Err(NleError::Xml(format!(
+                        "XML element nesting depth exceeded maximum allowed depth ({max_depth})"
+                    )));
+                }
+            }
+            i = j;
+        }
     }
     Ok(())
 }
@@ -508,5 +707,40 @@ mod tests {
                 "version={ver} expected {expected}°"
             );
         }
+    }
+
+    #[test]
+    fn strip_safe_xml_doctype_strips_bare_headers_and_rejects_entity_subsets() {
+        let plain = "<fcpxml version=\"1.11\"/>";
+        assert!(matches!(strip_safe_xml_doctype(plain).unwrap(), Cow::Borrowed(_)));
+
+        let bare = "<?xml version=\"1.0\"?>\n<!DOCTYPE fcpxml>\n<fcpxml version=\"1.11\"/>";
+        let stripped = strip_safe_xml_doctype(bare).unwrap();
+        assert!(!stripped.contains("DOCTYPE"));
+        assert!(stripped.contains("<fcpxml"));
+
+        let plist = "<?xml version=\"1.0\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist/>";
+        let stripped_plist = strip_safe_xml_doctype(plist).unwrap();
+        assert!(!stripped_plist.contains("DOCTYPE"));
+        assert!(stripped_plist.contains("<plist/>"));
+
+        let bomb = "<?xml version=\"1.0\"?>\n<!DOCTYPE fcpxml [\n<!ENTITY a \"AAAA\">\n<!ENTITY b \"&a;&a;\">\n]>\n<fcpxml>&b;</fcpxml>";
+        assert!(strip_safe_xml_doctype(bomb).is_err());
+    }
+
+    #[test]
+    fn atomic_write_with_preserves_existing_file_on_error() {
+        let path = std::env::temp_dir().join(format!(
+            "nle_core_atomic_preserve_{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"original content").unwrap();
+        let res: Result<(), std::io::Error> = atomic_write_with(&path, |f| {
+            f.write_all(b"partial corrupt")?;
+            Err(std::io::Error::other("simulated disk failure"))
+        });
+        assert!(res.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"original content");
+        let _ = std::fs::remove_file(&path);
     }
 }

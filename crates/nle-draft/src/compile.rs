@@ -115,6 +115,28 @@ pub fn compile_draft(
     options: CompileOptions,
     project_name_override: Option<&str>,
 ) -> DraftResult<CompiledDraft> {
+    compile_draft_with_context(
+        spec,
+        manifest,
+        media_root,
+        options,
+        project_name_override,
+        &[],
+        &[],
+    )
+}
+
+/// Internal variant used by `patch.rs` so appended sequences and patched tracks can reference
+/// pre-existing multicams/compounds in the target project and auto-duck under existing audio tracks.
+pub(crate) fn compile_draft_with_context(
+    spec: &DraftSpec,
+    manifest: &MediaManifest,
+    media_root: &Path,
+    options: CompileOptions,
+    project_name_override: Option<&str>,
+    existing_sequences: &[Sequence],
+    extra_duck_tracks: &[Track],
+) -> DraftResult<CompiledDraft> {
     let mut diags: Vec<Diagnostic> = Vec::new();
     let project_name = project_name_override
         .map(str::to_string)
@@ -154,18 +176,38 @@ pub fn compile_draft(
     for (i, entry) in manifest.assets.iter().enumerate() {
         let rel = normalize_rel_path(&entry.path);
         let abs = entry.resolved_absolute_path(media_root);
-        let fps = entry.parsed_fps().unwrap_or(manifest_default_fps);
+        let explicit_fps = entry.parsed_fps();
+        let fps = explicit_fps.unwrap_or(manifest_default_fps);
         let dur_frames = if entry.kind == MediaKind::Image {
             (fps.as_f64() * 300.0).round() as i64
-        } else if entry.duration_frames > 0 {
+        } else if explicit_fps.is_some() && entry.duration_frames > 0 {
             entry.duration_frames
-        } else {
+        } else if entry.duration_sec > 0.0 {
             (entry.duration_sec * fps.as_f64()).round().max(1.0) as i64
+        } else if entry.duration_frames > 0 {
+            ((entry.duration_frames as f64 / Rational::FPS_25.as_f64()) * fps.as_f64())
+                .round()
+                .max(1.0) as i64
+        } else {
+            1
+        };
+        let source_tc_frame = if explicit_fps.is_some() {
+            entry.start_tc_frame
+        } else if let Some(tc) = entry.start_tc.as_deref()
+            && let Some(parsed) = timecode_to_frames(tc, fps)
+        {
+            parsed
+        } else if entry.start_tc_frame != 0 {
+            ((entry.start_tc_frame as f64 / Rational::FPS_25.as_f64()) * fps.as_f64()).round()
+                as i64
+        } else {
+            0
         };
         let tc_str = entry
             .start_tc
             .clone()
-            .unwrap_or_else(|| frames_to_timecode(entry.start_tc_frame, fps));
+            .filter(|tc| explicit_fps.is_some() || timecode_to_frames(tc, fps).is_some())
+            .unwrap_or_else(|| frames_to_timecode(source_tc_frame, fps));
         let display_name = Path::new(&rel)
             .file_name()
             .and_then(|s| s.to_str())
@@ -182,7 +224,7 @@ pub fn compile_draft(
             height: entry.height,
             frame_rate: fps,
             duration_frames: dur_frames,
-            source_tc_frame: entry.start_tc_frame,
+            source_tc_frame,
             source_tc_string: tc_str,
             audio_channels: entry.audio_channels,
             audio_sample_rate: if entry.audio_channels > 0 && entry.audio_sample_rate == 0 {
@@ -312,6 +354,44 @@ pub fn compile_draft(
 
     let mut used_asset_indices: BTreeSet<usize> = BTreeSet::new();
     let mut containers: HashMap<String, CompiledContainer> = HashMap::new();
+    for seq in existing_sequences {
+        if matches!(seq.kind, SequenceKind::MulticamClip | SequenceKind::CompoundClip) {
+            let video_angles: Vec<String> = seq
+                .video_tracks
+                .iter()
+                .map(|t| t.name.clone())
+                .collect();
+            let audio_angles: Vec<String> = seq
+                .audio_tracks
+                .iter()
+                .map(|t| t.name.clone())
+                .collect();
+            let default_audio_angle = if seq.kind == SequenceKind::MulticamClip {
+                audio_angles.first().cloned()
+            } else {
+                None
+            };
+            containers.insert(
+                seq.id.clone(),
+                CompiledContainer {
+                    seq_id: seq.id.clone(),
+                    name: seq.name.clone(),
+                    kind: seq.kind,
+                    width: seq.width,
+                    height: seq.height,
+                    fps: seq.frame_rate,
+                    duration_frames: seq.duration_frames.max(seq.computed_duration_frames()).max(1),
+                    has_video: seq.video_tracks.iter().any(|t| !t.clips.is_empty()),
+                    has_audio: seq.audio_tracks.iter().any(|t| !t.clips.is_empty()),
+                    video_angles,
+                    audio_angles,
+                    default_audio_angle,
+                    transcript_path: None,
+                    transcript_offset_sec: 0.0,
+                },
+            );
+        }
+    }
     let mut compiled_sequences: Vec<Sequence> = Vec::new();
     let mut seq_summaries: Vec<SequenceSummary> = Vec::new();
     let mut transcript_cache: HashMap<PathBuf, Transcript> = HashMap::new();
@@ -370,6 +450,7 @@ pub fn compile_draft(
             media_root,
             manifest_default_fps,
             options,
+            &[],
             &mut used_asset_indices,
             &mut transcript_cache,
             &mut diags,
@@ -421,6 +502,7 @@ pub fn compile_draft(
             media_root,
             manifest_default_fps,
             options,
+            extra_duck_tracks,
             &mut used_asset_indices,
             &mut transcript_cache,
             &mut diags,
@@ -873,36 +955,57 @@ fn compile_multicam(
     };
     mc_seq.duration_frames = mc_seq.computed_duration_frames().max(1);
 
-    let (transcript_path, transcript_offset_sec) = if let Some(t) = spec.transcript.as_deref() {
-        (Some(resolve_path(media_root, t)), 0.0)
-    } else if let Some(da) = spec.default_audio_angle.as_deref() {
-        // Fall back to default_audio_angle's asset transcript and track its multicam start offset
-        spec.angles
+    let angle_offset_sec = |a_idx: usize| -> f64 {
+        let Some(angle_name) = spec.angles.get(a_idx).map(|a| a.name.as_str()) else {
+            return 0.0;
+        };
+        let angle_clip = mc_seq
+            .audio_tracks
             .iter()
-            .position(|a| a.name.eq_ignore_ascii_case(da))
-            .and_then(|a_idx| {
-                let tr_path = raw_clips
-                    .iter()
-                    .find(|rc| rc.angle_idx == a_idx)
-                    .and_then(|rc| records[rc.asset_idx].transcript_path.clone())?;
-                let angle_clip = mc_seq
-                    .audio_tracks
-                    .iter()
-                    .chain(mc_seq.video_tracks.iter())
-                    .find(|tr| tr.name.eq_ignore_ascii_case(da))
-                    .and_then(|tr| tr.clips.first());
-                let offset_sec = if let Some(c) = angle_clip {
-                    let mc_start_sec = c.start_frame as f64 / mc_fps.as_f64();
-                    let src_in_sec = c.source_in_frame as f64 / c.source_fps.as_f64();
-                    mc_start_sec - src_in_sec
-                } else {
-                    0.0
-                };
-                Some((Some(tr_path), offset_sec))
+            .chain(mc_seq.video_tracks.iter())
+            .find(|tr| tr.name.eq_ignore_ascii_case(angle_name))
+            .and_then(|tr| tr.clips.first());
+        if let Some(c) = angle_clip {
+            let mc_start_sec = c.start_frame as f64 / mc_fps.as_f64();
+            let src_in_sec = c.source_in_frame as f64 / c.source_fps.as_f64();
+            mc_start_sec - src_in_sec
+        } else {
+            0.0
+        }
+    };
+
+    let (transcript_path, transcript_offset_sec) = if let Some(t) = spec.transcript.as_deref() {
+        let resolved_tr = resolve_path(media_root, t);
+        // If `spec.transcript` matches an angle's paired transcript (e.g. set by `init-draft`
+        // from the master audio angle), preserve that angle's synced multicam offset.
+        let matched_offset = raw_clips
+            .iter()
+            .find(|rc| {
+                records[rc.asset_idx]
+                    .transcript_path
+                    .as_ref()
+                    .is_some_and(|p| p == &resolved_tr)
             })
-            .unwrap_or((None, 0.0))
+            .map(|rc| angle_offset_sec(rc.angle_idx))
+            .unwrap_or(0.0);
+        (Some(resolved_tr), matched_offset)
     } else {
-        (None, 0.0)
+        // Resolve transcript from `default_audio_angle` first, then any angle that has a paired
+        // transcript, preserving that angle's synced multicam offset (`mc_start_sec - src_in_sec`).
+        let resolve_angle_transcript = |a_idx: usize| -> Option<(Option<PathBuf>, f64)> {
+            let tr_path = raw_clips
+                .iter()
+                .find(|rc| rc.angle_idx == a_idx)
+                .and_then(|rc| records[rc.asset_idx].transcript_path.clone())?;
+            Some((Some(tr_path), angle_offset_sec(a_idx)))
+        };
+
+        spec.default_audio_angle
+            .as_deref()
+            .and_then(|da| spec.angles.iter().position(|a| a.name.eq_ignore_ascii_case(da)))
+            .and_then(resolve_angle_transcript)
+            .or_else(|| (0..spec.angles.len()).find_map(resolve_angle_transcript))
+            .unwrap_or((None, 0.0))
     };
 
     let container = CompiledContainer {
@@ -937,6 +1040,7 @@ fn compile_sequence(
     media_root: &Path,
     default_fps: Rational,
     options: CompileOptions,
+    extra_duck_tracks: &[Track],
     used_assets: &mut BTreeSet<usize>,
     transcript_cache: &mut HashMap<PathBuf, Transcript>,
     diags: &mut Vec<Diagnostic>,
@@ -1291,17 +1395,20 @@ fn compile_sequence(
     for duck in pending_ducks {
         let mut active_intervals: Vec<(i64, i64)> = Vec::new();
         for target_name in &duck.target_tracks {
-            let matched = audio_tracks_map.values().find(|t| {
-                t.name.eq_ignore_ascii_case(target_name)
+            let mut found_any = false;
+            for t in audio_tracks_map.values().chain(extra_duck_tracks.iter()) {
+                if t.name.eq_ignore_ascii_case(target_name)
                     || format!("A{}", t.index).eq_ignore_ascii_case(target_name)
-            });
-            if let Some(t) = matched {
-                for c in &t.clips {
-                    if c.enabled && c.end_frame > c.start_frame {
-                        active_intervals.push((c.start_frame, c.end_frame));
+                {
+                    found_any = true;
+                    for c in &t.clips {
+                        if c.enabled && c.end_frame > c.start_frame {
+                            active_intervals.push((c.start_frame, c.end_frame));
+                        }
                     }
                 }
-            } else {
+            }
+            if !found_any {
                 diags.push(Diagnostic::warning(
                     "DUCK_TARGET_TRACK_NOT_FOUND",
                     Some(duck.diag_path.clone()),
@@ -1608,9 +1715,11 @@ fn compile_spine_clip(
         && let Some(tr) = load_cached_transcript(tr_path, transcript_cache, item_path, diags)
     {
         let tr_offset = source.transcript_offset_sec(containers);
-        let tr_in = (src_in as f64 / src_fps.as_f64() - tr_offset).max(0.0);
-        let tr_out = (src_out as f64 / src_fps.as_f64() - tr_offset).max(0.0);
-        if tr_out > tr_in {
+        // Keep `tr_in` signed so if the transcribed angle starts after `src_in`,
+        // `remap_transcripts_to_cues` preserves the lead-in offset `(w.start_sec - tr_in)`.
+        let tr_in = src_in as f64 / src_fps.as_f64() - tr_offset;
+        let tr_out = src_out as f64 / src_fps.as_f64() - tr_offset;
+        if tr_out > 0.0 && tr_out > tr_in {
             transcript_spans.push(CutTranscriptSpan {
                 timeline_start_frame: start_frame,
                 timeline_end_frame: end_frame,
@@ -2355,14 +2464,19 @@ fn compile_video_track_clip(
         && !reversed
         && let Some(tr) = load_cached_transcript(tr_path, transcript_cache, c_path, diags)
     {
-        transcript_spans.push(CutTranscriptSpan {
-            timeline_start_frame: start_frame,
-            timeline_end_frame: end_frame,
-            source_in_sec: src_in as f64 / src_fps.as_f64(),
-            source_out_sec: src_out as f64 / src_fps.as_f64(),
-            speed_factor: speed_abs,
-            transcript: tr,
-        });
+        let tr_offset = source.transcript_offset_sec(containers);
+        let tr_in = src_in as f64 / src_fps.as_f64() - tr_offset;
+        let tr_out = src_out as f64 / src_fps.as_f64() - tr_offset;
+        if tr_out > 0.0 && tr_out > tr_in {
+            transcript_spans.push(CutTranscriptSpan {
+                timeline_start_frame: start_frame,
+                timeline_end_frame: end_frame,
+                source_in_sec: tr_in,
+                source_out_sec: tr_out,
+                speed_factor: speed_abs,
+                transcript: tr,
+            });
+        }
     }
 
     let active_angle = if let ResolvedSource::Container(ref cid) = source

@@ -519,29 +519,36 @@ pub fn write_nleproject_with_extensions(
         .is_some_and(|e| e.eq_ignore_ascii_case("nleprojz"));
 
     if is_zip_bundle {
-        let file = std::fs::File::create(output_path)?;
-        let mut zip = zip::ZipWriter::new(file);
-        let opts = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated);
-        zip.start_file(NLEPROJZ_MAIN_ENTRY, opts)
-            .map_err(|e| NleError::Archive(format!("Failed to start .nleprojz entry: {e}")))?;
-        zip.write_all(json_text.as_bytes())?;
-        let mut written_sidecars = 0usize;
-        for (rel_entry, bytes) in sidecars {
-            let Some(safe) = sanitize_nleprojz_sidecar_name(rel_entry) else {
-                continue;
-            };
-            if safe == NLEPROJZ_MAIN_ENTRY {
-                continue;
-            }
-            zip.start_file(&safe, opts).map_err(|e| {
-                NleError::Archive(format!("Failed to write .nleprojz sidecar '{safe}': {e}"))
+        let written_sidecars =
+            nle_core::atomic_write_with(output_path, |file| -> NleResult<usize> {
+                let mut zip = zip::ZipWriter::new(file);
+                let opts = zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated);
+                zip.start_file(NLEPROJZ_MAIN_ENTRY, opts).map_err(|e| {
+                    NleError::Archive(format!("Failed to start .nleprojz entry: {e}"))
+                })?;
+                zip.write_all(json_text.as_bytes())?;
+                let mut written_sidecars = 0usize;
+                for (rel_entry, bytes) in sidecars {
+                    let Some(safe) = sanitize_nleprojz_sidecar_name(rel_entry) else {
+                        continue;
+                    };
+                    if safe == NLEPROJZ_MAIN_ENTRY {
+                        continue;
+                    }
+                    zip.start_file(&safe, opts).map_err(|e| {
+                        NleError::Archive(format!(
+                            "Failed to write .nleprojz sidecar '{safe}': {e}"
+                        ))
+                    })?;
+                    zip.write_all(bytes)?;
+                    written_sidecars += 1;
+                }
+                zip.finish().map_err(|e| {
+                    NleError::Archive(format!("Failed to finish .nleprojz archive: {e}"))
+                })?;
+                Ok(written_sidecars)
             })?;
-            zip.write_all(bytes)?;
-            written_sidecars += 1;
-        }
-        zip.finish()
-            .map_err(|e| NleError::Archive(format!("Failed to finish .nleprojz archive: {e}")))?;
         messages.push(ConversionMessage {
             severity: Severity::Info,
             code: "NLEPROJZ_WRITTEN".into(),
@@ -552,7 +559,7 @@ pub fn write_nleproject_with_extensions(
             ),
         });
     } else {
-        std::fs::write(output_path, json_text)?;
+        nle_core::atomic_write_bytes(output_path, json_text.as_bytes())?;
     }
 
     Ok(ConversionReport {

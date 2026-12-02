@@ -92,12 +92,23 @@ impl McpServerConfig {
 }
 
 fn resolve_path_for_containment(raw: &Path, is_write: bool) -> Result<PathBuf, String> {
-    if raw.exists() {
-        return std::fs::canonicalize(raw)
-            .map_err(|e| format!("Failed to resolve path '{}': {e}", raw.display()));
-    }
-    if !is_write {
-        return Err(format!("Path does not exist: '{}'", raw.display()));
+    // Check `symlink_metadata` first so dangling symlinks are never misclassified as
+    // non-existent plain files/directories when `is_write == true`.
+    match std::fs::symlink_metadata(raw) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() && !raw.exists() {
+                return Err(format!(
+                    "Dangling symlink is not allowed: '{}'",
+                    raw.display()
+                ));
+            }
+            return std::fs::canonicalize(raw)
+                .map_err(|e| format!("Failed to resolve path '{}': {e}", raw.display()));
+        }
+        Err(_) if !is_write => {
+            return Err(format!("Path does not exist: '{}'", raw.display()));
+        }
+        Err(_) => {}
     }
 
     let abs = if raw.is_absolute() {
@@ -110,21 +121,34 @@ fn resolve_path_for_containment(raw: &Path, is_write: bool) -> Result<PathBuf, S
 
     let mut existing = abs.as_path();
     let mut tail_components = Vec::new();
-    while !existing.exists() {
-        let Some(name) = existing.file_name() else {
-            return Err(format!(
-                "Cannot resolve parent directory for '{}'",
-                raw.display()
-            ));
-        };
-        tail_components.push(name.to_os_string());
-        let Some(parent) = existing.parent() else {
-            return Err(format!(
-                "Cannot resolve parent directory for '{}'",
-                raw.display()
-            ));
-        };
-        existing = parent;
+    loop {
+        match std::fs::symlink_metadata(existing) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() && !existing.exists() {
+                    return Err(format!(
+                        "Dangling symlink in path is not allowed: '{}'",
+                        raw.display()
+                    ));
+                }
+                break;
+            }
+            Err(_) => {
+                let Some(name) = existing.file_name() else {
+                    return Err(format!(
+                        "Cannot resolve parent directory for '{}'",
+                        raw.display()
+                    ));
+                };
+                tail_components.push(name.to_os_string());
+                let Some(parent) = existing.parent() else {
+                    return Err(format!(
+                        "Cannot resolve parent directory for '{}'",
+                        raw.display()
+                    ));
+                };
+                existing = parent;
+            }
+        }
     }
 
     let mut resolved = std::fs::canonicalize(existing)
@@ -139,6 +163,241 @@ fn resolve_path_for_containment(raw: &Path, is_write: bool) -> Result<PathBuf, S
         resolved.push(comp);
     }
     Ok(resolved)
+}
+
+fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn validate_nested_path(
+    config: &McpServerConfig,
+    root: &Path,
+    raw: &str,
+    field: &str,
+) -> Result<(), String> {
+    if config.allowed_roots.is_empty() || raw.trim().is_empty() {
+        return Ok(());
+    }
+    let p = Path::new(raw);
+    let candidate = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        root.join(p)
+    };
+    // `is_write = true` enforces root containment both for existing files (via canonicalize)
+    // and non-existent paths (blocking `..`, dangling symlinks, and outside roots) without
+    // turning missing-media compiler diagnostics into transport errors.
+    config
+        .validate_path(&candidate, true)
+        .map(|_| ())
+        .map_err(|e| format!("Embedded path in '{field}' rejected: {e}"))
+}
+
+fn validate_sequence_spec_paths(
+    seq: &nle_draft::SequenceSpec,
+    root: &Path,
+    config: &McpServerConfig,
+    prefix: &str,
+) -> Result<(), String> {
+    if config.allowed_roots.is_empty() {
+        return Ok(());
+    }
+    for (i, item) in seq.spine.iter().enumerate() {
+        if let nle_draft::SpineItem::Clip(sc) = item
+            && let Some(m) = sc.media.as_deref()
+        {
+            validate_nested_path(config, root, m, &format!("{prefix}.spine[{i}].media"))?;
+        }
+    }
+    for (ti, tr) in seq.video_tracks.iter().enumerate() {
+        for (ci, c) in tr.clips.iter().enumerate() {
+            if let Some(m) = c.media.as_deref() {
+                validate_nested_path(
+                    config,
+                    root,
+                    m,
+                    &format!("{prefix}.video_tracks[{ti}].clips[{ci}].media"),
+                )?;
+            }
+        }
+    }
+    for (ti, tr) in seq.audio_tracks.iter().enumerate() {
+        for (ci, c) in tr.clips.iter().enumerate() {
+            if let Some(m) = c.media.as_deref() {
+                validate_nested_path(
+                    config,
+                    root,
+                    m,
+                    &format!("{prefix}.audio_tracks[{ti}].clips[{ci}].media"),
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_multicam_spec_paths(
+    mc: &nle_draft::MulticamSpec,
+    root: &Path,
+    config: &McpServerConfig,
+    prefix: &str,
+) -> Result<(), String> {
+    if config.allowed_roots.is_empty() {
+        return Ok(());
+    }
+    if let Some(tr) = mc.transcript.as_deref() {
+        validate_nested_path(config, root, tr, &format!("{prefix}.transcript"))?;
+    }
+    for (ai, ang) in mc.angles.iter().enumerate() {
+        if let Some(m) = ang.media.as_deref() {
+            validate_nested_path(config, root, m, &format!("{prefix}.angles[{ai}].media"))?;
+        }
+        for (ci, clip) in ang.clips.iter().enumerate() {
+            validate_nested_path(
+                config,
+                root,
+                &clip.media,
+                &format!("{prefix}.angles[{ai}].clips[{ci}].media"),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_draft_spec_paths(
+    spec: &DraftSpec,
+    root: &Path,
+    config: &McpServerConfig,
+) -> Result<(), String> {
+    if config.allowed_roots.is_empty() {
+        return Ok(());
+    }
+    for (i, ann) in spec.media_annotations.iter().enumerate() {
+        validate_nested_path(
+            config,
+            root,
+            &ann.media,
+            &format!("media_annotations[{i}].media"),
+        )?;
+        if let Some(tr) = ann.transcript.as_deref() {
+            validate_nested_path(
+                config,
+                root,
+                tr,
+                &format!("media_annotations[{i}].transcript"),
+            )?;
+        }
+    }
+    for (i, mc) in spec.multicams.iter().enumerate() {
+        validate_multicam_spec_paths(mc, root, config, &format!("multicams[{i}]"))?;
+    }
+    for (i, cp) in spec.compounds.iter().enumerate() {
+        validate_sequence_spec_paths(cp, root, config, &format!("compounds[{i}]"))?;
+    }
+    for (i, seq) in spec.sequences.iter().enumerate() {
+        validate_sequence_spec_paths(seq, root, config, &format!("sequences[{i}]"))?;
+    }
+    Ok(())
+}
+
+fn validate_manifest_paths(
+    manifest: &MediaManifest,
+    root: &Path,
+    config: &McpServerConfig,
+) -> Result<(), String> {
+    if config.allowed_roots.is_empty() {
+        return Ok(());
+    }
+    for (i, a) in manifest.assets.iter().enumerate() {
+        validate_nested_path(config, root, &a.path, &format!("manifest.assets[{i}].path"))?;
+        if let Some(abs) = a.absolute_path.as_deref() {
+            validate_nested_path(
+                config,
+                root,
+                abs,
+                &format!("manifest.assets[{i}].absolute_path"),
+            )?;
+        }
+        if let Some(tr) = a.transcript.as_deref() {
+            validate_nested_path(
+                config,
+                root,
+                tr,
+                &format!("manifest.assets[{i}].transcript"),
+            )?;
+        }
+    }
+    for (i, tr) in manifest.unpaired_transcripts.iter().enumerate() {
+        validate_nested_path(
+            config,
+            root,
+            tr,
+            &format!("manifest.unpaired_transcripts[{i}]"),
+        )?;
+    }
+    Ok(())
+}
+
+fn validate_patch_spec_paths(
+    patch: &PatchSpec,
+    root: &Path,
+    config: &McpServerConfig,
+) -> Result<(), String> {
+    if config.allowed_roots.is_empty() {
+        return Ok(());
+    }
+    for (i, mc) in patch.add_multicams.iter().enumerate() {
+        validate_multicam_spec_paths(mc, root, config, &format!("add_multicams[{i}]"))?;
+    }
+    for (i, cp) in patch.add_compounds.iter().enumerate() {
+        validate_sequence_spec_paths(cp, root, config, &format!("add_compounds[{i}]"))?;
+    }
+    for (i, seq) in patch.append_sequences.iter().enumerate() {
+        validate_sequence_spec_paths(seq, root, config, &format!("append_sequences[{i}]"))?;
+    }
+    for (pi, sp) in patch.sequence_patches.iter().enumerate() {
+        for (ti, tr) in sp.add_video_tracks.iter().enumerate() {
+            for (ci, c) in tr.clips.iter().enumerate() {
+                if let Some(m) = c.media.as_deref() {
+                    validate_nested_path(
+                        config,
+                        root,
+                        m,
+                        &format!("sequence_patches[{pi}].add_video_tracks[{ti}].clips[{ci}].media"),
+                    )?;
+                }
+            }
+        }
+        for (ti, tr) in sp.add_audio_tracks.iter().enumerate() {
+            for (ci, c) in tr.clips.iter().enumerate() {
+                if let Some(m) = c.media.as_deref() {
+                    validate_nested_path(
+                        config,
+                        root,
+                        m,
+                        &format!("sequence_patches[{pi}].add_audio_tracks[{ti}].clips[{ci}].media"),
+                    )?;
+                }
+            }
+        }
+        for (si, sub) in sp.add_subtitles.iter().enumerate() {
+            if let Some(tr) = sub.from_transcript.as_deref() {
+                validate_nested_path(
+                    config,
+                    root,
+                    tr,
+                    &format!("sequence_patches[{pi}].add_subtitles[{si}].from_transcript"),
+                )?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Run the MCP server on process stdin/stdout until EOF using default config.
@@ -841,7 +1100,7 @@ fn load_draft_spec_and_manifest(
 ) -> Result<(DraftSpec, String, MediaManifest, PathBuf), String> {
     reject_untrusted_ffprobe_arg(args)?;
     let (draft_spec, spec_text, spec_parent): (DraftSpec, String, Option<PathBuf>) =
-        if let Some(inline) = args.get("spec") {
+        if let Some(inline) = args.get("spec").filter(|v| !v.is_null()) {
             let text = serde_json::to_string_pretty(inline).map_err(|e| e.to_string())?;
             let parsed: DraftSpec =
                 serde_json::from_value(inline.clone()).map_err(|e| format!("Invalid DraftSpec: {e}"))?;
@@ -879,6 +1138,7 @@ fn load_draft_spec_and_manifest(
             .or_else(|| (!mf.media_root.is_empty()).then(|| PathBuf::from(&mf.media_root)))
             .unwrap_or_else(|| PathBuf::from("."));
         let root = config.validate_path(&root, false)?;
+        validate_manifest_paths(&mf, &root, config)?;
         (mf, root)
     } else {
         let root = media_root_override
@@ -891,6 +1151,8 @@ fn load_draft_spec_and_manifest(
             .map_err(|e| e.to_string())?;
         (mf, root)
     };
+
+    validate_draft_spec_paths(&draft_spec, &resolved_root, config)?;
 
     Ok((draft_spec, spec_text, manifest, resolved_root))
 }
@@ -935,7 +1197,7 @@ fn tool_scan_media_folder(args: &Value, config: &McpServerConfig) -> Result<Valu
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let serialized = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
-        std::fs::write(&p, serialized).map_err(|e| e.to_string())?;
+        nle_core::atomic_write_bytes(&p, serialized.as_bytes()).map_err(|e| e.to_string())?;
     }
 
     serde_json::to_value(manifest).map_err(|e| e.to_string())
@@ -1001,7 +1263,7 @@ fn tool_init_draft(args: &Value, config: &McpServerConfig) -> Result<Value, Stri
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let serialized = serde_json::to_string_pretty(&draft_spec).map_err(|e| e.to_string())?;
-        std::fs::write(&p, serialized).map_err(|e| e.to_string())?;
+        nle_core::atomic_write_bytes(&p, serialized.as_bytes()).map_err(|e| e.to_string())?;
     }
 
     serde_json::to_value(draft_spec).map_err(|e| e.to_string())
@@ -1141,7 +1403,13 @@ fn tool_inspect_project(args: &Value, config: &McpServerConfig) -> Result<Value,
     let path_str = str_arg(args, "path").ok_or("Missing required argument 'path'")?;
     let path = config.validate_path(Path::new(path_str), false)?;
     let project = load_any_project(&path)?;
-    let inspection = ProjectInspection::from_project(&project);
+    let inspection = if config.allowed_roots.is_empty() {
+        ProjectInspection::from_project(&project)
+    } else {
+        ProjectInspection::from_project_with_exists_check(&project, |asset_path| {
+            config.validate_path(asset_path, false).is_ok()
+        })
+    };
 
     let target_fmt = match str_arg(args, "target") {
         Some(t) => writable_format_from_ext(t)
@@ -1180,6 +1448,12 @@ fn tool_convert_project(args: &Value, config: &McpServerConfig) -> Result<Value,
     let output_str = str_arg(args, "output_path").ok_or("Missing required argument 'output_path'")?;
     let input_path = config.validate_path(Path::new(input_str), false)?;
     let output_path = config.validate_path(Path::new(output_str), true)?;
+    if paths_refer_to_same_file(&input_path, &output_path) {
+        return Err(format!(
+            "Refusing to overwrite input project '{}' in place; specify a different 'output_path'",
+            input_path.display()
+        ));
+    }
     let out_ext = output_path
         .extension()
         .and_then(|s| s.to_str())
@@ -1270,6 +1544,20 @@ fn tool_convert_project(args: &Value, config: &McpServerConfig) -> Result<Value,
             ));
         }
     }
+    // Decouple source timeline markers from injected effect review markers (matching nle-cli & nle-gui):
+    // if the caller disabled source markers, strip them now so injected effect review markers still survive.
+    if !options.include_markers {
+        for seq in &mut project.sequences {
+            seq.markers.clear();
+            for tr in seq.video_tracks.iter_mut().chain(seq.audio_tracks.iter_mut()) {
+                tr.markers.clear();
+                for clip in &mut tr.clips {
+                    clip.markers.clear();
+                }
+            }
+        }
+    }
+
     let fx_summary = apply_effect_decisions(
         &mut project,
         &plan,
@@ -1278,6 +1566,9 @@ fn tool_convert_project(args: &Value, config: &McpServerConfig) -> Result<Value,
     );
     if fx_summary.disable_lumetri_native {
         options.include_lumetri_grades = false;
+    }
+    if fx_summary.markers_injected > 0 {
+        options.include_markers = true;
     }
 
     let mut report = write_any_project(&project, target_fmt, &output_path, &options)?;
@@ -1312,7 +1603,7 @@ fn tool_patch_project(args: &Value, config: &McpServerConfig) -> Result<Value, S
         None
     };
 
-    let patch_spec: PatchSpec = if let Some(inline) = args.get("patch") {
+    let patch_spec: PatchSpec = if let Some(inline) = args.get("patch").filter(|v| !v.is_null()) {
         serde_json::from_value(inline.clone()).map_err(|e| format!("Invalid PatchSpec: {e}"))?
     } else if let Some(pp) = str_arg(args, "patch_path") {
         let patch_p = config.validate_path(Path::new(pp), false)?;
@@ -1373,6 +1664,14 @@ fn tool_patch_project(args: &Value, config: &McpServerConfig) -> Result<Value, S
         Some(r) => Some(config.validate_path(&r, false)?),
         None => None,
     };
+    let path_check_root = resolved_root
+        .as_deref()
+        .or_else(|| input_path.parent().filter(|p| !p.as_os_str().is_empty()))
+        .unwrap_or_else(|| Path::new("."));
+    if let Some(mf) = loaded_manifest.as_ref() {
+        validate_manifest_paths(mf, path_check_root, config)?;
+    }
+    validate_patch_spec_paths(&patch_spec, path_check_root, config)?;
 
     let prober_mode = parse_prober_mode(str_arg(args, "prober"))?;
     let ffprobe_bin = config.ffprobe_bin.clone();
@@ -1612,5 +1911,297 @@ mod tests {
         );
         let _ = std::fs::remove_file(&outside_file);
         let _ = std::fs::remove_dir_all(&allowed_dir);
+    }
+
+    #[test]
+    fn allowed_roots_blocks_nested_payload_paths_dangling_symlinks_and_existence_oracle() {
+        let base = std::env::temp_dir().join(format!(
+            "nle_mcp_sandbox_regression_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let sandbox = base.join("sandbox");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&sandbox).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let outside_secret_srt = outside.join("secret.srt");
+        std::fs::write(
+            &outside_secret_srt,
+            "1\n00:00:00,000 --> 00:00:02,000\nTOP SECRET\n",
+        )
+        .unwrap();
+
+        // Create a valid .nleproject inside sandbox referencing `outside_secret_srt` as a media asset
+        let proj_path = sandbox.join("edit.nleproject");
+        let mut proj = Project {
+            name: "SandboxEdit".into(),
+            source_format: NleFormat::NleProject,
+            media_assets: vec![nle_core::MediaAsset {
+                id: "m1".into(),
+                name: "outside_probe.mov".into(),
+                path: outside_secret_srt.to_string_lossy().into_owned(),
+                proxy_path: None,
+                audio_track_mappings: Vec::new(),
+                media_kind: nle_core::MediaKind::Video,
+                width: 1920,
+                height: 1080,
+                frame_rate: nle_core::Rational::FPS_25,
+                duration_frames: 100,
+                source_tc_frame: 0,
+                source_tc_string: "00:00:00:00".into(),
+                audio_channels: 2,
+                audio_sample_rate: 48_000,
+                color_space: None,
+                video_codec: None,
+                audio_codec: None,
+                pixel_aspect_ratio: Some(1.0),
+                alpha_mode: nle_core::AlphaMode::default(),
+                data_levels: nle_core::DataLevels::default(),
+                rotation_deg: None,
+                metadata: BTreeMap::new(),
+                custom_metadata: BTreeMap::new(),
+            }],
+            sequences: vec![nle_core::Sequence {
+                id: "s1".into(),
+                name: "Main".into(),
+                kind: nle_core::SequenceKind::Timeline,
+                width: 1920,
+                height: 1080,
+                frame_rate: nle_core::Rational::FPS_25,
+                duration_frames: 100,
+                start_tc_frame: 0,
+                mark_in: None,
+                mark_out: None,
+                video_tracks: Vec::new(),
+                audio_tracks: Vec::new(),
+                subtitle_tracks: Vec::new(),
+                audio_buses: Vec::new(),
+                markers: Vec::new(),
+                metadata: BTreeMap::new(),
+            }],
+            ..Default::default()
+        };
+        nle_interchange::write_nleproject_file(
+            &proj,
+            &proj_path,
+            &ConversionOptions::default(),
+        )
+        .unwrap();
+
+        let cfg = McpServerConfig {
+            ffprobe_bin: PathBuf::from("ffprobe"),
+            allowed_roots: vec![sandbox.clone()],
+        };
+
+        // 1. patch_project must reject nested `from_transcript` pointing outside allowed_roots
+        let patch_req = json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "patch_project",
+                "arguments": {
+                    "input_path": proj_path.to_string_lossy(),
+                    "validate_only": true,
+                    "patch": {
+                        "schema_version": 1,
+                        "sequence_patches": [{
+                            "sequence": "Main",
+                            "add_subtitles": [{
+                                "name": "Leak",
+                                "from_transcript": outside_secret_srt.to_string_lossy()
+                            }]
+                        }]
+                    }
+                }
+            }
+        });
+        let resp = handle_jsonrpc_message_with_config(&patch_req, &cfg).unwrap();
+        assert_eq!(resp["result"]["isError"], true);
+        assert!(
+            resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("outside the configured allowed root")
+        );
+
+        // 2. validate_draft must reject nested `media_annotations[].transcript` pointing outside
+        let draft_req = json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "validate_draft",
+                "arguments": {
+                    "media_root": sandbox.to_string_lossy(),
+                    "spec": {
+                        "schema_version": 1,
+                        "media_annotations": [{
+                            "media": "clip.mov",
+                            "transcript": outside_secret_srt.to_string_lossy()
+                        }],
+                        "sequences": []
+                    }
+                }
+            }
+        });
+        let resp = handle_jsonrpc_message_with_config(&draft_req, &cfg).unwrap();
+        assert_eq!(resp["result"]["isError"], true);
+        assert!(
+            resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("outside the configured allowed root")
+        );
+
+        // 3. inspect_project must NOT leak `exists_on_disk: true` for assets outside allowed_roots
+        let inspect_req = json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "inspect_project",
+                "arguments": { "path": proj_path.to_string_lossy() }
+            }
+        });
+        let resp = handle_jsonrpc_message_with_config(&inspect_req, &cfg).unwrap();
+        assert_ne!(resp["result"]["isError"], true);
+        let inspect_json: Value =
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            inspect_json["inspection"]["media_preview"][0]["exists_on_disk"],
+            false
+        );
+
+        // 4. Dangling symlink inside sandbox targeting outside must be rejected on write
+        #[cfg(unix)]
+        {
+            let dangling_leaf = sandbox.join("dangling_out.json");
+            let outside_target = outside.join("should_not_be_created.json");
+            std::os::unix::fs::symlink(&outside_target, &dangling_leaf).unwrap();
+            let err = cfg
+                .validate_path(&dangling_leaf, true)
+                .expect_err("dangling leaf symlink must be rejected");
+            assert!(err.contains("Dangling symlink"));
+
+            let dangling_dir = sandbox.join("dangling_dir");
+            std::os::unix::fs::symlink(outside.join("new_dir"), &dangling_dir).unwrap();
+            let err = cfg
+                .validate_path(&dangling_dir.join("out.json"), true)
+                .expect_err("dangling intermediate dir symlink must be rejected");
+            assert!(err.contains("Dangling symlink"));
+        }
+
+        // 5. convert_project rejects input == output AND preserves injected fx markers when include_markers == false
+        proj.source_format = NleFormat::PremierePro;
+        proj.sequences[0].markers.push(nle_core::Marker {
+            frame: 10,
+            duration_frames: 1,
+            name: "SourceMarker".into(),
+            comment: String::new(),
+            color: "Green".into(),
+            scope: nle_core::MarkerScope::Sequence,
+        });
+        proj.sequences[0].video_tracks.push(nle_core::Track {
+            index: 1,
+            kind: nle_core::TrackKind::Video,
+            name: "V1".into(),
+            enabled: true,
+            locked: false,
+            muted: false,
+            solo: false,
+            audio_channels: 0,
+            output_bus_id: None,
+            extra_output_bus_ids: Vec::new(),
+            send_bus_ids: Vec::new(),
+            clips: vec![nle_core::Clip {
+                id: "c1".into(),
+                name: "Clip1".into(),
+                media_id: "m1".into(),
+                media_path: "/media/clip.mov".into(),
+                media_kind: nle_core::MediaKind::Video,
+                source_kind: nle_core::ClipSourceKind::Media,
+                start_frame: 0,
+                end_frame: 50,
+                source_in_frame: 0,
+                source_out_frame: 50,
+                source_fps: nle_core::Rational::FPS_25,
+                speed_percent: 100.0,
+                enabled: true,
+                effects: vec![nle_core::EffectInstance {
+                    id: "e1".into(),
+                    match_name: "AE.Vendor.UnmappedFx".into(),
+                    display_name: "UnmappedFx".into(),
+                    category: nle_core::EffectCategory::Other,
+                    media_kind: nle_core::TrackKind::Video,
+                    enabled: true,
+                    is_intrinsic: false,
+                    is_animated: false,
+                    parameters: Vec::new(),
+                    masks: Vec::new(),
+                }],
+                ..Default::default()
+            }],
+            transitions: Vec::new(),
+            markers: Vec::new(),
+        });
+        let fx_proj_path = sandbox.join("with_fx.nleproject");
+        nle_interchange::write_nleproject_file(
+            &proj,
+            &fx_proj_path,
+            &ConversionOptions::default(),
+        )
+        .unwrap();
+
+        // Same-file clobber check
+        let clobber_req = json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": {
+                "name": "convert_project",
+                "arguments": {
+                    "input_path": fx_proj_path.to_string_lossy(),
+                    "output_path": fx_proj_path.to_string_lossy()
+                }
+            }
+        });
+        let resp = handle_jsonrpc_message_with_config(&clobber_req, &cfg).unwrap();
+        assert_eq!(resp["result"]["isError"], true);
+        assert!(
+            resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Refusing to overwrite input project")
+        );
+
+        // include_markers: false + inject_fx_markers: true must drop SourceMarker but still write the injected FX review marker
+        let out_drp = sandbox.join("converted.drp");
+        let conv_req = json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "tools/call",
+            "params": {
+                "name": "convert_project",
+                "arguments": {
+                    "input_path": fx_proj_path.to_string_lossy(),
+                    "output_path": out_drp.to_string_lossy(),
+                    "include_markers": false,
+                    "inject_fx_markers": true
+                }
+            }
+        });
+        let resp = handle_jsonrpc_message_with_config(&conv_req, &cfg).unwrap();
+        assert_ne!(resp["result"]["isError"], true, "resp: {resp}");
+        let conv_json: Value =
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(conv_json["effect_markers_injected"], 1);
+        assert_eq!(conv_json["markers_written"], 1);
+        let reread = nle_resolve::read_drp_file(&out_drp).unwrap();
+        assert_eq!(reread.sequences[0].markers.len(), 1);
+        assert_ne!(reread.sequences[0].markers[0].name, "SourceMarker");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

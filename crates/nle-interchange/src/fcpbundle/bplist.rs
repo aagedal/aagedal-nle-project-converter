@@ -88,16 +88,27 @@ pub fn parse_bplist_nskeyed(data: &[u8]) -> Option<PlistValue> {
             let root_ref = top.get("root").or_else(|| top.values().next())?;
             let mut seen = HashSet::new();
             let mut remaining_nodes = MAX_BPLIST_NODES;
+            let mut remaining_bytes = MAX_BPLIST_ALLOC_BYTES;
             return Some(resolve_nska(
                 root_ref,
                 objects,
                 &mut seen,
                 0,
                 &mut remaining_nodes,
+                &mut remaining_bytes,
             ));
         }
     }
     Some(raw)
+}
+
+fn consume_bplist_bytes(remaining_bytes: &mut usize, n: usize) -> bool {
+    if n > *remaining_bytes {
+        *remaining_bytes = 0;
+        return false;
+    }
+    *remaining_bytes -= n;
+    true
 }
 
 fn resolve_nska(
@@ -106,8 +117,9 @@ fn resolve_nska(
     seen: &mut HashSet<usize>,
     depth: usize,
     remaining_nodes: &mut usize,
+    remaining_bytes: &mut usize,
 ) -> PlistValue {
-    if depth > 24 || *remaining_nodes == 0 {
+    if depth > 24 || *remaining_nodes == 0 || *remaining_bytes == 0 {
         return PlistValue::Null;
     }
     *remaining_nodes -= 1;
@@ -116,18 +128,44 @@ fn resolve_nska(
             if *idx >= objects.len() || !seen.insert(*idx) {
                 return PlistValue::Null;
             }
-            let resolved = resolve_nska(&objects[*idx], objects, seen, depth + 1, remaining_nodes);
+            let resolved = resolve_nska(
+                &objects[*idx],
+                objects,
+                seen,
+                depth + 1,
+                remaining_nodes,
+                remaining_bytes,
+            );
             seen.remove(idx);
             resolved
         }
         PlistValue::String(s) if s == "$null" => PlistValue::Null,
+        PlistValue::String(s) => {
+            if !consume_bplist_bytes(remaining_bytes, s.len()) {
+                return PlistValue::Null;
+            }
+            PlistValue::String(s.clone())
+        }
+        PlistValue::Data(b) => {
+            if !consume_bplist_bytes(remaining_bytes, b.len()) {
+                return PlistValue::Null;
+            }
+            PlistValue::Data(b.clone())
+        }
         PlistValue::Array(items) => {
             let mut out = Vec::with_capacity(items.len().min(*remaining_nodes));
             for it in items {
-                if *remaining_nodes == 0 {
+                if *remaining_nodes == 0 || *remaining_bytes == 0 {
                     break;
                 }
-                out.push(resolve_nska(it, objects, seen, depth + 1, remaining_nodes));
+                out.push(resolve_nska(
+                    it,
+                    objects,
+                    seen,
+                    depth + 1,
+                    remaining_nodes,
+                    remaining_bytes,
+                ));
             }
             PlistValue::Array(out)
         }
@@ -139,11 +177,11 @@ fn resolve_nska(
             ) {
                 let mut out = BTreeMap::new();
                 for (k, v) in keys.iter().zip(vals.iter()) {
-                    if *remaining_nodes == 0 {
+                    if *remaining_nodes == 0 || *remaining_bytes == 0 {
                         break;
                     }
-                    let rk = resolve_nska(k, objects, seen, depth + 1, remaining_nodes);
-                    let rv = resolve_nska(v, objects, seen, depth + 1, remaining_nodes);
+                    let rk = resolve_nska(k, objects, seen, depth + 1, remaining_nodes, remaining_bytes);
+                    let rv = resolve_nska(v, objects, seen, depth + 1, remaining_nodes, remaining_bytes);
                     if let Some(ks) = rk.as_str() {
                         out.insert(ks.to_string(), rv);
                     } else if let Some(ki) = rk.as_i64() {
@@ -156,22 +194,30 @@ fn resolve_nska(
             if let Some(objs) = d.get("NS.objects").and_then(PlistValue::as_array) {
                 let mut out = Vec::with_capacity(objs.len().min(*remaining_nodes));
                 for it in objs {
-                    if *remaining_nodes == 0 {
+                    if *remaining_nodes == 0 || *remaining_bytes == 0 {
                         break;
                     }
-                    out.push(resolve_nska(it, objects, seen, depth + 1, remaining_nodes));
+                    out.push(resolve_nska(
+                        it,
+                        objects,
+                        seen,
+                        depth + 1,
+                        remaining_nodes,
+                        remaining_bytes,
+                    ));
                 }
                 return PlistValue::Array(out);
             }
             if let Some(s) = d.get("NS.string") {
-                return resolve_nska(s, objects, seen, depth + 1, remaining_nodes);
+                return resolve_nska(s, objects, seen, depth + 1, remaining_nodes, remaining_bytes);
             }
             if let Some(b) = d.get("NS.data") {
-                return resolve_nska(b, objects, seen, depth + 1, remaining_nodes);
+                return resolve_nska(b, objects, seen, depth + 1, remaining_nodes, remaining_bytes);
             }
             // NSNull
             if let Some(cls) = d.get("$class") {
-                let rcls = resolve_nska(cls, objects, seen, depth + 1, remaining_nodes);
+                let rcls =
+                    resolve_nska(cls, objects, seen, depth + 1, remaining_nodes, remaining_bytes);
                 if rcls.get("$classname").and_then(PlistValue::as_str) == Some("NSNull") {
                     return PlistValue::Null;
                 }
@@ -181,12 +227,15 @@ fn resolve_nska(
                 if k == "$class" {
                     continue;
                 }
-                if *remaining_nodes == 0 {
+                if *remaining_nodes == 0 || *remaining_bytes == 0 {
+                    break;
+                }
+                if !consume_bplist_bytes(remaining_bytes, k.len()) {
                     break;
                 }
                 out.insert(
                     k.clone(),
-                    resolve_nska(v, objects, seen, depth + 1, remaining_nodes),
+                    resolve_nska(v, objects, seen, depth + 1, remaining_nodes, remaining_bytes),
                 );
             }
             PlistValue::Dict(out)
@@ -230,6 +279,7 @@ pub fn parse_bplist(data: &[u8]) -> Option<PlistValue> {
 
     let mut visiting = HashSet::new();
     let mut remaining_nodes = MAX_BPLIST_NODES;
+    let mut remaining_bytes = MAX_BPLIST_ALLOC_BYTES;
     parse_object(
         data,
         &offsets,
@@ -238,12 +288,15 @@ pub fn parse_bplist(data: &[u8]) -> Option<PlistValue> {
         &mut visiting,
         0,
         &mut remaining_nodes,
+        &mut remaining_bytes,
     )
 }
 
 const MAX_BPLIST_DEPTH: usize = 64;
 const MAX_BPLIST_NODES: usize = 100_000;
+const MAX_BPLIST_ALLOC_BYTES: usize = 64 * 1024 * 1024;
 
+#[allow(clippy::too_many_arguments)]
 fn parse_object(
     data: &[u8],
     offsets: &[usize],
@@ -252,8 +305,9 @@ fn parse_object(
     visiting: &mut HashSet<usize>,
     depth: usize,
     remaining_nodes: &mut usize,
+    remaining_bytes: &mut usize,
 ) -> Option<PlistValue> {
-    if depth >= MAX_BPLIST_DEPTH || *remaining_nodes == 0 {
+    if depth >= MAX_BPLIST_DEPTH || *remaining_nodes == 0 || *remaining_bytes == 0 {
         return None;
     }
     *remaining_nodes -= 1;
@@ -269,11 +323,13 @@ fn parse_object(
         visiting,
         depth,
         remaining_nodes,
+        remaining_bytes,
     );
     visiting.remove(&idx);
     res
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_object_at(
     data: &[u8],
     offsets: &[usize],
@@ -282,6 +338,7 @@ fn parse_object_at(
     visiting: &mut HashSet<usize>,
     depth: usize,
     remaining_nodes: &mut usize,
+    remaining_bytes: &mut usize,
 ) -> Option<PlistValue> {
     let marker = *data.get(off)?;
     let kind = marker >> 4;
@@ -335,12 +392,18 @@ fn parse_object_at(
         0x4 => {
             let (len, start) = read_length(data, off, info)?;
             let slice = data.get(start..start.checked_add(len)?)?;
+            if !consume_bplist_bytes(remaining_bytes, slice.len()) {
+                return None;
+            }
             Some(PlistValue::Data(slice.to_vec()))
         }
         // ASCII string
         0x5 => {
             let (len, start) = read_length(data, off, info)?;
             let slice = data.get(start..start.checked_add(len)?)?;
+            if !consume_bplist_bytes(remaining_bytes, slice.len()) {
+                return None;
+            }
             Some(PlistValue::String(
                 String::from_utf8_lossy(slice).into_owned(),
             ))
@@ -350,6 +413,9 @@ fn parse_object_at(
             let (units, start) = read_length(data, off, info)?;
             let byte_len = units.checked_mul(2)?;
             let slice = data.get(start..start.checked_add(byte_len)?)?;
+            if !consume_bplist_bytes(remaining_bytes, byte_len) {
+                return None;
+            }
             let code_units: Vec<u16> = slice
                 .as_chunks::<2>()
                 .0
@@ -375,7 +441,7 @@ fn parse_object_at(
             }
             let mut items = Vec::with_capacity(count.min(4096));
             for i in 0..count {
-                if *remaining_nodes == 0 {
+                if *remaining_nodes == 0 || *remaining_bytes == 0 {
                     break;
                 }
                 let r_off = start + i * ref_size;
@@ -389,6 +455,7 @@ fn parse_object_at(
                         visiting,
                         depth + 1,
                         remaining_nodes,
+                        remaining_bytes,
                     )
                     .unwrap_or(PlistValue::Null),
                 );
@@ -405,7 +472,7 @@ fn parse_object_at(
             }
             let mut map = BTreeMap::new();
             for i in 0..count {
-                if *remaining_nodes == 0 {
+                if *remaining_nodes == 0 || *remaining_bytes == 0 {
                     break;
                 }
                 let k_off = start + i * ref_size;
@@ -420,6 +487,7 @@ fn parse_object_at(
                     visiting,
                     depth + 1,
                     remaining_nodes,
+                    remaining_bytes,
                 )
                 .unwrap_or(PlistValue::Null);
                 let v_val = parse_object(
@@ -430,6 +498,7 @@ fn parse_object_at(
                     visiting,
                     depth + 1,
                     remaining_nodes,
+                    remaining_bytes,
                 )
                 .unwrap_or(PlistValue::Null);
                 if let Some(ks) = k_val.as_str() {

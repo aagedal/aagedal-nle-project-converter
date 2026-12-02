@@ -7,7 +7,6 @@ use nle_core::{
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::fs;
 use std::path::Path;
 
 pub struct OtioWriter;
@@ -136,12 +135,8 @@ pub fn write_otio_file(
         })
     };
 
-    if let Some(parent) = output_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(output_path, serde_json::to_string_pretty(&root_doc)?)?;
+    let otio_json = serde_json::to_string_pretty(&root_doc)?;
+    nle_core::atomic_write_bytes(output_path, otio_json.as_bytes())?;
 
     Ok(ConversionReport {
         output_path: output_path.to_string_lossy().into_owned(),

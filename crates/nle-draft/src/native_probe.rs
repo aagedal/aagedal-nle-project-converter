@@ -856,7 +856,7 @@ pub fn probe_wav_reader<R: Read + Seek>(
 
     let mut chunk_hdr = [0u8; 8];
     let mut safety = 0u32;
-    while pos + 8 <= file_len && safety < 4096 {
+    while pos.checked_add(8).is_some_and(|end| end <= file_len) && safety < 4096 {
         safety += 1;
         reader.seek(SeekFrom::Start(pos))?;
         if reader.read_exact(&mut chunk_hdr).is_err() {
@@ -916,9 +916,18 @@ pub fn probe_wav_reader<R: Read + Seek>(
             _ => {}
         }
 
-        // RIFF chunks are word-aligned (padded to even byte boundary)
-        let padded = effective_size.saturating_add(effective_size & 1);
-        pos = pos.saturating_add(8).saturating_add(padded);
+        // RIFF chunks are word-aligned (padded to even byte boundary).
+        // Break cleanly on overflow or once past EOF instead of saturating to u64::MAX.
+        let Some(padded) = effective_size.checked_add(effective_size & 1) else {
+            break;
+        };
+        let Some(next_pos) = pos.checked_add(8).and_then(|p| p.checked_add(padded)) else {
+            break;
+        };
+        if next_pos <= pos || next_pos > file_len {
+            break;
+        }
+        pos = next_pos;
     }
 
     if sample_rate == 0 || channels == 0 {
@@ -1421,5 +1430,38 @@ mod tests {
         assert_eq!(jentry.rotation_deg, Some(90));
         assert_eq!((jentry.width, jentry.height), (3000, 4000));
         assert_eq!(jentry.video_codec.as_deref(), Some("mjpeg"));
+    }
+
+    #[test]
+    fn probe_wav_reader_handles_rf64_overflow_data_size_without_panicking() {
+        // Minimal RF64 WAV with ds64 reporting data_size = u64::MAX - 8, followed by fmt + data(0xFFFFFFFF).
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RF64");
+        wav.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        // ds64 chunk (24 bytes payload: riff_size, data_size, sample_count)
+        wav.extend_from_slice(b"ds64");
+        wav.extend_from_slice(&24u32.to_le_bytes());
+        wav.extend_from_slice(&100u64.to_le_bytes());
+        wav.extend_from_slice(&(u64::MAX - 8).to_le_bytes());
+        wav.extend_from_slice(&0u64.to_le_bytes());
+        // fmt chunk (16 bytes)
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&2u16.to_le_bytes()); // stereo
+        wav.extend_from_slice(&48_000u32.to_le_bytes()); // sample rate
+        wav.extend_from_slice(&192_000u32.to_le_bytes()); // byte rate
+        wav.extend_from_slice(&4u16.to_le_bytes()); // block align
+        wav.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+        // data chunk with RF64 0xFFFFFFFF sentinel
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+
+        let mut cur = Cursor::new(wav);
+        let entry =
+            probe_wav_reader(&mut cur, Path::new("/shoot/Crafted.wav"), "Crafted.wav").unwrap();
+        assert_eq!(entry.audio_sample_rate, 48_000);
+        assert_eq!(entry.audio_channels, 2);
     }
 }

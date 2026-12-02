@@ -57,6 +57,7 @@ APP_NAME="Aagedal NLE Project Converter"
 BUNDLE_ID="me.aagedal.nle-project-converter"
 GUI_BIN="aagedal-nle-converter"
 CLI_BIN="nle-convert"
+MCP_BIN="nle-mcp"
 
 if [[ -n "$TARGET" ]]; then
   ARCH_LABEL="$TARGET"
@@ -70,7 +71,7 @@ fi
 
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
   echo "Building release binaries ($VERSION)..."
-  cargo build --release -p nle-gui -p nle-cli ${CARGO_TARGET_ARGS[@]+"${CARGO_TARGET_ARGS[@]}"}
+  cargo build --release -p nle-gui -p nle-cli -p nle-mcp ${CARGO_TARGET_ARGS[@]+"${CARGO_TARGET_ARGS[@]}"}
 fi
 
 if [[ ! -x "$BIN_DIR/$GUI_BIN" ]]; then
@@ -79,6 +80,10 @@ if [[ ! -x "$BIN_DIR/$GUI_BIN" ]]; then
 fi
 if [[ ! -x "$BIN_DIR/$CLI_BIN" ]]; then
   echo "Expected CLI binary not found: $BIN_DIR/$CLI_BIN" >&2
+  exit 1
+fi
+if [[ ! -x "$BIN_DIR/$MCP_BIN" ]]; then
+  echo "Expected MCP binary not found: $BIN_DIR/$MCP_BIN" >&2
   exit 1
 fi
 
@@ -93,7 +98,8 @@ mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
 cp "$BIN_DIR/$GUI_BIN" "$MACOS_DIR/$GUI_BIN"
 cp "$BIN_DIR/$CLI_BIN" "$MACOS_DIR/$CLI_BIN"
-chmod +x "$MACOS_DIR/$GUI_BIN" "$MACOS_DIR/$CLI_BIN"
+cp "$BIN_DIR/$MCP_BIN" "$MACOS_DIR/$MCP_BIN"
+chmod +x "$MACOS_DIR/$GUI_BIN" "$MACOS_DIR/$CLI_BIN" "$MACOS_DIR/$MCP_BIN"
 cp "$ROOT_DIR/assets/icons/icon.icns" "$RESOURCES_DIR/AppIcon.icns"
 cp "$ROOT_DIR/LICENSE" "$RESOURCES_DIR/LICENSE"
 cp "$ROOT_DIR/THIRD_PARTY_NOTICES.md" "$RESOURCES_DIR/THIRD_PARTY_NOTICES.md"
@@ -110,7 +116,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
   <key>CFBundleIdentifier</key>
   <string>${BUNDLE_ID}</string>
   <key>CFBundleVersion</key>
-  <string>${VERSION}</string>
+  <string>${SHORT_VERSION}</string>
   <key>CFBundleShortVersionString</key>
   <string>${SHORT_VERSION}</string>
   <key>CFBundlePackageType</key>
@@ -195,6 +201,22 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
       <key>CFBundleTypeExtensions</key>
       <array><string>aaf</string></array>
     </dict>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>FCP7 XML (XMEML)</string>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>CFBundleTypeExtensions</key>
+      <array><string>xml</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>Universal NLE Project</string>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>CFBundleTypeExtensions</key>
+      <array><string>nleproject</string><string>nleprojz</string></array>
+    </dict>
   </array>
 </dict>
 </plist>
@@ -204,11 +226,13 @@ SIGN_ID="${CODESIGN_IDENTITY:--}"
 echo "Signing app bundle with identity: $SIGN_ID"
 if [[ "$SIGN_ID" == "-" ]]; then
   codesign --force --sign "-" "$MACOS_DIR/$CLI_BIN"
+  codesign --force --sign "-" "$MACOS_DIR/$MCP_BIN"
   codesign --force --sign "-" "$MACOS_DIR/$GUI_BIN"
   codesign --force --sign "-" "$APP_DIR"
 else
   # Sign inner executables first, then the outer .app bundle with Hardened Runtime + secure timestamp.
   codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$MACOS_DIR/$CLI_BIN"
+  codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$MACOS_DIR/$MCP_BIN"
   codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$MACOS_DIR/$GUI_BIN"
   codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$APP_DIR"
   codesign --verify --deep --strict --verbose=2 "$APP_DIR"

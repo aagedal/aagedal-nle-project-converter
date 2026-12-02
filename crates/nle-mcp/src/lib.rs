@@ -1216,14 +1216,18 @@ fn tool_convert_project(args: &Value, config: &McpServerConfig) -> Result<Value,
         "recommended" => {}
         "markers" => {
             for fx in &plan.effects {
-                decisions
-                    .actions
-                    .insert(fx.key.clone(), MappingAction::PlaceMarkerOnly);
+                if fx.fidelity != nle_effects::MappingFidelity::NativeAutomatic {
+                    decisions
+                        .actions
+                        .insert(fx.key.clone(), MappingAction::PlaceMarkerOnly);
+                }
             }
         }
         "skip" => {
             for fx in &plan.effects {
-                decisions.actions.insert(fx.key.clone(), MappingAction::Skip);
+                if fx.fidelity != nle_effects::MappingFidelity::NativeAutomatic {
+                    decisions.actions.insert(fx.key.clone(), MappingAction::Skip);
+                }
             }
         }
         other => {

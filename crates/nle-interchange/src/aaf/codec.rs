@@ -505,18 +505,37 @@ impl PropertyBuilder {
     }
 
     pub fn finish(self) -> Vec<u8> {
-        let count = self.entries.len() as u16;
-        let payload_size: usize = self.entries.iter().map(|(_, _, d)| d.len()).sum();
-        let mut out = Vec::with_capacity(4 + self.entries.len() * 6 + payload_size);
+        let entries: Vec<(u16, u16, Vec<u8>)> = self
+            .entries
+            .into_iter()
+            .take(u16::MAX as usize)
+            .map(|(pid, sf, mut data)| {
+                if data.len() > u16::MAX as usize {
+                    if data.len() >= 2 && data.ends_with(&[0, 0]) {
+                        // Preserve valid UTF-16LE NUL-terminated string within u16 byte length
+                        data.truncate((u16::MAX as usize - 1) & !1);
+                        let len = data.len();
+                        data[len - 2] = 0;
+                        data[len - 1] = 0;
+                    } else {
+                        data.truncate(u16::MAX as usize);
+                    }
+                }
+                (pid, sf, data)
+            })
+            .collect();
+        let count = entries.len() as u16;
+        let payload_size: usize = entries.iter().map(|(_, _, d)| d.len()).sum();
+        let mut out = Vec::with_capacity(4 + entries.len() * 6 + payload_size);
         out.push(0x4C); // 'L' little-endian
         out.push(0x20); // Format version 32 (AAF v1.1)
         out.extend_from_slice(&count.to_le_bytes());
-        for (pid, sf, data) in &self.entries {
+        for (pid, sf, data) in &entries {
             out.extend_from_slice(&pid.to_le_bytes());
             out.extend_from_slice(&sf.to_le_bytes());
             out.extend_from_slice(&(data.len() as u16).to_le_bytes());
         }
-        for (_, _, data) in &self.entries {
+        for (_, _, data) in &entries {
             out.extend_from_slice(data);
         }
         out

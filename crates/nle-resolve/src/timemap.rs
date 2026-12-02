@@ -199,17 +199,23 @@ pub fn build_media_timemap(
 /// Encode a multi-point variable speed ramp (`SpeedKeyframe` list, with optional smooth corner
 /// ease handles) into Resolve `MediaTimemapBA` hex (`Mode = 2`, 48-byte `f3` Bezier handles).
 pub fn build_speed_ramp_timemap(keyframes: &[SpeedKeyframe]) -> Option<String> {
-    if keyframes.len() < 2 {
+    let finite_kfs: Vec<SpeedKeyframe> = keyframes
+        .iter()
+        .copied()
+        .filter(|pt| pt.timeline_sec.is_finite() && pt.source_sec.is_finite())
+        .collect();
+    if finite_kfs.len() < 2 {
         return None;
     }
+    let keyframes = finite_kfs.as_slice();
     let eases = clamped_speed_ease_handles(keyframes);
     let mut kf_fields: Vec<ProtoField> = Vec::with_capacity(keyframes.len());
     for (idx, pt) in keyframes.iter().enumerate() {
         let mut sub = Vec::new();
-        if pt.timeline_sec.is_finite() && pt.timeline_sec.abs() > 1e-12 {
+        if pt.timeline_sec.abs() > 1e-12 {
             sub.push(ProtoField::f64_le(1, pt.timeline_sec));
         }
-        if pt.source_sec.is_finite() && pt.source_sec.abs() > 1e-12 {
+        if pt.source_sec.abs() > 1e-12 {
             sub.push(ProtoField::f64_le(2, pt.source_sec));
         }
         // Resolve Mode=2 Retime Curve stores 48 bytes = 6 little-endian f64s in field 3:
@@ -222,19 +228,25 @@ pub fn build_speed_ramp_timemap(keyframes: &[SpeedKeyframe]) -> Option<String> {
             let dt_in = pt.timeline_sec - prev.timeline_sec;
             let dt_out = next.timeline_sec - pt.timeline_sec;
             let s_in = if dt_in.abs() > 1e-9 {
-                (pt.source_sec - prev.source_sec) / dt_in
+                let s = (pt.source_sec - prev.source_sec) / dt_in;
+                if s.is_finite() { s } else { 0.0 }
             } else {
                 0.0
             };
             let s_out = if dt_out.abs() > 1e-9 {
-                (next.source_sec - pt.source_sec) / dt_out
+                let s = (next.source_sec - pt.source_sec) / dt_out;
+                if s.is_finite() { s } else { 0.0 }
             } else {
                 0.0
             };
-            handles[0] = -ein;
-            handles[1] = -ein * s_in;
-            handles[2] = eout;
-            handles[3] = eout * s_out;
+            if ein.is_finite() {
+                handles[0] = -ein;
+                handles[1] = -ein * s_in;
+            }
+            if eout.is_finite() {
+                handles[2] = eout;
+                handles[3] = eout * s_out;
+            }
         }
         let mut hbytes = Vec::with_capacity(48);
         for h in handles {
@@ -382,13 +394,17 @@ pub fn retimed_source_in(
     speed_percent: f64,
     reversed: bool,
 ) -> String {
-    let src_rate = if source_fps > 0.0 { source_fps } else { 25.0 };
-    let tl_rate = if timeline_fps > 0.0 {
+    let src_rate = if source_fps.is_finite() && source_fps > 0.0 {
+        source_fps
+    } else {
+        25.0
+    };
+    let tl_rate = if timeline_fps.is_finite() && timeline_fps > 0.0 {
         timeline_fps
     } else {
         25.0
     };
-    let speed = if speed_percent.abs() > 1e-6 {
+    let speed = if speed_percent.is_finite() && speed_percent.abs() > 1e-6 {
         speed_percent.abs() / 100.0
     } else {
         1.0
@@ -401,6 +417,9 @@ pub fn retimed_source_in(
     };
 
     let record_frames = effective_src_frames / src_rate / speed * tl_rate;
+    if !record_frames.is_finite() {
+        return "0".to_string();
+    }
     let whole = record_frames.floor();
     let frac = record_frames - whole;
     if frac.abs() < 1e-12 {

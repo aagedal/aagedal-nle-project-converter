@@ -4453,7 +4453,7 @@ fn parse_ozml_transform(
     let Ok(doc) = Document::parse_with_options(&xml, opts) else {
         return;
     };
-    let aspect = if seq_height > 0 {
+    let aspect = if seq_width > 0 && seq_height > 0 {
         seq_width as f64 / seq_height as f64
     } else {
         16.0 / 9.0
@@ -4518,7 +4518,7 @@ fn parse_ozml_crop(
     let Ok(doc) = Document::parse_with_options(&xml, opts) else {
         return;
     };
-    let aspect = if seq_height > 0 {
+    let aspect = if seq_width > 0 && seq_height > 0 {
         seq_width as f64 / seq_height as f64
     } else {
         16.0 / 9.0

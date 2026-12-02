@@ -412,7 +412,11 @@ fn render_sequence_xml(
         let track_transitions = collect_fcp7_transitions_with_fades(track, false);
         let mut emitted_tr = vec![false; track_transitions.len()];
         let seq_fps_f = seq.frame_rate.as_f64().max(1.0);
-        for (ci, clip) in track.clips.iter().enumerate() {
+        let mut clip_order: Vec<usize> = (0..track.clips.len()).collect();
+        clip_order.sort_by_key(|&i| track.clips[i].start_frame);
+        for (pos, &ci) in clip_order.iter().enumerate() {
+            let clip = &track.clips[ci];
+            let next_clip = clip_order.get(pos + 1).map(|&ni| &track.clips[ni]);
             let mut has_head_tr = false;
             let mut has_tail_tr = false;
             for (tri, tr) in track_transitions.iter().enumerate() {
@@ -425,9 +429,18 @@ fn render_sequence_xml(
                     has_head_tr = true;
                 }
             }
-            for tr in &track_transitions {
-                if tr.start_frame <= clip.end_frame && tr.end_frame >= clip.end_frame {
+            let mut emit_tail_after: Vec<usize> = Vec::new();
+            let next_abuts = next_clip
+                .is_some_and(|nc| (nc.start_frame - clip.end_frame).abs() <= 1);
+            for (tri, tr) in track_transitions.iter().enumerate() {
+                if !emitted_tr[tri]
+                    && tr.start_frame <= clip.end_frame
+                    && tr.end_frame >= clip.end_frame
+                {
                     has_tail_tr = true;
+                    if !next_abuts {
+                        emit_tail_after.push(tri);
+                    }
                 }
             }
             let ci_id = &video_clip_ids[ti][ci];
@@ -498,6 +511,12 @@ fn render_sequence_xml(
                 esc(&clip.name),
                 clip.duration_frames().max(1),
             ));
+            for tri in emit_tail_after {
+                if !emitted_tr[tri] {
+                    xml.push_str(&render_transition_item(&track_transitions[tri], tb, ntsc, false));
+                    emitted_tr[tri] = true;
+                }
+            }
             total_v += 1;
         }
         for (tri, tr) in track_transitions.iter().enumerate() {
@@ -518,7 +537,11 @@ fn render_sequence_xml(
         let track_transitions = collect_fcp7_transitions_with_fades(track, true);
         let mut emitted_tr = vec![false; track_transitions.len()];
         let seq_fps_f = seq.frame_rate.as_f64().max(1.0);
-        for (ci, clip) in track.clips.iter().enumerate() {
+        let mut clip_order: Vec<usize> = (0..track.clips.len()).collect();
+        clip_order.sort_by_key(|&i| track.clips[i].start_frame);
+        for (pos, &ci) in clip_order.iter().enumerate() {
+            let clip = &track.clips[ci];
+            let next_clip = clip_order.get(pos + 1).map(|&ni| &track.clips[ni]);
             let mut has_head_tr = false;
             let mut has_tail_tr = false;
             for (tri, tr) in track_transitions.iter().enumerate() {
@@ -531,9 +554,18 @@ fn render_sequence_xml(
                     has_head_tr = true;
                 }
             }
-            for tr in &track_transitions {
-                if tr.start_frame <= clip.end_frame && tr.end_frame >= clip.end_frame {
+            let mut emit_tail_after: Vec<usize> = Vec::new();
+            let next_abuts = next_clip
+                .is_some_and(|nc| (nc.start_frame - clip.end_frame).abs() <= 1);
+            for (tri, tr) in track_transitions.iter().enumerate() {
+                if !emitted_tr[tri]
+                    && tr.start_frame <= clip.end_frame
+                    && tr.end_frame >= clip.end_frame
+                {
                     has_tail_tr = true;
+                    if !next_abuts {
+                        emit_tail_after.push(tri);
+                    }
                 }
             }
             let ci_id = &audio_clip_ids[ti][ci];
@@ -591,6 +623,12 @@ fn render_sequence_xml(
                 clip.duration_frames().max(1),
                 clip.audio_channel.max(1)
             ));
+            for tri in emit_tail_after {
+                if !emitted_tr[tri] {
+                    xml.push_str(&render_transition_item(&track_transitions[tri], tb, ntsc, true));
+                    emitted_tr[tri] = true;
+                }
+            }
             total_a += 1;
         }
         for (tri, tr) in track_transitions.iter().enumerate() {

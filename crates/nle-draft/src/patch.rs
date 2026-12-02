@@ -173,6 +173,29 @@ pub fn apply_patch_to_project(
     prober: Option<&dyn MediaProber>,
     options: PatchOptions,
 ) -> DraftResult<PatchReport> {
+    let mut working = project.clone();
+    let report = apply_patch_to_project_inner(
+        &mut working,
+        patch,
+        manifest,
+        media_root,
+        prober,
+        options,
+    )?;
+    if report.error_count == 0 && (!options.strict || report.warning_count == 0) {
+        *project = working;
+    }
+    Ok(report)
+}
+
+fn apply_patch_to_project_inner(
+    project: &mut Project,
+    patch: &PatchSpec,
+    manifest: Option<&MediaManifest>,
+    media_root: Option<&Path>,
+    prober: Option<&dyn MediaProber>,
+    options: PatchOptions,
+) -> DraftResult<PatchReport> {
     let mut diags: Vec<Diagnostic> = Vec::new();
     let mut report = PatchReport {
         project_name: project.name.clone(),
@@ -279,10 +302,17 @@ pub fn apply_patch_to_project(
             &mut known_asset_paths,
         );
 
+        let mut seq_id_remap: HashMap<String, String> = HashMap::new();
         for mut seq in compiled.project.sequences {
             remap_sequence_asset_ids(&mut seq, &id_remap);
+            if !seq_id_remap.is_empty() {
+                remap_sequence_asset_ids(&mut seq, &seq_id_remap);
+            }
             if existing_seq_ids.contains(&seq.id) {
-                seq.id = next_unique_id(&seq.id, &existing_seq_ids);
+                let old_id = seq.id.clone();
+                let new_id = next_unique_id(&seq.id, &existing_seq_ids);
+                seq_id_remap.insert(old_id, new_id.clone());
+                seq.id = new_id;
             }
             existing_seq_ids.insert(seq.id.clone());
             match seq.kind {
@@ -523,7 +553,7 @@ pub fn apply_patch_to_project(
                 remap_sequence_asset_ids(&mut patch_seq, &id_remap);
 
                 let target_seq = &mut project.sequences[target_idx];
-                let existing_clip_ids: BTreeSet<String> = target_seq
+                let mut existing_clip_ids: BTreeSet<String> = target_seq
                     .video_tracks
                     .iter()
                     .chain(target_seq.audio_tracks.iter())
@@ -533,8 +563,9 @@ pub fn apply_patch_to_project(
                 for mut vt in patch_seq.video_tracks {
                     for c in &mut vt.clips {
                         if existing_clip_ids.contains(&c.id) {
-                            c.id = format!("patch-{p_idx}-{}", c.id);
+                            c.id = next_unique_id(&c.id, &existing_clip_ids);
                         }
+                        existing_clip_ids.insert(c.id.clone());
                     }
                     report.video_clips_added += vt.clips.len();
                     merge_track_into(
@@ -548,8 +579,9 @@ pub fn apply_patch_to_project(
                 for mut at in patch_seq.audio_tracks {
                     for c in &mut at.clips {
                         if existing_clip_ids.contains(&c.id) {
-                            c.id = format!("patch-{p_idx}-{}", c.id);
+                            c.id = next_unique_id(&c.id, &existing_clip_ids);
                         }
+                        existing_clip_ids.insert(c.id.clone());
                     }
                     report.audio_clips_added += at.clips.len();
                     merge_track_into(
@@ -591,12 +623,15 @@ pub fn apply_patch_to_project(
                             inferred_lang = tr.language.clone();
                         }
                         for seg in tr.segments {
-                            let sf = (offset_frames
-                                + (seg.start_sec * seq_fps.as_f64()).round() as i64)
-                                .max(0);
-                            let ef = (offset_frames
-                                + (seg.end_sec * seq_fps.as_f64()).round() as i64)
-                                .max(sf + 1);
+                            let raw_sf = offset_frames
+                                + (seg.start_sec * seq_fps.as_f64()).round() as i64;
+                            let raw_ef = offset_frames
+                                + (seg.end_sec * seq_fps.as_f64()).round() as i64;
+                            if raw_ef <= 0 {
+                                continue;
+                            }
+                            let sf = raw_sf.max(0);
+                            let ef = raw_ef.max(sf + 1);
                             if !seg.text.trim().is_empty() {
                                 cues.push(SubtitleCue {
                                     id: format!("sub-p{p_idx}-{st_i}-{cue_num:04}"),
@@ -748,8 +783,9 @@ pub fn apply_patch_to_project(
                 let st = &mut target_seq.subtitle_tracks[st_pos];
 
                 // Apply shift / scale across matching cues
+                let mut delete_indices: BTreeSet<usize> = BTreeSet::new();
                 if offset_frames != 0 || (scale - 1.0).abs() > 1e-6 {
-                    for cue in &mut st.cues {
+                    for (ci, cue) in st.cues.iter_mut().enumerate() {
                         if let Some(f) = win_from
                             && cue.start_frame < f
                         {
@@ -760,11 +796,17 @@ pub fn apply_patch_to_project(
                         {
                             continue;
                         }
-                        let new_start =
-                            ((cue.start_frame as f64 * scale).round() as i64 + offset_frames).max(0);
-                        let new_end = ((cue.end_frame as f64 * scale).round() as i64
-                            + offset_frames)
-                            .max(new_start + 1);
+                        let raw_start =
+                            (cue.start_frame as f64 * scale).round() as i64 + offset_frames;
+                        let raw_end =
+                            (cue.end_frame as f64 * scale).round() as i64 + offset_frames;
+                        if raw_end <= 0 {
+                            delete_indices.insert(ci);
+                            report.subtitle_cues_modified += 1;
+                            continue;
+                        }
+                        let new_start = raw_start.max(0);
+                        let new_end = raw_end.max(new_start + 1);
                         cue.start_frame = new_start;
                         cue.end_frame = new_end;
                         report.subtitle_cues_modified += 1;
@@ -772,7 +814,6 @@ pub fn apply_patch_to_project(
                 }
 
                 // Apply targeted cue updates / deletions
-                let mut delete_indices: BTreeSet<usize> = BTreeSet::new();
                 for (u_i, upd) in rt.update_cues.iter().enumerate() {
                     let u_path = format!("{rt_path}.update_cues[{u_i}]");
                     let cue_idx = if let Some(cid) = &upd.id {
@@ -810,6 +851,7 @@ pub fn apply_patch_to_project(
                                 if upd.end.is_none() && upd.duration.is_none() {
                                     cue.end_frame = cue.start_frame + old_dur;
                                 }
+                                delete_indices.remove(&ci);
                             }
                             Err(e) => diags.push(Diagnostic::error(
                                 "INVALID_ANCHOR",
@@ -820,7 +862,15 @@ pub fn apply_patch_to_project(
                     }
                     if let Some(end) = &upd.end {
                         match end.resolve(seq_fps, seq_start_tc_frame, &existing_anchors) {
-                            Ok(ef) => cue.end_frame = ef.max(cue.start_frame + 1),
+                            Ok(ef) if ef > cue.start_frame => {
+                                cue.end_frame = ef;
+                                delete_indices.remove(&ci);
+                            }
+                            Ok(_) => diags.push(Diagnostic::error(
+                                "INVALID_SUBTITLE_RANGE",
+                                Some(format!("{u_path}.end")),
+                                "Subtitle cue end must be greater than start",
+                            )),
                             Err(e) => diags.push(Diagnostic::error(
                                 "INVALID_ANCHOR",
                                 Some(format!("{u_path}.end")),
@@ -829,7 +879,10 @@ pub fn apply_patch_to_project(
                         }
                     } else if let Some(dur) = &upd.duration {
                         match dur.to_relative_frames(seq_fps) {
-                            Ok(d) if d > 0 => cue.end_frame = cue.start_frame + d,
+                            Ok(d) if d > 0 => {
+                                cue.end_frame = cue.start_frame + d;
+                                delete_indices.remove(&ci);
+                            }
                             Ok(_) => diags.push(Diagnostic::error(
                                 "INVALID_SUBTITLE_RANGE",
                                 Some(format!("{u_path}.duration")),
@@ -1684,5 +1737,35 @@ mod tests {
         assert_eq!(selects.name, "Selects_Short");
         assert_eq!(selects.video_tracks[0].clips[0].media_id, "asset-a001");
         assert_eq!(project.media_assets.len(), 3);
+    }
+
+    #[test]
+    fn failed_patch_does_not_partially_mutate_project() {
+        let mut project = graded_project_with_bus_and_subtitles();
+        let original_name = project.name.clone();
+        let original_markers = project.sequences[0].markers.len();
+
+        let bad_patch = PatchSpec {
+            schema_version: 1,
+            project_name: Some("Mutated Name Should Roll Back".into()),
+            sequence_patches: vec![SequencePatchSpec {
+                sequence: Some("NonExistentSequence".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let rep = apply_patch_to_project(
+            &mut project,
+            &bad_patch,
+            None,
+            None,
+            None,
+            PatchOptions::default(),
+        )
+        .expect("patch returns report");
+        assert!(rep.error_count > 0);
+        assert_eq!(project.name, original_name);
+        assert_eq!(project.sequences[0].markers.len(), original_markers);
     }
 }

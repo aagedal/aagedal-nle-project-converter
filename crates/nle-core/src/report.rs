@@ -568,11 +568,7 @@ impl TimelineTrackInspection {
             .map(|m| TimelineMarkerInspection::from_marker(m, seq_fps, seq_start_tc_frame))
             .collect();
         Self {
-            index: if track.index == 0 {
-                fallback_index
-            } else {
-                track.index
-            },
+            index: fallback_index,
             name: track.name.clone(),
             kind: track.kind,
             enabled: track.enabled,
@@ -682,14 +678,16 @@ impl TimelineInspection {
     ) -> Self {
         let dur = seq.computed_duration_frames();
         let fps = seq.frame_rate;
+        let v_zero_based = seq.video_tracks.iter().any(|t| t.index == 0);
         let video_tracks = seq
             .video_tracks
             .iter()
             .enumerate()
             .map(|(i, t)| {
+                let idx = if v_zero_based { t.index + 1 } else { t.index.max(i + 1) };
                 TimelineTrackInspection::from_track(
                     t,
-                    i + 1,
+                    idx,
                     fps,
                     seq.start_tc_frame,
                     assets_by_id,
@@ -697,14 +695,16 @@ impl TimelineInspection {
                 )
             })
             .collect();
+        let a_zero_based = seq.audio_tracks.iter().any(|t| t.index == 0);
         let audio_tracks = seq
             .audio_tracks
             .iter()
             .enumerate()
             .map(|(i, t)| {
+                let idx = if a_zero_based { t.index + 1 } else { t.index.max(i + 1) };
                 TimelineTrackInspection::from_track(
                     t,
-                    i + 1,
+                    idx,
                     fps,
                     seq.start_tc_frame,
                     assets_by_id,
@@ -989,11 +989,12 @@ pub fn detect_common_media_prefix(project: &Project) -> Option<String> {
 }
 
 fn detect_common_prefix_from_paths(candidates: &[&str]) -> Option<String> {
-
-    let dir_of = |raw: &str| -> (bool, bool, Vec<String>) {
+    // (uses_backslash, is_posix_abs, is_unc, segments)
+    let dir_of = |raw: &str| -> (bool, bool, bool, Vec<String>) {
         let uses_bs = raw.contains('\\') && !raw.contains('/');
         let norm = raw.replace('\\', "/");
-        let is_posix_abs = norm.starts_with('/');
+        let is_unc = norm.starts_with("//");
+        let is_posix_abs = !is_unc && norm.starts_with('/');
         let trimmed = norm.trim_end_matches('/');
         let parent = match trimmed.rfind('/') {
             Some(idx) if idx > 0 => &trimmed[..idx],
@@ -1004,35 +1005,53 @@ fn detect_common_prefix_from_paths(candidates: &[&str]) -> Option<String> {
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string())
             .collect();
-        (uses_bs, is_posix_abs, segs)
+        (uses_bs, is_posix_abs, is_unc, segs)
     };
 
-    let parsed: Vec<(bool, bool, Vec<String>)> = candidates.iter().map(|p| dir_of(p)).collect();
-    let first = parsed.iter().find(|(_, _, segs)| !segs.is_empty())?;
-    let uses_bs = parsed.iter().filter(|(b, _, _)| *b).count() * 2 > parsed.len();
+    let format_prefix = |segs: &[String], uses_bs: bool, is_posix_abs: bool, is_unc: bool| -> String {
+        let sep = if uses_bs { "\\" } else { "/" };
+        let joined = segs.join(sep);
+        if is_unc {
+            if uses_bs {
+                format!("\\\\{joined}")
+            } else {
+                format!("//{joined}")
+            }
+        } else if is_posix_abs && !uses_bs {
+            format!("/{joined}")
+        } else {
+            joined
+        }
+    };
+
+    let parsed: Vec<(bool, bool, bool, Vec<String>)> =
+        candidates.iter().map(|p| dir_of(p)).collect();
+    let first = parsed.iter().find(|(_, _, _, segs)| !segs.is_empty())?;
+    let uses_bs = parsed.iter().filter(|(b, _, _, _)| *b).count() * 2 > parsed.len();
+    let is_unc = first.2;
     let is_posix_abs = first.1 && !uses_bs;
 
-    let mut common_len = first.2.len();
-    for (_, _, segs) in &parsed {
+    let mut common_len = first.3.len();
+    for (_, _, _, segs) in &parsed {
         if segs.is_empty() {
             common_len = 0;
             break;
         }
         let mut i = 0;
         let max_i = common_len.min(segs.len());
-        while i < max_i && first.2[i].eq_ignore_ascii_case(&segs[i]) {
+        while i < max_i && first.3[i].eq_ignore_ascii_case(&segs[i]) {
             i += 1;
         }
         common_len = i;
     }
 
     let chosen_segs: Vec<String> = if common_len > 0 {
-        first.2[..common_len].to_vec()
+        first.3[..common_len].to_vec()
     } else {
         // Fallback when media spans multiple drives/roots: pick the most common root prefix (up to 2 segments).
-        let mut counts: std::collections::HashMap<String, (usize, Vec<String>, bool, bool)> =
+        let mut counts: std::collections::HashMap<String, (usize, Vec<String>, bool, bool, bool)> =
             std::collections::HashMap::new();
-        for (bs, abs, segs) in &parsed {
+        for (bs, abs, unc, segs) in &parsed {
             if segs.is_empty() {
                 continue;
             }
@@ -1043,29 +1062,19 @@ fn detect_common_prefix_from_paths(candidates: &[&str]) -> Option<String> {
                 .map(|s| s.to_ascii_lowercase())
                 .collect::<Vec<_>>()
                 .join("/");
-            let entry = counts.entry(key).or_insert_with(|| (0, slice, *bs, *abs));
+            let entry = counts
+                .entry(key)
+                .or_insert_with(|| (0, slice, *bs, *abs, *unc));
             entry.0 += 1;
         }
-        let best = counts.into_values().max_by_key(|(c, _, _, _)| *c)?;
-        let sep = if best.2 { "\\" } else { "/" };
-        let joined = best.1.join(sep);
-        return if best.3 && !best.2 {
-            Some(format!("/{joined}"))
-        } else {
-            Some(joined)
-        };
+        let best = counts.into_values().max_by_key(|(c, _, _, _, _)| *c)?;
+        return Some(format_prefix(&best.1, best.2, best.3, best.4));
     };
 
     if chosen_segs.is_empty() {
         return None;
     }
-    let sep = if uses_bs { "\\" } else { "/" };
-    let joined = chosen_segs.join(sep);
-    if is_posix_abs {
-        Some(format!("/{joined}"))
-    } else {
-        Some(joined)
-    }
+    Some(format_prefix(&chosen_segs, uses_bs, is_posix_abs, is_unc))
 }
 
 #[cfg(test)]
@@ -1387,5 +1396,15 @@ mod tests {
         assert_eq!(tl.video_tracks[0].transitions.len(), 1);
         assert_eq!(tl.subtitle_tracks[0].cues[0].text, "Hello world");
         assert_eq!(tl.markers[0].tc, "01:00:02:00");
+    }
+
+    #[test]
+    fn detect_common_prefix_preserves_windows_unc_root() {
+        let paths = vec![
+            r"\\nas01\PostProd\ShowA\CamA\A001.mov",
+            r"\\nas01\PostProd\ShowA\CamB\B001.mov",
+        ];
+        let prefix = detect_common_prefix_from_paths(&paths).expect("unc prefix");
+        assert_eq!(prefix, r"\\nas01\PostProd\ShowA");
     }
 }

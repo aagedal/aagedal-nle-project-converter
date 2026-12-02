@@ -1528,17 +1528,23 @@ pub fn write_drp_file(
             .unwrap_or_else(|| Uuid::new_v4().to_string());
         let folder_blob = "0000000200000027800a061090d395a40d1890d395a40d2090d395a40d5a100a0c3030303030302030303030301200";
 
-        let folder_db_ids: HashMap<&str, String> = project
+        let mut seen_bin_ids = std::collections::HashSet::new();
+        let unique_bins: Vec<&nle_core::ProjectBin> = project
             .bins
+            .iter()
+            .filter(|b| seen_bin_ids.insert(b.id.as_str()))
+            .collect();
+
+        let folder_db_ids: HashMap<&str, String> = unique_bins
             .iter()
             .map(|b| (b.id.as_str(), Uuid::new_v4().to_string()))
             .collect();
         let bins_by_id: HashMap<&str, &nle_core::ProjectBin> =
-            project.bins.iter().map(|b| (b.id.as_str(), b)).collect();
+            unique_bins.iter().map(|&b| (b.id.as_str(), b)).collect();
 
         // Map each parent Sm2MpFolder DbId -> direct child folder DbIds (required in parent FieldsBlob field 2 for Resolve 21!)
         let mut children_by_parent: HashMap<String, Vec<String>> = HashMap::new();
-        for b in &project.bins {
+        for b in &unique_bins {
             let folder_id = folder_db_ids[b.id.as_str()].clone();
             let parent_folder_id = b
                 .parent_id
@@ -1562,7 +1568,7 @@ pub fn write_drp_file(
 
         let mut media_to_bin: HashMap<String, String> = HashMap::new();
         let mut seq_to_bin: HashMap<String, String> = HashMap::new();
-        for b in &project.bins {
+        for b in &unique_bins {
             for p in &b.media_paths {
                 let k = path_key(p, "");
                 media_to_bin.entry(k).or_insert_with(|| b.id.clone());
@@ -1574,8 +1580,7 @@ pub fn write_drp_file(
             }
         }
 
-        let mut bin_items: HashMap<&str, Vec<String>> = project
-            .bins
+        let mut bin_items: HashMap<&str, Vec<String>> = unique_bins
             .iter()
             .map(|b| (b.id.as_str(), Vec::new()))
             .collect();
@@ -1600,7 +1605,7 @@ pub fn write_drp_file(
         }
 
         let mut folder_paths: HashMap<String, String> = HashMap::new();
-        for b in &project.bins {
+        for b in &unique_bins {
             let mut visiting = std::collections::HashSet::new();
             let fpath = resolve_bin_zip_path(&b.id, &bins_by_id, &mut folder_paths, &mut visiting);
             let folder_id = &folder_db_ids[b.id.as_str()];
@@ -3686,58 +3691,84 @@ fn replace_attr_first(xml: &str, tag: &str, attr: &str, new_val: &str) -> String
     xml.to_string()
 }
 
+enum EarliestTagMatch {
+    Paired(usize, usize, usize, usize),
+    SelfClosing(usize, usize),
+}
+
+fn find_earliest_tag(xml: &str, tag: &str) -> Option<EarliestTagMatch> {
+    let paired = find_paired_tag(xml, tag, 0);
+    let self_closing = find_self_closing_tag(xml, tag, 0);
+    match (paired, self_closing) {
+        (Some(p), Some(s)) => {
+            if s.0 < p.0 {
+                Some(EarliestTagMatch::SelfClosing(s.0, s.1))
+            } else {
+                Some(EarliestTagMatch::Paired(p.0, p.1, p.2, p.3))
+            }
+        }
+        (Some(p), None) => Some(EarliestTagMatch::Paired(p.0, p.1, p.2, p.3)),
+        (None, Some(s)) => Some(EarliestTagMatch::SelfClosing(s.0, s.1)),
+        (None, None) => None,
+    }
+}
+
 fn set_child_text(xml: &str, tag: &str, value: &str) -> String {
-    if let Some((start, _, _, close_end)) = find_paired_tag(xml, tag, 0) {
-        let mut out = String::with_capacity(xml.len() + value.len());
-        out.push_str(&xml[..start]);
-        out.push('<');
-        out.push_str(tag);
-        out.push('>');
-        out.push_str(value);
-        out.push_str("</");
-        out.push_str(tag);
-        out.push('>');
-        out.push_str(&xml[close_end..]);
-        return out;
+    match find_earliest_tag(xml, tag) {
+        Some(EarliestTagMatch::Paired(start, _, _, close_end)) => {
+            let mut out = String::with_capacity(xml.len() + value.len());
+            out.push_str(&xml[..start]);
+            out.push('<');
+            out.push_str(tag);
+            out.push('>');
+            out.push_str(value);
+            out.push_str("</");
+            out.push_str(tag);
+            out.push('>');
+            out.push_str(&xml[close_end..]);
+            out
+        }
+        Some(EarliestTagMatch::SelfClosing(start, open_end)) => {
+            let mut out = String::with_capacity(xml.len() + value.len() + tag.len() + 3);
+            out.push_str(&xml[..start]);
+            out.push('<');
+            out.push_str(tag);
+            out.push('>');
+            out.push_str(value);
+            out.push_str("</");
+            out.push_str(tag);
+            out.push('>');
+            out.push_str(&xml[open_end..]);
+            out
+        }
+        None => xml.to_string(),
     }
-    if let Some((start, open_end)) = find_self_closing_tag(xml, tag, 0) {
-        let mut out = String::with_capacity(xml.len() + value.len() + tag.len() + 3);
-        out.push_str(&xml[..start]);
-        out.push('<');
-        out.push_str(tag);
-        out.push('>');
-        out.push_str(value);
-        out.push_str("</");
-        out.push_str(tag);
-        out.push('>');
-        out.push_str(&xml[open_end..]);
-        return out;
-    }
-    xml.to_string()
 }
 
 fn set_tag_inner(xml: &str, tag: &str, inner: &str) -> String {
-    if let Some((_, open_end, close_start, _)) = find_paired_tag(xml, tag, 0) {
-        let mut out = String::with_capacity(xml.len() + inner.len());
-        out.push_str(&xml[..open_end]);
-        out.push_str(inner);
-        out.push_str(&xml[close_start..]);
-        return out;
+    match find_earliest_tag(xml, tag) {
+        Some(EarliestTagMatch::Paired(_, open_end, close_start, _)) => {
+            let mut out = String::with_capacity(xml.len() + inner.len());
+            out.push_str(&xml[..open_end]);
+            out.push_str(inner);
+            out.push_str(&xml[close_start..]);
+            out
+        }
+        Some(EarliestTagMatch::SelfClosing(start, open_end)) => {
+            let mut out = String::with_capacity(xml.len() + inner.len() + tag.len() + 3);
+            out.push_str(&xml[..start]);
+            out.push('<');
+            out.push_str(tag);
+            out.push('>');
+            out.push_str(inner);
+            out.push_str("</");
+            out.push_str(tag);
+            out.push('>');
+            out.push_str(&xml[open_end..]);
+            out
+        }
+        None => xml.to_string(),
     }
-    if let Some((start, open_end)) = find_self_closing_tag(xml, tag, 0) {
-        let mut out = String::with_capacity(xml.len() + inner.len() + tag.len() + 3);
-        out.push_str(&xml[..start]);
-        out.push('<');
-        out.push_str(tag);
-        out.push('>');
-        out.push_str(inner);
-        out.push_str("</");
-        out.push_str(tag);
-        out.push('>');
-        out.push_str(&xml[open_end..]);
-        return out;
-    }
-    xml.to_string()
 }
 
 fn replace_or_insert_block(
@@ -3746,45 +3777,51 @@ fn replace_or_insert_block(
     replacement: &str,
     closing_parent: &str,
 ) -> String {
-    if let Some((start, _, _, close_end)) = find_paired_tag(xml, tag, 0) {
-        let mut out = String::with_capacity(xml.len() + replacement.len());
-        out.push_str(&xml[..start]);
-        out.push_str(replacement);
-        out.push_str(&xml[close_end..]);
-        return out;
-    }
-    if let Some((start, open_end)) = find_self_closing_tag(xml, tag, 0) {
-        let mut out = String::with_capacity(xml.len() + replacement.len());
-        out.push_str(&xml[..start]);
-        out.push_str(replacement);
-        out.push_str(&xml[open_end..]);
-        return out;
-    }
-    if let Some(pos) = xml.rfind(closing_parent) {
-        let mut out = String::with_capacity(xml.len() + replacement.len());
-        out.push_str(&xml[..pos]);
-        out.push_str(replacement);
-        out.push_str(&xml[pos..]);
-        out
-    } else {
-        xml.to_string()
+    match find_earliest_tag(xml, tag) {
+        Some(EarliestTagMatch::Paired(start, _, _, close_end)) => {
+            let mut out = String::with_capacity(xml.len() + replacement.len());
+            out.push_str(&xml[..start]);
+            out.push_str(replacement);
+            out.push_str(&xml[close_end..]);
+            out
+        }
+        Some(EarliestTagMatch::SelfClosing(start, open_end)) => {
+            let mut out = String::with_capacity(xml.len() + replacement.len());
+            out.push_str(&xml[..start]);
+            out.push_str(replacement);
+            out.push_str(&xml[open_end..]);
+            out
+        }
+        None => {
+            if let Some(pos) = xml.rfind(closing_parent) {
+                let mut out = String::with_capacity(xml.len() + replacement.len());
+                out.push_str(&xml[..pos]);
+                out.push_str(replacement);
+                out.push_str(&xml[pos..]);
+                out
+            } else {
+                xml.to_string()
+            }
+        }
     }
 }
 
 fn remove_tag_block(xml: &str, tag: &str) -> String {
-    if let Some((start, _, _, close_end)) = find_paired_tag(xml, tag, 0) {
-        let mut out = String::with_capacity(xml.len());
-        out.push_str(&xml[..start]);
-        out.push_str(&xml[close_end..]);
-        return out;
+    match find_earliest_tag(xml, tag) {
+        Some(EarliestTagMatch::Paired(start, _, _, close_end)) => {
+            let mut out = String::with_capacity(xml.len());
+            out.push_str(&xml[..start]);
+            out.push_str(&xml[close_end..]);
+            out
+        }
+        Some(EarliestTagMatch::SelfClosing(start, open_end)) => {
+            let mut out = String::with_capacity(xml.len());
+            out.push_str(&xml[..start]);
+            out.push_str(&xml[open_end..]);
+            out
+        }
+        None => xml.to_string(),
     }
-    if let Some((start, open_end)) = find_self_closing_tag(xml, tag, 0) {
-        let mut out = String::with_capacity(xml.len());
-        out.push_str(&xml[..start]);
-        out.push_str(&xml[open_end..]);
-        return out;
-    }
-    xml.to_string()
 }
 
 fn build_subtitle_track_xml(

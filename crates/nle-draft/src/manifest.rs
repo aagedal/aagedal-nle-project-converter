@@ -3,7 +3,8 @@ use nle_core::{MediaKind, Rational, frames_to_timecode, timecode_to_frames};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// Normalized media file entry produced by `nle-convert scan` or on-the-fly probing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -175,17 +176,26 @@ impl FfprobeProber {
 
 impl MediaProber for FfprobeProber {
     fn probe(&self, abs_path: &Path, rel_path: &str) -> DraftResult<AssetEntry> {
-        let output = Command::new(&self.binary)
+        const FFPROBE_TIMEOUT: Duration = Duration::from_secs(30);
+        const MAX_FFPROBE_OUTPUT: usize = 16 * 1024 * 1024;
+
+        let mut child = Command::new(&self.binary)
             .args([
                 "-v",
                 "error",
+                "-protocol_whitelist",
+                "file",
                 "-print_format",
                 "json",
                 "-show_format",
                 "-show_streams",
+                "-i",
             ])
             .arg(abs_path)
-            .output()
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .map_err(|e| {
                 DraftError::Probe(format!(
                     "Failed to invoke '{}' on '{}': {e}",
@@ -194,16 +204,77 @@ impl MediaProber for FfprobeProber {
                 ))
             })?;
 
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout_handle = child.stdout.take().map(|mut out| {
+            std::thread::spawn(move || {
+                nle_core::read_to_end_bounded(&mut out, MAX_FFPROBE_OUTPUT, "ffprobe stdout")
+            })
+        });
+        let stderr_handle = child.stderr.take().map(|mut err| {
+            std::thread::spawn(move || {
+                nle_core::read_to_end_bounded(&mut err, MAX_FFPROBE_OUTPUT, "ffprobe stderr")
+            })
+        });
+
+        let deadline = Instant::now() + FFPROBE_TIMEOUT;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        if let Some(h) = stdout_handle {
+                            let _ = h.join();
+                        }
+                        if let Some(h) = stderr_handle {
+                            let _ = h.join();
+                        }
+                        return Err(DraftError::Probe(format!(
+                            "ffprobe timed out after {}s on '{}'",
+                            FFPROBE_TIMEOUT.as_secs(),
+                            abs_path.display()
+                        )));
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(DraftError::Probe(format!(
+                        "Failed waiting for '{}' on '{}': {e}",
+                        self.binary.display(),
+                        abs_path.display()
+                    )));
+                }
+            }
+        };
+
+        let stdout = stdout_handle
+            .map(|h| h.join().unwrap_or_else(|_| Ok(Vec::new())))
+            .transpose()
+            .map_err(|e| {
+                DraftError::Probe(format!(
+                    "Failed reading ffprobe stdout on '{}': {e}",
+                    abs_path.display()
+                ))
+            })?
+            .unwrap_or_default();
+        let stderr = stderr_handle
+            .map(|h| h.join().unwrap_or_else(|_| Ok(Vec::new())))
+            .transpose()
+            .unwrap_or_default()
+            .unwrap_or_default();
+
+        if !status.success() {
+            let stderr_text = String::from_utf8_lossy(&stderr);
             return Err(DraftError::Probe(format!(
                 "ffprobe failed on '{}': {}",
                 abs_path.display(),
-                stderr.trim()
+                stderr_text.trim()
             )));
         }
 
-        let json_str = String::from_utf8_lossy(&output.stdout);
+        let json_str = String::from_utf8_lossy(&stdout);
         parse_ffprobe_json(&json_str, abs_path, rel_path)
     }
 }
@@ -407,11 +478,11 @@ pub fn parse_ffprobe_json(
         })
         .or_else(|| extract_tag_ci(format, "timecode"));
 
-    let mut has_embedded_tc = raw_tc.is_some();
-    let mut start_tc_frame = raw_tc
+    let parsed_tc_frame = raw_tc
         .as_deref()
-        .and_then(|tc| timecode_to_frames(tc, effective_fps))
-        .unwrap_or(0);
+        .and_then(|tc| timecode_to_frames(tc, effective_fps));
+    let mut has_embedded_tc = parsed_tc_frame.is_some();
+    let mut start_tc_frame = parsed_tc_frame.unwrap_or(0);
 
     // BWF WAV `time_reference` (samples since midnight) for Zoom / Sound Devices recorders
     if raw_tc.is_none()

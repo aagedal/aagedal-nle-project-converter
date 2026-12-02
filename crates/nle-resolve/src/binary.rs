@@ -463,6 +463,10 @@ pub fn encode_keyed_fields(entries: &[(String, u32, Vec<u8>)]) -> Vec<u8> {
         out.extend_from_slice(&(key_bytes.len() as u32).to_be_bytes());
         out.extend_from_slice(&key_bytes);
         out.extend_from_slice(&kind.to_be_bytes());
+        if matches!(*kind, 1 | 2 | 3 | 4 | 6 | 11 | 135) && value.is_empty() {
+            out.push(1u8);
+            continue;
+        }
         out.push(0u8);
         if *kind == 10 || *kind == 12 {
             out.extend_from_slice(&(value.len() as u32).to_be_bytes());

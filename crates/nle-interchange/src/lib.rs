@@ -26,8 +26,8 @@ pub use kdenlive::{
 pub use nleproject::{
     NLEPROJECT_FORMAT_ID, NLEPROJECT_SCHEMA_VERSION, NleProjectDocument, NleProjectReader,
     NleProjectWriter, PortableMediaRef, nleproject_json_schema, parse_nleproject_document_str,
-    parse_nleproject_str, read_nleproject_document, read_nleproject_file, write_nleproject_file,
-    write_nleproject_with_extensions,
+    parse_nleproject_str, read_nleproject_document, read_nleproject_file, read_nleprojz_sidecars,
+    write_nleproject_file, write_nleproject_with_extensions,
 };
 pub use otio::{
     OtioReader, OtioWriter, extract_otioz_media, parse_otio_str, read_otio_file, write_otio_file,

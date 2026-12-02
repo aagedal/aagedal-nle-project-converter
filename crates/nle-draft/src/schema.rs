@@ -205,6 +205,7 @@ const DRAFT_SPEC_SCHEMA_JSON: &str = r##"{
                     },
                     {
                         "type": "object",
+                        "not": { "required": ["gap"] },
                         "properties": {
                             "id": { "type": "string" },
                             "name": { "type": "string" },
@@ -303,7 +304,7 @@ const DRAFT_SPEC_SCHEMA_JSON: &str = r##"{
                 "properties": {
                     "index": { "type": "integer", "minimum": 1 },
                     "name": { "type": "string" },
-                    "channels": { "type": "integer", "enum": [1, 2, 6], "default": 2 },
+                    "channels": { "type": "integer", "minimum": 1, "default": 2 },
                     "bus": { "type": "string" },
                     "enabled": { "type": "boolean", "default": true },
                     "locked": { "type": "boolean", "default": false },
@@ -570,5 +571,15 @@ mod tests {
         let patch = patch_spec_json_schema();
         assert_eq!(patch["title"], "PatchSpec");
         assert!(patch["properties"]["sequence_patches"].is_object());
+
+        // SpineItem oneOf clip branch excludes `gap` so gap objects don't match both branches
+        let spine_one_of = draft["$defs"]["SpineItem"]["oneOf"]
+            .as_array()
+            .expect("SpineItem.oneOf");
+        assert_eq!(spine_one_of.len(), 2);
+        assert_eq!(spine_one_of[1]["not"]["required"], serde_json::json!(["gap"]));
+
+        // AudioTrackSpec.channels permits any positive channel count (e.g. 4, 8, 12)
+        assert_eq!(draft["$defs"]["AudioTrackSpec"]["properties"]["channels"]["minimum"], 1);
     }
 }

@@ -64,11 +64,13 @@ pub fn parse_edl_str(raw: &str, default_name: &str) -> NleResult<Project> {
             .or_else(|| strip_prefix_ci(trimmed, "* TIMELINE FPS:"))
         {
             if let Ok(fps_f) = rest.trim().parse::<f64>()
+                && fps_f.is_finite()
                 && fps_f > 0.0
             {
                 explicit_fps = Some(Rational::from_fps_approx(fps_f));
             }
         } else if let Some(m2_fps) = parse_m2_line(trimmed).map(|(_, r)| r.abs())
+            && m2_fps.is_finite()
             && m2_fps > 0.0
         {
             m2_rates.push(m2_fps);
@@ -91,9 +93,10 @@ pub fn parse_edl_str(raw: &str, default_name: &str) -> NleResult<Project> {
         }
     }
 
+    let effective_df = is_drop_frame || saw_semicolon_tc;
     let seq_fps = infer_edl_fps(
         explicit_fps,
-        is_drop_frame || saw_semicolon_tc,
+        effective_df,
         max_frame_digit,
         &m2_rates,
     );
@@ -107,7 +110,7 @@ pub fn parse_edl_str(raw: &str, default_name: &str) -> NleResult<Project> {
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(ev) = parse_event_line(trimmed, seq_fps) {
+        if let Some(ev) = parse_event_line(trimmed, seq_fps, effective_df) {
             raw_events.push(ev);
             continue;
         }
@@ -143,7 +146,7 @@ pub fn parse_edl_str(raw: &str, default_name: &str) -> NleResult<Project> {
         if trimmed.starts_with('*') || trimmed.contains("|C:") {
             // Avid `* LOC: 01:00:02:00 RED Comment text`
             if let Some(loc_rest) = strip_prefix_ci(trimmed, "* LOC:")
-                && let Some(mk) = parse_avid_loc_marker(loc_rest, seq_fps)
+                && let Some(mk) = parse_avid_loc_marker(loc_rest, seq_fps, effective_df)
             {
                 raw_markers.push(mk);
                 continue;
@@ -664,7 +667,19 @@ fn infer_edl_fps(
     Rational::FPS_25
 }
 
-fn parse_event_line(line: &str, fps: Rational) -> Option<RawEdlEvent> {
+fn parse_edl_timecode(tc: &str, fps: Rational, is_drop_frame: bool) -> Option<i64> {
+    if is_drop_frame
+        && !tc.contains(';')
+        && let Some(last_colon) = tc.rfind(':')
+    {
+        let mut normalized = tc.to_string();
+        normalized.replace_range(last_colon..=last_colon, ";");
+        return timecode_to_frames(&normalized, fps);
+    }
+    timecode_to_frames(tc, fps)
+}
+
+fn parse_event_line(line: &str, fps: Rational, is_drop_frame: bool) -> Option<RawEdlEvent> {
     let tokens: Vec<&str> = line.split_whitespace().collect();
     if tokens.len() < 8 {
         return None;
@@ -680,10 +695,10 @@ fn parse_event_line(line: &str, fps: Rational) -> Option<RawEdlEvent> {
         return None;
     }
 
-    let src_in = timecode_to_frames(tokens[n - 4], fps)?;
-    let src_out = timecode_to_frames(tokens[n - 3], fps)?;
-    let rec_in = timecode_to_frames(tokens[n - 2], fps)?;
-    let rec_out = timecode_to_frames(tokens[n - 1], fps)?;
+    let src_in = parse_edl_timecode(tokens[n - 4], fps, is_drop_frame)?;
+    let src_out = parse_edl_timecode(tokens[n - 3], fps, is_drop_frame)?;
+    let rec_in = parse_edl_timecode(tokens[n - 2], fps, is_drop_frame)?;
+    let rec_out = parse_edl_timecode(tokens[n - 1], fps, is_drop_frame)?;
 
     let reel = tokens[1].to_string();
     let track_tok = tokens[2];
@@ -771,13 +786,16 @@ fn parse_m2_line(line: &str) -> Option<(String, f64)> {
     }
     let reel = tokens[1].to_string();
     let fps = tokens[2].parse::<f64>().ok()?;
+    if !fps.is_finite() {
+        return None;
+    }
     Some((reel, fps))
 }
 
-fn parse_avid_loc_marker(rest: &str, fps: Rational) -> Option<RawEdlMarker> {
+fn parse_avid_loc_marker(rest: &str, fps: Rational, is_drop_frame: bool) -> Option<RawEdlMarker> {
     let mut parts = rest.split_whitespace();
     let tc = parts.next()?;
-    let rec_frame = timecode_to_frames(tc, fps)?;
+    let rec_frame = parse_edl_timecode(tc, fps, is_drop_frame)?;
     let color_raw = parts.next().unwrap_or("BLUE");
     let tail: String = parts.collect::<Vec<_>>().join(" ");
     if (tail.contains("|C:") || tail.contains("|M:"))
@@ -864,5 +882,26 @@ fn normalize_edl_color(raw: &str) -> String {
             }
         }
         _ => "Blue".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fcm_drop_frame_decodes_colon_timecodes_as_drop_frame() {
+        let edl = "\
+TITLE: DF Colon Test
+FCM: DROP FRAME
+
+001  A001     V     C        01:00:00:00 01:01:00:02 01:00:00:00 01:01:00:02
+* FROM CLIP NAME: A001.mov
+";
+        let project = parse_edl_str(edl, "DF").expect("parse DF EDL");
+        let seq = &project.sequences[0];
+        let clip = &seq.video_tracks[0].clips[0];
+        // At 29.97 DF, 01:00:00;00 -> 01:01:00;02 drops frames 00 and 01 at minute 1, so duration is 1800 frames (not 1802)
+        assert_eq!(clip.end_frame - clip.start_frame, 1800);
     }
 }

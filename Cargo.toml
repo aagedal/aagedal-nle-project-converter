@@ -8,6 +8,7 @@ members = [
     "crates/nle-resolve",
     "crates/nle-interchange",
     "crates/nle-cli",
+    "crates/nle-mcp",
     "crates/nle-gui",
 ]
 

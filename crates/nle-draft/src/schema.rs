@@ -474,6 +474,84 @@ pub fn media_manifest_json_schema() -> Value {
     })
 }
 
+/// Returns the JSON Schema (Draft 2020-12) describing `PatchSpec` v1 (`nle-convert patch`).
+pub fn patch_spec_json_schema() -> Value {
+    serde_json::from_str(PATCH_SPEC_SCHEMA_JSON).expect("valid PatchSpec JSON Schema")
+}
+
+const PATCH_SPEC_SCHEMA_JSON: &str = r##"{
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": "https://aagedal.github.io/nle-convert/schemas/patch-spec.v1.json",
+        "title": "PatchSpec",
+        "description": "Non-destructive declarative edit patch applied onto an existing .nleproject / .drp / .prproj / .fcpxml via `nle-convert patch`, preserving existing color grades, curves, Power Windows / masks, effects, and audio buses.",
+        "type": "object",
+        "properties": {
+            "schema_version": { "type": "integer", "const": 1, "default": 1 },
+            "media_root": { "type": "string", "description": "Optional base folder for resolving newly added media or transcript paths." },
+            "project_name": { "type": "string", "description": "Optional project name override." },
+            "add_multicams": { "type": "array", "items": { "type": "object" }, "description": "New MulticamSpec entries to register into the project." },
+            "add_compounds": { "type": "array", "items": { "type": "object" }, "description": "New Compound SequenceSpec entries to register." },
+            "sequence_patches": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "sequence": { "type": "string", "description": "Target sequence ID or exact name (optional if project has only one timeline sequence)." },
+                        "rename": { "type": "string" },
+                        "add_markers": { "type": "array", "items": { "type": "object" }, "description": "Sequence markers to append (supports @<existing_clip_id> anchors)." },
+                        "add_video_tracks": { "type": "array", "items": { "type": "object" }, "description": "New B-roll/title/adjustment video tracks or non-overlapping clips to merge." },
+                        "add_audio_tracks": { "type": "array", "items": { "type": "object" }, "description": "New audio tracks (music/SFX/VO), optionally routed to existing audio buses." },
+                        "add_subtitles": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "name": { "type": "string" },
+                                    "language": { "type": "string" },
+                                    "enabled": { "type": "boolean" },
+                                    "from_transcript": { "type": "string", "description": "Optional .srt or Whisper .json path to import cues from." },
+                                    "offset": { "description": "Optional timeline offset anchor applied to imported cues." },
+                                    "cues": { "type": "array", "items": { "type": "object" } }
+                                }
+                            }
+                        },
+                        "retime_subtitles": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "track": { "type": "string", "description": "Target subtitle track name or 1-based index (omit for all tracks)." },
+                                    "offset": { "description": "Signed shift (seconds, frames, or time string) applied to matching cues." },
+                                    "scale": { "type": "number", "exclusiveMinimum": 0, "description": "Optional speed scale factor applied before offset." },
+                                    "from": { "description": "Optional window start anchor." },
+                                    "to": { "description": "Optional window end anchor." },
+                                    "update_cues": {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "object",
+                                            "properties": {
+                                                "id": { "type": "string" },
+                                                "index": { "type": "integer", "minimum": 0 },
+                                                "text": { "type": "string" },
+                                                "at": {},
+                                                "end": {},
+                                                "duration": {},
+                                                "enabled": { "type": "boolean" },
+                                                "delete": { "type": "boolean", "default": false }
+                                            }
+                                        }
+                                    },
+                                    "add_cues": { "type": "array", "items": { "type": "object" } }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "append_sequences": { "type": "array", "items": { "type": "object" }, "description": "Brand-new SequenceSpec timelines (e.g. Selects / Social Cutdown) to append." }
+        }
+    }"##;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -488,5 +566,9 @@ mod tests {
         let manifest = media_manifest_json_schema();
         assert_eq!(manifest["title"], "MediaManifest");
         assert!(manifest["properties"]["assets"].is_object());
+
+        let patch = patch_spec_json_schema();
+        assert_eq!(patch["title"], "PatchSpec");
+        assert!(patch["properties"]["sequence_patches"].is_object());
     }
 }

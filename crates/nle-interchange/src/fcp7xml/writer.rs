@@ -7,7 +7,6 @@ use nle_core::{
 };
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::Path;
 
 pub struct Fcp7XmlWriter;
@@ -188,12 +187,7 @@ pub fn write_fcp7_xml_file(
 
     xml.push_str("</xmeml>\n");
 
-    if let Some(parent) = output_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(output_path, xml)?;
+    nle_core::atomic_write_bytes(output_path, xml.as_bytes())?;
 
     Ok(ConversionReport {
         output_path: output_path.to_string_lossy().into_owned(),

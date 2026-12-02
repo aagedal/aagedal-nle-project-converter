@@ -8,6 +8,14 @@ pub mod kdenlive;
 pub mod nleproject;
 pub mod otio;
 
+/// Hardened `roxmltree` parsing options used alongside [`nle_core::strip_safe_xml_doctype`]:
+/// DTD expansion is completely disabled (`allow_dtd: false`) and node count is bounded to
+/// prevent entity-expansion and DOM-size OOM attacks.
+pub(crate) const SAFE_XML_OPTIONS: roxmltree::ParsingOptions = roxmltree::ParsingOptions {
+    allow_dtd: false,
+    nodes_limit: 4_000_000,
+};
+
 pub use aaf::{AafReader, AafWriter, parse_aaf_bytes, read_aaf_file, write_aaf_file};
 pub use avid::{
     AvidReader, is_avid_project_dir, parse_avb_bytes, read_avid_bin_file, read_avid_project,
@@ -308,5 +316,118 @@ mod tests {
         assert!(!text_no.contains("<marker>"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn xml_readers_reject_dtd_entity_expansion_and_bound_recursion_and_nb_streams() {
+        // 1. Internal DTD subset / Billion Laughs rejected across FCPXML, FCP7, Kdenlive
+        let dtd_fcpxml = r#"<?xml version="1.0"?>
+<!DOCTYPE fcpxml [
+  <!ENTITY a "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA">
+  <!ENTITY b "&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;">
+]>
+<fcpxml version="1.11"><resources/><library><event name="&b;"/></library></fcpxml>"#;
+        assert!(parse_fcpxml_str(dtd_fcpxml, "bomb").is_err());
+
+        let dtd_fcp7 = r#"<?xml version="1.0"?>
+<!DOCTYPE xmeml [<!ENTITY a "AAAA">]>
+<xmeml version="5"><sequence><name>&a;</name></sequence></xmeml>"#;
+        assert!(parse_fcp7_xml_str(dtd_fcp7, "bomb").is_err());
+
+        let dtd_kdenlive = r#"<?xml version="1.0"?>
+<!DOCTYPE mlt [<!ENTITY a "AAAA">]>
+<mlt><producer id="p1"><property name="resource">&a;</property></producer></mlt>"#;
+        assert!(parse_kdenlive_str(dtd_kdenlive, "bomb").is_err());
+
+        // 2. Kdenlive `meta.media.nb_streams = u64::MAX` must finish immediately without hanging
+        let huge_streams_kdenlive = r#"<?xml version="1.0"?>
+<mlt>
+  <producer id="p1">
+    <property name="resource">/media/clip.mov</property>
+    <property name="meta.media.nb_streams">18446744073709551615</property>
+  </producer>
+</mlt>"#;
+        let _ = parse_kdenlive_str(huge_streams_kdenlive, "huge_streams");
+
+        // 3. Deeply nested FCPXML `<audition>` + `lane="-2147483648"`:
+        //    - 100 levels tests the DOM-walker depth cap + i32::MIN lane fix without panicking
+        //    - 2000 levels is rejected cleanly by the pre-parse XML nesting depth guard
+        let build_fcpxml = |nesting: usize| {
+            let mut s = String::from(
+                r#"<?xml version="1.0"?><!DOCTYPE fcpxml><fcpxml version="1.11">
+<resources><format id="r1" frameDuration="1/25s" width="1920" height="1080"/><asset id="r2" name="a.mov" src="file:///a.mov" start="0s" duration="10s" hasVideo="1" hasAudio="1"/></resources>
+<library><event name="E"><project name="P"><sequence format="r1" duration="10s"><spine>
+<gap offset="0s" duration="10s"><asset-clip ref="r2" lane="-2147483648" offset="0s" duration="2s"/></gap>"#,
+            );
+            for _ in 0..nesting {
+                s.push_str("<audition>");
+            }
+            s.push_str(r#"<gap offset="0s" duration="1s"/>"#);
+            for _ in 0..nesting {
+                s.push_str("</audition>");
+            }
+            s.push_str("</spine></sequence></project></event></library></fcpxml>");
+            s
+        };
+        assert!(parse_fcpxml_str(&build_fcpxml(100), "mid_deep").is_ok());
+        assert!(parse_fcpxml_str(&build_fcpxml(2000), "very_deep").is_err());
+
+        // 4. Deeply nested FCP7 `<bin>` (100 levels bounded cleanly; 2000 levels rejected before roxmltree)
+        let build_fcp7 = |nesting: usize| {
+            let mut s = String::from(
+                r#"<?xml version="1.0"?><!DOCTYPE xmeml><xmeml version="5"><project><name>P</name><children>"#,
+            );
+            for _ in 0..nesting {
+                s.push_str("<bin><name>B</name><children>");
+            }
+            for _ in 0..nesting {
+                s.push_str("</children></bin>");
+            }
+            s.push_str("</children></project></xmeml>");
+            s
+        };
+        assert!(parse_fcp7_xml_str(&build_fcp7(100), "mid_deep7").is_ok());
+        assert!(parse_fcp7_xml_str(&build_fcp7(2000), "very_deep7").is_err());
+    }
+
+    #[test]
+    fn bplist_dag_byte_budget_prevents_oom_amplification() {
+        // Build a valid bplist00 with a 1 MiB Data blob referenced through a 15-level binary DAG of arrays.
+        // Without a cumulative byte budget, 2^15 * 1 MiB = 32 GiB would OOM; with the 64 MiB cap it terminates fast.
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"bplist00");
+        let mut offsets: Vec<usize> = Vec::new();
+
+        // Object 0: 1 MiB Data blob (0x4F, int 0x12 + u32 len)
+        offsets.push(buf.len());
+        let blob_len: usize = 1024 * 1024;
+        buf.push(0x4F);
+        buf.push(0x12); // 4-byte integer length
+        buf.extend_from_slice(&(blob_len as u32).to_be_bytes());
+        buf.resize(buf.len() + blob_len, 0x41);
+
+        // Objects 1..=15: 2-element arrays each referencing the previous object twice (2^15 leaves)
+        for level in 1u8..=15 {
+            offsets.push(buf.len());
+            buf.push(0xA2); // Array of 2 items
+            buf.push(level - 1);
+            buf.push(level - 1);
+        }
+
+        let offset_table_off = buf.len();
+        for &off in &offsets {
+            buf.extend_from_slice(&(off as u32).to_be_bytes());
+        }
+        // 32-byte trailer: 6 unused, offset_int_size=4, object_ref_size=1, num_objects=16, top=15, offset_table_off
+        buf.extend_from_slice(&[0u8; 6]);
+        buf.push(4);
+        buf.push(1);
+        buf.extend_from_slice(&(offsets.len() as u64).to_be_bytes());
+        buf.extend_from_slice(&15u64.to_be_bytes());
+        buf.extend_from_slice(&(offset_table_off as u64).to_be_bytes());
+
+        // Must complete rapidly without OOM!
+        let parsed = fcpbundle::bplist::parse_bplist(&buf);
+        assert!(parsed.is_some());
     }
 }

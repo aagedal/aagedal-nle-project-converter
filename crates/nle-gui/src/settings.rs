@@ -90,14 +90,6 @@ impl AppSettings {
             .unwrap_or_default()
     }
 
-    pub fn save(&self) -> Result<PathBuf, String> {
-        let Some(path) = Self::settings_path() else {
-            return Err("Could not determine system configuration directory.".to_string());
-        };
-        self.save_to_path(&path)?;
-        Ok(path)
-    }
-
     pub fn load_from_path(path: &Path) -> Result<Self, String> {
         let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
         let mut settings = serde_json::from_str::<Self>(&raw).map_err(|e| e.to_string())?;
@@ -142,6 +134,49 @@ impl AppSettings {
 pub struct AppSettingsGlobal(pub AppSettings);
 
 impl Global for AppSettingsGlobal {}
+
+/// Coalesced, serialized persistence queue for `settings.json`.
+///
+/// Calling [`enqueue_settings_save`] on the UI thread immediately stores the latest snapshot;
+/// background workers call [`flush_queued_settings_save`], which acquires a dedicated I/O mutex
+/// and writes only the newest queued snapshot. Out-of-order background tasks can never overwrite
+/// newer settings with a stale snapshot or race on `std::fs::rename`.
+static PENDING_SETTINGS_SAVE: std::sync::Mutex<Option<AppSettings>> = std::sync::Mutex::new(None);
+static SETTINGS_SAVE_IO_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Enqueue `snapshot` as the newest settings state to persist to disk.
+pub fn enqueue_settings_save(snapshot: AppSettings) {
+    let mut pending = PENDING_SETTINGS_SAVE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *pending = Some(snapshot);
+}
+
+/// Flush the latest enqueued settings snapshot to the default settings path, serialized against
+/// any other concurrent flush calls.
+pub fn flush_queued_settings_save() -> Result<(), String> {
+    let path = AppSettings::settings_path()
+        .ok_or_else(|| "Could not resolve settings directory".to_string())?;
+    flush_queued_settings_save_to_path(&path)
+}
+
+fn flush_queued_settings_save_to_path(path: &Path) -> Result<(), String> {
+    let _io_guard = SETTINGS_SAVE_IO_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    loop {
+        let next = {
+            let mut pending = PENDING_SETTINGS_SAVE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            pending.take()
+        };
+        let Some(snapshot) = next else {
+            return Ok(());
+        };
+        snapshot.save_to_path(path)?;
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -207,5 +242,38 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn coalesced_settings_save_never_overwrites_newer_snapshot_with_older_one() {
+        let dir = std::env::temp_dir().join(format!(
+            "aagedal_nle_coalesced_settings_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("settings.json");
+
+        // Simulate back-to-back UI mutations (e.g. remember_directory followed by record_recent_project)
+        let s1 = AppSettings {
+            last_directory: Some("/Volumes/ShootA".into()),
+            ..Default::default()
+        };
+        let mut s2 = s1.clone();
+        s2.record_recent_project(Path::new("/Volumes/ShootA/Ep01.drp"));
+
+        enqueue_settings_save(s1);
+        enqueue_settings_save(s2.clone());
+
+        // Even if multiple background workers flush concurrently, disk must end up with `s2`!
+        let p1 = path.clone();
+        let p2 = path.clone();
+        let t1 = std::thread::spawn(move || flush_queued_settings_save_to_path(&p1));
+        let t2 = std::thread::spawn(move || flush_queued_settings_save_to_path(&p2));
+        t1.join().unwrap().unwrap();
+        t2.join().unwrap().unwrap();
+
+        let loaded = AppSettings::load_from_path(&path).unwrap();
+        assert_eq!(loaded, s2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

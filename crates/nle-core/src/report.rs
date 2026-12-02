@@ -149,6 +149,15 @@ pub struct ProjectInspection {
 
 impl ProjectInspection {
     pub fn from_project(project: &Project) -> Self {
+        Self::from_project_with_exists_check(project, |p| p.exists())
+    }
+
+    /// Build a [`ProjectInspection`] using a caller-supplied existence check predicate
+    /// (allowing sandboxed hosts like `nle-mcp` to avoid probing paths outside allowed roots).
+    pub fn from_project_with_exists_check<F>(project: &Project, mut check_exists: F) -> Self
+    where
+        F: FnMut(&Path) -> bool,
+    {
         let sequences = project
             .sequences
             .iter()
@@ -243,7 +252,7 @@ impl ProjectInspection {
             .media_assets
             .iter()
             .map(|asset| {
-                let exists = !asset.path.is_empty() && Path::new(&asset.path).exists();
+                let exists = !asset.path.is_empty() && check_exists(Path::new(&asset.path));
                 if !exists {
                     missing_media_count += 1;
                 }
@@ -451,8 +460,14 @@ impl TimelineClipInspection {
         } else {
             let base_tc = asset.map(|a| a.source_tc_frame).unwrap_or(0);
             (
-                Some(frames_to_timecode(base_tc + clip.source_in_frame, src_fps)),
-                Some(frames_to_timecode(base_tc + clip.source_out_frame, src_fps)),
+                Some(frames_to_timecode(
+                    base_tc.saturating_add(clip.source_in_frame),
+                    src_fps,
+                )),
+                Some(frames_to_timecode(
+                    base_tc.saturating_add(clip.source_out_frame),
+                    src_fps,
+                )),
             )
         };
         let effects: Vec<String> = clip
@@ -461,10 +476,12 @@ impl TimelineClipInspection {
             .filter(|e| !e.is_intrinsic)
             .map(|e| e.display_name.clone())
             .collect();
+        // Clip-scoped marker frames are 0-based relative to `clip.start_frame`.
+        let clip_tc_base = seq_start_tc_frame.saturating_add(clip.start_frame);
         let markers: Vec<TimelineMarkerInspection> = clip
             .markers
             .iter()
-            .map(|m| TimelineMarkerInspection::from_marker(m, seq_fps, seq_start_tc_frame))
+            .map(|m| TimelineMarkerInspection::from_marker(m, seq_fps, clip_tc_base))
             .collect();
         Self {
             id: clip.id.clone(),
@@ -1049,8 +1066,9 @@ fn detect_common_prefix_from_paths(candidates: &[&str]) -> Option<String> {
         first.3[..common_len].to_vec()
     } else {
         // Fallback when media spans multiple drives/roots: pick the most common root prefix (up to 2 segments).
-        let mut counts: std::collections::HashMap<String, (usize, Vec<String>, bool, bool, bool)> =
-            std::collections::HashMap::new();
+        // Use BTreeMap so ties break deterministically by lexicographic key across runs.
+        let mut counts: std::collections::BTreeMap<String, (usize, Vec<String>, bool, bool, bool)> =
+            std::collections::BTreeMap::new();
         for (bs, abs, unc, segs) in &parsed {
             if segs.is_empty() {
                 continue;
@@ -1067,7 +1085,10 @@ fn detect_common_prefix_from_paths(candidates: &[&str]) -> Option<String> {
                 .or_insert_with(|| (0, slice, *bs, *abs, *unc));
             entry.0 += 1;
         }
-        let best = counts.into_values().max_by_key(|(c, _, _, _, _)| *c)?;
+        let best = counts
+            .into_iter()
+            .max_by(|(ka, va), (kb, vb)| va.0.cmp(&vb.0).then_with(|| kb.cmp(ka)))
+            .map(|(_, v)| v)?;
         return Some(format_prefix(&best.1, best.2, best.3, best.4));
     };
 
@@ -1406,5 +1427,79 @@ mod tests {
         ];
         let prefix = detect_common_prefix_from_paths(&paths).expect("unc prefix");
         assert_eq!(prefix, r"\\nas01\PostProd\ShowA");
+    }
+
+    #[test]
+    fn clip_markers_offset_from_clip_start_and_prefix_ties_are_deterministic() {
+        use crate::model::MarkerScope;
+
+        let clip = Clip {
+            id: "c-mk".into(),
+            name: "Shot.mov".into(),
+            start_frame: 100, // 00:00:04:00
+            end_frame: 200,
+            source_fps: Rational::FPS_25,
+            markers: vec![Marker {
+                frame: 25, // +1s into clip -> timeline frame 125 (01:00:05:00)
+                duration_frames: 0,
+                name: "ClipBeat".into(),
+                comment: String::new(),
+                color: "blue".into(),
+                scope: MarkerScope::Clip,
+            }],
+            ..Default::default()
+        };
+        let seq = Sequence {
+            id: "seq-mk".into(),
+            name: "MarkerSeq".into(),
+            kind: SequenceKind::Timeline,
+            width: 1920,
+            height: 1080,
+            frame_rate: Rational::FPS_25,
+            duration_frames: 200,
+            start_tc_frame: 90_000, // 01:00:00:00
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![Track {
+                index: 1,
+                kind: TrackKind::Video,
+                name: "V1".into(),
+                enabled: true,
+                locked: false,
+                muted: false,
+                solo: false,
+                audio_channels: 0,
+                output_bus_id: None,
+                extra_output_bus_ids: Vec::new(),
+                send_bus_ids: Vec::new(),
+                clips: vec![clip],
+                transitions: Vec::new(),
+                markers: Vec::new(),
+            }],
+            audio_tracks: Vec::new(),
+            subtitle_tracks: Vec::new(),
+            audio_buses: Vec::new(),
+            markers: Vec::new(),
+            metadata: BTreeMap::new(),
+        };
+        let proj = Project {
+            sequences: vec![seq],
+            ..Default::default()
+        };
+        let inspected = TimelineInspection::from_project(&proj, &[]);
+        let mk = &inspected[0].video_tracks[0].clips[0].markers[0];
+        assert_eq!(mk.frame, 25);
+        assert_eq!(mk.tc, "01:00:05:00");
+
+        // Equal-count multi-root tie must break deterministically regardless of input order
+        let p1 = detect_common_prefix_from_paths(&[
+            "/Volumes/DriveB/Clip1.mov",
+            "/Volumes/DriveA/Clip2.mov",
+        ]);
+        let p2 = detect_common_prefix_from_paths(&[
+            "/Volumes/DriveA/Clip2.mov",
+            "/Volumes/DriveB/Clip1.mov",
+        ]);
+        assert_eq!(p1, p2);
     }
 }

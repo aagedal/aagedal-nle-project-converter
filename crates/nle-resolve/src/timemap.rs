@@ -344,7 +344,9 @@ pub fn decode_media_timemap_full(
                     }
                 }
             }
-            points.push(SpeedKeyframe::eased(x, y, ease_in, ease_out));
+            if x.is_finite() && y.is_finite() {
+                points.push(SpeedKeyframe::eased(x, y, ease_in, ease_out));
+            }
         }
     }
     if points.len() < 2 {
@@ -357,6 +359,9 @@ pub fn decode_media_timemap_full(
         return None;
     }
     let dy = last.source_sec - first.source_sec;
+    if !dy.is_finite() {
+        return None;
+    }
     let speed_keyframes = if points.len() > 2 { points } else { Vec::new() };
     if dy.abs() < 1e-9 && speed_keyframes.is_empty() {
         return Some((0.0, false, Some(first.source_sec.max(0.0)), Vec::new()));

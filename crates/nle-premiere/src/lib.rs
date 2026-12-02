@@ -2829,4 +2829,150 @@ mod tests {
         let v2_back = &back.sequences[0].video_tracks[0].clips[1];
         assert_eq!((v2_back.source_width, v2_back.source_height), (2160, 3840));
     }
+
+    #[test]
+    fn premiere_writer_guards_duplicate_cyclic_bins_and_nonfinite_floats() {
+        use nle_core::*;
+        use std::collections::BTreeMap;
+
+        let proj = Project {
+            name: "Safety".into(),
+            bins: vec![
+                ProjectBin {
+                    id: "dup-bin".into(),
+                    name: "Bin A".into(),
+                    parent_id: Some("bin-b".into()),
+                    media_paths: vec!["/Media/Clip.mov".into()],
+                    sequence_ids: Vec::new(),
+                    custom_metadata: BTreeMap::new(),
+                },
+                ProjectBin {
+                    id: "dup-bin".into(), // duplicate bin ID
+                    name: "Bin A Dup".into(),
+                    parent_id: None,
+                    media_paths: Vec::new(),
+                    sequence_ids: Vec::new(),
+                    custom_metadata: BTreeMap::new(),
+                },
+                ProjectBin {
+                    id: "bin-b".into(),
+                    name: "Bin B".into(),
+                    parent_id: Some("dup-bin".into()), // cycle back to dup-bin
+                    media_paths: Vec::new(),
+                    sequence_ids: Vec::new(),
+                    custom_metadata: BTreeMap::new(),
+                },
+            ],
+            media_assets: vec![MediaAsset {
+                id: "m1".into(),
+                name: "Clip.mov".into(),
+                path: "/Media/Clip.mov".into(),
+                proxy_path: None,
+                audio_track_mappings: Vec::new(),
+                media_kind: MediaKind::Video,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 100,
+                source_tc_frame: 0,
+                source_tc_string: "00:00:00:00".into(),
+                audio_channels: 2,
+                audio_sample_rate: 48_000,
+                color_space: None,
+                video_codec: None,
+                audio_codec: None,
+                alpha_mode: AlphaMode::Default,
+                data_levels: DataLevels::Auto,
+                pixel_aspect_ratio: Some(f64::NAN),
+                rotation_deg: None,
+                metadata: BTreeMap::new(),
+                custom_metadata: BTreeMap::new(),
+            }],
+            sequences: vec![Sequence {
+                id: "s1".into(),
+                name: "Main".into(),
+                kind: SequenceKind::Timeline,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 100,
+                start_tc_frame: 0,
+                mark_in: None,
+                mark_out: None,
+                video_tracks: vec![Track {
+                    index: 1,
+                    kind: TrackKind::Video,
+                    name: "V1".into(),
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 0,
+                    output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
+                    clips: vec![Clip {
+                        id: "c1".into(),
+                        name: "Clip.mov".into(),
+                        media_id: "m1".into(),
+                        media_path: "/Media/Clip.mov".into(),
+                        media_kind: MediaKind::Video,
+                        start_frame: 0,
+                        end_frame: 100,
+                        source_in_frame: 0,
+                        source_out_frame: 100,
+                        source_fps: Rational::FPS_25,
+                        source_width: 1920,
+                        source_height: 1080,
+                        opacity: f64::NAN,
+                        opacity_keyframes: vec![
+                            ScalarKeyframe {
+                                time_sec: 0.0,
+                                value: f64::NAN,
+                            },
+                            ScalarKeyframe {
+                                time_sec: 1.0,
+                                value: f64::INFINITY,
+                            },
+                        ],
+                        ..Default::default()
+                    }],
+                    transitions: Vec::new(),
+                    markers: Vec::new(),
+                }],
+                audio_tracks: Vec::new(),
+                subtitle_tracks: Vec::new(),
+                audio_buses: Vec::new(),
+                markers: Vec::new(),
+                metadata: BTreeMap::new(),
+            }],
+            ..Default::default()
+        };
+
+        let (xml, _report) = build_prproj_xml(&proj, &ConversionOptions::default()).expect("build");
+        assert!(!xml.contains("NaN"), "Premiere XML must never contain NaN");
+        assert!(!xml.contains("inf"), "Premiere XML must never contain inf");
+        // Verify XML parses cleanly back
+        let reread = parse_prproj_xml(&xml, "SafetyRT").expect("reread");
+        assert_eq!(reread.sequences.len(), 1);
+
+        // Verify AEMask2 binary decoders reject NaN vertices and tracker frames
+        let nan_path = masks::encode_aemask2_path(
+            &[BezierVertex {
+                x: f64::NAN,
+                y: 0.5,
+                in_x: 0.0,
+                in_y: 0.0,
+                out_x: 0.0,
+                out_y: 0.0,
+                smooth: false,
+            }],
+            true,
+        );
+        assert!(masks::decode_aemask2_path(&nan_path).is_none());
+
+        let nan_mat = [f64::NAN, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        let nan_tracker = masks::encode_aemask2_tracker_frame(&nan_mat, 0.5, 0.5);
+        assert!(masks::decode_aemask2_tracker_frame(&nan_tracker).is_none());
+    }
 }

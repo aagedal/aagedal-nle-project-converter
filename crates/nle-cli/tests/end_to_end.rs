@@ -4133,3 +4133,43 @@ fn roundtrips_masked_color_curves_and_hue_sat_across_premiere_fcp_and_resolve() 
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_convert_refuses_in_place_clobber_without_flag() {
+    let dir = std::env::temp_dir().join(format!(
+        "aagedal_cli_in_place_guard_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let prproj = dir.join("demo.prproj");
+    nle_premiere::write_sample_prproj(&prproj).expect("write demo");
+    let orig_bytes = std::fs::read(&prproj).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_nle-convert");
+    let out = std::process::Command::new(bin)
+        .args([
+            "convert",
+            prproj.to_str().unwrap(),
+            "-o",
+            prproj.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run nle-convert");
+    assert!(
+        !out.status.success(),
+        "in-place convert must fail without --in-place"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Refusing to overwrite input project"),
+        "unexpected stderr: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read(&prproj).unwrap(),
+        orig_bytes,
+        "original file must be untouched"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

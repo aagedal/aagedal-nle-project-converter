@@ -74,6 +74,7 @@ impl MediaProber for NativeProber {
 pub struct FallbackProber {
     ffprobe: Option<FfprobeProber>,
     native: NativeProber,
+    allow_native_fallback: bool,
     fell_back_from_missing_ffprobe: bool,
 }
 
@@ -89,6 +90,7 @@ impl FallbackProber {
             ProberMode::Native => Ok(Self {
                 ffprobe: None,
                 native: NativeProber,
+                allow_native_fallback: true,
                 fell_back_from_missing_ffprobe: false,
             }),
             ProberMode::Ffprobe => {
@@ -99,6 +101,7 @@ impl FallbackProber {
                 Ok(Self {
                     ffprobe: Some(fp),
                     native: NativeProber,
+                    allow_native_fallback: false,
                     fell_back_from_missing_ffprobe: false,
                 })
             }
@@ -110,12 +113,14 @@ impl FallbackProber {
                     Ok(Self {
                         ffprobe: Some(fp),
                         native: NativeProber,
+                        allow_native_fallback: true,
                         fell_back_from_missing_ffprobe: false,
                     })
                 } else {
                     Ok(Self {
                         ffprobe: None,
                         native: NativeProber,
+                        allow_native_fallback: true,
                         fell_back_from_missing_ffprobe: true,
                     })
                 }
@@ -142,6 +147,9 @@ impl MediaProber for FallbackProber {
             match fp.probe(abs_path, rel_path) {
                 Ok(entry) => Ok(entry),
                 Err(fp_err) => {
+                    if !self.allow_native_fallback {
+                        return Err(fp_err);
+                    }
                     let ext = abs_path
                         .extension()
                         .and_then(|s| s.to_str())
@@ -447,13 +455,21 @@ pub fn probe_isobmff_reader<R: Read + Seek>(
             let mut tc_bytes = [0u8; 4];
             if reader.read_exact(&mut tc_bytes).is_ok() {
                 let raw_frame = u32::from_be_bytes(tc_bytes) as i64;
-                let tc_fps = if tc.nominal_fps > 0 && fps_rational.is_none() {
-                    Rational::new(tc.nominal_fps as i64, 1)
+                let (scaled_frame, tc_fps) = if tc.nominal_fps > 0 && fps_rational.is_none() {
+                    (raw_frame, Rational::new(tc.nominal_fps as i64, 1))
+                } else if tc.nominal_fps > 0 && tc.nominal_fps as i64 != effective_fps.timebase() {
+                    // HFR QuickTime files (e.g. 50fps / 59.94fps) commonly encode `tmcd` at a
+                    // half-rate nominal_fps (25 / 30). Rescale into `effective_fps` frame units so
+                    // `start_tc_frame` and `start_tc` match the video track timebase.
+                    let num = (raw_frame as i128) * (effective_fps.timebase() as i128);
+                    let den = tc.nominal_fps as i128;
+                    let scaled = ((num + den / 2) / den) as i64;
+                    (scaled, effective_fps)
                 } else {
-                    effective_fps
+                    (raw_frame, effective_fps)
                 };
-                start_tc_frame = raw_frame;
-                start_tc = Some(format_tmcd_timecode(raw_frame, tc_fps, tc.drop_frame));
+                start_tc_frame = scaled_frame;
+                start_tc = Some(format_tmcd_timecode(scaled_frame, tc_fps, tc.drop_frame));
                 has_embedded_tc = true;
             }
         }
@@ -856,7 +872,7 @@ pub fn probe_wav_reader<R: Read + Seek>(
 
     let mut chunk_hdr = [0u8; 8];
     let mut safety = 0u32;
-    while pos + 8 <= file_len && safety < 4096 {
+    while pos.checked_add(8).is_some_and(|end| end <= file_len) && safety < 4096 {
         safety += 1;
         reader.seek(SeekFrom::Start(pos))?;
         if reader.read_exact(&mut chunk_hdr).is_err() {
@@ -916,9 +932,18 @@ pub fn probe_wav_reader<R: Read + Seek>(
             _ => {}
         }
 
-        // RIFF chunks are word-aligned (padded to even byte boundary)
-        let padded = effective_size.saturating_add(effective_size & 1);
-        pos = pos.saturating_add(8).saturating_add(padded);
+        // RIFF chunks are word-aligned (padded to even byte boundary).
+        // Break cleanly on overflow or once past EOF instead of saturating to u64::MAX.
+        let Some(padded) = effective_size.checked_add(effective_size & 1) else {
+            break;
+        };
+        let Some(next_pos) = pos.checked_add(8).and_then(|p| p.checked_add(padded)) else {
+            break;
+        };
+        if next_pos <= pos || next_pos > file_len {
+            break;
+        }
+        pos = next_pos;
     }
 
     if sample_rate == 0 || channels == 0 {
@@ -1421,5 +1446,123 @@ mod tests {
         assert_eq!(jentry.rotation_deg, Some(90));
         assert_eq!((jentry.width, jentry.height), (3000, 4000));
         assert_eq!(jentry.video_codec.as_deref(), Some("mjpeg"));
+    }
+
+    #[test]
+    fn probe_wav_reader_handles_rf64_overflow_data_size_without_panicking() {
+        // Minimal RF64 WAV with ds64 reporting data_size = u64::MAX - 8, followed by fmt + data(0xFFFFFFFF).
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RF64");
+        wav.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        // ds64 chunk (24 bytes payload: riff_size, data_size, sample_count)
+        wav.extend_from_slice(b"ds64");
+        wav.extend_from_slice(&24u32.to_le_bytes());
+        wav.extend_from_slice(&100u64.to_le_bytes());
+        wav.extend_from_slice(&(u64::MAX - 8).to_le_bytes());
+        wav.extend_from_slice(&0u64.to_le_bytes());
+        // fmt chunk (16 bytes)
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&2u16.to_le_bytes()); // stereo
+        wav.extend_from_slice(&48_000u32.to_le_bytes()); // sample rate
+        wav.extend_from_slice(&192_000u32.to_le_bytes()); // byte rate
+        wav.extend_from_slice(&4u16.to_le_bytes()); // block align
+        wav.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+        // data chunk with RF64 0xFFFFFFFF sentinel
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+
+        let mut cur = Cursor::new(wav);
+        let entry =
+            probe_wav_reader(&mut cur, Path::new("/shoot/Crafted.wav"), "Crafted.wav").unwrap();
+        assert_eq!(entry.audio_sample_rate, 48_000);
+        assert_eq!(entry.audio_channels, 2);
+    }
+
+    #[test]
+    fn native_mov_prober_rescales_hfr_tmcd_and_ffprobe_mode_disables_fallback() {
+        // Helper to wrap big-endian MP4/MOV box
+        fn mk_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut b = Vec::with_capacity(8 + payload.len());
+            b.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+            b.extend_from_slice(kind);
+            b.extend_from_slice(payload);
+            b
+        }
+
+        // mvhd v0: timescale=1000, duration=4000 (4.0s)
+        let mut mvhd_p = vec![0u8; 24];
+        mvhd_p[12..16].copy_from_slice(&1000u32.to_be_bytes());
+        mvhd_p[16..20].copy_from_slice(&4000u32.to_be_bytes());
+        let mvhd = mk_box(b"mvhd", &mvhd_p);
+
+        // Video track: 50fps (mdhd timescale=50, duration=200, stts count=200 delta=1)
+        let mut v_mdhd_p = vec![0u8; 24];
+        v_mdhd_p[12..16].copy_from_slice(&50u32.to_be_bytes());
+        v_mdhd_p[16..20].copy_from_slice(&200u32.to_be_bytes());
+        let mut v_hdlr_p = vec![0u8; 16];
+        v_hdlr_p[8..12].copy_from_slice(b"vide");
+        let mut v_stts_p = vec![0u8; 16];
+        v_stts_p[4..8].copy_from_slice(&1u32.to_be_bytes());
+        v_stts_p[8..12].copy_from_slice(&200u32.to_be_bytes());
+        v_stts_p[12..16].copy_from_slice(&1u32.to_be_bytes());
+        let mut v_stbl_p = Vec::new();
+        v_stbl_p.extend_from_slice(&mk_box(b"stts", &v_stts_p));
+        let mut v_minf_p = Vec::new();
+        v_minf_p.extend_from_slice(&mk_box(b"stbl", &v_stbl_p));
+        let mut v_mdia_p = Vec::new();
+        v_mdia_p.extend_from_slice(&mk_box(b"mdhd", &v_mdhd_p));
+        v_mdia_p.extend_from_slice(&mk_box(b"hdlr", &v_hdlr_p));
+        v_mdia_p.extend_from_slice(&mk_box(b"minf", &v_minf_p));
+        let v_trak = mk_box(b"trak", &mk_box(b"mdia", &v_mdia_p));
+
+        // Timecode track: nominal_fps = 25, chunk offset pointing to raw_frame = 90_000 (01:00:00:00@25)
+        let tc_data_offset = 16u32; // inside mdat right after 8-byte ftyp + 8-byte mdat header
+        let mut t_hdlr_p = vec![0u8; 16];
+        t_hdlr_p[8..12].copy_from_slice(b"tmcd");
+        // stsd v0 with 1 tmcd sample entry (flags=0, timescale=25, frame_dur=1, num_frames=25)
+        let mut tmcd_entry = vec![0u8; 34];
+        let tmcd_len = tmcd_entry.len() as u32;
+        tmcd_entry[0..4].copy_from_slice(&tmcd_len.to_be_bytes());
+        tmcd_entry[4..8].copy_from_slice(b"tmcd");
+        tmcd_entry[20..24].copy_from_slice(&0u32.to_be_bytes()); // flags (non-drop)
+        tmcd_entry[24..28].copy_from_slice(&25u32.to_be_bytes()); // timescale
+        tmcd_entry[28..32].copy_from_slice(&1u32.to_be_bytes()); // frame_dur
+        tmcd_entry[32] = 25; // nominal_fps = 25!
+        let mut t_stsd_p = vec![0u8; 8];
+        t_stsd_p[4..8].copy_from_slice(&1u32.to_be_bytes());
+        t_stsd_p.extend_from_slice(&tmcd_entry);
+        let mut t_stco_p = vec![0u8; 12];
+        t_stco_p[4..8].copy_from_slice(&1u32.to_be_bytes());
+        t_stco_p[8..12].copy_from_slice(&tc_data_offset.to_be_bytes());
+        let mut t_stbl_p = Vec::new();
+        t_stbl_p.extend_from_slice(&mk_box(b"stsd", &t_stsd_p));
+        t_stbl_p.extend_from_slice(&mk_box(b"stco", &t_stco_p));
+        let mut t_mdia_p = Vec::new();
+        t_mdia_p.extend_from_slice(&mk_box(b"hdlr", &t_hdlr_p));
+        t_mdia_p.extend_from_slice(&mk_box(b"minf", &mk_box(b"stbl", &t_stbl_p)));
+        let t_trak = mk_box(b"trak", &mk_box(b"mdia", &t_mdia_p));
+
+        let mut moov_p = Vec::new();
+        moov_p.extend_from_slice(&mvhd);
+        moov_p.extend_from_slice(&v_trak);
+        moov_p.extend_from_slice(&t_trak);
+        let moov = mk_box(b"moov", &moov_p);
+
+        let mut mov = Vec::new();
+        mov.extend_from_slice(&mk_box(b"ftyp", b""));
+        mov.extend_from_slice(&mk_box(b"mdat", &90_000u32.to_be_bytes()));
+        mov.extend_from_slice(&moov);
+
+        let mut cur = Cursor::new(mov);
+        let entry = probe_isobmff_reader(&mut cur, Path::new("/shoot/HFR50.mov"), "HFR50.mov").unwrap();
+        assert_eq!(entry.fps.as_deref(), Some("50"));
+        assert_eq!(entry.start_tc.as_deref(), Some("01:00:00:00"));
+        assert_eq!(
+            entry.start_tc_frame, 180_000,
+            "25fps tmcd frame 90000 on 50fps video must rescale to 180000"
+        );
     }
 }

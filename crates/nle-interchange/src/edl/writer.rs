@@ -114,7 +114,7 @@ pub fn write_edl_file(
     for (seq, dest_path) in targets.iter().zip(output_paths.iter()) {
         let (edl_text, v_count, a_count, m_count) =
             render_single_edl_sequence(seq, &assets_by_id, &assets_by_path, options, &mut messages);
-        fs::write(dest_path, edl_text)?;
+        nle_core::atomic_write_bytes(dest_path, edl_text.as_bytes())?;
         total_v += v_count;
         total_a += a_count;
         total_markers += m_count;

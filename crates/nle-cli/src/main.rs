@@ -145,6 +145,9 @@ enum Commands {
         /// Do not inject review markers for mapped/unmapped effects
         #[arg(long)]
         no_fx_markers: bool,
+        /// Allow overwriting the input project file in place (off by default to protect source files)
+        #[arg(long)]
+        in_place: bool,
         /// Emit machine-readable JSON ConversionReport output
         #[arg(long)]
         json: bool,
@@ -338,6 +341,16 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = SchemaKindArg::Draft)]
         kind: SchemaKindArg,
     },
+}
+
+fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
 }
 
 fn writable_format_from_ext(ext: &str) -> Option<NleFormat> {
@@ -664,12 +677,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             no_clip_colors,
             no_grades,
             no_fx_markers,
+            in_place,
             json,
         } => {
+            if !in_place && paths_refer_to_same_file(&input, &output) {
+                return Err(format!(
+                    "Refusing to overwrite input project '{}' in place; specify a different -o/--output path (or pass --in-place to overwrite explicitly)",
+                    input.display()
+                )
+                .into());
+            }
             let out_ext = output.extension().and_then(|s| s.to_str()).unwrap_or("");
             let target_fmt = writable_format_from_ext(out_ext).ok_or_else(|| {
                 format!(
-                    "Unsupported output extension '.{out_ext}'. Supported writable outputs: .drp, .prproj, .fcpxml, .kdenlive, .otio, .xml, .edl, .aaf"
+                    "Unsupported output extension '.{out_ext}'. Supported writable outputs: .drp, .prproj, .fcpxml, .kdenlive, .otio, .xml, .edl, .aaf, .nleproject, .nleprojz"
                 )
             })?;
 

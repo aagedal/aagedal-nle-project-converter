@@ -92,6 +92,11 @@ impl TimeValue {
             }
             Self::String(raw) => {
                 let trimmed = raw.trim();
+                if let Some(f_str) = trimmed.strip_suffix('f')
+                    && let Ok(f) = f_str.trim().parse::<i64>()
+                {
+                    return Ok(f as f64 / fps.as_f64());
+                }
                 if let Some(sec) = parse_hms_seconds(trimmed) {
                     return Ok(sec);
                 }
@@ -602,5 +607,13 @@ mod tests {
                 .unwrap(),
             Some((2048, 1152))
         );
+    }
+
+    #[test]
+    fn time_value_to_seconds_supports_frame_suffix() {
+        let secs = TimeValue::String("120f".into())
+            .to_seconds(Rational::FPS_25)
+            .unwrap();
+        assert!((secs - 4.8).abs() < 1e-6);
     }
 }

@@ -481,13 +481,17 @@ fn collect_query_tokens(
     // - "fcp.Redact Anonymizer:FxPlug:211035B9-..."
     // - "fcp.Redact Anonymizer:~/Effects.localized/Aagedal/Redact Anonymizer/Redact Anonymizer.moef"
     // - "ofx:me.aagedal.ofx.MultiLayerAnonymizer"
-    let stripped = match_name
-        .trim()
+    let trimmed = match_name.trim();
+    let stripped = trimmed
         .strip_prefix("AE.")
-        .or_else(|| match_name.trim().strip_prefix("ae."))
-        .or_else(|| match_name.trim().strip_prefix("ofx:"))
-        .or_else(|| match_name.trim().strip_prefix("OFX:"))
-        .unwrap_or(match_name.trim());
+        .or_else(|| trimmed.strip_prefix("ae."))
+        .or_else(|| trimmed.strip_prefix("ofx:"))
+        .or_else(|| trimmed.strip_prefix("OFX:"))
+        .or_else(|| trimmed.strip_prefix("au:"))
+        .or_else(|| trimmed.strip_prefix("AU:"))
+        .or_else(|| trimmed.strip_prefix("vst3:"))
+        .or_else(|| trimmed.strip_prefix("VST3:"))
+        .unwrap_or(trimmed);
 
     if let Some(rest) = stripped
         .strip_prefix("fcp.")
@@ -715,7 +719,7 @@ pub fn parse_pipl_rsrc(data: &[u8]) -> Option<PiplMetadata> {
     if found_any { Some(meta) } else { None }
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 fn is_bundle_or_package_ext(ext_lower: &str) -> bool {
     matches!(
         ext_lower,
@@ -770,7 +774,7 @@ fn scan_premiere_mediacore_dir_depth(dir: &Path, depth: usize, out: &mut Vec<Ins
             .unwrap_or("")
             .to_ascii_lowercase();
         if ext != "plugin" {
-            if path.is_dir() && !is_bundle_or_package_ext(&ext) {
+            if entry.file_type().is_ok_and(|ft| ft.is_dir()) && !is_bundle_or_package_ext(&ext) {
                 scan_premiere_mediacore_dir_depth(&path, depth + 1, out);
             }
             continue;
@@ -781,16 +785,21 @@ fn scan_premiere_mediacore_dir_depth(dir: &Path, depth: usize, out: &mut Vec<Ins
             .and_then(|p| p.str_val("CFBundlePackageType"))
             .unwrap_or("");
 
-        // Inspect Contents/Resources/*.rsrc for PiPL 8BIM metadata
+        // Inspect Contents/Resources/*.rsrc for PiPL 8BIM metadata (bounded to 4 MiB, regular files only)
+        const MAX_RSRC_BYTES: usize = 4 * 1024 * 1024;
         let mut pipl: Option<PiplMetadata> = None;
         if let Ok(res_entries) = fs::read_dir(path.join("Contents/Resources")) {
             for re in res_entries.flatten() {
+                if !re.file_type().is_ok_and(|ft| ft.is_file()) {
+                    continue;
+                }
                 let rp = re.path();
                 if rp
                     .extension()
                     .and_then(|s| s.to_str())
                     .is_some_and(|e| e.eq_ignore_ascii_case("rsrc"))
-                    && let Ok(bytes) = fs::read(&rp)
+                    && let Ok(mut f) = fs::File::open(&rp)
+                    && let Ok(bytes) = nle_core::read_to_end_bounded(&mut f, MAX_RSRC_BYTES, "PiPL .rsrc")
                     && let Some(parsed) = parse_pipl_rsrc(&bytes)
                 {
                     pipl = Some(parsed);
@@ -878,7 +887,7 @@ fn scan_ofx_dir(dir: &Path, depth: usize, out: &mut Vec<InstalledPlugin>) {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_dir() {
+        if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
             continue;
         }
         let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
@@ -932,7 +941,14 @@ fn scan_ofx_dir(dir: &Path, depth: usize, out: &mut Vec<InstalledPlugin>) {
                 match_aliases,
             });
         } else {
-            scan_ofx_dir(&path, depth + 1, out);
+            let ext = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !is_bundle_or_package_ext(&ext) {
+                scan_ofx_dir(&path, depth + 1, out);
+            }
         }
     }
 }
@@ -966,7 +982,7 @@ fn scan_fxplug_dir(dir: &Path, out: &mut Vec<InstalledPlugin>) {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_dir() {
+        if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
             continue;
         }
         let ext = path
@@ -1459,26 +1475,38 @@ fn parse_bplist_dict(data: &[u8]) -> Option<XmlPlistDict> {
 }
 
 fn parse_xml_plist(xml: &str) -> Option<XmlPlistDict> {
+    let cleaned = nle_core::strip_safe_xml_doctype(xml).ok()?;
     let opts = ParsingOptions {
-        allow_dtd: true,
-        ..Default::default()
+        allow_dtd: false,
+        nodes_limit: 500_000,
     };
-    let doc = Document::parse_with_options(xml, opts).ok()?;
+    let doc = Document::parse_with_options(&cleaned, opts).ok()?;
     let root_dict = doc
         .root_element()
         .children()
         .find(|n| n.is_element() && n.has_tag_name("dict"))?;
-    Some(parse_plist_dict_node(root_dict))
+    let mut budget = 50_000usize;
+    Some(parse_plist_dict_node(root_dict, 0, &mut budget))
 }
 
-fn parse_plist_dict_node(node: Node<'_, '_>) -> XmlPlistDict {
+const MAX_XML_PLIST_DEPTH: usize = 32;
+
+fn parse_plist_dict_node(
+    node: Node<'_, '_>,
+    depth: usize,
+    budget: &mut usize,
+) -> XmlPlistDict {
     let mut dict = XmlPlistDict::default();
+    if depth >= MAX_XML_PLIST_DEPTH || *budget == 0 {
+        return dict;
+    }
+    *budget = budget.saturating_sub(1);
     let elems: Vec<Node<'_, '_>> = node.children().filter(|n| n.is_element()).collect();
     let mut i = 0;
-    while i + 1 < elems.len() {
+    while i + 1 < elems.len() && *budget > 0 {
         if elems[i].has_tag_name("key") {
             let key = elems[i].text().unwrap_or("").trim().to_string();
-            if let Some(val) = parse_plist_val_node(elems[i + 1]) {
+            if let Some(val) = parse_plist_val_node(elems[i + 1], depth + 1, budget) {
                 dict.entries.insert(key, val);
             }
             i += 2;
@@ -1489,18 +1517,30 @@ fn parse_plist_dict_node(node: Node<'_, '_>) -> XmlPlistDict {
     dict
 }
 
-fn parse_plist_val_node(node: Node<'_, '_>) -> Option<XmlPlistVal> {
+fn parse_plist_val_node(
+    node: Node<'_, '_>,
+    depth: usize,
+    budget: &mut usize,
+) -> Option<XmlPlistVal> {
+    if depth >= MAX_XML_PLIST_DEPTH || *budget == 0 {
+        return None;
+    }
+    *budget = budget.saturating_sub(1);
     match node.tag_name().name() {
         "string" | "integer" | "real" => Some(XmlPlistVal::Str(
             node.text().unwrap_or("").trim().to_string(),
         )),
-        "dict" => Some(XmlPlistVal::Dict(parse_plist_dict_node(node))),
+        "dict" => Some(XmlPlistVal::Dict(parse_plist_dict_node(node, depth, budget))),
         "array" => {
-            let items = node
-                .children()
-                .filter(|n| n.is_element())
-                .filter_map(parse_plist_val_node)
-                .collect();
+            let mut items = Vec::new();
+            for child in node.children().filter(|n| n.is_element()) {
+                if *budget == 0 {
+                    break;
+                }
+                if let Some(v) = parse_plist_val_node(child, depth + 1, budget) {
+                    items.push(v);
+                }
+            }
             Some(XmlPlistVal::Array(items))
         }
         _ => None,
@@ -1510,6 +1550,42 @@ fn parse_plist_val_node(node: Node<'_, '_>) -> Option<XmlPlistVal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xml_plist_parser_bounds_nesting_depth_and_rejects_entity_subsets() {
+        // 1. Moderately deep nesting (100 levels > MAX_XML_PLIST_DEPTH=32, < MAX_XML_NESTING_DEPTH=256)
+        // exercises the recursive plist depth cap cleanly.
+        let mut mid_deep = String::from("<plist version=\"1.0\"><dict><key>k</key>");
+        for _ in 0..100 {
+            mid_deep.push_str("<array>");
+        }
+        mid_deep.push_str("<string>leaf</string>");
+        for _ in 0..100 {
+            mid_deep.push_str("</array>");
+        }
+        mid_deep.push_str("</dict></plist>");
+        assert!(parse_xml_plist(&mid_deep).is_some());
+
+        // 2. Pathologically deep nesting (4000 levels) is rejected before roxmltree can overflow the stack.
+        let mut deep = String::from("<plist version=\"1.0\"><dict><key>k</key>");
+        for _ in 0..4000 {
+            deep.push_str("<array>");
+        }
+        deep.push_str("<string>leaf</string>");
+        for _ in 0..4000 {
+            deep.push_str("</array>");
+        }
+        deep.push_str("</dict></plist>");
+        assert!(parse_xml_plist(&deep).is_none());
+
+        let dtd_bomb = r#"<?xml version="1.0"?>
+<!DOCTYPE plist [
+  <!ENTITY a "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA">
+  <!ENTITY b "&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;">
+]>
+<plist version="1.0"><dict><key>k</key><string>&b;</string></dict></plist>"#;
+        assert!(parse_xml_plist(dtd_bomb).is_none());
+    }
 
     #[test]
     fn parses_adobe_pipl_8bim_records() {
@@ -1662,5 +1738,47 @@ mod tests {
         );
         assert_eq!(fcp_to_pr.len(), 1);
         assert_eq!(fcp_to_pr[0].native_id, "AE.AGDL Multi-Layer Anonymizer");
+    }
+
+    #[test]
+    fn query_tokens_strip_au_and_vst3_prefixes() {
+        let reg = InstalledPluginRegistry {
+            plugins: vec![InstalledPlugin {
+                name: "FabFilter Pro-Q 3".into(),
+                normalized_name: normalize_plugin_name("FabFilter Pro-Q 3"),
+                target_nle: NleFormat::DaVinciResolve,
+                format: PluginFormat::Vst3,
+                media_kind: TrackKind::Audio,
+                native_id: "com.fabfilter.Pro-Q.3".into(),
+                bundle_id: Some("com.fabfilter.Pro-Q.3".into()),
+                category: None,
+                version: Some("3.24".into()),
+                path: "/Library/Audio/Plug-Ins/VST3/FabFilter Pro-Q 3.vst3".into(),
+                match_aliases: build_aliases(
+                    "FabFilter Pro-Q 3",
+                    &normalize_plugin_name("FabFilter Pro-Q 3"),
+                    &[Some("Pro-Q 3")],
+                    Some("com.fabfilter.Pro-Q.3"),
+                ),
+            }],
+        };
+
+        let au_hits = reg.find_target_matches(
+            NleFormat::PremierePro,
+            NleFormat::DaVinciResolve,
+            "AU:FabFilter Pro-Q 3",
+            "FabFilter Pro-Q 3",
+            TrackKind::Audio,
+        );
+        assert_eq!(au_hits.len(), 1);
+
+        let vst_hits = reg.find_target_matches(
+            NleFormat::PremierePro,
+            NleFormat::DaVinciResolve,
+            "vst3:FabFilter Pro-Q 3",
+            "Unknown",
+            TrackKind::Audio,
+        );
+        assert_eq!(vst_hits.len(), 1);
     }
 }

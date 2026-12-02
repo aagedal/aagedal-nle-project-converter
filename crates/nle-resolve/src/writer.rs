@@ -31,7 +31,6 @@ use nle_core::{
 };
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
-use std::fs::File;
 use std::io::{BufWriter, Cursor, Read, Write};
 use std::path::Path;
 use std::sync::OnceLock;
@@ -1542,13 +1541,41 @@ pub fn write_drp_file(
         let bins_by_id: HashMap<&str, &nle_core::ProjectBin> =
             unique_bins.iter().map(|&b| (b.id.as_str(), b)).collect();
 
+        // Break any self-parenting or multi-bin parent cycles so cyclic folders remain reachable under Master.
+        let mut safe_parent_id: HashMap<&str, Option<&str>> = HashMap::new();
+        for b in &unique_bins {
+            let mut cur = b.parent_id.as_deref();
+            let mut seen = std::collections::HashSet::new();
+            seen.insert(b.id.as_str());
+            let mut cyclic = false;
+            while let Some(pid) = cur {
+                if !bins_by_id.contains_key(pid) {
+                    break;
+                }
+                if !seen.insert(pid) {
+                    cyclic = true;
+                    break;
+                }
+                cur = bins_by_id.get(pid).and_then(|p| p.parent_id.as_deref());
+            }
+            let effective_parent = if cyclic {
+                None
+            } else {
+                b.parent_id
+                    .as_deref()
+                    .filter(|pid| folder_db_ids.contains_key(*pid))
+            };
+            safe_parent_id.insert(b.id.as_str(), effective_parent);
+        }
+
         // Map each parent Sm2MpFolder DbId -> direct child folder DbIds (required in parent FieldsBlob field 2 for Resolve 21!)
         let mut children_by_parent: HashMap<String, Vec<String>> = HashMap::new();
         for b in &unique_bins {
             let folder_id = folder_db_ids[b.id.as_str()].clone();
-            let parent_folder_id = b
-                .parent_id
-                .as_deref()
+            let parent_folder_id = safe_parent_id
+                .get(b.id.as_str())
+                .copied()
+                .flatten()
                 .and_then(|pid| folder_db_ids.get(pid))
                 .cloned()
                 .unwrap_or_else(|| master_id.clone());
@@ -1609,9 +1636,10 @@ pub fn write_drp_file(
             let mut visiting = std::collections::HashSet::new();
             let fpath = resolve_bin_zip_path(&b.id, &bins_by_id, &mut folder_paths, &mut visiting);
             let folder_id = &folder_db_ids[b.id.as_str()];
-            let parent_folder_id = b
-                .parent_id
-                .as_deref()
+            let parent_folder_id = safe_parent_id
+                .get(b.id.as_str())
+                .copied()
+                .flatten()
                 .and_then(|pid| folder_db_ids.get(pid))
                 .map(|s| s.as_str())
                 .unwrap_or(&master_id);
@@ -1687,20 +1715,22 @@ pub fn write_drp_file(
     members.insert("project.xml".into(), project_xml.into_bytes());
 
     // Write final .drp ZIP archive
-    if let Some(parent) = output_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    let file = BufWriter::new(File::create(output_path)?);
-    let mut zip = ZipWriter::new(file);
-    let zip_opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-    for (name, data) in &members {
-        zip.start_file(name, zip_opts)
+    nle_core::atomic_write_with(output_path, |file| -> NleResult<()> {
+        let buf = BufWriter::new(file);
+        let mut zip = ZipWriter::new(buf);
+        let zip_opts =
+            SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        for (name, data) in &members {
+            zip.start_file(name, zip_opts)
+                .map_err(|e| NleError::Archive(e.to_string()))?;
+            zip.write_all(data)?;
+        }
+        let mut buf = zip
+            .finish()
             .map_err(|e| NleError::Archive(e.to_string()))?;
-        zip.write_all(data)?;
-    }
-    zip.finish().map_err(|e| NleError::Archive(e.to_string()))?;
+        buf.flush()?;
+        Ok(())
+    })?;
 
     Ok(ConversionReport {
         output_path: output_path.to_string_lossy().into_owned(),
@@ -1850,15 +1880,28 @@ fn infer_resolve_codecs(
     (video_codec, audio_codec)
 }
 
+/// Read up to 64 KiB from a regular local file (skipping FIFOs, device nodes, and UNC shares)
+/// using a full read loop so partial/interrupted reads don't miss MXF header ULs.
+fn read_mxf_header_64k(full_path: &str) -> Option<Vec<u8>> {
+    use std::io::Read;
+    if full_path.starts_with("\\\\") || full_path.starts_with("//") {
+        return None;
+    }
+    let meta = std::fs::metadata(full_path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let f = std::fs::File::open(full_path).ok()?;
+    let mut buf = Vec::with_capacity(65_536.min(meta.len() as usize));
+    f.take(65_536).read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
 /// Sniff the SMPTE 377M `PictureEssenceCoding` UL (Local Tag `0x3201`, 16-byte UL) from the first
 /// 64 KiB of a local `.mxf` file so DaVinci Resolve receives the exact video codec FourCC (e.g.
 /// `"avci"` for AVC-Intra / H.264 MXF, `"AVdn"` for DNxHD/DNxHR, `"xd5c"` for XDCAM MPEG-2).
 fn sniff_mxf_video_codec(full_path: &str) -> Option<&'static str> {
-    use std::io::Read;
-    let mut f = std::fs::File::open(full_path).ok()?;
-    let mut buf = vec![0u8; 65_536];
-    let n = f.read(&mut buf).ok()?;
-    let hdr = &buf[..n];
+    let hdr = read_mxf_header_64k(full_path)?;
     // SMPTE PictureEssenceCoding UL prefix: 06 0E 2B 34 04 01 01 <ver> 04 01 02 02 ...
     const UL_HEAD: &[u8] = &[0x06, 0x0E, 0x2B, 0x34, 0x04, 0x01, 0x01];
     const UL_MID: &[u8] = &[0x04, 0x01, 0x02, 0x02];
@@ -1892,11 +1935,7 @@ fn sniff_mxf_par(full_path: &str, width: u32, height: u32) -> Option<f64> {
     if width == 0 || height == 0 || !full_path.to_ascii_lowercase().ends_with(".mxf") {
         return None;
     }
-    use std::io::Read;
-    let mut f = std::fs::File::open(full_path).ok()?;
-    let mut buf = vec![0u8; 65_536];
-    let n = f.read(&mut buf).ok()?;
-    let hdr = &buf[..n];
+    let hdr = read_mxf_header_64k(full_path)?;
     const TAG: &[u8] = &[0x32, 0x0E, 0x00, 0x08];
     let pos = hdr.windows(4).position(|w| w == TAG)?;
     if pos + 12 > hdr.len() {
@@ -3452,7 +3491,7 @@ fn resolve_bin_zip_path<'a>(
     let safe_name: String = bin
         .name
         .chars()
-        .map(|c| if "\\/:*?\"<>|".contains(c) { '_' } else { c })
+        .map(|c| if "\\/:*?\"<>|".contains(c) || c.is_control() { '_' } else { c })
         .collect();
     let idx = cache.len();
     let path = format!("{parent_path}/{idx:03}_{safe_name}");

@@ -8,7 +8,6 @@ use nle_core::{
 };
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::fs;
 use std::path::Path;
 
 pub struct AafWriter;
@@ -230,12 +229,7 @@ pub fn write_aaf_file(
     root.add_storage(header);
 
     let cfb_bytes = write_cfb_v3(&root);
-    if let Some(parent) = output_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(output_path, cfb_bytes)?;
+    nle_core::atomic_write_bytes(output_path, &cfb_bytes)?;
 
     Ok(ConversionReport {
         output_path: output_path.to_string_lossy().into_owned(),

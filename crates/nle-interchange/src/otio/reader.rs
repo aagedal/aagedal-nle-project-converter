@@ -2316,12 +2316,12 @@ fn parse_qt_title_html(html: &str) -> (String, TextStyle) {
         }
     }
     let decoded = plain
-        .replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
-        .replace("&apos;", "'");
+        .replace("&apos;", "'")
+        .replace("&amp;", "&");
     let cleaned = decoded.trim().to_string();
     (cleaned, style)
 }

@@ -322,8 +322,9 @@ pub fn encode_timeline_markers(markers: &[Marker]) -> String {
 pub fn sequence_lockable_blob_xml(sequence_db_id: &str, markers: &[Marker]) -> String {
     let fields_blob = encode_timeline_markers(markers);
     let blob_id = Uuid::new_v4();
+    let owner = nle_core::xml_escape(sequence_db_id);
     format!(
-        "<Element><Sm2SequenceLockableBlob DbId=\"{blob_id}\"><FieldsBlob>{fields_blob}</FieldsBlob><BlobOwner>{sequence_db_id}</BlobOwner><DbSavedTime>0</DbSavedTime></Sm2SequenceLockableBlob></Element>"
+        "<Element><Sm2SequenceLockableBlob DbId=\"{blob_id}\"><FieldsBlob>{fields_blob}</FieldsBlob><BlobOwner>{owner}</BlobOwner><DbSavedTime>0</DbSavedTime></Sm2SequenceLockableBlob></Element>"
     )
 }
 
@@ -349,8 +350,9 @@ pub fn clip_item_lockable_blob_xml(
     }
     let hex = wrap_lockable_blob_hex(&proto);
     let blob_id = Uuid::new_v4();
+    let owner = nle_core::xml_escape(clip_db_id);
     Some(format!(
-        "<Element><Sm2TiItemLockableBlob DbId=\"{blob_id}\"><FieldsBlob>{hex}</FieldsBlob><BlobOwner>{clip_db_id}</BlobOwner><DbSavedTime>0</DbSavedTime></Sm2TiItemLockableBlob></Element>"
+        "<Element><Sm2TiItemLockableBlob DbId=\"{blob_id}\"><FieldsBlob>{hex}</FieldsBlob><BlobOwner>{owner}</BlobOwner><DbSavedTime>0</DbSavedTime></Sm2TiItemLockableBlob></Element>"
     ))
 }
 
@@ -541,8 +543,9 @@ pub fn media_metadata_lockable_blob_xml(
 
     let hex = hex_encode(&fields_blob);
     let blob_id = Uuid::new_v4();
+    let owner = nle_core::xml_escape(info_db_id);
     Some(format!(
-        "<Element><BtMetadataLockableBlob DbId=\"{blob_id}\"><FieldsBlob>{hex}</FieldsBlob><BlobOwner>{info_db_id}</BlobOwner><DbSavedTime>0</DbSavedTime></BtMetadataLockableBlob></Element>"
+        "<Element><BtMetadataLockableBlob DbId=\"{blob_id}\"><FieldsBlob>{hex}</FieldsBlob><BlobOwner>{owner}</BlobOwner><DbSavedTime>0</DbSavedTime></BtMetadataLockableBlob></Element>"
     ))
 }
 

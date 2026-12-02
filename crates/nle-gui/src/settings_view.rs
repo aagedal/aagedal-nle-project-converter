@@ -146,6 +146,7 @@ pub struct SettingsView {
     has_loaded_project: bool,
     save_feedback: Option<String>,
     save_error: Option<String>,
+    dirty_settings: bool,
 
     // Installed Plugins state
     plugins_scanning: bool,
@@ -262,6 +263,7 @@ impl SettingsView {
             has_loaded_project: false,
             save_feedback: None,
             save_error: None,
+            dirty_settings: false,
             plugins_scanning: false,
             show_all_plugins: false,
             all_plugins: None,
@@ -275,6 +277,7 @@ impl SettingsView {
     }
 
     pub fn set_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
+        self.flush_pending_settings(cx);
         self.active_section = section;
         self.save_feedback = None;
         if section == SettingsSection::Plugins && self.all_plugins.is_none() && !self.plugins_scanning
@@ -333,8 +336,37 @@ impl SettingsView {
     fn mutate_settings_in_memory(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut AppSettings)) {
         let global = cx.global_mut::<AppSettingsGlobal>();
         f(&mut global.0);
+        self.dirty_settings = true;
         cx.emit(SettingsViewEvent::Changed);
         cx.notify();
+    }
+
+    pub fn flush_pending_settings(&mut self, cx: &mut Context<Self>) {
+        if !self.dirty_settings {
+            return;
+        }
+        self.dirty_settings = false;
+        let updated = cx.global::<AppSettingsGlobal>().0.clone();
+        self.save_settings_async(updated, cx);
+    }
+
+    fn save_settings_async(&mut self, updated: AppSettings, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { updated.save() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(_) => this.save_error = None,
+                    Err(err) => {
+                        this.save_error = Some(format!("Failed to save settings: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn mutate_settings(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut AppSettings)) {
@@ -343,14 +375,8 @@ impl SettingsView {
             f(&mut global.0);
             global.0.clone()
         };
-        match updated.save() {
-            Ok(_) => {
-                self.save_error = None;
-            }
-            Err(err) => {
-                self.save_error = Some(format!("Failed to save settings: {err}"));
-            }
-        }
+        self.dirty_settings = false;
+        self.save_settings_async(updated, cx);
         cx.emit(SettingsViewEvent::Changed);
         cx.notify();
     }
@@ -1091,6 +1117,7 @@ impl Render for SettingsView {
                                 .small()
                                 .label("Apply to Current Project")
                                 .on_click(cx.listener(|this, _, _, cx| {
+                                    this.flush_pending_settings(cx);
                                     cx.emit(SettingsViewEvent::ApplyDefaultsToProject);
                                     this.save_feedback = Some(
                                         "Applied defaults to the currently loaded project."
@@ -1122,7 +1149,8 @@ impl Render for SettingsView {
                             .small()
                             .icon(IconName::ArrowLeft)
                             .label("Back")
-                            .on_click(cx.listener(|_, _, _, cx| {
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.flush_pending_settings(cx);
                                 cx.emit(SettingsViewEvent::BackToConverter);
                             })),
                     ),

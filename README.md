@@ -40,6 +40,7 @@ Traditional FCP7 XML and FCPXML round-trips drop critical editorial, color, audi
 | **FCP7 XML** (`.xml`) | Yes | Yes | XMEML v4/v5 (reader auto-detects `<fcpxml>` in `.xml`, parses `<generatoritem>` titles & Resolve `Slug` adjustment/Fusion clips); auto-flattens nested/multicam clips on write. |
 | **CMX 3600 EDL** (`.edl`) | Yes | Yes | Cuts, dissolves/wipes, `M2` retimes, source paths, markers, and `A1`–`A4` audio. |
 | **AAF** (`.aaf`) | Yes | Experimental | Pure-Rust OLE2/CFB AAF v1.1 reader & writer (`NestedScope` multi-track video, fades, `OPDEF_AUDIO_GAIN`, PAR; output pending live Avid/Pro Tools verification). |
+| **Universal NLE Project** (`.nleproject`, `.nleprojz`) | Yes | Yes | Lossless versioned JSON (or ZIP bundle) wrapping the canonical IR with portable relative-path auto-relinking and namespaced `extensions`. |
 
 > **Full Feature Breakdown:** See **[docs/SUPPORTED_FEATURES.md](docs/SUPPORTED_FEATURES.md)** for the complete feature-by-feature compatibility matrix and known limitations.
 
@@ -82,6 +83,15 @@ cargo run -p nle-cli -- convert /tmp/demo.prproj -o /tmp/demo.drp \
 
 # List locally installed cross-NLE third-party plugins (add --all for single-NLE plugins)
 cargo run -p nle-cli -- plugins
+
+# Scan a folder of media + .srt / Whisper .json transcripts (parallel ffprobe + timecode sync hints)
+cargo run -p nle-cli -- scan /Volumes/Shoot/Ep04 --json -o /tmp/manifest.json
+
+# Assemble a declarative DraftSpec JSON into any native NLE or lossless .nleproject/.nleprojz
+cargo run -p nle-cli -- assemble /tmp/draft.json --manifest /tmp/manifest.json -o /tmp/rough_cut.drp
+
+# Print Draft 2020-12 JSON Schema for DraftSpec, MediaManifest, or .nleproject
+cargo run -p nle-cli -- draft-schema --kind draft
 ```
 
 ---
@@ -89,6 +99,7 @@ cargo run -p nle-cli -- plugins
 ## Documentation & Workspace Layout
 
 - **[docs/SUPPORTED_FEATURES.md](docs/SUPPORTED_FEATURES.md)** — Complete feature compatibility matrix and known limitations
+- **[docs/DRAFT_SPEC.md](docs/DRAFT_SPEC.md)** — Declarative `DraftSpec` v1 rough-cut assembly & `.nleproject` universal format guide
 - **[TODO.md](TODO.md)** — Roadmap, open live-NLE verification items, and completed milestones
 - **[docs/PREMIERE_2026_SCHEMA.md](docs/PREMIERE_2026_SCHEMA.md)** — Reverse-engineered Premiere Pro 2026 `.prproj` schema notes
 - **[docs/RESOLVE_21_SCHEMA.md](docs/RESOLVE_21_SCHEMA.md)** — Reverse-engineered DaVinci Resolve 21.2 `.drp` / `.drt` schema notes
@@ -96,11 +107,12 @@ cargo run -p nle-cli -- plugins
 | Crate | Purpose |
 |---|---|
 | `crates/nle-core` | Canonical IR (`Project`, `Sequence`, `Track`, `Clip`, `TitleData`, `SubtitleTrack`, `MaskLayer`, `EffectInstance`, exact `Rational` time), flatten pass, & traits |
+| `crates/nle-draft` | Parallel `ffprobe` media folder scanner, `.srt`/Whisper JSON transcript parser & caption remapper, and `DraftSpec` v1 multicam/multi-track compiler |
 | `crates/nle-effects` | Cross-NLE effect equivalency catalog, local plugin scanner, interactive `EffectMappingPlan`, & JSON presets |
 | `crates/nle-premiere` | Direct Adobe Premiere Pro `.prproj` reader, native `.prproj` writer, & demo fixture generator |
 | `crates/nle-resolve` | Direct DaVinci Resolve `.drp` / `.drt` native reader & writer |
-| `crates/nle-interchange` | Pure-Rust `.fcpbundle`, FCPXML 1.8–1.15, Avid Media Composer (`.avp`/`.avb`), Kdenlive (`.kdenlive`), OTIO, FCP7 XMEML, CMX 3600 EDL, and AAF readers & writers |
-| `crates/nle-cli` | `nle-convert` CLI (`inspect`, `convert`, `plugins`, `demo`) |
+| `crates/nle-interchange` | Pure-Rust `.fcpbundle`, FCPXML 1.8–1.15, Avid Media Composer (`.avp`/`.avb`), Kdenlive (`.kdenlive`), OTIO, FCP7 XMEML, CMX 3600 EDL, AAF, and `.nleproject`/`.nleprojz` readers & writers |
+| `crates/nle-cli` | `nle-convert` CLI (`inspect`, `convert`, `scan`, `assemble`, `draft-schema`, `plugins`, `demo`) |
 | `crates/nle-gui` | Native GPUI desktop app (`aagedal-nle-converter`) |
 
 ## License

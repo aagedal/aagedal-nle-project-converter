@@ -9,6 +9,7 @@ description = "Final Cut Pro FCPXML 1.8–1.15 / .fcpxmld & .fcpbundle, Avid Med
 base64.workspace = true
 nle-core.workspace = true
 roxmltree.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
 zip.workspace = true

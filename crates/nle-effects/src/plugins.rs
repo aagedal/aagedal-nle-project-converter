@@ -719,7 +719,7 @@ pub fn parse_pipl_rsrc(data: &[u8]) -> Option<PiplMetadata> {
     if found_any { Some(meta) } else { None }
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 fn is_bundle_or_package_ext(ext_lower: &str) -> bool {
     matches!(
         ext_lower,

@@ -767,7 +767,7 @@ fn build_builtin_effect_catalog() -> Vec<EffectRule> {
         EffectRule {
             id: "fcp_gaussian_blur".into(),
             source_nle: NleFormat::FinalCutPro,
-            match_patterns: vec!["fcp.gaussian".into(), "gaussian blur".into(), "gaussian".into()],
+            match_patterns: vec!["fcp.gaussian".into(), "gaussian blur".into()],
             source_display_name: "Gaussian Blur (FCP)".into(),
             category: EffectCategory::Blur,
             fidelity: MappingFidelity::AskUserSuggested,
@@ -1056,7 +1056,7 @@ fn build_builtin_effect_catalog() -> Vec<EffectRule> {
             match_patterns: vec![
                 "frei0r.select0r".into(),
                 "frei0r.bluescreen0r".into(),
-                "chroma".into(),
+                "chroma key".into(),
             ],
             source_display_name: "Chroma Key (Kdenlive)".into(),
             category: EffectCategory::Keying,
@@ -1361,8 +1361,13 @@ pub fn find_catalog_rule_for_source_and_kind<'a>(
                     .any(|pat| m_lower.contains(pat) || d_lower.contains(pat))
         })
         .or_else(|| {
+            // Cross-NLE fallback: only allow canonical IR native rules (`pr_motion`, `pr_lumetri`)
+            // or non-NativeAutomatic rules so NLE-specific display-name patterns (e.g. Avid
+            // "color correction") cannot silently swallow unrelated NLE effects without a marker.
             catalog.iter().find(|rule| {
-                rule_matches_media_kind(rule, media_kind)
+                (rule.fidelity != MappingFidelity::NativeAutomatic
+                    || matches!(rule.id.as_str(), "pr_motion" | "pr_lumetri"))
+                    && rule_matches_media_kind(rule, media_kind)
                     && rule
                         .match_patterns
                         .iter()

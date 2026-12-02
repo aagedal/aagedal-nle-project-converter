@@ -143,9 +143,14 @@ where
     }
 
     let mut groups: BTreeMap<String, Accum> = BTreeMap::new();
+    let target_seq_ids: std::collections::HashSet<&str> =
+        nle_core::collect_target_sequences(project, selected_sequence_ids)
+            .into_iter()
+            .map(|s| s.id.as_str())
+            .collect();
 
     for seq in &project.sequences {
-        if !selected_sequence_ids.is_empty() && !selected_sequence_ids.contains(&seq.id) {
+        if !selected_sequence_ids.is_empty() && !target_seq_ids.contains(seq.id.as_str()) {
             continue;
         }
         for track in seq.video_tracks.iter().chain(seq.audio_tracks.iter()) {
@@ -163,7 +168,7 @@ where
                         has_keyframes: false,
                     });
                     acc.clip_count += 1;
-                    acc.has_keyframes |= clip.motion.has_keyframes;
+                    acc.has_keyframes |= clip.motion.has_any_keyframes();
                     if acc.sample_clips.len() < 4 && !acc.sample_clips.contains(&clip.name) {
                         acc.sample_clips.push(clip.name.clone());
                     }
@@ -193,9 +198,14 @@ where
                     if eff.is_intrinsic {
                         continue;
                     }
-                    let key = eff.match_name.to_ascii_lowercase();
+                    let raw_key = if eff.match_name.trim().is_empty() {
+                        eff.display_name.trim()
+                    } else {
+                        eff.match_name.trim()
+                    };
+                    let key = raw_key.to_ascii_lowercase();
                     let acc = groups.entry(key).or_insert_with(|| Accum {
-                        match_name: eff.match_name.clone(),
+                        match_name: raw_key.to_string(),
                         display_name: eff.display_name.clone(),
                         category: eff.category,
                         media_kind: eff.media_kind,
@@ -312,10 +322,13 @@ where
                         NleFormat::Fcp7Xml | NleFormat::OpenTimelineIo
                     ) && rule.category == EffectCategory::Transform);
 
+                let same_nle_roundtrip =
+                    project.source_format == target_format && rule.source_nle == target_format;
                 let default_action = match rule.fidelity {
                     MappingFidelity::NativeAutomatic if native_supported => {
                         MappingAction::NativeConvert
                     }
+                    _ if same_nle_roundtrip && targets.is_empty() => MappingAction::NativeConvert,
                     _ => {
                         if let Some(first) = targets.first() {
                             MappingAction::MapToEquivalent {
@@ -330,12 +343,19 @@ where
                 };
 
                 let effective_fidelity =
-                    if rule.fidelity == MappingFidelity::NativeAutomatic && !native_supported {
+                    if same_nle_roundtrip && targets.is_empty() {
+                        MappingFidelity::NativeAutomatic
+                    } else if rule.fidelity == MappingFidelity::NativeAutomatic && !native_supported
+                    {
                         if targets.is_empty() {
                             MappingFidelity::Unmapped
                         } else {
                             MappingFidelity::AskUserSuggested
                         }
+                    } else if rule.fidelity == MappingFidelity::AskUserSuggested
+                        && targets.is_empty()
+                    {
+                        MappingFidelity::Unmapped
                     } else {
                         rule.fidelity
                     };
@@ -458,6 +478,14 @@ fn is_likely_third_party_effect(match_name: &str) -> bool {
     if lower.is_empty() {
         return false;
     }
+    // Check explicit third-party FCP FxPlug / user Motion template markers BEFORE excluding `fcp.`
+    // because FCPXML and `.fcpbundle` readers prefix all FCP effect IDs with `fcp.`.
+    if lower.contains("fxplug:")
+        || lower.contains("~/effects.localized")
+        || (lower.contains(".moef") && !lower.contains("/motion templates.localized/effects.localized/"))
+    {
+        return true;
+    }
     if lower.starts_with("ae.adbe ")
         || lower.starts_with("premiere.")
         || lower.starts_with("resolve.")
@@ -467,8 +495,6 @@ fn is_likely_third_party_effect(match_name: &str) -> bool {
     }
     lower.starts_with("ae.")
         || lower.starts_with("ofx:")
-        || lower.contains("fxplug:")
-        || lower.contains(".moef")
         || lower.starts_with("au:")
         || lower.starts_with("vst3:")
 }
@@ -571,8 +597,14 @@ pub fn apply_effect_decisions(
         summary.disable_motion_native = true;
     }
 
+    let target_seq_ids: std::collections::HashSet<String> =
+        nle_core::collect_target_sequences(project, &plan.selected_sequence_ids)
+            .into_iter()
+            .map(|s| s.id.clone())
+            .collect();
+
     for seq in &mut project.sequences {
-        if !plan.selected_sequence_ids.is_empty() && !plan.selected_sequence_ids.contains(&seq.id) {
+        if !plan.selected_sequence_ids.is_empty() && !target_seq_ids.contains(&seq.id) {
             continue;
         }
         let mut new_markers: Vec<Marker> = Vec::new();
@@ -663,6 +695,7 @@ pub fn apply_effect_decisions(
                             });
                             summary.markers_injected += 1;
                         }
+                        clip.lumetri_effects.clear();
                     } else if let Some(MappingAction::MapToEquivalent {
                         ref target_display_name,
                         add_review_marker,
@@ -754,7 +787,11 @@ pub fn apply_effect_decisions(
                     if eff.is_intrinsic {
                         continue;
                     }
-                    let key = eff.match_name.to_ascii_lowercase();
+                    let key = if eff.match_name.trim().is_empty() {
+                        eff.display_name.trim().to_ascii_lowercase()
+                    } else {
+                        eff.match_name.trim().to_ascii_lowercase()
+                    };
                     let action = resolved
                         .get(&key)
                         .cloned()
@@ -1602,6 +1639,47 @@ mod tests {
                 .lumetri_effects
                 .len(),
             1
+        );
+    }
+
+    #[test]
+    fn fcp_third_party_fxplug_detection_and_strict_catalog_patterns() {
+        assert!(is_likely_third_party_effect("fcp.BCC Gaussian Blur:FxPlug:1234-5678"));
+        assert!(is_likely_third_party_effect("fcp.CustomBlur:~/Effects.localized/MyBlur.moef"));
+        assert!(!is_likely_third_party_effect("fcp.Gaussian"));
+
+        let catalog = crate::builtin_effect_catalog_ref();
+        // Generic "chroma" / "gaussian" must NOT hijack unrelated effects
+        assert!(
+            find_catalog_rule_for_source_and_kind(
+                catalog,
+                NleFormat::PremierePro,
+                TrackKind::Video,
+                "AE.Chromatic Aberration",
+                "Chromatic Aberration",
+            )
+            .is_none()
+        );
+        assert!(
+            find_catalog_rule_for_source_and_kind(
+                catalog,
+                NleFormat::PremierePro,
+                TrackKind::Video,
+                "AE.Gaussian Sharpen",
+                "Gaussian Sharpen",
+            )
+            .is_none()
+        );
+        // Non-Avid "Color Correction" must NOT match Avid's NativeAutomatic rule
+        let non_avid_cc = find_catalog_rule_for_source_and_kind(
+            catalog,
+            NleFormat::PremierePro,
+            TrackKind::Video,
+            "AE.ThirdParty.ColorCorrection",
+            "Color Correction",
+        );
+        assert!(
+            non_avid_cc.is_none_or(|r| r.fidelity != MappingFidelity::NativeAutomatic)
         );
     }
 }

@@ -22,6 +22,7 @@ pub const SUPPORTED_TARGETS: &[(NleFormat, &str)] = &[
     (NleFormat::Fcp7Xml, "FCP7 XML (.xml — Premiere / Resolve)"),
     (NleFormat::Edl, "CMX 3600 EDL (.edl)"),
     (NleFormat::Aaf, "AAF (.aaf — Avid / Pro Tools / Resolve)"),
+    (NleFormat::NleProject, "Universal NLE Project (.nleproject)"),
 ];
 
 #[derive(Debug, Clone)]
@@ -59,6 +60,9 @@ pub fn load_project_from_disk(path: &Path) -> Result<Project, String> {
         "xml" => nle_interchange::read_xml_interchange_file(path).map_err(|e| e.to_string()),
         "edl" => nle_interchange::read_edl_file(path).map_err(|e| e.to_string()),
         "aaf" => nle_interchange::read_aaf_file(path).map_err(|e| e.to_string()),
+        "nleproject" | "nleprojz" => {
+            nle_interchange::read_nleproject_file(path).map_err(|e| e.to_string())
+        }
         _ if path.is_dir() && nle_interchange::is_avid_project_dir(path) => {
             nle_interchange::read_avid_project(path).map_err(|e| e.to_string())
         }
@@ -275,6 +279,10 @@ pub fn run_conversion_owned(
             .map_err(|e| e.to_string())?,
         NleFormat::Aaf => nle_interchange::write_aaf_file(&project, output_path, &options)
             .map_err(|e| e.to_string())?,
+        NleFormat::NleProject => {
+            nle_interchange::write_nleproject_file(&project, output_path, &options)
+                .map_err(|e| e.to_string())?
+        }
         NleFormat::AvidMediaComposer => {
             return Err(
                 "Writing native Avid .avp/.avb bins is not supported yet; choose AAF (.aaf) for Avid Media Composer."

@@ -1,0 +1,738 @@
+use nle_core::{
+    ConversionMessage, ConversionOptions, ConversionReport, NleError, NleFormat, NleResult,
+    Project, ProjectReader, ProjectWriter, Severity, collect_target_sequences,
+    flatten_nested_and_multicam_clips,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+
+pub const NLEPROJECT_FORMAT_ID: &str = "nleproject";
+pub const NLEPROJECT_SCHEMA_VERSION: &str = "1.0.0";
+pub const NLEPROJZ_MAIN_ENTRY: &str = "project.json";
+
+/// Portable path and fingerprint metadata stored alongside a `MediaAsset` inside `.nleproject`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortableMediaRef {
+    /// Forward-slash relative path from the `.nleproject` file's parent directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relative_path: Option<String>,
+    /// Original absolute path on disk when the `.nleproject` was written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub absolute_path: Option<String>,
+    /// File size in bytes when readable on disk at write time (for smart auto-relink).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_size_bytes: Option<u64>,
+    /// Relative path inside a `.nleprojz` archive if bundled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_entry: Option<String>,
+}
+
+/// Versioned envelope for the Universal NLE Project format (`.nleproject` JSON / `.nleprojz` ZIP bundle).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NleProjectDocument {
+    pub format: String,
+    pub schema_version: String,
+    pub generator: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_format: Option<NleFormat>,
+    /// Portable media location metadata keyed by `MediaAsset.id`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub media_index: BTreeMap<String, PortableMediaRef>,
+    /// Namespaced third-party / agent / NLE passthrough extensions (e.g. `"aagedal.draft"`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extensions: BTreeMap<String, Value>,
+    /// Lossless canonical `nle_core::Project` IR payload.
+    pub project: Project,
+}
+
+pub struct NleProjectReader;
+
+impl ProjectReader for NleProjectReader {
+    fn format(&self) -> NleFormat {
+        NleFormat::NleProject
+    }
+
+    fn read_file(&self, path: &Path) -> NleResult<Project> {
+        read_nleproject_file(path)
+    }
+}
+
+pub struct NleProjectWriter;
+
+impl ProjectWriter for NleProjectWriter {
+    fn format(&self) -> NleFormat {
+        NleFormat::NleProject
+    }
+
+    fn write_file(
+        &self,
+        project: &Project,
+        output_path: &Path,
+        options: &ConversionOptions,
+    ) -> NleResult<ConversionReport> {
+        write_nleproject_file(project, output_path, options)
+    }
+}
+
+/// Parse an `.nleproject` JSON document string into an `NleProjectDocument`.
+pub fn parse_nleproject_document_str(input: &str) -> NleResult<NleProjectDocument> {
+    let cleaned = input.trim_start_matches('\u{feff}');
+    let doc: NleProjectDocument = serde_json::from_str(cleaned)?;
+
+    if !doc.format.eq_ignore_ascii_case(NLEPROJECT_FORMAT_ID) {
+        return Err(NleError::InvalidFormat(format!(
+            "Unsupported .nleproject format identifier '{}' (expected '{}')",
+            doc.format, NLEPROJECT_FORMAT_ID
+        )));
+    }
+    let major = doc
+        .schema_version
+        .split('.')
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .ok_or_else(|| {
+            NleError::InvalidFormat(format!(
+                "Invalid .nleproject schema_version '{}'",
+                doc.schema_version
+            ))
+        })?;
+    if major != 1 {
+        return Err(NleError::Unsupported(format!(
+            "Unsupported .nleproject major schema_version {} ('{}'); this build supports 1.x",
+            major, doc.schema_version
+        )));
+    }
+    Ok(doc)
+}
+
+/// Parse an `.nleproject` JSON string directly into a canonical `Project`.
+pub fn parse_nleproject_str(input: &str) -> NleResult<Project> {
+    let mut doc = parse_nleproject_document_str(input)?;
+    finalize_loaded_project(&mut doc, None);
+    Ok(doc.project)
+}
+
+/// Read an `.nleproject` (plain JSON) or `.nleprojz` (ZIP bundle) file into an `NleProjectDocument`.
+pub fn read_nleproject_document(path: &Path) -> NleResult<NleProjectDocument> {
+    let raw_bytes = std::fs::read(path)?;
+    let is_zip = raw_bytes.len() >= 4 && &raw_bytes[..4] == b"PK\x03\x04";
+
+    let mut doc = if is_zip {
+        let cursor = std::io::Cursor::new(raw_bytes);
+        let mut archive = zip::ZipArchive::new(cursor)
+            .map_err(|e| NleError::Archive(format!("Invalid .nleprojz archive: {e}")))?;
+        let mut entry = archive.by_name(NLEPROJZ_MAIN_ENTRY).map_err(|_| {
+            NleError::Archive(format!(
+                ".nleprojz archive '{}' is missing required '{}' entry",
+                path.display(),
+                NLEPROJZ_MAIN_ENTRY
+            ))
+        })?;
+        let mut text = String::new();
+        entry.read_to_string(&mut text)?;
+        parse_nleproject_document_str(&text)?
+    } else {
+        let text = String::from_utf8(raw_bytes)
+            .map_err(|e| NleError::InvalidFormat(format!("Invalid UTF-8 in .nleproject: {e}")))?;
+        parse_nleproject_document_str(&text)?
+    };
+
+    finalize_loaded_project(&mut doc, Some(path));
+    Ok(doc)
+}
+
+/// Read an `.nleproject` or `.nleprojz` file directly into a canonical `Project`.
+pub fn read_nleproject_file(path: &Path) -> NleResult<Project> {
+    Ok(read_nleproject_document(path)?.project)
+}
+
+fn finalize_loaded_project(doc: &mut NleProjectDocument, source_file: Option<&Path>) {
+    if let Some(origin) = doc.origin_format {
+        doc.project
+            .metadata
+            .entry("nleproject_origin_format".into())
+            .or_insert_with(|| origin.default_extension().to_string());
+    }
+    doc.project.source_format = NleFormat::NleProject;
+    if let Some(path) = source_file {
+        doc.project.source_path = Some(path.to_string_lossy().into_owned());
+        auto_relink_portable_media(&mut doc.project, &doc.media_index, path);
+    }
+}
+
+/// Automatically resolve moved media folders using `media_index[asset.id].relative_path`
+/// when an asset's recorded absolute path does not exist on the current machine.
+fn auto_relink_portable_media(
+    project: &mut Project,
+    media_index: &BTreeMap<String, PortableMediaRef>,
+    project_file: &Path,
+) {
+    let Some(base_dir) = project_file.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return;
+    };
+    let mut remapped: HashMap<String, String> = HashMap::new();
+    for asset in &mut project.media_assets {
+        if !asset.path.is_empty() && Path::new(&asset.path).exists() {
+            continue;
+        }
+        let Some(pref) = media_index.get(&asset.id) else {
+            continue;
+        };
+        let Some(rel) = &pref.relative_path else {
+            continue;
+        };
+        let candidate = normalize_lexical_path(&base_dir.join(rel));
+        if candidate.exists() {
+            let new_path = std::fs::canonicalize(&candidate)
+                .unwrap_or(candidate)
+                .to_string_lossy()
+                .into_owned();
+            if !asset.path.is_empty() {
+                remapped.insert(asset.path.clone(), new_path.clone());
+            }
+            asset.path = new_path;
+        }
+    }
+
+    if remapped.is_empty() {
+        return;
+    }
+
+    for seq in &mut project.sequences {
+        for tr in seq
+            .video_tracks
+            .iter_mut()
+            .chain(seq.audio_tracks.iter_mut())
+        {
+            for clip in &mut tr.clips {
+                if let Some(new_path) = remapped.get(&clip.media_path) {
+                    clip.media_path = new_path.clone();
+                }
+            }
+        }
+    }
+    for bin in &mut project.bins {
+        for p in &mut bin.media_paths {
+            if let Some(new_path) = remapped.get(p) {
+                *p = new_path.clone();
+            }
+        }
+    }
+}
+
+/// Write a canonical `Project` to `.nleproject` (pretty JSON) or `.nleprojz` (ZIP bundle).
+pub fn write_nleproject_file(
+    project: &Project,
+    output_path: &Path,
+    options: &ConversionOptions,
+) -> NleResult<ConversionReport> {
+    write_nleproject_with_extensions(
+        project,
+        output_path,
+        options,
+        BTreeMap::new(),
+        &[],
+    )
+}
+
+/// Write a canonical `Project` to `.nleproject` or `.nleprojz` with optional namespaced
+/// `extensions` and (for `.nleprojz`) extra sidecar files `(archive_rel_path, bytes)`.
+pub fn write_nleproject_with_extensions(
+    project: &Project,
+    output_path: &Path,
+    options: &ConversionOptions,
+    extensions: BTreeMap<String, Value>,
+    sidecars: &[(String, Vec<u8>)],
+) -> NleResult<ConversionReport> {
+    let mut prepared = project.clone();
+    let mut messages: Vec<ConversionMessage> = Vec::new();
+
+    if let Some(name) = &options.project_name
+        && !name.trim().is_empty()
+    {
+        prepared.name = name.clone();
+    }
+
+    // Scope sequences when selected_sequence_ids is non-empty (keeping referenced multicams/compounds)
+    if !options.selected_sequence_ids.is_empty() {
+        let selected_refs = collect_target_sequences(&prepared, &options.selected_sequence_ids);
+        let kept_ids: HashSet<String> = selected_refs.into_iter().map(|s| s.id.clone()).collect();
+        prepared.sequences.retain(|s| kept_ids.contains(&s.id));
+        for bin in &mut prepared.bins {
+            bin.sequence_ids.retain(|id| kept_ids.contains(id));
+        }
+    }
+
+    if options.flatten_nested_and_multicam {
+        let flat = flatten_nested_and_multicam_clips(&mut prepared);
+        messages.extend(flat.messages);
+    }
+
+    if !options.include_bins {
+        prepared.bins.clear();
+    }
+
+    if !options.include_unused_media {
+        let mut used_ids: HashSet<String> = HashSet::new();
+        let mut used_paths: HashSet<String> = HashSet::new();
+        for seq in &prepared.sequences {
+            for tr in seq.video_tracks.iter().chain(seq.audio_tracks.iter()) {
+                for clip in &tr.clips {
+                    if !clip.media_id.is_empty() {
+                        used_ids.insert(clip.media_id.clone());
+                    }
+                    if !clip.media_path.is_empty() {
+                        used_paths.insert(clip.media_path.clone());
+                    }
+                }
+            }
+        }
+        prepared
+            .media_assets
+            .retain(|a| used_ids.contains(&a.id) || used_paths.contains(&a.path));
+        let remaining_paths: HashSet<String> =
+            prepared.media_assets.iter().map(|a| a.path.clone()).collect();
+        for bin in &mut prepared.bins {
+            bin.media_paths.retain(|p| remaining_paths.contains(p));
+        }
+    }
+
+    if !options.include_markers {
+        for seq in &mut prepared.sequences {
+            seq.markers.clear();
+            for tr in seq
+                .video_tracks
+                .iter_mut()
+                .chain(seq.audio_tracks.iter_mut())
+            {
+                tr.markers.clear();
+                for clip in &mut tr.clips {
+                    clip.markers.clear();
+                }
+            }
+        }
+    }
+
+    if !options.include_clip_colors {
+        for seq in &mut prepared.sequences {
+            for tr in seq
+                .video_tracks
+                .iter_mut()
+                .chain(seq.audio_tracks.iter_mut())
+            {
+                for clip in &mut tr.clips {
+                    clip.label_name = None;
+                    clip.label_preset_index = None;
+                }
+            }
+        }
+    }
+
+    if !options.include_lumetri_grades {
+        for seq in &mut prepared.sequences {
+            for tr in &mut seq.video_tracks {
+                for clip in &mut tr.clips {
+                    clip.lumetri_effects.clear();
+                }
+            }
+        }
+    }
+
+    // Build portable media_index relative to output_path's parent directory
+    let out_parent = output_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+
+    let mut media_index: BTreeMap<String, PortableMediaRef> = BTreeMap::new();
+    for asset in &prepared.media_assets {
+        if asset.path.is_empty() {
+            continue;
+        }
+        let asset_path = Path::new(&asset.path);
+        let canon_asset = std::fs::canonicalize(asset_path).unwrap_or_else(|_| asset_path.to_path_buf());
+        let relative_path = out_parent
+            .as_deref()
+            .and_then(|base| relative_path_between(base, &canon_asset));
+        let file_size_bytes = std::fs::metadata(asset_path).ok().map(|m| m.len());
+        media_index.insert(
+            asset.id.clone(),
+            PortableMediaRef {
+                relative_path,
+                absolute_path: Some(asset.path.clone()),
+                file_size_bytes,
+                bundle_entry: None,
+            },
+        );
+    }
+
+    let origin_format = if project.source_format == NleFormat::NleProject {
+        project
+            .metadata
+            .get("nleproject_origin_format")
+            .and_then(|ext| NleFormat::from_extension(ext))
+    } else {
+        Some(project.source_format)
+    };
+
+    let video_clips_converted: usize = prepared
+        .sequences
+        .iter()
+        .flat_map(|s| s.video_tracks.iter())
+        .map(|t| t.clips.len())
+        .sum();
+    let audio_clips_converted: usize = prepared
+        .sequences
+        .iter()
+        .flat_map(|s| s.audio_tracks.iter())
+        .map(|t| t.clips.len())
+        .sum();
+    let grades_attached: usize = prepared
+        .sequences
+        .iter()
+        .flat_map(|s| s.video_tracks.iter())
+        .flat_map(|t| t.clips.iter())
+        .map(|c| c.lumetri_effects.len())
+        .sum();
+    let markers_written: usize = prepared
+        .sequences
+        .iter()
+        .map(|s| {
+            s.markers.len()
+                + s.video_tracks
+                    .iter()
+                    .chain(s.audio_tracks.iter())
+                    .map(|t| t.markers.len() + t.clips.iter().map(|c| c.markers.len()).sum::<usize>())
+                    .sum::<usize>()
+        })
+        .sum();
+    let sequences_converted = prepared.sequences.len();
+    let bins_created = prepared.bins.len();
+    let media_assets_linked = prepared.media_assets.len();
+
+    let doc = NleProjectDocument {
+        format: NLEPROJECT_FORMAT_ID.to_string(),
+        schema_version: NLEPROJECT_SCHEMA_VERSION.to_string(),
+        generator: format!(
+            "aagedal-nle-project-converter {}",
+            env!("CARGO_PKG_VERSION")
+        ),
+        origin_format,
+        media_index,
+        extensions,
+        project: prepared,
+    };
+
+    let json_text = serde_json::to_string_pretty(&doc)?;
+
+    if let Some(parent) = output_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let is_zip_bundle = output_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("nleprojz"));
+
+    if is_zip_bundle {
+        let file = std::fs::File::create(output_path)?;
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        zip.start_file(NLEPROJZ_MAIN_ENTRY, opts)
+            .map_err(|e| NleError::Archive(format!("Failed to start .nleprojz entry: {e}")))?;
+        zip.write_all(json_text.as_bytes())?;
+        for (rel_entry, bytes) in sidecars {
+            let safe = rel_entry.trim_start_matches('/');
+            if safe.is_empty() || safe == NLEPROJZ_MAIN_ENTRY || safe.contains("..") {
+                continue;
+            }
+            zip.start_file(safe, opts).map_err(|e| {
+                NleError::Archive(format!("Failed to write .nleprojz sidecar '{safe}': {e}"))
+            })?;
+            zip.write_all(bytes)?;
+        }
+        zip.finish()
+            .map_err(|e| NleError::Archive(format!("Failed to finish .nleprojz archive: {e}")))?;
+        messages.push(ConversionMessage {
+            severity: Severity::Info,
+            code: "NLEPROJZ_WRITTEN".into(),
+            sequence: None,
+            clip: None,
+            message: format!(
+                "Wrote .nleprojz bundle ({} sidecar file(s) attached).",
+                sidecars.len()
+            ),
+        });
+    } else {
+        std::fs::write(output_path, json_text)?;
+    }
+
+    Ok(ConversionReport {
+        source_format: project.source_format,
+        target_format: NleFormat::NleProject,
+        output_path: output_path.to_string_lossy().into_owned(),
+        bins_created,
+        media_assets_linked,
+        sequences_converted,
+        video_clips_converted,
+        audio_clips_converted,
+        grades_attached,
+        markers_written,
+        effect_markers_injected: 0,
+        messages,
+    })
+}
+
+/// Compute a portable forward-slash relative path from `base` directory to `target` path.
+fn relative_path_between(base: &Path, target: &Path) -> Option<String> {
+    if !base.is_absolute() || !target.is_absolute() {
+        return None;
+    }
+    let b_comps: Vec<Component<'_>> = base.components().collect();
+    let t_comps: Vec<Component<'_>> = target.components().collect();
+    if b_comps.first() != t_comps.first() {
+        return None;
+    }
+    let mut common = 0usize;
+    while common < b_comps.len() && common < t_comps.len() && b_comps[common] == t_comps[common] {
+        common += 1;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for _ in common..b_comps.len() {
+        parts.push("..".to_string());
+    }
+    for comp in &t_comps[common..] {
+        if let Component::Normal(os) = comp {
+            parts.push(os.to_string_lossy().into_owned());
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Returns the JSON Schema (Draft 2020-12) describing the `.nleproject` universal envelope.
+pub fn nleproject_json_schema() -> Value {
+    json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": "https://aagedal.github.io/nle-convert/schemas/nleproject.v1.json",
+        "title": "NleProjectDocument",
+        "description": "Lossless Universal NLE Project (.nleproject JSON / .nleprojz ZIP bundle) envelope wrapping the canonical nle-core Project IR with portable media references and namespaced extensions.",
+        "type": "object",
+        "required": ["format", "schema_version", "generator", "project"],
+        "properties": {
+            "format": { "type": "string", "const": "nleproject" },
+            "schema_version": { "type": "string", "pattern": "^1\\.[0-9]+\\.[0-9]+$", "default": "1.0.0" },
+            "generator": { "type": "string" },
+            "origin_format": {
+                "type": "string",
+                "enum": [
+                    "premiere_pro",
+                    "da_vinci_resolve",
+                    "final_cut_pro",
+                    "avid_media_composer",
+                    "kdenlive",
+                    "fcp7_xml",
+                    "open_timeline_io",
+                    "edl",
+                    "aaf",
+                    "nle_project"
+                ]
+            },
+            "media_index": {
+                "type": "object",
+                "description": "Portable relative paths and file fingerprints keyed by MediaAsset.id for automatic relinking across machines.",
+                "additionalProperties": {
+                    "type": "object",
+                    "properties": {
+                        "relative_path": { "type": "string" },
+                        "absolute_path": { "type": "string" },
+                        "file_size_bytes": { "type": "integer", "minimum": 0 },
+                        "bundle_entry": { "type": "string" }
+                    }
+                }
+            },
+            "extensions": {
+                "type": "object",
+                "description": "Namespaced extension payloads (e.g. 'aagedal.draft', NLE passthrough state, AI annotations).",
+                "additionalProperties": true
+            },
+            "project": {
+                "type": "object",
+                "required": ["name", "source_format", "bins", "media_assets", "sequences"],
+                "description": "Canonical nle_core::Project IR (sequences, tracks, clips, multicams, compounds, grades, curves, tracked masks, titles, subtitles, audio buses, markers, bins, and metadata)."
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nle_core::{
+        AlphaMode, Clip, DataLevels, MediaAsset, MediaKind, Rational, Sequence, SequenceKind,
+        Track, TrackKind,
+    };
+
+    fn sample_project(media_path: &str) -> Project {
+        Project {
+            name: "Universal Test".into(),
+            source_format: NleFormat::DaVinciResolve,
+            media_assets: vec![MediaAsset {
+                id: "asset-1".into(),
+                name: "ClipA.mov".into(),
+                path: media_path.into(),
+                proxy_path: None,
+                media_kind: MediaKind::Video,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 250,
+                source_tc_frame: 90_000,
+                source_tc_string: "01:00:00:00".into(),
+                audio_channels: 2,
+                audio_sample_rate: 48_000,
+                audio_track_mappings: Vec::new(),
+                color_space: Some("bt709".into()),
+                video_codec: Some("apcn".into()),
+                audio_codec: Some("Linear PCM".into()),
+                alpha_mode: AlphaMode::Default,
+                data_levels: DataLevels::Auto,
+                pixel_aspect_ratio: None,
+                rotation_deg: Some(90),
+                metadata: BTreeMap::new(),
+                custom_metadata: BTreeMap::new(),
+            }],
+            sequences: vec![Sequence {
+                id: "seq-1".into(),
+                name: "Main".into(),
+                kind: SequenceKind::Timeline,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 100,
+                start_tc_frame: 90_000,
+                mark_in: None,
+                mark_out: None,
+                video_tracks: vec![Track {
+                    index: 1,
+                    kind: TrackKind::Video,
+                    name: "V1".into(),
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 0,
+                    output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
+                    clips: vec![Clip {
+                        id: "c1".into(),
+                        name: "ClipA.mov".into(),
+                        media_id: "asset-1".into(),
+                        media_path: media_path.into(),
+                        start_frame: 0,
+                        end_frame: 100,
+                        source_in_frame: 10,
+                        source_out_frame: 110,
+                        source_fps: Rational::FPS_25,
+                        ..Default::default()
+                    }],
+                    transitions: Vec::new(),
+                    markers: Vec::new(),
+                }],
+                audio_tracks: Vec::new(),
+                subtitle_tracks: Vec::new(),
+                audio_buses: Vec::new(),
+                markers: Vec::new(),
+                metadata: BTreeMap::new(),
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn roundtrips_nleproject_json_and_nleprojz_bundle_with_portable_relink() {
+        let root = std::env::temp_dir().join(format!(
+            "nleproject_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let orig_dir = root.join("orig");
+        let orig_media_dir = orig_dir.join("Media");
+        std::fs::create_dir_all(&orig_media_dir).unwrap();
+        let orig_media = orig_media_dir.join("ClipA.mov");
+        std::fs::write(&orig_media, b"dummy-video-bytes").unwrap();
+
+        let proj = sample_project(&orig_media.to_string_lossy());
+        let opts = ConversionOptions {
+            target_format: NleFormat::NleProject,
+            ..Default::default()
+        };
+        let mut exts = BTreeMap::new();
+        exts.insert("aagedal.test".into(), json!({ "version": 1 }));
+
+        // 1. Write plain .nleproject + .nleprojz bundle
+        let plain_path = orig_dir.join("edit.nleproject");
+        let zip_path = orig_dir.join("edit.nleprojz");
+        let rep1 =
+            write_nleproject_with_extensions(&proj, &plain_path, &opts, exts.clone(), &[]).unwrap();
+        assert_eq!(rep1.sequences_converted, 1);
+        assert_eq!(rep1.video_clips_converted, 1);
+
+        let sidecars = vec![("sidecars/note.txt".to_string(), b"hello".to_vec())];
+        write_nleproject_with_extensions(&proj, &zip_path, &opts, exts, &sidecars).unwrap();
+
+        // Read back .nleprojz and verify extension + rotation_deg + origin_format preserved
+        let doc = read_nleproject_document(&zip_path).unwrap();
+        assert_eq!(doc.origin_format, Some(NleFormat::DaVinciResolve));
+        assert_eq!(doc.extensions["aagedal.test"]["version"], 1);
+        assert_eq!(doc.project.media_assets[0].rotation_deg, Some(90));
+        assert_eq!(
+            doc.media_index["asset-1"].relative_path.as_deref(),
+            Some("Media/ClipA.mov")
+        );
+
+        // 2. Move entire folder to a new path and verify automatic portable relative-path relinking!
+        let moved_dir = root.join("moved_machine");
+        std::fs::rename(&orig_dir, &moved_dir).unwrap();
+        assert!(!orig_media.exists());
+        let moved_proj = read_nleproject_file(&moved_dir.join("edit.nleproject")).unwrap();
+        let expected_moved_media = std::fs::canonicalize(moved_dir.join("Media/ClipA.mov")).unwrap();
+        assert_eq!(
+            PathBuf::from(&moved_proj.media_assets[0].path),
+            expected_moved_media
+        );
+        assert_eq!(
+            PathBuf::from(&moved_proj.sequences[0].video_tracks[0].clips[0].media_path),
+            expected_moved_media
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

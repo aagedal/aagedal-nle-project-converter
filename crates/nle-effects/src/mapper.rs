@@ -246,6 +246,24 @@ where
     let mut unmapped_count = 0usize;
 
     for (key, acc) in groups {
+        if target_format == NleFormat::NleProject {
+            native_auto_count += 1;
+            effects.push(DetectedEffectGroup {
+                key,
+                match_name: acc.match_name,
+                display_name: acc.display_name,
+                category: acc.category,
+                media_kind: acc.media_kind,
+                clip_count: acc.clip_count,
+                sample_clips: acc.sample_clips,
+                has_keyframes: acc.has_keyframes,
+                fidelity: MappingFidelity::NativeAutomatic,
+                notes: "Preserved losslessly in Universal NLE Project (.nleproject).".into(),
+                available_targets: Vec::new(),
+                default_action: MappingAction::NativeConvert,
+            });
+            continue;
+        }
         // For likely third-party plugins (e.g. Neat Video DeNoise, Valhalla Reverb, BCC Blur),
         // check locally installed cross-NLE plugins BEFORE generic built-in catalog fallback so
         // installed plugins aren't swallowed by generic built-in rules.

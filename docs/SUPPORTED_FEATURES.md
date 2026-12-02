@@ -19,6 +19,7 @@ For technical wire-format details, see [PREMIERE_2026_SCHEMA.md](PREMIERE_2026_S
 | **FCP7 XML (XMEML)** | `.xml` | Yes | Yes | XMEML v4/v5. Reader auto-detects `<fcpxml>` inside `.xml`, parses `<generatoritem>` Basic Titles, Resolve `Slug` Adjustment/Fusion clips, `centerOffset` anchor points, `audiopan`, and multi-mono tracks. Writer auto-flattens nested/multicam clips. |
 | **CMX 3600 EDL** | `.edl` | Yes | Yes | Cuts, dissolves/wipes, `BL` gaps, `M2` retiming/reverse/freeze, `* FROM CLIP NAME:` / `* SOURCE FILE:`, Avid `* LOC:` & Resolve pipe markers, and `A1`–`A4` audio. |
 | **AAF** | `.aaf` | Yes | Experimental | Pure-Rust OLE2/CFB Structured Storage (v3/v4) AMWA AAF v1.1 reader & writer (`StrongObjectReferenceSet`, `NestedScope` multi-track video, fades, `OPDEF_AUDIO_GAIN`, `AspectRatio` PAR, multi-mono tracks). `.aaf` output is pending live Avid Media Composer / Pro Tools / Resolve import verification. |
+| **Universal NLE Project** | `.nleproject`, `.nleprojz` | Yes | Yes | Lossless versioned JSON (`.nleproject`) and ZIP bundle (`.nleprojz`) wrapping the canonical IR with portable relative-path auto-relinking and namespaced `extensions` (e.g. `aagedal.draft`). |
 
 ---
 
@@ -145,6 +146,9 @@ Legend: **R/W** = Read & Write · **R** = Read only · **W** = Write only · **P
 - **CLI (`nle-convert`)** *(macOS, Linux & Windows release binaries)*:
   - `inspect`: project summary, effect plan, `--target`, repeatable `--sequence`, `--missing-media`, `--save-preset`, `--json`.
   - `convert`: direct conversion with `--preset`, `--effect-policy`, repeatable `--relink FROM=TO`, `--project-name`, repeatable `--sequence`, `--flatten-nested`, `--extract-bundle-media`, `--no-bins`, `--no-unused-media`, `--no-markers`, `--no-clip-colors`, `--no-grades`, `--no-fx-markers`, and `--json`.
+  - `scan`: parallel `ffprobe` media folder scanner with `.srt` / Whisper `.json` transcript auto-pairing, `rotation_deg` probing, and overlapping timecode sync group detection (`--json`, `-o`, `--no-recursive`, `--extensions`, `--threads`).
+  - `assemble`: compiles declarative `DraftSpec` v1 JSON (file or stdin `-`) with full multicam, multi-track video/audio, J/L cuts, keyframed auto-ducking, titles, and deterministic transcript subtitle remapping into any writable NLE format or `.nleproject`/`.nleprojz` (`--manifest`, `--clamp`, `--strict`, `--validate-only`, `--flatten-nested`, `--dump-ir`, `--json`).
+  - `draft-schema`: emits Draft 2020-12 JSON Schema for `draft`, `manifest`, or `nleproject`.
   - `plugins`: scans and lists locally installed cross-NLE third-party plugins (`--all`, `--json`).
   - `demo`: generates a synthetic `.prproj` sample project for testing.
 

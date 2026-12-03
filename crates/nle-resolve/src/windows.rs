@@ -222,7 +222,9 @@ fn read_param_points(val_bytes: &[u8]) -> Option<Vec<(f64, f64)>> {
                             }
                         }
                     }
-                    pts.push((x, y));
+                    if x.is_finite() && y.is_finite() {
+                        pts.push((x, y));
+                    }
                 }
             }
             if !pts.is_empty() {
@@ -613,7 +615,7 @@ pub(crate) fn parse_node_windows(
                 for (fr, h_px) in &cloud_homographies {
                     let h_norm = homography_resolve_px_to_norm(h_px, frame_w, frame_h);
                     let (cx, cy, rx, ry, rot_deg) = decompose_homography_for_ellipse(
-                        &h_norm, cx0, cy0, rx0, ry0, frame_w, frame_h,
+                        &h_norm, cx0, cy0, rx0, ry0, rot0, frame_w, frame_h,
                     );
                     keyframes.push(MaskKeyframe {
                         time_sec: ((*fr - clip_in_frame) as f64 / clip_fps.max(1.0)).max(0.0),
@@ -731,7 +733,8 @@ pub(crate) fn parse_node_windows(
 
             let (corners0, feather0) = extract_quad(&base);
             let geom0 = MaskGeometry::Quad { corners: corners0 };
-            let (cx0, cy0, rx0, ry0, _rot0) = geom0.bounding_center_and_radii();
+            let (cx0, cy0, rx0, ry0, rot0) =
+                geom0.bounding_center_and_radii_in_frame(frame_w, frame_h);
 
             let mut keyframes = Vec::new();
             if !cloud_homographies.is_empty() {
@@ -739,7 +742,7 @@ pub(crate) fn parse_node_windows(
                 for (fr, h_px) in &cloud_homographies {
                     let h_norm = homography_resolve_px_to_norm(h_px, frame_w, frame_h);
                     let (cx, cy, rx, ry, rot_deg) = decompose_homography_for_ellipse(
-                        &h_norm, cx0, cy0, rx0, ry0, frame_w, frame_h,
+                        &h_norm, cx0, cy0, rx0, ry0, rot0, frame_w, frame_h,
                     );
                     keyframes.push(MaskKeyframe {
                         time_sec: ((*fr - clip_in_frame) as f64 / clip_fps.max(1.0)).max(0.0),
@@ -756,8 +759,8 @@ pub(crate) fn parse_node_windows(
                 keyframe_snaps.sort_by_key(|(fr, _)| *fr);
                 for (fr, snap) in &keyframe_snaps {
                     let (c, fe) = extract_quad(snap);
-                    let (cx, cy, rx, ry, rot_deg) =
-                        MaskGeometry::Quad { corners: c }.bounding_center_and_radii();
+                    let (cx, cy, rx, ry, rot_deg) = MaskGeometry::Quad { corners: c }
+                        .bounding_center_and_radii_in_frame(frame_w, frame_h);
                     keyframes.push(MaskKeyframe {
                         time_sec: ((*fr - clip_in_frame) as f64 / clip_fps.max(1.0)).max(0.0),
                         center_x: cx,
@@ -1576,15 +1579,24 @@ pub(crate) fn encode_window_corrector_fields(
                     ProtoField::bytes(6, encode_protobuf(&[ProtoField::bytes(2, f2_base)])),
                 ];
                 if homos.is_empty() && mask.keyframes.len() > 1 {
-                    let (cx0, cy0, rx0, ry0, _) = mask.geometry.bounding_center_and_radii();
+                    let (cx0, cy0, rx0, ry0, rot0) =
+                        mask.geometry.bounding_center_and_radii_in_frame(frame_w, frame_h);
                     for kf in &mask.keyframes {
                         let src_fr = (clip_in_frame + (kf.time_sec * fps).round() as i64).max(0);
                         let sx = if rx0 > 1e-6 { kf.radius_x / rx0 } else { 1.0 };
                         let sy = if ry0 > 1e-6 { kf.radius_y / ry0 } else { 1.0 };
+                        let d_rot = (kf.rotation_deg - rot0).to_radians();
+                        let (sin_r, cos_r) = d_rot.sin_cos();
                         let mut k_corners = [(0.5, 0.5); 4];
                         for (i, &(x, y)) in corners.iter().enumerate() {
-                            k_corners[i] =
-                                (kf.center_x + (x - cx0) * sx, kf.center_y + (y - cy0) * sy);
+                            let dx_px = (x - cx0) * sx * frame_w;
+                            let dy_px = (y - cy0) * sy * frame_h;
+                            let rx_px = dx_px * cos_r - dy_px * sin_r;
+                            let ry_px = dx_px * sin_r + dy_px * cos_r;
+                            k_corners[i] = (
+                                kf.center_x + rx_px / frame_w.max(1.0),
+                                kf.center_y + ry_px / frame_h.max(1.0),
+                            );
                         }
                         let f2_kf = encode_linear_snapshot(
                             &k_corners,
@@ -1632,7 +1644,8 @@ pub(crate) fn encode_window_corrector_fields(
                     ];
                     correctors.push(ProtoField::bytes(1, encode_protobuf(&c_fields)));
                 } else {
-                    let (cx, cy, rx, ry, rot_deg) = mask.geometry.bounding_center_and_radii();
+                    let (cx, cy, rx, ry, rot_deg) =
+                        mask.geometry.bounding_center_and_radii_in_frame(frame_w, frame_h);
                     let f2_base = encode_circle_snapshot(
                         cx,
                         cy,
@@ -1712,8 +1725,9 @@ fn translate_param_to_ofx(plugin_id: &str, p: &EffectParameter) -> Option<(Strin
     }
 
     if lower_plugin.contains("resolvefx.mosaicblur") {
-        if (plower == "pixelFrequency" || plower == "pixelfrequency" || plower == "num. tiles")
+        if (plower == "pixelfrequency" || plower == "num. tiles")
             && let Ok(v) = vtrim.parse::<f64>()
+            && v.is_finite()
         {
             return Some((
                 "pixelFrequency".to_string(),

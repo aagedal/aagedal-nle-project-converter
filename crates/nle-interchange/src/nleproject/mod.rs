@@ -117,18 +117,16 @@ pub fn parse_nleproject_str(input: &str) -> NleResult<Project> {
 
 /// Read an `.nleproject` (plain JSON) or `.nleprojz` (ZIP bundle) file into an `NleProjectDocument`.
 pub fn read_nleproject_document(path: &Path) -> NleResult<NleProjectDocument> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
     const MAX_NLEPROJECT_JSON_BYTES: usize = 256 * 1024 * 1024;
     let mut file = std::fs::File::open(path)?;
-    let raw_bytes = nle_core::read_to_end_bounded(
-        &mut file,
-        MAX_NLEPROJECT_JSON_BYTES,
-        ".nleproject / .nleprojz file",
-    )?;
-    let is_zip = raw_bytes.len() >= 4 && &raw_bytes[..4] == b"PK\x03\x04";
+    let mut magic = [0u8; 4];
+    let n = file.read(&mut magic)?;
+    let is_zip = n == 4 && &magic == b"PK\x03\x04";
+    file.seek(SeekFrom::Start(0))?;
 
     let mut doc = if is_zip {
-        let cursor = std::io::Cursor::new(raw_bytes);
-        let mut archive = zip::ZipArchive::new(cursor)
+        let mut archive = zip::ZipArchive::new(file)
             .map_err(|e| NleError::Archive(format!("Invalid .nleprojz archive: {e}")))?;
         let mut entry = archive.by_name(NLEPROJZ_MAIN_ENTRY).map_err(|_| {
             NleError::Archive(format!(
@@ -144,6 +142,11 @@ pub fn read_nleproject_document(path: &Path) -> NleResult<NleProjectDocument> {
         )?;
         parse_nleproject_document_str(&text)?
     } else {
+        let raw_bytes = nle_core::read_to_end_bounded(
+            &mut file,
+            MAX_NLEPROJECT_JSON_BYTES,
+            ".nleproject file",
+        )?;
         let text = String::from_utf8(raw_bytes)
             .map_err(|e| NleError::InvalidFormat(format!("Invalid UTF-8 in .nleproject: {e}")))?;
         parse_nleproject_document_str(&text)?
@@ -248,8 +251,12 @@ fn auto_relink_portable_media(
     };
     let base_dir = base_dir_owned.as_path();
     let mut remapped: HashMap<String, String> = HashMap::new();
+    let mut remapped_by_id: HashMap<String, String> = HashMap::new();
     for asset in &mut project.media_assets {
-        if !asset.path.is_empty() && Path::new(&asset.path).exists() {
+        if !asset.path.is_empty()
+            && nle_core::local_media_probe_allowed(Path::new(&asset.path))
+            && Path::new(&asset.path).exists()
+        {
             continue;
         }
         let Some(pref) = media_index.get(&asset.id) else {
@@ -262,19 +269,30 @@ fn auto_relink_portable_media(
             continue;
         }
         let candidate = normalize_lexical_path(&base_dir.join(rel));
-        if candidate.exists() {
-            let new_path = std::fs::canonicalize(&candidate)
-                .unwrap_or(candidate)
-                .to_string_lossy()
-                .into_owned();
-            if !asset.path.is_empty() {
-                remapped.insert(asset.path.clone(), new_path.clone());
-            }
-            asset.path = new_path;
+        if !nle_core::local_media_probe_allowed(&candidate) {
+            continue;
         }
+        let Ok(meta) = std::fs::metadata(&candidate) else {
+            continue;
+        };
+        if let Some(expected_size) = pref.file_size_bytes
+            && meta.is_file()
+            && meta.len() != expected_size
+        {
+            continue;
+        }
+        let new_path = std::fs::canonicalize(&candidate)
+            .unwrap_or(candidate)
+            .to_string_lossy()
+            .into_owned();
+        if !asset.path.is_empty() {
+            remapped.insert(asset.path.clone(), new_path.clone());
+        }
+        remapped_by_id.insert(asset.id.clone(), new_path.clone());
+        asset.path = new_path;
     }
 
-    if remapped.is_empty() {
+    if remapped.is_empty() && remapped_by_id.is_empty() {
         return;
     }
 
@@ -285,7 +303,10 @@ fn auto_relink_portable_media(
             .chain(seq.audio_tracks.iter_mut())
         {
             for clip in &mut tr.clips {
-                if let Some(new_path) = remapped.get(&clip.media_path) {
+                if let Some(new_path) = remapped_by_id
+                    .get(&clip.media_id)
+                    .or_else(|| remapped.get(&clip.media_path))
+                {
                     clip.media_path = new_path.clone();
                 }
             }

@@ -1488,6 +1488,10 @@ pub fn parse_settings_format_hint(xml: &str) -> Option<(u32, u32, f64)> {
 /// Parse Avid format strings like `"HD 1080i/50"`, `"1080i//50"`, `"HD 1080p/25"`, `"UHD 2160p/23.976"`, `"HD 720p/59.94"`.
 pub fn parse_avid_format_string(raw: &str) -> Option<(u32, u32, f64)> {
     let s = raw.trim().to_ascii_lowercase();
+    let has_token = |needle: &str| {
+        s.split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| tok == needle)
+    };
     let (w, h, interlaced) = if s.contains("2160") {
         (3840, 2160, false)
     } else if s.contains("1080i") {
@@ -1496,10 +1500,10 @@ pub fn parse_avid_format_string(raw: &str) -> Option<(u32, u32, f64)> {
         (1920, 1080, false)
     } else if s.contains("720") {
         (1280, 720, false)
-    } else if s.contains("pal") || s.contains("576") {
-        (720, 576, s.contains('i'))
-    } else if s.contains("ntsc") || s.contains("486") {
-        (720, 486, s.contains('i'))
+    } else if has_token("pal") || has_token("576i") || has_token("576p") || has_token("576") {
+        (720, 576, has_token("576i") || s.contains("pal/50") || s.contains("25i"))
+    } else if has_token("ntsc") || has_token("486i") || has_token("486p") || has_token("486") {
+        (720, 486, has_token("486i") || s.contains("ntsc/59") || s.contains("30i"))
     } else {
         return None;
     };

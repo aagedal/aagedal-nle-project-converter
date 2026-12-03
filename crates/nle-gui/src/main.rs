@@ -253,6 +253,10 @@ fn main() {
 
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
+                    if let Some(view) = cx.try_global::<MainWindowRef>().map(|m| m.view.clone()) {
+                        view.update(cx, |app, cx| app.enqueue_pending_settings_for_quit(cx));
+                    }
+                    let _ = settings::flush_queued_settings_save();
                     cx.quit();
                 }
             })

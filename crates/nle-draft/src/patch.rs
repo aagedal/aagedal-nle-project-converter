@@ -418,10 +418,31 @@ fn apply_patch_to_project_inner(
                 .unwrap_or(0)
                 + 1;
 
+            let mut claimed_v_indices: BTreeSet<usize> = sp
+                .add_video_tracks
+                .iter()
+                .filter_map(|vt| vt.index)
+                .collect();
+            let mut claimed_a_indices: BTreeSet<usize> = sp
+                .add_audio_tracks
+                .iter()
+                .filter_map(|at| at.index)
+                .chain(
+                    sp.add_video_tracks
+                        .iter()
+                        .flat_map(|vt| vt.clips.iter())
+                        .filter_map(|c| c.audio_track),
+                )
+                .collect();
+
             let mut resolved_v_tracks = Vec::with_capacity(sp.add_video_tracks.len());
             for (vt_i, vt) in sp.add_video_tracks.iter().enumerate() {
                 let mut cloned = vt.clone();
                 if cloned.index.is_none() {
+                    while claimed_v_indices.contains(&next_v_idx) {
+                        next_v_idx += 1;
+                    }
+                    claimed_v_indices.insert(next_v_idx);
                     cloned.index = Some(next_v_idx);
                     next_v_idx += 1;
                 }
@@ -429,7 +450,11 @@ fn apply_patch_to_project_inner(
                 for (c_i, clip) in cloned.clips.iter_mut().enumerate() {
                     if clip.audio && clip.audio_track.is_none() {
                         let a_idx = *auto_audio_track_idx.get_or_insert_with(|| {
+                            while claimed_a_indices.contains(&next_a_idx) {
+                                next_a_idx += 1;
+                            }
                             let idx = next_a_idx;
+                            claimed_a_indices.insert(idx);
                             next_a_idx += 1;
                             idx
                         });
@@ -469,6 +494,10 @@ fn apply_patch_to_project_inner(
             for (at_i, at) in sp.add_audio_tracks.iter().enumerate() {
                 let mut cloned = at.clone();
                 if cloned.index.is_none() {
+                    while claimed_a_indices.contains(&next_a_idx) {
+                        next_a_idx += 1;
+                    }
+                    claimed_a_indices.insert(next_a_idx);
                     cloned.index = Some(next_a_idx);
                     next_a_idx += 1;
                 }
@@ -652,11 +681,16 @@ fn apply_patch_to_project_inner(
                             let sf = raw_sf.max(0);
                             let ef = raw_ef.max(sf + 1);
                             if !seg.text.trim().is_empty() {
+                                let wrapped = crate::transcript::wrap_text(
+                                    &seg.text,
+                                    pst.track.max_chars_per_line,
+                                    pst.track.max_lines,
+                                );
                                 cues.push(SubtitleCue {
                                     id: format!("sub-p{p_idx}-{st_i}-{cue_num:04}"),
                                     start_frame: sf,
                                     end_frame: ef,
-                                    text: seg.text,
+                                    text: wrapped,
                                     enabled: true,
                                     style_override: None,
                                 });
@@ -688,6 +722,12 @@ fn apply_patch_to_project_inner(
             }
 
             cues.sort_by_key(|c| (c.start_frame, c.end_frame));
+            for i in 1..cues.len() {
+                if cues[i].start_frame < cues[i - 1].end_frame {
+                    cues[i - 1].end_frame = cues[i].start_frame;
+                }
+            }
+            cues.retain(|c| c.end_frame > c.start_frame);
             let target_seq = &mut project.sequences[target_idx];
             let next_st_idx = target_seq
                 .subtitle_tracks
@@ -1211,14 +1251,15 @@ fn build_unified_manifest(
     media_root: &Path,
 ) -> (MediaManifest, HashMap<String, String>) {
     let mut assets: Vec<AssetEntry> = Vec::new();
-    let mut seen_abs: BTreeSet<String> = BTreeSet::new();
+    let mut asset_idx_by_abs: HashMap<String, usize> = HashMap::new();
     let mut existing_path_to_id: HashMap<String, String> = HashMap::new();
 
     for a in &project.media_assets {
         let norm_abs = a.path.replace('\\', "/");
         if !norm_abs.is_empty() {
-            existing_path_to_id.insert(norm_abs.to_ascii_lowercase(), a.id.clone());
-            seen_abs.insert(norm_abs.to_ascii_lowercase());
+            let key = norm_abs.to_ascii_lowercase();
+            existing_path_to_id.insert(key.clone(), a.id.clone());
+            asset_idx_by_abs.entry(key).or_insert(assets.len());
         }
         let rel_path = Path::new(&a.path)
             .strip_prefix(media_root)
@@ -1271,7 +1312,12 @@ fn build_unified_manifest(
                 .to_string_lossy()
                 .replace('\\', "/")
                 .to_ascii_lowercase();
-            if seen_abs.insert(abs) {
+            if let Some(&idx) = asset_idx_by_abs.get(&abs) {
+                if assets[idx].transcript.is_none() && entry.transcript.is_some() {
+                    assets[idx].transcript = entry.transcript.clone();
+                }
+            } else {
+                asset_idx_by_abs.insert(abs, assets.len());
                 assets.push(entry.clone());
             }
         }

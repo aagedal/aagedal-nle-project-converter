@@ -528,6 +528,10 @@ pub fn write_kdenlive_file(
                             let fps_scale = seq_fps_f / src_fps.as_f64().max(1.0);
                             let in_seq_f =
                                 ((clip.source_in_frame.max(0) as f64) * fps_scale).round() as i64;
+                            let out_seq_f =
+                                ((clip.source_out_frame.max(clip.source_in_frame.max(0)) as f64)
+                                    * fps_scale)
+                                    .round() as i64;
                             let is_freeze = clip.speed_percent.abs() < 1e-4
                                 && clip.speed_keyframes.is_empty();
                             let is_speed_ramp = clip.speed_keyframes.len() >= 2;
@@ -598,7 +602,8 @@ pub fn write_kdenlive_file(
                                 let warped_in = if spd > 0.0 {
                                     (in_seq_f as f64 / abs_spd).round() as i64
                                 } else {
-                                    0
+                                    ((asset_dur.saturating_sub(out_seq_f)).max(0) as f64 / abs_spd)
+                                        .round() as i64
                                 };
                                 let warped_out = (warped_in + dur - 1).max(warped_in);
                                 let warped_len = ((asset_dur as f64 / abs_spd).ceil() as i64)
@@ -1995,7 +2000,16 @@ fn render_ass_subtitles(
     fps: Rational,
 ) -> String {
     let fps_f = fps.as_f64().max(1.0);
-    let font = track.style.font_family.as_deref().unwrap_or("Arial");
+    let raw_font = track.style.font_family.as_deref().unwrap_or("Arial");
+    let font_clean: String = raw_font
+        .chars()
+        .filter(|&c| c != ',' && c != '\r' && c != '\n')
+        .collect();
+    let font = if font_clean.trim().is_empty() {
+        "Arial"
+    } else {
+        font_clean.trim()
+    };
     let size = track.style.font_size.unwrap_or(60.0) * (height as f64 / 1080.0);
     let primary = rgb_to_ass_color(track.style.color_rgb.unwrap_or([255, 255, 255]));
     let back = rgb_to_ass_color(track.style.background_rgb.unwrap_or([0, 0, 0]));
@@ -2035,7 +2049,7 @@ fn render_ass_subtitles(
         }
         let st = format_ass_timestamp(cue.start_frame as f64 / fps_f);
         let en = format_ass_timestamp(cue.end_frame as f64 / fps_f);
-        let text = cue.text.replace('\n', "\\N");
+        let text = cue.text.replace('\r', "").replace('\n', "\\N");
         out.push_str(&format!("Dialogue: 0,{st},{en},Default,,0,0,0,,{text}\n"));
     }
     out

@@ -72,6 +72,10 @@ pub fn decode_virtual_audio_track(hex: &str) -> Option<(u32, u32)> {
                     let (stream_idx, chan_in_stream) = unpack_resolve_channel_word(ch0_raw);
                     if count >= 6 {
                         chan_in_stream
+                    } else if count > 1 && stream_idx > 1 && chan_in_stream == 1 {
+                        // Multiple multi-channel streams (e.g. stereo pairs): stream N starts at (N-1)*count + 1
+                        ((stream_idx.saturating_sub(1)).saturating_mul(count) + chan_in_stream)
+                            .max(1)
                     } else {
                         (stream_idx.saturating_sub(1) + chan_in_stream).max(1)
                     }

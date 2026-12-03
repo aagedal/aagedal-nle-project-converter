@@ -74,6 +74,10 @@ impl Rational {
             Rational::FPS_50,
             Rational::FPS_59_94,
             Rational::FPS_60,
+            Rational {
+                num: 120000,
+                den: 1001,
+            },
             Rational { num: 120, den: 1 },
         ];
         for &rate in KNOWN {
@@ -285,6 +289,38 @@ pub fn timecode_to_frames(tc: &str, fps: Rational) -> Option<i64> {
     }
 }
 
+/// Convert a frame count from `from_fps` to `to_fps` with overflow-safe rounding.
+pub fn convert_frames(frames: i64, from_fps: Rational, to_fps: Rational) -> i64 {
+    if frames == 0 || from_fps == to_fps {
+        return frames;
+    }
+    if from_fps.num <= 0 || from_fps.den <= 0 || to_fps.num <= 0 || to_fps.den <= 0 {
+        return frames;
+    }
+    let den_opt = (from_fps.num as i128).checked_mul(to_fps.den as i128);
+    let num_opt = (frames as i128)
+        .checked_mul(to_fps.num as i128)
+        .and_then(|v| v.checked_mul(from_fps.den as i128));
+    if let (Some(num), Some(den)) = (num_opt, den_opt)
+        && den > 0
+    {
+        let rounded = if num >= 0 {
+            num.saturating_add(den / 2) / den
+        } else {
+            num.saturating_sub(den / 2) / den
+        };
+        return rounded.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+    }
+    // Fallback when intermediate 128-bit products exceed i128 range.
+    let approx = (frames as f64) * (to_fps.as_f64() / from_fps.as_f64());
+    if !approx.is_finite() {
+        return if frames >= 0 { i64::MAX } else { i64::MIN };
+    }
+    approx
+        .round()
+        .clamp(i64::MIN as f64, i64::MAX as f64) as i64
+}
+
 fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
     while b != 0 {
         let t = b;
@@ -434,5 +470,22 @@ mod tests {
             den: i64::MAX,
         };
         assert_eq!(huge_unit.frames_to_adobe_ticks(1), ADOBE_TICKS_PER_SECOND);
+
+        // Overflowing 3-way i128 products in convert_frames must saturate safely without panicking
+        let clamped = convert_frames(
+            i64::MAX,
+            Rational::new(1, 1001),
+            Rational::new(i64::MAX, 1),
+        );
+        assert_eq!(clamped, i64::MAX);
+
+        // 119.88 fps snaps to canonical 120000/1001
+        assert_eq!(
+            Rational::from_fps_approx(119.88),
+            Rational {
+                num: 120000,
+                den: 1001
+            }
+        );
     }
 }

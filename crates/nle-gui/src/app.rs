@@ -1379,7 +1379,37 @@ impl ConverterApp {
                 return;
             };
 
-            let output_path = ensure_file_extension(handle.path().to_path_buf(), expected_exts, ext);
+            let chosen_path = handle.path().to_path_buf();
+            let output_path = ensure_file_extension(chosen_path.clone(), expected_exts, ext);
+            let same_as_source = source_archive_path.as_deref().is_some_and(|src| {
+                let norm_src = std::fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
+                let norm_out = std::fs::canonicalize(&output_path).unwrap_or_else(|_| output_path.clone());
+                norm_src == norm_out
+            });
+            if same_as_source {
+                let _ = this.update(cx, |this, cx| {
+                    this.busy = false;
+                    this.busy_label = None;
+                    this.error_msg = Some(
+                        "Cannot overwrite the currently open source project file in place. Choose a different output filename."
+                            .into(),
+                    );
+                    cx.notify();
+                });
+                return;
+            }
+            if output_path != chosen_path && output_path.exists() {
+                let _ = this.update(cx, |this, cx| {
+                    this.busy = false;
+                    this.busy_label = None;
+                    this.error_msg = Some(format!(
+                        "Refusing to overwrite existing file '{}' after appending extension '.{ext}'. Choose the file explicitly or pick a different name.",
+                        output_path.display()
+                    ));
+                    cx.notify();
+                });
+                return;
+            }
             let remembered_path = output_path.clone();
 
             // Clone `Project` only after the user confirms a save destination, and hand

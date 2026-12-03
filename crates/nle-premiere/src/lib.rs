@@ -2975,4 +2975,175 @@ mod tests {
         let nan_tracker = masks::encode_aemask2_tracker_frame(&nan_mat, 0.5, 0.5);
         assert!(masks::decode_aemask2_tracker_frame(&nan_tracker).is_none());
     }
+
+    #[test]
+    fn roundtrips_default_alpha_opacity_masks_untrimmed_keyframes_and_stereo_ch34() {
+        use nle_core::*;
+        use std::collections::BTreeMap;
+        let mut proj = Project {
+            name: "HighFixesRT".into(),
+            source_format: NleFormat::PremierePro,
+            media_assets: vec![MediaAsset {
+                id: "m1".into(),
+                name: "Overlay.mov".into(),
+                path: "/media/Overlay.mov".into(),
+                proxy_path: None,
+                media_kind: MediaKind::Video,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 250,
+                source_tc_frame: 0,
+                source_tc_string: "00:00:00:00".into(),
+                audio_channels: 4,
+                audio_sample_rate: 48_000,
+                audio_track_mappings: Vec::new(),
+                color_space: None,
+                video_codec: None,
+                audio_codec: None,
+                alpha_mode: AlphaMode::Default,
+                data_levels: DataLevels::Auto,
+                pixel_aspect_ratio: None,
+                rotation_deg: None,
+                metadata: BTreeMap::new(),
+                custom_metadata: BTreeMap::new(),
+            }],
+            sequences: vec![Sequence {
+                id: "s1".into(),
+                name: "Main".into(),
+                kind: SequenceKind::Timeline,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 175,
+                start_tc_frame: 0,
+                mark_in: None,
+                mark_out: None,
+                video_tracks: vec![Track {
+                    index: 1,
+                    kind: TrackKind::Video,
+                    name: "V1".into(),
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 0,
+                    output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
+                    clips: vec![Clip {
+                        id: "v1".into(),
+                        name: "Overlay".into(),
+                        media_id: "m1".into(),
+                        media_path: "/media/Overlay.mov".into(),
+                        media_kind: MediaKind::Video,
+                        start_frame: 50,  // 2.0s on timeline
+                        end_frame: 175,   // 7.0s on timeline (5.0s duration)
+                        source_in_frame: 0, // untrimmed!
+                        source_out_frame: 125,
+                        source_fps: Rational::FPS_25,
+                        source_width: 1920,
+                        source_height: 1080,
+                        opacity: 100.0,
+                        opacity_keyframes: vec![
+                            ScalarKeyframe {
+                                time_sec: 2.0,
+                                value: 25.0,
+                            },
+                            ScalarKeyframe {
+                                time_sec: 4.0,
+                                value: 90.0,
+                            },
+                        ],
+                        effects: vec![EffectInstance {
+                            id: "op-mask".into(),
+                            match_name: "AE.ADBE Opacity".into(),
+                            display_name: "Opacity".into(),
+                            category: EffectCategory::Transform,
+                            media_kind: TrackKind::Video,
+                            is_intrinsic: true,
+                            is_animated: false,
+                            enabled: true,
+                            parameters: Vec::new(),
+                            masks: vec![MaskLayer {
+                                name: "Mask (1)".into(),
+                                blend_mode: MaskBlendMode::Add,
+                                inverted: false,
+                                enabled: true,
+                                opacity: 100.0,
+                                feather: 0.01,
+                                expansion: 0.0,
+                                geometry: MaskGeometry::Ellipse {
+                                    center_x: 0.5,
+                                    center_y: 0.5,
+                                    radius_x: 0.2,
+                                    radius_y: 0.2,
+                                    rotation_deg: 0.0,
+                                },
+                                keyframes: Vec::new(),
+                            }],
+                        }],
+                        ..Default::default()
+                    }],
+                    transitions: Vec::new(),
+                    markers: Vec::new(),
+                }],
+                audio_tracks: vec![Track {
+                    index: 1,
+                    kind: TrackKind::Audio,
+                    name: "A1".into(),
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 2,
+                    output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
+                    clips: vec![Clip {
+                        id: "a1".into(),
+                        name: "Overlay Ch3-4".into(),
+                        media_id: "m1".into(),
+                        media_path: "/media/Overlay.mov".into(),
+                        media_kind: MediaKind::Audio,
+                        audio_channel: 3,
+                        start_frame: 50,
+                        end_frame: 175,
+                        source_in_frame: 0,
+                        source_out_frame: 125,
+                        source_fps: Rational::FPS_25,
+                        ..Default::default()
+                    }],
+                    transitions: Vec::new(),
+                    markers: Vec::new(),
+                }],
+                subtitle_tracks: Vec::new(),
+                audio_buses: Vec::new(),
+                markers: Vec::new(),
+                metadata: BTreeMap::new(),
+            }],
+            ..Default::default()
+        };
+        proj.media_assets[0].alpha_mode = AlphaMode::Default;
+
+        let (xml, _rep) = build_prproj_xml(&proj, &ConversionOptions::default()).expect("build");
+        assert!(xml.contains("<IgnoreAlpha>false</IgnoreAlpha>"));
+        let reread = parse_prproj_xml(&xml, "HighFixesRT").expect("reread");
+        // 1. AlphaMode::Default preserved
+        assert_eq!(reread.media_assets[0].alpha_mode, AlphaMode::Default);
+        let v = &reread.sequences[0].video_tracks[0].clips[0];
+        // 2. Untrimmed clip keyframes stay at [2.0s, 4.0s] (not misclassified as timeline-domain [0s, 2s])
+        assert_eq!(v.opacity_keyframes.len(), 2);
+        assert!((v.opacity_keyframes[0].time_sec - 2.0).abs() < 1e-2);
+        assert!((v.opacity_keyframes[1].time_sec - 4.0).abs() < 1e-2);
+        // 3. Opacity mask survived round-trip
+        assert!(
+            v.effects
+                .iter()
+                .any(|e| e.match_name == "AE.ADBE Opacity" && !e.masks.is_empty()),
+            "expected Opacity mask to round-trip"
+        );
+        // 4. Stereo audio clip on Ch 3-4 stayed stereo (not forced to Mono)
+        assert_eq!(reread.sequences[0].audio_tracks[0].audio_channels, 2);
+    }
 }

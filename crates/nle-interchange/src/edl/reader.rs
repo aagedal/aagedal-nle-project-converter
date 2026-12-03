@@ -5,7 +5,6 @@ use nle_core::{
     frames_to_timecode, timecode_to_frames,
 };
 use std::collections::{BTreeMap, HashMap};
-use std::fs;
 use std::path::Path;
 use uuid::Uuid;
 
@@ -23,7 +22,7 @@ impl ProjectReader for EdlReader {
 
 /// Read a CMX 3600 `.edl` file into the canonical `Project` IR.
 pub fn read_edl_file(path: &Path) -> NleResult<Project> {
-    let raw = fs::read_to_string(path)?;
+    let raw = crate::read_file_string_bounded(path, ".edl file")?;
     let default_name = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -39,7 +38,7 @@ pub fn parse_edl_str(raw: &str, default_name: &str) -> NleResult<Project> {
     let lines: Vec<&str> = raw.lines().collect();
 
     let mut title = default_name.to_string();
-    let mut is_drop_frame = false;
+    let mut fcm_drop_frame: Option<bool> = None;
     let mut explicit_fps: Option<Rational> = None;
 
     // Pass 1: Read headers & detect frame rate hints
@@ -56,8 +55,10 @@ pub fn parse_edl_str(raw: &str, default_name: &str) -> NleResult<Project> {
             }
         } else if let Some(rest) = strip_prefix_ci(trimmed, "FCM:") {
             let mode = rest.trim().to_ascii_uppercase();
-            if mode.contains("DROP") && !mode.contains("NON") {
-                is_drop_frame = true;
+            if mode.contains("NON") {
+                fcm_drop_frame = Some(false);
+            } else if mode.contains("DROP") {
+                fcm_drop_frame = Some(true);
             }
         } else if let Some(rest) = strip_prefix_ci(trimmed, "* FPS:")
             .or_else(|| strip_prefix_ci(trimmed, "* FRAME RATE:"))
@@ -93,7 +94,7 @@ pub fn parse_edl_str(raw: &str, default_name: &str) -> NleResult<Project> {
         }
     }
 
-    let effective_df = is_drop_frame || saw_semicolon_tc;
+    let effective_df = fcm_drop_frame.unwrap_or(saw_semicolon_tc);
     let seq_fps = infer_edl_fps(
         explicit_fps,
         effective_df,
@@ -903,5 +904,22 @@ FCM: DROP FRAME
         let clip = &seq.video_tracks[0].clips[0];
         // At 29.97 DF, 01:00:00;00 -> 01:01:00;02 drops frames 00 and 01 at minute 1, so duration is 1800 frames (not 1802)
         assert_eq!(clip.end_frame - clip.start_frame, 1800);
+    }
+
+    #[test]
+    fn fcm_non_drop_frame_not_hijacked_by_source_semicolon() {
+        let edl = "\
+TITLE: NDF With Source DF
+FCM: NON-DROP FRAME
+* FPS: 29.97
+
+001  A001     V     C        01:00:00;00 01:01:00;02 01:00:00:00 01:01:00:02
+* FROM CLIP NAME: A001.mov
+";
+        let project = parse_edl_str(edl, "NDF").expect("parse NDF EDL");
+        let clip = &project.sequences[0].video_tracks[0].clips[0];
+        // Record side is NDF (colon), so 01:00:00:00 -> 01:01:00:02 is 1802 frames, while source semicolon stays DF (1800)
+        assert_eq!(clip.end_frame - clip.start_frame, 1802);
+        assert_eq!(clip.source_out_frame - clip.source_in_frame, 1800);
     }
 }

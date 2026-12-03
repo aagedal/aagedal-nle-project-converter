@@ -721,7 +721,8 @@ pub fn parse_filter_masks<'a>(
             }
         };
 
-        let (cx0, cy0, rx0, ry0, _) = geometry.bounding_center_and_radii();
+        let (cx0, cy0, rx0, ry0, rot0) =
+            geometry.bounding_center_and_radii_in_frame(frame_w, frame_h);
         let ticks_to_sec = |t: i64| -> f64 {
             ((t - clip_in_ticks) as f64 / (ADOBE_TICKS_PER_SECOND as f64 * speed_factor.max(1e-4)))
                 .max(0.0)
@@ -755,7 +756,7 @@ pub fn parse_filter_masks<'a>(
                 mat3_mul(&tf.m1_row, &m_base_inv)
             };
             let (cx, cy, rx, ry, rot_deg) =
-                decompose_homography_for_ellipse(&h_rel, cx0, cy0, rx0, ry0, frame_w, frame_h);
+                decompose_homography_for_ellipse(&h_rel, cx0, cy0, rx0, ry0, rot0, frame_w, frame_h);
             kf_map.insert(
                 *t,
                 MaskKeyframe {
@@ -804,7 +805,7 @@ pub fn parse_filter_masks<'a>(
                 let m_frame = premiere_mask_transform_matrix(p, a, sw, sh, rot, frame_w, frame_h);
                 let h_rel = mat3_mul(&m_frame, &m_base_inv);
                 let (cx, cy, rx, ry, rot_deg) =
-                    decompose_homography_for_ellipse(&h_rel, cx0, cy0, rx0, ry0, frame_w, frame_h);
+                    decompose_homography_for_ellipse(&h_rel, cx0, cy0, rx0, ry0, rot0, frame_w, frame_h);
                 kf_map.insert(
                     t,
                     MaskKeyframe {
@@ -852,7 +853,12 @@ pub struct PremiereMaskXmlEmit {
     pub xml_objects: Vec<String>,
 }
 
+fn finite_or(v: f64, default: f64) -> f64 {
+    if v.is_finite() { v } else { default }
+}
+
 fn fmt_f64(v: f64) -> String {
+    let v = finite_or(v, 0.0);
     if v.abs() < 1e-12 {
         "0.".to_string()
     } else {
@@ -1007,7 +1013,8 @@ pub fn build_aemask2_subcomponent(
         return None;
     }
     let verts = mask.geometry.to_bezier_vertices(frame_w, frame_h)?;
-    let (cx0, cy0, rx0, ry0, rot0) = mask.geometry.bounding_center_and_radii();
+    let (cx0, cy0, rx0, ry0, rot0) =
+        mask.geometry.bounding_center_and_radii_in_frame(frame_w, frame_h);
     let mask_type_code = match mask.geometry {
         MaskGeometry::Ellipse { .. } => 1,
         MaskGeometry::Quad { .. } => 2,
@@ -1021,10 +1028,21 @@ pub fn build_aemask2_subcomponent(
         MaskBlendMode::Intersect => 2,
     };
 
-    let path_bin = encode_aemask2_path(&verts, true);
+    let is_closed = match &mask.geometry {
+        MaskGeometry::Bezier { closed, .. } => *closed,
+        _ => true,
+    };
+    let path_bin = encode_aemask2_path(&verts, is_closed);
     let path_b64 = base64::engine::general_purpose::STANDARD.encode(&path_bin);
 
+    let cx0 = finite_or(cx0, 0.5);
+    let cy0 = finite_or(cy0, 0.5);
+    let rx0 = finite_or(rx0, 0.25);
+    let ry0 = finite_or(ry0, 0.25);
+    let rot0 = finite_or(rot0, 0.0);
+
     let sec_to_ticks = |sec: f64| -> i64 {
+        let sec = finite_or(sec, 0.0);
         clip_in_ticks
             + (sec * speed_factor.max(1e-4) * ADOBE_TICKS_PER_SECOND as f64).round() as i64
     };
@@ -1035,9 +1053,12 @@ pub fn build_aemask2_subcomponent(
     let tracker_kfs_str = if has_homographies {
         let mut s = String::new();
         for kf in &mask.keyframes {
-            let h = kf
+            let mut h = kf
                 .homography
                 .unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+            if !h.iter().all(|v| v.is_finite()) {
+                h = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+            }
             let raw = encode_aemask2_tracker_frame(&h, cx0, cy0);
             let b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
             let ticks = sec_to_ticks(kf.time_sec);
@@ -1054,22 +1075,26 @@ pub fn build_aemask2_subcomponent(
         let mut shk = String::new();
         let mut rk = String::new();
         for kf in &mask.keyframes {
+            if !kf.time_sec.is_finite() {
+                continue;
+            }
             let t = sec_to_ticks(kf.time_sec);
+            let kcx = finite_or(kf.center_x, cx0);
+            let kcy = finite_or(kf.center_y, cy0);
             pk.push_str(&format!(
-                "{t},{:.6}:{:.6},0,0,0,0.16666666666666666,0,0.16666666666666666,5,4,0,0,0,0;",
-                kf.center_x, kf.center_y
+                "{t},{kcx:.6}:{kcy:.6},0,0,0,0.16666666666666666,0,0.16666666666666666,5,4,0,0,0,0;"
             ));
-            let sw = if rx0 > 1e-6 {
+            let sw = if rx0 > 1e-6 && kf.radius_x.is_finite() {
                 (kf.radius_x / rx0 * 100.0).clamp(1.0, 1000.0)
             } else {
                 100.0
             };
-            let sh = if ry0 > 1e-6 {
+            let sh = if ry0 > 1e-6 && kf.radius_y.is_finite() {
                 (kf.radius_y / ry0 * 100.0).clamp(1.0, 1000.0)
             } else {
                 100.0
             };
-            let drot = kf.rotation_deg - rot0;
+            let drot = finite_or(kf.rotation_deg, rot0) - rot0;
             swk.push_str(&format!(
                 "{t},{sw:.6},0,0,0,0.16666666666666666,0,0.16666666666666666;"
             ));
@@ -1085,8 +1110,9 @@ pub fn build_aemask2_subcomponent(
         (None, None, None, None)
     };
 
-    let feather_px = (mask.feather * frame_w).clamp(0.0, 500.0);
-    let expansion_px = (mask.expansion * frame_w).clamp(-500.0, 500.0);
+    let feather_px = (finite_or(mask.feather, 0.0) * frame_w).clamp(0.0, 500.0);
+    let expansion_px = (finite_or(mask.expansion, 0.0) * frame_w).clamp(-500.0, 500.0);
+    let opacity_pct = finite_or(mask.opacity, 100.0).clamp(0.0, 100.0);
     let tracked_flag = if has_homographies { "true" } else { "false" };
 
     let mut objs = Vec::new();
@@ -1303,7 +1329,7 @@ pub fn build_aemask2_subcomponent(
             15,
             "Opacity",
             FLOAT_CID,
-            &fmt_f64(mask.opacity),
+            &fmt_f64(opacity_pct),
             None,
             None,
             false,

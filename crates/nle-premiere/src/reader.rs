@@ -37,7 +37,12 @@ fn is_synthetic_media_node(media: Node<'_, '_>) -> bool {
         && !path.contains('/')
         && !path.contains('\\')
 }
-use roxmltree::{Document, Node};
+use roxmltree::{Document, Node, ParsingOptions};
+
+const SAFE_XML_OPTIONS: ParsingOptions = ParsingOptions {
+    allow_dtd: false,
+    nodes_limit: 4_000_000,
+};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::path::Path;
@@ -83,7 +88,9 @@ pub fn read_prproj_file(path: &Path) -> NleResult<Project> {
 
 /// Parse decompressed `<PremiereData>` XML text directly into a `Project`.
 pub fn parse_prproj_xml(xml_text: &str, project_name: &str) -> NleResult<Project> {
-    let doc = Document::parse(xml_text).map_err(|e| NleError::Xml(e.to_string()))?;
+    let cleaned = nle_core::strip_safe_xml_doctype(xml_text)?;
+    let doc = Document::parse_with_options(&cleaned, SAFE_XML_OPTIONS)
+        .map_err(|e| NleError::Xml(e.to_string()))?;
     let root = doc.root_element();
     if root.tag_name().name() != "PremiereData" {
         return Err(NleError::InvalidFormat(format!(
@@ -201,13 +208,16 @@ pub fn parse_prproj_xml(xml_text: &str, project_name: &str) -> NleResult<Project
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
             {
-                let stem = std::path::Path::new(&ppath)
+                let norm_ppath = ppath.replace('\\', "/");
+                let stem_lower = std::path::Path::new(&norm_ppath)
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .unwrap_or("")
-                    .trim_end_matches("_Proxy")
-                    .trim_end_matches("-proxy")
                     .to_ascii_lowercase();
+                let stem = stem_lower
+                    .trim_end_matches("_proxy")
+                    .trim_end_matches("-proxy")
+                    .to_string();
                 if !stem.is_empty() {
                     proxy_by_stem.entry(stem).or_insert(ppath);
                 }
@@ -232,7 +242,8 @@ pub fn parse_prproj_xml(xml_text: &str, project_name: &str) -> NleResult<Project
     if !proxy_by_stem.is_empty() {
         for asset in media_map.values_mut() {
             if asset.proxy_path.is_none() && !asset.path.is_empty() {
-                let stem = std::path::Path::new(&asset.path)
+                let norm_apath = asset.path.replace('\\', "/");
+                let stem = std::path::Path::new(&norm_apath)
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .unwrap_or("")
@@ -360,7 +371,10 @@ fn extract_custom_metadata_schema(root: Node<'_, '_>) -> BTreeMap<String, String
     let Some(raw_xml) = schema_node.text().filter(|s| !s.trim().is_empty()) else {
         return schema;
     };
-    let Ok(doc) = Document::parse(raw_xml) else {
+    let Ok(cleaned) = nle_core::strip_safe_xml_doctype(raw_xml) else {
+        return schema;
+    };
+    let Ok(doc) = Document::parse_with_options(&cleaned, SAFE_XML_OPTIONS) else {
         return schema;
     };
     for prop in doc
@@ -1032,7 +1046,7 @@ fn extract_video_stream_alpha_mode(vs: Node<'_, '_>) -> AlphaMode {
     match child_text(vs, "AlphaType").and_then(|s| s.trim().parse::<u32>().ok()) {
         Some(0) => AlphaMode::None,
         Some(1) => AlphaMode::Straight,
-        Some(2) | Some(3) => AlphaMode::Premultiplied,
+        Some(2) => AlphaMode::Premultiplied,
         _ => AlphaMode::Default,
     }
 }
@@ -2868,7 +2882,10 @@ impl PremiereKeyframeCtx {
             return (0, false);
         };
         let tol = ADOBE_TICKS_PER_SECOND / 2;
-        if self.in_ticks > 0 && first >= self.in_ticks - tol && last <= self.out_ticks + tol {
+        if self.out_ticks > self.in_ticks
+            && first >= self.in_ticks - tol
+            && last <= self.out_ticks + tol
+        {
             (self.in_ticks, false)
         } else if self.start_ticks > 0
             && first >= self.start_ticks - tol

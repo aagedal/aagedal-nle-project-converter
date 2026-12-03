@@ -28,7 +28,20 @@ use nle_core::{
     TextStyle, TitleData, TitleKind, Track, TrackKind, Transition, frames_to_timecode,
     slice_speed_curve,
 };
-use roxmltree::{Document, Node};
+use roxmltree::{Document, Node, ParsingOptions};
+
+const SAFE_XML_OPTIONS: ParsingOptions = ParsingOptions {
+    allow_dtd: false,
+    nodes_limit: 4_000_000,
+};
+
+fn parse_resolve_xml_safe(xml: &str) -> Option<Document<'_>> {
+    // Callers pass an owned sanitized string; validate nesting depth & DTD before parsing.
+    if nle_core::strip_safe_xml_doctype(xml).is_err() {
+        return None;
+    }
+    Document::parse_with_options(xml, SAFE_XML_OPTIONS).ok()
+}
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::BufReader;
@@ -104,7 +117,7 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
     let mut media_meta_by_info_id: HashMap<String, MediaMetadataPair> = HashMap::new();
     if let Some(proj_xml) = members.get("project.xml") {
         let sanitized = sanitize_resolve_xml(proj_xml);
-        if let Ok(doc) = Document::parse(&sanitized) {
+        if let Some(doc) = parse_resolve_xml_safe(&sanitized) {
             for node in doc.root_element().descendants().filter(|n| n.is_element()) {
                 match node.tag_name().name() {
                     "Sm2SequenceLockableBlob" => {
@@ -194,7 +207,7 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
             continue;
         }
         let sanitized = sanitize_resolve_xml(xml);
-        let Ok(doc) = Document::parse(&sanitized) else {
+        let Some(doc) = parse_resolve_xml_safe(&sanitized) else {
             continue;
         };
         let root = doc.root_element();
@@ -469,7 +482,7 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
             continue;
         }
         let sanitized = sanitize_resolve_xml(xml);
-        let Ok(doc) = Document::parse(&sanitized) else {
+        let Some(doc) = parse_resolve_xml_safe(&sanitized) else {
             continue;
         };
         let root = doc.root_element();

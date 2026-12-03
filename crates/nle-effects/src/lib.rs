@@ -4,7 +4,8 @@ pub mod plugins;
 
 pub use catalog::{
     EffectRule, MappingFidelity, TargetEffectOption, builtin_effect_catalog,
-    builtin_effect_catalog_ref, find_catalog_rule,
+    builtin_effect_catalog_ref, find_catalog_rule, find_catalog_rule_for_conversion,
+    find_catalog_rule_for_source_and_kind,
 };
 pub use mapper::{
     DetectedEffectGroup, EffectApplicationSummary, EffectMappingPlan, EffectMappingPreset,

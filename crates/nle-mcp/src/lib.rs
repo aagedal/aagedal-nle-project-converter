@@ -293,6 +293,14 @@ fn validate_draft_spec_paths(
                 &format!("media_annotations[{i}].transcript"),
             )?;
         }
+        if let Some(px) = ann.proxy.as_deref() {
+            validate_nested_path(
+                config,
+                root,
+                px,
+                &format!("media_annotations[{i}].proxy"),
+            )?;
+        }
     }
     for (i, mc) in spec.multicams.iter().enumerate() {
         validate_multicam_spec_paths(mc, root, config, &format!("multicams[{i}]"))?;
@@ -425,12 +433,7 @@ pub fn run_with_io_and_config<R: BufRead, W: Write>(
     writer: &mut W,
     config: &McpServerConfig,
 ) -> io::Result<()> {
-    let mut use_content_length_framing = false;
-
     while let Some((msg_bytes, was_framed)) = read_mcp_message(reader)? {
-        if was_framed {
-            use_content_length_framing = true;
-        }
         let trimmed = msg_bytes.trim();
         if trimmed.is_empty() {
             continue;
@@ -446,13 +449,13 @@ pub fn run_with_io_and_config<R: BufRead, W: Write>(
                         "message": format!("Parse error: {e}")
                     }
                 });
-                write_mcp_message(writer, &err_resp, use_content_length_framing)?;
+                write_mcp_message(writer, &err_resp, was_framed)?;
                 continue;
             }
         };
 
         if let Some(resp) = handle_jsonrpc_message_with_config(&parsed, config) {
-            write_mcp_message(writer, &resp, use_content_length_framing)?;
+            write_mcp_message(writer, &resp, was_framed)?;
         }
     }
 
@@ -623,6 +626,26 @@ pub fn handle_jsonrpc_message_with_config(msg: &Value, config: &McpServerConfig)
         ));
     }
     let id = msg.get("id").cloned();
+    if msg.get("jsonrpc").and_then(|v| v.as_str()) != Some("2.0") {
+        let valid_id = id
+            .filter(|v| v.is_string() || v.is_number())
+            .unwrap_or(Value::Null);
+        return Some(jsonrpc_error(
+            valid_id,
+            -32600,
+            "Invalid Request: 'jsonrpc' must be '2.0'",
+        ));
+    }
+    if let Some(ref id_v) = id
+        && !id_v.is_string()
+        && !id_v.is_number()
+    {
+        return Some(jsonrpc_error(
+            Value::Null,
+            -32600,
+            "Invalid Request: 'id' must be a string or number",
+        ));
+    }
     let method = msg.get("method").and_then(|m| m.as_str());
 
     let Some(method_name) = method else {
@@ -675,13 +698,31 @@ pub fn handle_jsonrpc_message_with_config(msg: &Value, config: &McpServerConfig)
                     "Invalid params: missing tool 'name'",
                 ));
             };
-            let args = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
+            let args = match params.get("arguments") {
+                None | Some(Value::Null) => json!({}),
+                Some(v) if v.is_object() => v.clone(),
+                Some(_) => {
+                    return Some(jsonrpc_error(
+                        id_val,
+                        -32602,
+                        "Invalid params: 'arguments' must be a JSON object",
+                    ));
+                }
+            };
 
             let dispatch_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                dispatch_tool_call(name, &args, config)
+                if config.allowed_roots.is_empty() {
+                    dispatch_tool_call(name, &args, config)
+                } else {
+                    let canon_roots: Vec<PathBuf> = config
+                        .allowed_roots
+                        .iter()
+                        .filter_map(|r| std::fs::canonicalize(r).ok())
+                        .collect();
+                    nle_core::with_local_media_probe_roots(canon_roots, || {
+                        dispatch_tool_call(name, &args, config)
+                    })
+                }
             }))
             .unwrap_or_else(|payload| {
                 let msg = payload
@@ -1103,21 +1144,32 @@ fn resolve_selected_sequences(project: &Project, selectors: &[String]) -> Result
     Ok(selected)
 }
 
+fn read_json_file_bounded(path: &Path, label: &str) -> Result<String, String> {
+    let mut f = std::fs::File::open(path)
+        .map_err(|e| format!("Failed to read {label} '{}': {e}", path.display()))?;
+    nle_core::read_to_string_bounded(&mut f, MAX_MCP_MESSAGE_BYTES, label)
+        .map_err(|e| format!("Failed to read {label} '{}': {e}", path.display()))
+}
+
 fn load_draft_spec_and_manifest(
     args: &Value,
     config: &McpServerConfig,
 ) -> Result<(DraftSpec, String, MediaManifest, PathBuf), String> {
     reject_untrusted_ffprobe_arg(args)?;
+    let has_inline_spec = args.get("spec").is_some_and(|v| !v.is_null());
+    let spec_path_arg = str_arg(args, "spec_path");
+    if has_inline_spec && spec_path_arg.is_some() {
+        return Err("Provide only one of 'spec' or 'spec_path', not both".into());
+    }
     let (draft_spec, spec_text, spec_parent): (DraftSpec, String, Option<PathBuf>) =
         if let Some(inline) = args.get("spec").filter(|v| !v.is_null()) {
             let text = serde_json::to_string_pretty(inline).map_err(|e| e.to_string())?;
             let parsed: DraftSpec =
                 serde_json::from_value(inline.clone()).map_err(|e| format!("Invalid DraftSpec: {e}"))?;
             (parsed, text, None)
-        } else if let Some(sp) = str_arg(args, "spec_path") {
+        } else if let Some(sp) = spec_path_arg {
             let p = config.validate_path(Path::new(sp), false)?;
-            let text = std::fs::read_to_string(&p)
-                .map_err(|e| format!("Failed to read spec_path '{}': {e}", p.display()))?;
+            let text = read_json_file_bounded(&p, "spec_path")?;
             let parsed: DraftSpec =
                 serde_json::from_str(&text).map_err(|e| format!("Invalid DraftSpec JSON: {e}"))?;
             let parent = p
@@ -1138,8 +1190,7 @@ fn load_draft_spec_and_manifest(
 
     let (manifest, resolved_root) = if let Some(mf_path) = str_arg(args, "manifest_path") {
         let mf_p = config.validate_path(Path::new(mf_path), false)?;
-        let text = std::fs::read_to_string(&mf_p)
-            .map_err(|e| format!("Failed to read manifest_path '{mf_path}': {e}"))?;
+        let text = read_json_file_bounded(&mf_p, "manifest_path")?;
         let mf: MediaManifest =
             serde_json::from_str(&text).map_err(|e| format!("Invalid MediaManifest JSON: {e}"))?;
         let root = media_root_override
@@ -1221,15 +1272,23 @@ fn tool_init_draft(args: &Value, config: &McpServerConfig) -> Result<Value, Stri
 
     let manifest = if let Some(mf_path) = str_arg(args, "manifest_path") {
         let mf_p = config.validate_path(Path::new(mf_path), false)?;
-        let text = std::fs::read_to_string(&mf_p)
-            .map_err(|e| format!("Failed to read manifest_path '{mf_path}': {e}"))?;
+        let text = read_json_file_bounded(&mf_p, "manifest_path")?;
         let mut mf: MediaManifest =
             serde_json::from_str(&text).map_err(|e| format!("Invalid MediaManifest JSON: {e}"))?;
-        if let Some(dir) = str_arg(args, "dir") {
+        let check_root = if let Some(dir) = str_arg(args, "dir") {
             let p = config.validate_path(Path::new(dir), false)?;
             let canon = std::fs::canonicalize(&p).unwrap_or(p);
             mf.media_root = canon.to_string_lossy().into_owned();
-        }
+            canon
+        } else if !mf.media_root.is_empty() {
+            config.validate_path(Path::new(&mf.media_root), false)?
+        } else {
+            mf_p.parent()
+                .filter(|d| !d.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."))
+        };
+        validate_manifest_paths(&mf, &check_root, config)?;
         mf
     } else {
         let dir = str_arg(args, "dir")
@@ -1612,12 +1671,16 @@ fn tool_patch_project(args: &Value, config: &McpServerConfig) -> Result<Value, S
         None
     };
 
+    let has_inline_patch = args.get("patch").is_some_and(|v| !v.is_null());
+    let patch_path_arg = str_arg(args, "patch_path");
+    if has_inline_patch && patch_path_arg.is_some() {
+        return Err("Provide only one of 'patch' or 'patch_path', not both".into());
+    }
     let patch_spec: PatchSpec = if let Some(inline) = args.get("patch").filter(|v| !v.is_null()) {
         serde_json::from_value(inline.clone()).map_err(|e| format!("Invalid PatchSpec: {e}"))?
-    } else if let Some(pp) = str_arg(args, "patch_path") {
+    } else if let Some(pp) = patch_path_arg {
         let patch_p = config.validate_path(Path::new(pp), false)?;
-        let text = std::fs::read_to_string(&patch_p)
-            .map_err(|e| format!("Failed to read patch_path '{pp}': {e}"))?;
+        let text = read_json_file_bounded(&patch_p, "patch_path")?;
         serde_json::from_str(&text).map_err(|e| format!("Invalid PatchSpec JSON: {e}"))?
     } else {
         return Err("Provide either 'patch' (inline PatchSpec object) or 'patch_path'".into());
@@ -1644,8 +1707,7 @@ fn tool_patch_project(args: &Value, config: &McpServerConfig) -> Result<Value, S
 
     let loaded_manifest = if let Some(mf_path) = str_arg(args, "manifest_path") {
         let mf_p = config.validate_path(Path::new(mf_path), false)?;
-        let text = std::fs::read_to_string(&mf_p)
-            .map_err(|e| format!("Failed to read manifest_path '{mf_path}': {e}"))?;
+        let text = read_json_file_bounded(&mf_p, "manifest_path")?;
         Some(
             serde_json::from_str::<MediaManifest>(&text)
                 .map_err(|e| format!("Invalid MediaManifest JSON: {e}"))?,
@@ -2243,5 +2305,34 @@ mod tests {
             }))
             .is_none()
         );
+
+        // 5. Wrong jsonrpc version, null/object id, and non-object arguments return JSON-RPC errors
+        let bad_ver = handle_jsonrpc_message(&json!({
+            "jsonrpc": "1.0",
+            "id": 1,
+            "method": "ping"
+        }))
+        .unwrap();
+        assert_eq!(bad_ver["error"]["code"], -32600);
+
+        let bad_id = handle_jsonrpc_message(&json!({
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "method": "ping"
+        }))
+        .unwrap();
+        assert_eq!(bad_id["error"]["code"], -32600);
+
+        let bad_args = handle_jsonrpc_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "list_formats",
+                "arguments": "not-an-object"
+            }
+        }))
+        .unwrap();
+        assert_eq!(bad_args["error"]["code"], -32602);
     }
 }

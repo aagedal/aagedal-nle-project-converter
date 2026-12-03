@@ -16,6 +16,24 @@ pub(crate) const SAFE_XML_OPTIONS: roxmltree::ParsingOptions = roxmltree::Parsin
     nodes_limit: 4_000_000,
 };
 
+pub(crate) const MAX_INTERCHANGE_FILE_BYTES: usize = 256 * 1024 * 1024;
+
+pub(crate) fn read_file_bytes_bounded(
+    path: &std::path::Path,
+    context: &str,
+) -> nle_core::NleResult<Vec<u8>> {
+    let mut f = std::fs::File::open(path)?;
+    nle_core::read_to_end_bounded(&mut f, MAX_INTERCHANGE_FILE_BYTES, context)
+}
+
+pub(crate) fn read_file_string_bounded(
+    path: &std::path::Path,
+    context: &str,
+) -> nle_core::NleResult<String> {
+    let mut f = std::fs::File::open(path)?;
+    nle_core::read_to_string_bounded(&mut f, MAX_INTERCHANGE_FILE_BYTES, context)
+}
+
 pub use aaf::{AafReader, AafWriter, parse_aaf_bytes, read_aaf_file, write_aaf_file};
 pub use avid::{
     AvidReader, is_avid_project_dir, parse_avb_bytes, read_avid_bin_file, read_avid_project,
@@ -97,7 +115,7 @@ fn sniff_xml_root_tag(raw: &str) -> Option<&str> {
 
 /// Read an `.xml` interchange file, auto-detecting FCP7 XMEML (`<xmeml>`), Final Cut Pro XML (`<fcpxml>`), or Kdenlive MLT (`<mlt>`).
 pub fn read_xml_interchange_file(path: &std::path::Path) -> nle_core::NleResult<nle_core::Project> {
-    let raw = std::fs::read_to_string(path)?;
+    let raw = read_file_string_bounded(path, ".xml interchange file")?;
     let default_name = path
         .file_stem()
         .and_then(|s| s.to_str())

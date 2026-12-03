@@ -201,3 +201,20 @@ Verified directly against live **Adobe Premiere Pro 2026** exports (`Title-Subti
     - `Index="9"` → `ParameterID=9`: `Use Composition's Shutter Angle` (`bool`)
     - `Index="10"` → `ParameterID=10`: `Shutter Angle` (`float`, `0..360`)
     - `Index="11"` → `ParameterID=12`: `Sampling` (`enum` `ClassID="6e02e8bb-2569-46b2-8ab1-4ab11c43e9c8"`, `0..1`, `DiscontinuousInterpolate=true`)
+
+---
+
+## 8. Version Gating, Premiere 2026 Sparse Serialization & Project/Production Downgrading
+
+Implemented in `crates/nle-premiere/src/downgrade.rs`:
+
+- **Root Version Gate**: The top-level `<Project ObjectID="1" ClassID="62ad66dd-0dcd-42da-a660-6d8fbde94876" Version="N">` attribute determines the minimum Premiere Pro release required to open the file (`CS4` = `22`, `CS5` = `23`, `CS5.5` = `24`, `CS6` = `25`, `CC` = `26`, `2014` = `27`/`28`, `2015` = `29`/`30`, `2017` = `32`, `2018` = `33`/`34`, `2019` = `35`/`36`, `2020` = `37`, `2020.1` = `38`, `2021` = `39`, `2022` = `40`, `2023` = `41`, `2024` = `42`, `2025` = `43`, `2026` = `45`, `2027` = `46`).
+- **Premiere Pro 2026+ Sparse Serialization Boundary (`> 43` → `<= 43`)**:
+  - Premiere Pro 2026 (`Version="45"`) omits `<LowerBound>` and `<UpperBound>` from `<VideoComponentParam>` definitions when they equal effect defaults. Premiere Pro 2025 (`Version="43"`) and older reject files missing those elements as damaged.
+  - Downgrading across the `> 43 → <= 43` boundary re-inserts `<LowerBound>false</LowerBound>` and `<UpperBound>true</UpperBound>` sentinels (prompting older Premiere builds to repopulate exact parameter bounds from each effect definition), except for Lumetri Color selector `ClassID="0fde4e9f-f895-4ba3-b0fe-9a6feafda583"` whose `<UpperBound>` must be `18446744073709551615` (`u64::MAX`).
+  - Reconstruction uses a formatting-preserving mini-DOM with byte-level render-fidelity and fixpoint self-verification before writing the gzip-compressed `.prproj`.
+- **Premiere Pro Productions (`.prodset`, minimum `2020.1` / `v38`)**:
+  - `.prodset` files are JSON objects carrying `mProjectVersion` and `mMinCompatibleProjectVersion`, encoded as **UTF-8** in Premiere Pro 2026+ (`>= 45`) and **BOM-less UTF-16LE** in Premiere Pro 2025 and older (`<= 43`).
+  - Downgrading a Production mirrors the folder to a sibling directory, renames the top-level `.prodset` to match the new folder basename, textually updates version keys without re-escaping embedded XML strings, converts `.prodset` encoding across the v45 boundary, downgrades all newer `.prproj` files, and copies already-compatible `.prproj` files and all other assets verbatim.
+- **Downgrade Compatibility Preview (`PremiereDowngradePreview`)**:
+  - Scans `.prproj` XML (or Production folders / canonical IR exports) against the selected target release to report version-gated features (`Loss` / `Partial` / `AutoHandled`) with exact instance counts before saving: `AE.ADBE AEMask2` AI Object Masks & vector/tracked masks (`< v45`), built-in `AE.Impact_*` effects & transitions (`< v45`), non-zero intrinsic `AE.ADBE Motion` Crop (`< v45`), Log Color Management v2 / Auto Tone Mapping (`< v43`), Essential Sound Enhance Speech (`< v42`), Text-Based Editing `<TranscriptClip>` (`< v41`), Audio Remix (`< v40`), modern `CaptionDataClipTrack` captions (`< v39`), Auto Reframe (`< v37`), Lumetri selective Hue/Sat/Luma Curves & Color Wheels (`< v35`), Essential Graphics `AE.ADBE Text` / `Vector Motion` (`< v32`), and `AE.ADBE Lumetri` (`< v29`), alongside exact sparse-bound reconstruction and `.prodset` UTF-16LE counts.

@@ -1395,6 +1395,11 @@ fn read_project_sequence(
         &mut next_id,
     );
 
+    let mut metadata = BTreeMap::new();
+    if let Some(cs) = color_space.as_ref() {
+        metadata.insert("color_space".to_string(), cs.clone());
+    }
+
     let (video_tracks, audio_tracks, subtitle_tracks) = builder.finish();
     let mut seq = Sequence {
         id: seq_id,
@@ -1412,7 +1417,7 @@ fn read_project_sequence(
         subtitle_tracks,
         audio_buses: Vec::new(),
         markers,
-        metadata: BTreeMap::new(),
+        metadata,
     };
     seq.duration_frames = seq.computed_duration_frames();
     Ok(Some((seq, color_space)))

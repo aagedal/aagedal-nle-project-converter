@@ -113,7 +113,36 @@ pub fn build_prproj_xml(
     let mut report = ctx.build(project, &sequences)?;
     pre_messages.append(&mut report.messages);
     report.messages = pre_messages;
-    Ok((ctx.finish_xml(), report))
+    let mut xml = ctx.finish_xml();
+
+    if let Some(target_ver) = options.premiere_target_version
+        && target_ver != crate::downgrade::DEFAULT_WRITER_PROJECT_VERSION
+    {
+        let (retargeted, reinserted) =
+            crate::downgrade::retarget_generated_prproj_xml(xml, target_ver)?;
+        xml = retargeted;
+        let reinserted_total: usize = reinserted.values().sum();
+        let note = if reinserted_total > 0 {
+            format!(
+                "Targeted {} (re-inserted {reinserted_total} sparse VideoComponentParam bound field(s) for dense legacy compatibility).",
+                crate::downgrade::format_premiere_version(target_ver)
+            )
+        } else {
+            format!(
+                "Targeted {}.",
+                crate::downgrade::format_premiere_version(target_ver)
+            )
+        };
+        report.messages.push(ConversionMessage {
+            severity: Severity::Info,
+            code: "premiere_target_version".into(),
+            sequence: None,
+            clip: None,
+            message: note,
+        });
+    }
+
+    Ok((xml, report))
 }
 
 #[inline]

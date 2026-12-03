@@ -296,6 +296,14 @@ impl Render for AboutWindow {
                                             .child(
                                                 "• ChatOctopus/timeline (MIT) — Exact rational-time canonical IR inspiration",
                                             ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(theme::MUTED))
+                                            .child(
+                                                "• lucuma13/prem-down (MIT) — Premiere Pro downgrade version map & sparse-field research",
+                                            ),
                                     ),
                             )
                             .child(

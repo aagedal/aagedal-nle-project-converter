@@ -7,6 +7,7 @@ members = [
     "crates/nle-premiere",
     "crates/nle-resolve",
     "crates/nle-interchange",
+    "crates/nle-pipeline",
     "crates/nle-cli",
     "crates/nle-mcp",
     "crates/nle-gui",
@@ -24,6 +25,7 @@ nle-effects = { path = "crates/nle-effects" }
 nle-premiere = { path = "crates/nle-premiere" }
 nle-resolve = { path = "crates/nle-resolve" }
 nle-interchange = { path = "crates/nle-interchange" }
+nle-pipeline = { path = "crates/nle-pipeline" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

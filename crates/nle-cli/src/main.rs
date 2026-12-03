@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use nle_core::{
-    ConversionMessage, ConversionOptions, ConversionReport, NleFormat, Project, ProjectInspection,
-    SequenceKind, Severity, TimelineInspection, flatten_nested_and_multicam_clips,
+    ConversionOptions, ConversionReport, NleFormat, Project, ProjectInspection, SequenceKind,
+    TimelineInspection, flatten_nested_and_multicam_clips,
 };
 use nle_draft::{
     CompileOptions, DraftSpec, FallbackProber, InitDraftOptions, InitSortOrder, MediaManifest,
@@ -10,8 +10,11 @@ use nle_draft::{
     patch_spec_json_schema, scan_media_folder,
 };
 use nle_effects::{
-    EffectMappingPreset, InstalledPluginRegistry, MappingAction, UserEffectDecisions,
-    analyze_project_effects, apply_effect_decisions,
+    EffectMappingPreset, InstalledPluginRegistry, UserEffectDecisions, analyze_project_effects,
+};
+use nle_pipeline::{
+    ConversionPipelineParams, EffectPolicy, default_target_for_source, load_effect_preset_for_target,
+    paths_refer_to_same_file, resolve_selected_sequences, writable_format_from_ext,
 };
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -36,6 +39,16 @@ enum EffectPolicyArg {
     Markers,
     /// Skip all non-native effects
     Skip,
+}
+
+impl From<EffectPolicyArg> for EffectPolicy {
+    fn from(value: EffectPolicyArg) -> Self {
+        match value {
+            EffectPolicyArg::Recommended => EffectPolicy::Recommended,
+            EffectPolicyArg::Markers => EffectPolicy::Markers,
+            EffectPolicyArg::Skip => EffectPolicy::Skip,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -346,118 +359,15 @@ enum Commands {
     },
 }
 
-fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(ca), Ok(cb)) => ca == cb,
-        _ => false,
-    }
-}
-
-fn writable_format_from_ext(ext: &str) -> Option<NleFormat> {
-    match ext.trim_start_matches('.').to_ascii_lowercase().as_str() {
-        "prproj" => Some(NleFormat::PremierePro),
-        "drp" => Some(NleFormat::DaVinciResolve),
-        "fcpxml" => Some(NleFormat::FinalCutPro),
-        "kdenlive" => Some(NleFormat::Kdenlive),
-        "otio" => Some(NleFormat::OpenTimelineIo),
-        "xml" => Some(NleFormat::Fcp7Xml),
-        "edl" => Some(NleFormat::Edl),
-        "aaf" => Some(NleFormat::Aaf),
-        "nleproject" | "nleprojz" => Some(NleFormat::NleProject),
-        _ => None,
-    }
-}
-
-fn default_target_for_source(source: NleFormat) -> NleFormat {
-    match source {
-        NleFormat::DaVinciResolve => NleFormat::PremierePro,
-        _ => NleFormat::DaVinciResolve,
-    }
-}
-
-fn resolve_selected_sequences(
-    project: &Project,
-    selectors: &[String],
-) -> Result<Vec<String>, Box<dyn std::error::Error>> {
-    if selectors.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut selected = Vec::new();
-    let mut unmatched = Vec::new();
-    for q in selectors {
-        let mut matched_any = false;
-        for s in &project.sequences {
-            if q == &s.id || q.eq_ignore_ascii_case(&s.name) {
-                if !selected.contains(&s.id) {
-                    selected.push(s.id.clone());
-                }
-                matched_any = true;
-            }
-        }
-        if !matched_any {
-            unmatched.push(q.as_str());
-        }
-    }
-    if !unmatched.is_empty() {
-        let available: Vec<&str> = project.sequences.iter().map(|s| s.name.as_str()).collect();
-        return Err(format!(
-            "Sequence(s) not found: {}. Available sequences: {}",
-            unmatched.join(", "),
-            if available.is_empty() {
-                "(none)".to_string()
-            } else {
-                available.join(", ")
-            }
-        )
-        .into());
-    }
-    Ok(selected)
-}
-
 fn load_project(path: &Path) -> Result<Project, Box<dyn std::error::Error>> {
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if path.is_dir() && ext.is_empty() && nle_interchange::is_avid_project_dir(path) {
-        return Ok(nle_interchange::read_avid_project(path)?);
-    }
-    match ext.as_str() {
-        "prproj" => Ok(nle_premiere::read_prproj_file(path)?),
-        "drp" | "drt" => Ok(nle_resolve::read_drp_file(path)?),
-        "fcpxml" | "fcpxmld" => Ok(nle_interchange::read_fcpxml_file(path)?),
-        "fcpbundle" => Ok(nle_interchange::read_fcpbundle_file(path)?),
-        "avp" | "avb" => Ok(nle_interchange::read_avid_project(path)?),
-        "kdenlive" => Ok(nle_interchange::read_kdenlive_file(path)?),
-        "otio" | "otiod" | "otioz" => Ok(nle_interchange::read_otio_file(path)?),
-        "xml" => Ok(nle_interchange::read_xml_interchange_file(path)?),
-        "edl" => Ok(nle_interchange::read_edl_file(path)?),
-        "aaf" => Ok(nle_interchange::read_aaf_file(path)?),
-        "nleproject" | "nleprojz" => Ok(nle_interchange::read_nleproject_file(path)?),
-        _ if path.is_dir() && nle_interchange::is_avid_project_dir(path) => {
-            Ok(nle_interchange::read_avid_project(path)?)
-        }
-        _ => Err(format!(
-            "Unsupported input format '.{ext}'. Supported: .prproj, .drp, .drt, .fcpxml, .fcpxmld, .fcpbundle, Avid project folder/.avp/.avb, .kdenlive, .otio, .otiod, .otioz, .xml, .edl, .aaf, .nleproject, .nleprojz"
-        )
-        .into()),
-    }
+    Ok(nle_pipeline::load_project(path)?)
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     match cli.command {
         Commands::Demo { output } => {
-            if let Some(parent) = output.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                std::fs::create_dir_all(parent)?;
-            }
-            nle_premiere::write_sample_prproj(&output)?;
+            nle_pipeline::write_demo_project(&output)?;
             println!("Wrote demo Premiere Pro project to {}", output.display());
         }
         Commands::Plugins { all, json } => {
@@ -717,103 +627,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 });
             }
 
-            let mut project = load_project(&input)?;
+            let project = load_project(&input)?;
             // Validate --sequence and --preset before extracting potentially large .otioz bundles
             let selected_sequence_ids = resolve_selected_sequences(&project, &sequences)?;
-            let loaded_preset_decisions: Option<(
-                UserEffectDecisions,
-                Option<ConversionMessage>,
-            )> = if let Some(preset_path) = preset {
-                let text = std::fs::read_to_string(&preset_path)?;
-                if let Ok(full_preset) = serde_json::from_str::<EffectMappingPreset>(&text) {
-                    let mismatch_msg = (full_preset.target_format != target_fmt).then(|| {
-                        ConversionMessage {
-                            severity: Severity::Warning,
-                            code: "PRESET_TARGET_MISMATCH".into(),
-                            sequence: None,
-                            clip: None,
-                            message: format!(
-                                "Preset '{}' targets {} but output format is {}; applying matching keys.",
-                                full_preset.name,
-                                full_preset.target_format.short_name(),
-                                target_fmt.short_name()
-                            ),
-                        }
-                    });
-                    Some((full_preset.decisions, mismatch_msg))
-                } else {
-                    let parsed = UserEffectDecisions::from_json_str(&text)?;
-                    Some((parsed, None))
+            let mut pre_messages = Vec::new();
+            let preset_overrides = if let Some(preset_path) = preset {
+                let (decisions, mismatch_msg) =
+                    load_effect_preset_for_target(&preset_path, target_fmt)?;
+                if let Some(msg) = mismatch_msg {
+                    pre_messages.push(msg);
                 }
+                Some(decisions)
             } else {
                 None
             };
 
-            if extract_bundle_media
-                && input
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("otioz"))
-                && project.metadata.contains_key("otioz_embedded_media_count")
-            {
-                let abs_output = if output.is_absolute() {
-                    output.clone()
-                } else {
-                    std::env::current_dir()?.join(&output)
-                };
-                let out_parent = abs_output
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or_else(|| Path::new("."));
-                let out_stem = abs_output
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("otioz");
-                let media_dest = out_parent.join(format!("{out_stem}_bundle"));
-                let extracted = nle_interchange::extract_otioz_media(&input, &media_dest)?;
-                if !extracted.is_empty() {
-                    let mut path_remap = std::collections::HashMap::new();
-                    for asset in &mut project.media_assets {
-                        if let Some(entry_key) = asset.metadata.get("otioz_archive_entry")
-                            && let Some(new_path) = extracted.get(entry_key)
-                        {
-                            let new_str = new_path.to_string_lossy().into_owned();
-                            path_remap.insert(asset.path.clone(), new_str.clone());
-                            asset.path = new_str;
-                        }
-                    }
-                    for seq in &mut project.sequences {
-                        for track in seq
-                            .video_tracks
-                            .iter_mut()
-                            .chain(seq.audio_tracks.iter_mut())
-                        {
-                            for clip in &mut track.clips {
-                                if let Some(new_str) = path_remap.get(&clip.media_path) {
-                                    clip.media_path = new_str.clone();
-                                }
-                            }
-                        }
-                    }
-                    for bin in &mut project.bins {
-                        for p in &mut bin.media_paths {
-                            if let Some(new_str) = path_remap.get(p) {
-                                *p = new_str.clone();
-                            }
-                        }
-                    }
-                    if !json {
-                        println!(
-                            "Extracted {} embedded .otioz media file(s) to {}",
-                            extracted.len(),
-                            media_dest.display()
-                        );
-                    }
-                }
-            }
-
-            let mut options = ConversionOptions {
+            let options = ConversionOptions {
                 target_format: target_fmt,
                 project_name,
                 selected_sequence_ids,
@@ -826,74 +655,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 flatten_nested_and_multicam: flatten_nested,
                 relink_rules,
             };
-            nle_core::apply_relink_rules(&mut project, &options.relink_rules);
 
-            let mut pre_messages = Vec::new();
-            if options.flatten_nested_and_multicam {
-                let flat = flatten_nested_and_multicam_clips(&mut project);
-                pre_messages.extend(flat.messages);
-                options.flatten_nested_and_multicam = false;
-            }
-
-            // Decouple --no-markers (source timeline markers) from --no-fx-markers (injected review markers)
-            let preserve_source_markers = options.include_markers;
-            if !preserve_source_markers && options.inject_effect_review_markers {
-                for seq in &mut project.sequences {
-                    seq.markers.clear();
-                    for tr in seq
-                        .video_tracks
-                        .iter_mut()
-                        .chain(seq.audio_tracks.iter_mut())
-                    {
-                        tr.markers.clear();
-                        for clip in &mut tr.clips {
-                            clip.markers.clear();
-                        }
-                    }
-                }
-            }
-
-            let plan =
-                analyze_project_effects(&project, &options.selected_sequence_ids, target_fmt);
-            let mut decisions = UserEffectDecisions::default();
-            if effect_policy != EffectPolicyArg::Recommended {
-                for fx in &plan.effects {
-                    // `--effect-policy skip`/`markers` targets non-native effects only; preserve NativeAutomatic (Motion, Lumetri).
-                    if fx.fidelity == nle_effects::MappingFidelity::NativeAutomatic {
-                        continue;
-                    }
-                    let action = match effect_policy {
-                        EffectPolicyArg::Recommended => fx.default_action.clone(),
-                        EffectPolicyArg::Markers => MappingAction::PlaceMarkerOnly,
-                        EffectPolicyArg::Skip => MappingAction::Skip,
-                    };
-                    decisions.actions.insert(fx.key.clone(), action);
-                }
-            }
-            if let Some((preset_decisions, mismatch_msg)) = loaded_preset_decisions {
-                if let Some(msg) = mismatch_msg {
-                    pre_messages.push(msg);
-                }
-                decisions.actions.extend(preset_decisions.actions);
-            }
-            let fx_summary = apply_effect_decisions(
-                &mut project,
-                &plan,
-                &decisions,
-                options.inject_effect_review_markers,
-            );
-            if !preserve_source_markers && fx_summary.markers_injected > 0 {
-                options.include_markers = true;
-            }
-            if fx_summary.disable_lumetri_native {
-                options.include_lumetri_grades = false;
-            }
-
-            let mut report = write_project_file(&project, target_fmt, &output, &options)?;
-            report.effect_markers_injected = fx_summary.markers_injected;
-            pre_messages.append(&mut report.messages);
-            pre_messages.extend(fx_summary.messages);
-            report.messages = pre_messages;
+            let report = nle_pipeline::convert_project_owned(
+                project,
+                ConversionPipelineParams {
+                    output_path: &output,
+                    options,
+                    effect_policy: effect_policy.into(),
+                    decision_overrides: preset_overrides.as_ref(),
+                    pre_messages,
+                    source_archive_path: Some(&input),
+                    extract_bundle_media,
+                },
+            )?;
 
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -1591,23 +1365,7 @@ fn write_project_file(
     output: &Path,
     options: &ConversionOptions,
 ) -> Result<ConversionReport, Box<dyn std::error::Error>> {
-    match target_fmt {
-        NleFormat::PremierePro => Ok(nle_premiere::write_prproj_file(project, output, options)?),
-        NleFormat::DaVinciResolve => Ok(nle_resolve::write_drp_file(project, output, options)?),
-        NleFormat::FinalCutPro => Ok(nle_interchange::write_fcpxml_file(project, output, options)?),
-        NleFormat::Kdenlive => Ok(nle_interchange::write_kdenlive_file(project, output, options)?),
-        NleFormat::OpenTimelineIo => Ok(nle_interchange::write_otio_file(project, output, options)?),
-        NleFormat::Fcp7Xml => Ok(nle_interchange::write_fcp7_xml_file(project, output, options)?),
-        NleFormat::Edl => Ok(nle_interchange::write_edl_file(project, output, options)?),
-        NleFormat::Aaf => Ok(nle_interchange::write_aaf_file(project, output, options)?),
-        NleFormat::NleProject => Ok(nle_interchange::write_nleproject_file(
-            project, output, options,
-        )?),
-        NleFormat::AvidMediaComposer => Err(
-            "Writing native Avid .avp/.avb bins is not supported yet; export to .aaf for Avid Media Composer."
-                .into(),
-        ),
-    }
+    Ok(nle_pipeline::write_project(project, target_fmt, output, options)?)
 }
 
 fn print_draft_summary(report: &nle_draft::DraftReport, conv: Option<&ConversionReport>) {

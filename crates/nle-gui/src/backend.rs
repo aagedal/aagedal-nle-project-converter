@@ -1,13 +1,11 @@
 use nle_core::{
-    ConversionMessage, ConversionOptions, ConversionReport, NleFormat, Project, ProjectInspection,
-    Severity, apply_relink_rules, detect_common_media_prefix_from_inspection,
-    flatten_nested_and_multicam_clips, preview_relink_path,
+    ConversionOptions, ConversionReport, NleFormat, Project, ProjectInspection,
+    detect_common_media_prefix_from_inspection, preview_relink_path,
 };
 use nle_effects::{
     EffectMappingPlan, EffectMappingPreset, UserEffectDecisions, analyze_project_effects,
-    apply_effect_decisions,
 };
-use std::collections::HashMap;
+use nle_pipeline::{ConversionPipelineParams, EffectPolicy};
 use std::path::{Path, PathBuf};
 
 pub const SUPPORTED_TARGETS: &[(NleFormat, &str)] = &[
@@ -39,48 +37,11 @@ pub struct LoadedProject {
 }
 
 pub fn load_project_from_disk(path: &Path) -> Result<Project, String> {
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if path.is_dir() && ext.is_empty() && nle_interchange::is_avid_project_dir(path) {
-        return nle_interchange::read_avid_project(path).map_err(|e| e.to_string());
-    }
-    match ext.as_str() {
-        "prproj" => nle_premiere::read_prproj_file(path).map_err(|e| e.to_string()),
-        "drp" | "drt" => nle_resolve::read_drp_file(path).map_err(|e| e.to_string()),
-        "fcpxml" | "fcpxmld" => nle_interchange::read_fcpxml_file(path).map_err(|e| e.to_string()),
-        "fcpbundle" => nle_interchange::read_fcpbundle_file(path).map_err(|e| e.to_string()),
-        "avp" | "avb" => nle_interchange::read_avid_project(path).map_err(|e| e.to_string()),
-        "kdenlive" => nle_interchange::read_kdenlive_file(path).map_err(|e| e.to_string()),
-        "otio" | "otiod" | "otioz" => {
-            nle_interchange::read_otio_file(path).map_err(|e| e.to_string())
-        }
-        "xml" => nle_interchange::read_xml_interchange_file(path).map_err(|e| e.to_string()),
-        "edl" => nle_interchange::read_edl_file(path).map_err(|e| e.to_string()),
-        "aaf" => nle_interchange::read_aaf_file(path).map_err(|e| e.to_string()),
-        "nleproject" | "nleprojz" => {
-            nle_interchange::read_nleproject_file(path).map_err(|e| e.to_string())
-        }
-        _ if path.is_dir() && nle_interchange::is_avid_project_dir(path) => {
-            nle_interchange::read_avid_project(path).map_err(|e| e.to_string())
-        }
-        _ => Err(format!(
-            "Unsupported project file '.{ext}'. Supported inputs: .prproj (Premiere Pro), .drp/.drt (DaVinci Resolve), .fcpbundle/.fcpxml/.fcpxmld (Final Cut Pro), Avid project folder/.avp/.avb (Avid Media Composer), .kdenlive (Kdenlive), .otio/.otiod/.otioz (OpenTimelineIO), .xml (FCP7 XML), .edl (CMX 3600 EDL), .aaf (AAF)."
-        )),
-    }
+    nle_pipeline::load_project(path)
 }
 
 pub fn effective_target_for(source_format: NleFormat, requested_target: NleFormat) -> NleFormat {
-    if source_format == requested_target {
-        match source_format {
-            NleFormat::DaVinciResolve => NleFormat::PremierePro,
-            _ => NleFormat::DaVinciResolve,
-        }
-    } else {
-        requested_target
-    }
+    nle_pipeline::effective_target_for(source_format, requested_target)
 }
 
 pub fn load_and_inspect_project(
@@ -108,10 +69,7 @@ pub fn load_and_inspect_project(
 }
 
 pub fn load_demo_project(requested_target: NleFormat) -> Result<LoadedProject, String> {
-    let xml = nle_premiere::sample_prproj_xml();
-    let mut project = nle_premiere::parse_prproj_xml(&xml, "Studio_Demo_Commercial")
-        .map_err(|e| e.to_string())?;
-    project.source_path = Some("Built-in Demo (.prproj)".to_string());
+    let project = nle_pipeline::load_demo_project()?;
     let target = effective_target_for(project.source_format, requested_target);
     let inspection = ProjectInspection::from_project(&project);
     let detected_prefix = detect_common_media_prefix_from_inspection(&inspection);
@@ -137,196 +95,33 @@ pub fn run_conversion(
 }
 
 pub fn run_conversion_owned(
-    mut project: Project,
+    project: Project,
     output_path: &Path,
-    mut options: ConversionOptions,
+    options: ConversionOptions,
     decisions: &UserEffectDecisions,
     source_archive_path: Option<&Path>,
     extract_bundle_media: bool,
 ) -> Result<ConversionReport, String> {
-    let mut pre_messages = Vec::new();
-
-    if extract_bundle_media
-        && let Some(input_path) = source_archive_path
-        && input_path
-            .extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("otioz"))
-        && project.metadata.contains_key("otioz_embedded_media_count")
-    {
-        let abs_output = if output_path.is_absolute() {
-            output_path.to_path_buf()
-        } else {
-            std::env::current_dir()
-                .map_err(|e| e.to_string())?
-                .join(output_path)
-        };
-        let out_parent = abs_output
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let out_stem = abs_output
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("otioz");
-        let media_dest = out_parent.join(format!("{out_stem}_bundle"));
-        let extracted = nle_interchange::extract_otioz_media(input_path, &media_dest)
-            .map_err(|e| e.to_string())?;
-        if !extracted.is_empty() {
-            let mut path_remap = HashMap::new();
-            for asset in &mut project.media_assets {
-                if let Some(entry_key) = asset.metadata.get("otioz_archive_entry")
-                    && let Some(new_path) = extracted.get(entry_key)
-                {
-                    let new_str = new_path.to_string_lossy().into_owned();
-                    path_remap.insert(asset.path.clone(), new_str.clone());
-                    asset.path = new_str;
-                }
-            }
-            for seq in &mut project.sequences {
-                for track in seq
-                    .video_tracks
-                    .iter_mut()
-                    .chain(seq.audio_tracks.iter_mut())
-                {
-                    for clip in &mut track.clips {
-                        if let Some(new_str) = path_remap.get(&clip.media_path) {
-                            clip.media_path = new_str.clone();
-                        }
-                    }
-                }
-            }
-            for bin in &mut project.bins {
-                for p in &mut bin.media_paths {
-                    if let Some(new_str) = path_remap.get(p) {
-                        *p = new_str.clone();
-                    }
-                }
-            }
-            pre_messages.push(ConversionMessage {
-                severity: Severity::Info,
-                code: "OTIOZ_MEDIA_EXTRACTED".into(),
-                sequence: None,
-                clip: None,
-                message: format!(
-                    "Extracted {} embedded .otioz media file(s) to {}",
-                    extracted.len(),
-                    media_dest.display()
-                ),
-            });
-        }
-    }
-
-    apply_relink_rules(&mut project, &options.relink_rules);
-
-    if options.flatten_nested_and_multicam {
-        let flat = flatten_nested_and_multicam_clips(&mut project);
-        pre_messages.extend(flat.messages);
-        options.flatten_nested_and_multicam = false;
-    }
-
-    // Decouple original project markers (`include_markers`) from effect review markers
-    // (`inject_effect_review_markers`) so disabling timeline markers never silently drops review markers.
-    let preserve_source_markers = options.include_markers;
-    if !preserve_source_markers && options.inject_effect_review_markers {
-        for seq in &mut project.sequences {
-            seq.markers.clear();
-            for tr in seq
-                .video_tracks
-                .iter_mut()
-                .chain(seq.audio_tracks.iter_mut())
-            {
-                tr.markers.clear();
-                for clip in &mut tr.clips {
-                    clip.markers.clear();
-                }
-            }
-        }
-    }
-
-    let plan = analyze_project_effects(
-        &project,
-        &options.selected_sequence_ids,
-        options.target_format,
-    );
-    let fx_summary = apply_effect_decisions(
-        &mut project,
-        &plan,
-        decisions,
-        options.inject_effect_review_markers,
-    );
-    if !preserve_source_markers && fx_summary.markers_injected > 0 {
-        options.include_markers = true;
-    }
-    if fx_summary.disable_lumetri_native {
-        options.include_lumetri_grades = false;
-    }
-
-    let mut report = match options.target_format {
-        NleFormat::PremierePro => nle_premiere::write_prproj_file(&project, output_path, &options)
-            .map_err(|e| e.to_string())?,
-        NleFormat::DaVinciResolve => nle_resolve::write_drp_file(&project, output_path, &options)
-            .map_err(|e| e.to_string())?,
-        NleFormat::FinalCutPro => {
-            nle_interchange::write_fcpxml_file(&project, output_path, &options)
-                .map_err(|e| e.to_string())?
-        }
-        NleFormat::Kdenlive => {
-            nle_interchange::write_kdenlive_file(&project, output_path, &options)
-                .map_err(|e| e.to_string())?
-        }
-        NleFormat::OpenTimelineIo => {
-            nle_interchange::write_otio_file(&project, output_path, &options)
-                .map_err(|e| e.to_string())?
-        }
-        NleFormat::Fcp7Xml => nle_interchange::write_fcp7_xml_file(&project, output_path, &options)
-            .map_err(|e| e.to_string())?,
-        NleFormat::Edl => nle_interchange::write_edl_file(&project, output_path, &options)
-            .map_err(|e| e.to_string())?,
-        NleFormat::Aaf => nle_interchange::write_aaf_file(&project, output_path, &options)
-            .map_err(|e| e.to_string())?,
-        NleFormat::NleProject => {
-            nle_interchange::write_nleproject_file(&project, output_path, &options)
-                .map_err(|e| e.to_string())?
-        }
-        NleFormat::AvidMediaComposer => {
-            return Err(
-                "Writing native Avid .avp/.avb bins is not supported yet; choose AAF (.aaf) for Avid Media Composer."
-                    .to_string(),
-            );
-        }
-    };
-
-    report.effect_markers_injected = fx_summary.markers_injected;
-    pre_messages.append(&mut report.messages);
-    pre_messages.extend(fx_summary.messages);
-    report.messages = pre_messages;
-    Ok(report)
+    nle_pipeline::convert_project_owned(
+        project,
+        ConversionPipelineParams {
+            output_path,
+            options,
+            effect_policy: EffectPolicy::Recommended,
+            decision_overrides: Some(decisions),
+            pre_messages: Vec::new(),
+            source_archive_path,
+            extract_bundle_media,
+        },
+    )
 }
 
 pub fn save_effect_preset(path: &Path, preset: &EffectMappingPreset) -> Result<(), String> {
-    let json = serde_json::to_vec_pretty(preset).map_err(|e| e.to_string())?;
-    nle_core::atomic_write_bytes(path, &json).map_err(|e| e.to_string())
+    nle_pipeline::save_effect_preset(path, preset)
 }
 
 pub fn load_effect_preset(path: &Path) -> Result<EffectMappingPreset, String> {
-    let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-    if let Ok(preset) = serde_json::from_str::<EffectMappingPreset>(&raw) {
-        return Ok(preset);
-    }
-    let decisions = UserEffectDecisions::from_json_str(&raw).map_err(|e| e.to_string())?;
-    let name = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("Imported Decisions")
-        .to_string();
-    Ok(EffectMappingPreset {
-        name,
-        source_format: NleFormat::PremierePro,
-        target_format: NleFormat::DaVinciResolve,
-        decisions,
-    })
+    nle_pipeline::load_effect_preset(path)
 }
 
 /// Count how many media assets in `project` match at least one active relink rule.

@@ -1,6 +1,6 @@
 use nle_core::{
     ConversionOptions, ConversionReport, NleFormat, PathRelinkRule, Project, ProjectInspection,
-    TimelineInspection, apply_relink_rules, detect_common_media_prefix_from_inspection,
+    TimelineInspection, detect_common_media_prefix_from_inspection,
     flatten_nested_and_multicam_clips,
 };
 use nle_draft::{
@@ -9,8 +9,10 @@ use nle_draft::{
     draft_spec_json_schema, init_draft_from_manifest, media_manifest_json_schema,
     patch_spec_json_schema, scan_media_folder,
 };
-use nle_effects::{
-    MappingAction, UserEffectDecisions, analyze_project_effects, apply_effect_decisions,
+use nle_effects::analyze_project_effects;
+use nle_pipeline::{
+    ConversionPipelineParams, EffectPolicy, default_target_for_source, paths_refer_to_same_file,
+    resolve_selected_sequences, writable_format_from_ext,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -163,16 +165,6 @@ fn resolve_path_for_containment(raw: &Path, is_write: bool) -> Result<PathBuf, S
         resolved.push(comp);
     }
     Ok(resolved)
-}
-
-fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(ca), Ok(cb)) => ca == cb,
-        _ => false,
-    }
 }
 
 fn validate_nested_path(
@@ -1011,56 +1003,8 @@ fn parse_prober_mode(raw: Option<&str>) -> Result<ProberMode, String> {
     }
 }
 
-fn writable_format_from_ext(ext: &str) -> Option<NleFormat> {
-    match ext.trim_start_matches('.').to_ascii_lowercase().as_str() {
-        "prproj" => Some(NleFormat::PremierePro),
-        "drp" => Some(NleFormat::DaVinciResolve),
-        "fcpxml" => Some(NleFormat::FinalCutPro),
-        "kdenlive" => Some(NleFormat::Kdenlive),
-        "otio" => Some(NleFormat::OpenTimelineIo),
-        "xml" => Some(NleFormat::Fcp7Xml),
-        "edl" => Some(NleFormat::Edl),
-        "aaf" => Some(NleFormat::Aaf),
-        "nleproject" | "nleprojz" => Some(NleFormat::NleProject),
-        _ => None,
-    }
-}
-
-fn default_target_for_source(source: NleFormat) -> NleFormat {
-    match source {
-        NleFormat::DaVinciResolve => NleFormat::PremierePro,
-        _ => NleFormat::DaVinciResolve,
-    }
-}
-
 pub fn load_any_project(path: &Path) -> Result<Project, String> {
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if path.is_dir() && ext.is_empty() && nle_interchange::is_avid_project_dir(path) {
-        return nle_interchange::read_avid_project(path).map_err(|e| e.to_string());
-    }
-    match ext.as_str() {
-        "prproj" => nle_premiere::read_prproj_file(path).map_err(|e| e.to_string()),
-        "drp" | "drt" => nle_resolve::read_drp_file(path).map_err(|e| e.to_string()),
-        "fcpxml" | "fcpxmld" => nle_interchange::read_fcpxml_file(path).map_err(|e| e.to_string()),
-        "fcpbundle" => nle_interchange::read_fcpbundle_file(path).map_err(|e| e.to_string()),
-        "avp" | "avb" => nle_interchange::read_avid_project(path).map_err(|e| e.to_string()),
-        "kdenlive" => nle_interchange::read_kdenlive_file(path).map_err(|e| e.to_string()),
-        "otio" | "otiod" | "otioz" => nle_interchange::read_otio_file(path).map_err(|e| e.to_string()),
-        "xml" => nle_interchange::read_xml_interchange_file(path).map_err(|e| e.to_string()),
-        "edl" => nle_interchange::read_edl_file(path).map_err(|e| e.to_string()),
-        "aaf" => nle_interchange::read_aaf_file(path).map_err(|e| e.to_string()),
-        "nleproject" | "nleprojz" => {
-            nle_interchange::read_nleproject_file(path).map_err(|e| e.to_string())
-        }
-        _ if path.is_dir() && nle_interchange::is_avid_project_dir(path) => {
-            nle_interchange::read_avid_project(path).map_err(|e| e.to_string())
-        }
-        _ => Err(format!("Unsupported project input format '.{ext}'")),
-    }
+    nle_pipeline::load_project(path)
 }
 
 pub fn write_any_project(
@@ -1069,79 +1013,7 @@ pub fn write_any_project(
     output: &Path,
     options: &ConversionOptions,
 ) -> Result<ConversionReport, String> {
-    if let Some(parent) = output.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    match target_fmt {
-        NleFormat::PremierePro => {
-            nle_premiere::write_prproj_file(project, output, options).map_err(|e| e.to_string())
-        }
-        NleFormat::DaVinciResolve => {
-            nle_resolve::write_drp_file(project, output, options).map_err(|e| e.to_string())
-        }
-        NleFormat::FinalCutPro => {
-            nle_interchange::write_fcpxml_file(project, output, options).map_err(|e| e.to_string())
-        }
-        NleFormat::Kdenlive => {
-            nle_interchange::write_kdenlive_file(project, output, options).map_err(|e| e.to_string())
-        }
-        NleFormat::OpenTimelineIo => {
-            nle_interchange::write_otio_file(project, output, options).map_err(|e| e.to_string())
-        }
-        NleFormat::Fcp7Xml => {
-            nle_interchange::write_fcp7_xml_file(project, output, options).map_err(|e| e.to_string())
-        }
-        NleFormat::Edl => {
-            nle_interchange::write_edl_file(project, output, options).map_err(|e| e.to_string())
-        }
-        NleFormat::Aaf => {
-            nle_interchange::write_aaf_file(project, output, options).map_err(|e| e.to_string())
-        }
-        NleFormat::NleProject => {
-            nle_interchange::write_nleproject_file(project, output, options).map_err(|e| e.to_string())
-        }
-        NleFormat::AvidMediaComposer => Err(
-            "Writing native Avid .avp/.avb bins is not supported yet; export to .aaf instead."
-                .to_string(),
-        ),
-    }
-}
-
-fn resolve_selected_sequences(project: &Project, selectors: &[String]) -> Result<Vec<String>, String> {
-    if selectors.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut selected = Vec::new();
-    let mut unmatched = Vec::new();
-    for q in selectors {
-        let mut matched_any = false;
-        for s in &project.sequences {
-            if q == &s.id || q.eq_ignore_ascii_case(&s.name) {
-                if !selected.contains(&s.id) {
-                    selected.push(s.id.clone());
-                }
-                matched_any = true;
-            }
-        }
-        if !matched_any {
-            unmatched.push(q.as_str());
-        }
-    }
-    if !unmatched.is_empty() {
-        let available: Vec<&str> = project.sequences.iter().map(|s| s.name.as_str()).collect();
-        return Err(format!(
-            "Sequence(s) not found: {}. Available sequences: {}",
-            unmatched.join(", "),
-            if available.is_empty() {
-                "(none)".to_string()
-            } else {
-                available.join(", ")
-            }
-        ));
-    }
-    Ok(selected)
+    nle_pipeline::write_project(project, target_fmt, output, options)
 }
 
 fn read_json_file_bounded(path: &Path, label: &str) -> Result<String, String> {
@@ -1532,7 +1404,7 @@ fn tool_convert_project(args: &Value, config: &McpServerConfig) -> Result<Value,
         )
     })?;
 
-    let mut project = load_any_project(&input_path)?;
+    let project = load_any_project(&input_path)?;
 
     let seq_selectors: Vec<String> = args
         .get("sequences")
@@ -1563,7 +1435,9 @@ fn tool_convert_project(args: &Value, config: &McpServerConfig) -> Result<Value,
         }
     }
 
-    let mut options = ConversionOptions {
+    let effect_policy = EffectPolicy::parse(str_arg(args, "effect_policy").unwrap_or("recommended"))?;
+
+    let options = ConversionOptions {
         target_format: target_fmt,
         project_name: str_arg(args, "project_name").map(str::to_string),
         selected_sequence_ids: selected_ids,
@@ -1577,73 +1451,18 @@ fn tool_convert_project(args: &Value, config: &McpServerConfig) -> Result<Value,
         relink_rules,
     };
 
-    apply_relink_rules(&mut project, &options.relink_rules);
-
-    let mut pre_messages = Vec::new();
-    if options.flatten_nested_and_multicam {
-        let flat = flatten_nested_and_multicam_clips(&mut project);
-        pre_messages.extend(flat.messages);
-        options.flatten_nested_and_multicam = false;
-    }
-
-    let plan = analyze_project_effects(&project, &options.selected_sequence_ids, target_fmt);
-    let mut decisions = UserEffectDecisions::default();
-    match str_arg(args, "effect_policy").unwrap_or("recommended") {
-        "recommended" => {}
-        "markers" => {
-            for fx in &plan.effects {
-                if fx.fidelity != nle_effects::MappingFidelity::NativeAutomatic {
-                    decisions
-                        .actions
-                        .insert(fx.key.clone(), MappingAction::PlaceMarkerOnly);
-                }
-            }
-        }
-        "skip" => {
-            for fx in &plan.effects {
-                if fx.fidelity != nle_effects::MappingFidelity::NativeAutomatic {
-                    decisions.actions.insert(fx.key.clone(), MappingAction::Skip);
-                }
-            }
-        }
-        other => {
-            return Err(format!(
-                "Invalid effect_policy '{other}'; expected 'recommended', 'markers', or 'skip'"
-            ));
-        }
-    }
-    // Decouple source timeline markers from injected effect review markers (matching nle-cli & nle-gui):
-    // if the caller disabled source markers, strip them now so injected effect review markers still survive.
-    if !options.include_markers {
-        for seq in &mut project.sequences {
-            seq.markers.clear();
-            for tr in seq.video_tracks.iter_mut().chain(seq.audio_tracks.iter_mut()) {
-                tr.markers.clear();
-                for clip in &mut tr.clips {
-                    clip.markers.clear();
-                }
-            }
-        }
-    }
-
-    let fx_summary = apply_effect_decisions(
-        &mut project,
-        &plan,
-        &decisions,
-        options.inject_effect_review_markers,
-    );
-    if fx_summary.disable_lumetri_native {
-        options.include_lumetri_grades = false;
-    }
-    if fx_summary.markers_injected > 0 {
-        options.include_markers = true;
-    }
-
-    let mut report = write_any_project(&project, target_fmt, &output_path, &options)?;
-    report.effect_markers_injected = fx_summary.markers_injected;
-    pre_messages.append(&mut report.messages);
-    pre_messages.extend(fx_summary.messages);
-    report.messages = pre_messages;
+    let report = nle_pipeline::convert_project_owned(
+        project,
+        ConversionPipelineParams {
+            output_path: &output_path,
+            options,
+            effect_policy,
+            decision_overrides: None,
+            pre_messages: Vec::new(),
+            source_archive_path: Some(&input_path),
+            extract_bundle_media: false,
+        },
+    )?;
 
     serde_json::to_value(report).map_err(|e| e.to_string())
 }
@@ -2269,7 +2088,7 @@ mod tests {
             serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(conv_json["effect_markers_injected"], 1);
         assert_eq!(conv_json["markers_written"], 1);
-        let reread = nle_resolve::read_drp_file(&out_drp).unwrap();
+        let reread = load_any_project(&out_drp).unwrap();
         assert_eq!(reread.sequences[0].markers.len(), 1);
         assert_ne!(reread.sequences[0].markers[0].name, "SourceMarker");
 

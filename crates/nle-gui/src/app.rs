@@ -433,7 +433,7 @@ impl ConverterApp {
         }
         let dir_candidate = path
             .parent()
-            .filter(|p| p.is_dir())
+            .filter(|p| !p.as_os_str().is_empty())
             .map(|p| p.to_string_lossy().into_owned());
         let (changed, updated) = {
             let g = cx.global_mut::<AppSettingsGlobal>();
@@ -474,13 +474,21 @@ impl ConverterApp {
         };
         let epoch = self.project_epoch;
         let current_val = to_input.read(cx).value().trim().to_string();
-        let initial_dir = if !current_val.is_empty() && Path::new(&current_val).is_dir() {
-            Some(PathBuf::from(current_val))
-        } else {
-            self.current_settings(cx).last_dir_path()
-        };
+        let fallback_dir = self.current_settings(cx).last_dir_path();
 
         cx.spawn_in(window, async move |this, cx| {
+            let initial_dir = cx
+                .background_executor()
+                .spawn(async move {
+                    if !current_val.is_empty() {
+                        let p = PathBuf::from(&current_val);
+                        if p.is_dir() {
+                            return Some(p);
+                        }
+                    }
+                    fallback_dir.filter(|p| p.is_dir())
+                })
+                .await;
             let mut dialog = rfd::AsyncFileDialog::new()
                 .set_title("Choose Destination Media Folder (To Prefix)");
             if let Some(dir) = initial_dir {
@@ -509,12 +517,9 @@ impl ConverterApp {
     }
 
     fn remember_directory(&self, path: &Path, cx: &mut Context<Self>) {
-        let Some(parent) = path.parent() else {
+        let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
             return;
         };
-        if !parent.is_dir() {
-            return;
-        }
         let dir_str = parent.to_string_lossy().into_owned();
         if let Some(global) = cx.try_global::<AppSettingsGlobal>() {
             if !global.0.remember_last_directory
@@ -1164,7 +1169,11 @@ impl ConverterApp {
                     .add_filter("CMX 3600 EDL", &["edl"])
                     .add_filter("AAF (Advanced Authoring Format)", &["aaf"])
                     .add_filter("Universal NLE Project", &["nleproject", "nleprojz"]);
-                if let Some(dir) = last_dir {
+                let valid_dir = cx
+                    .background_executor()
+                    .spawn(async move { last_dir.filter(|p| p.is_dir()) })
+                    .await;
+                if let Some(dir) = valid_dir {
                     dialog = dialog.set_directory(dir);
                 }
                 dialog.pick_file().await.map(|h| h.path().to_path_buf())
@@ -1216,9 +1225,13 @@ impl ConverterApp {
         cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
+            let valid_dir = cx
+                .background_executor()
+                .spawn(async move { last_dir.filter(|p| p.is_dir()) })
+                .await;
             let mut dialog = rfd::AsyncFileDialog::new()
                 .set_title("Open Project Folder / Bundle (Avid Project, .fcpbundle, .fcpxmld, .otiod)");
-            if let Some(dir) = last_dir {
+            if let Some(dir) = valid_dir {
                 dialog = dialog.set_directory(dir);
             }
             let picked = dialog.pick_folder().await;
@@ -1361,11 +1374,15 @@ impl ConverterApp {
                 NleFormat::DaVinciResolve => &["drp"],
                 _ => &[ext],
             };
+            let valid_dir = cx
+                .background_executor()
+                .spawn(async move { last_dir.filter(|p| p.is_dir()) })
+                .await;
             let mut dialog = rfd::AsyncFileDialog::new()
                 .set_title("Save Converted Project")
                 .set_file_name(&default_name)
                 .add_filter(filter_name, expected_exts);
-            if let Some(dir) = last_dir {
+            if let Some(dir) = valid_dir {
                 dialog = dialog.set_directory(dir);
             }
             let saved = dialog.save_file().await;
@@ -1381,11 +1398,19 @@ impl ConverterApp {
 
             let chosen_path = handle.path().to_path_buf();
             let output_path = ensure_file_extension(chosen_path.clone(), expected_exts, ext);
-            let same_as_source = source_archive_path.as_deref().is_some_and(|src| {
-                let norm_src = std::fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
-                let norm_out = std::fs::canonicalize(&output_path).unwrap_or_else(|_| output_path.clone());
-                norm_src == norm_out
-            });
+            let check_src = source_archive_path.clone();
+            let check_out = output_path.clone();
+            let check_chosen = chosen_path.clone();
+            let (same_as_source, appended_ext_exists) = cx
+                .background_executor()
+                .spawn(async move {
+                    let same = check_src
+                        .as_deref()
+                        .is_some_and(|src| nle_pipeline::paths_refer_to_same_file(src, &check_out));
+                    let clobber = check_out != check_chosen && check_out.exists();
+                    (same, clobber)
+                })
+                .await;
             if same_as_source {
                 let _ = this.update(cx, |this, cx| {
                     this.busy = false;
@@ -1398,7 +1423,7 @@ impl ConverterApp {
                 });
                 return;
             }
-            if output_path != chosen_path && output_path.exists() {
+            if appended_ext_exists {
                 let _ = this.update(cx, |this, cx| {
                     this.busy = false;
                     this.busy_label = None;
@@ -1487,11 +1512,15 @@ impl ConverterApp {
         let epoch = self.project_epoch;
         let last_dir = self.current_settings(cx).last_dir_path();
         cx.spawn_in(window, async move |this, cx| {
+            let valid_dir = cx
+                .background_executor()
+                .spawn(async move { last_dir.filter(|p| p.is_dir()) })
+                .await;
             let mut dialog = rfd::AsyncFileDialog::new()
                 .set_title("Save Effect Mapping Preset")
                 .set_file_name("nle-effect-preset.json")
                 .add_filter("Effect Preset JSON", &["json"]);
-            if let Some(dir) = last_dir {
+            if let Some(dir) = valid_dir {
                 dialog = dialog.set_directory(dir);
             }
             let saved = dialog.save_file().await;
@@ -1537,10 +1566,14 @@ impl ConverterApp {
         let analysis_epoch = self.analysis_epoch;
         let last_dir = self.current_settings(cx).last_dir_path();
         cx.spawn_in(window, async move |this, cx| {
+            let valid_dir = cx
+                .background_executor()
+                .spawn(async move { last_dir.filter(|p| p.is_dir()) })
+                .await;
             let mut dialog = rfd::AsyncFileDialog::new()
                 .set_title("Load Effect Mapping Preset")
                 .add_filter("Effect Preset JSON", &["json"]);
-            if let Some(dir) = last_dir {
+            if let Some(dir) = valid_dir {
                 dialog = dialog.set_directory(dir);
             }
             let picked = dialog.pick_file().await;

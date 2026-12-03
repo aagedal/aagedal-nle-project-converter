@@ -105,14 +105,16 @@ impl AppSettings {
         nle_core::atomic_write_bytes(path, &json).map_err(|e| e.to_string())
     }
 
+    /// Return the configured last directory without touching the filesystem on the UI thread.
+    /// Callers should validate `.is_dir()` on a background thread before passing to file dialogs.
     pub fn last_dir_path(&self) -> Option<PathBuf> {
         if !self.remember_last_directory {
             return None;
         }
         self.last_directory
             .as_deref()
+            .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
-            .filter(|p| p.is_dir())
     }
 
     pub fn record_recent_project(&mut self, path: &Path) -> bool {

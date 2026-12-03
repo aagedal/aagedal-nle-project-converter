@@ -16,5 +16,6 @@ nle-effects.workspace = true
 nle-premiere.workspace = true
 nle-resolve.workspace = true
 nle-interchange.workspace = true
+nle-pipeline.workspace = true
 clap.workspace = true
 serde_json.workspace = true

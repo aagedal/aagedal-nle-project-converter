@@ -31,7 +31,7 @@ Legend: **R/W** = Read & Write · **R** = Read only · **W** = Write only · **P
 
 | Feature | Premiere Pro (`.prproj`) | DaVinci Resolve (`.drp`) | Final Cut Pro (`.fcpbundle` / `.fcpxml`) | Avid Media Composer (`.avp` / `.avb`) | Kdenlive (`.kdenlive`) | FCP7 XML (`.xml`) | OTIO (`.otio` / `.otioz`) | EDL (`.edl`) | AAF (`.aaf`) |
 |---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
-| Multi-sequence projects | R/W | R/W | R/W | R | R/W | R/W | R/W | Single seq | R/W |
+| Multi-sequence projects | R/W | R/W | R/W | R | R/W | R/W | R/W | R (1/file) / W (sibling files) | R/W |
 | Selective sequence export | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | Bin / Media Pool folder hierarchy | R/W | R/W | R (Events) | R (nested `.avb`) | R/W (`kdenlive:folder.*`) | R/W | — | — | — |
 | Unplaced / unused bin media (`include_unused_media`) | R/W *(skips proxy dupes)* | R/W | R | R | R/W | R/W | — | — | — |
@@ -143,14 +143,17 @@ Legend: **R/W** = Read & Write · **R** = Read only · **W** = Write only · **P
   - Interactive effect mapping table with built-in catalog equivalents, detected cross-NLE local plugins, marker-only/skip overrides, and reusable JSON presets.
   - Multi-rule prefix media path relinker with one-click common prefix auto-detection, live rule match counters, and expandable missing media viewer.
   - Persistent user settings (`settings.json`), conversion report summary, and Reveal-in-Finder integration.
-- **CLI (`nle-convert`)** *(macOS, Linux & Windows release binaries)*:
-  - `inspect`: project summary, effect plan, `--target`, repeatable `--sequence`, `--missing-media`, `--save-preset`, `--json`.
+- **CLI (`nle-convert`) & MCP Server (`nle-mcp`)** *(macOS, Linux & Windows release binaries)*:
+  - `inspect`: project summary, `--timeline` clip-by-clip inspection, effect plan, `--target`, repeatable `--sequence`, `--missing-media`, `--save-preset`, `--json`.
   - `convert`: direct conversion with `--preset`, `--effect-policy`, repeatable `--relink FROM=TO`, `--project-name`, repeatable `--sequence`, `--flatten-nested`, `--extract-bundle-media`, `--no-bins`, `--no-unused-media`, `--no-markers`, `--no-clip-colors`, `--no-grades`, `--no-fx-markers`, and `--json`.
-  - `scan`: parallel `ffprobe` media folder scanner with `.srt` / Whisper `.json` transcript auto-pairing, `rotation_deg` probing, and overlapping timecode sync group detection (`--json`, `-o`, `--no-recursive`, `--extensions`, `--threads`).
+  - `scan`: parallel `ffprobe` media folder scanner (with seek-based pure-Rust MP4/MOV/WAV/PNG/JPEG fallback), `.srt` / Whisper `.json` transcript auto-pairing, `rotation_deg` probing, and overlapping timecode sync group detection (`--json`, `-o`, `--no-recursive`, `--extensions`, `--threads`).
+  - `init-draft`: generates a starter stringout/selects `DraftSpec` from a media folder, auto-wiring overlapping timecode sync groups into multicam clips.
   - `assemble`: compiles declarative `DraftSpec` v1 JSON (file or stdin `-`) with full multicam, multi-track video/audio, J/L cuts, keyframed auto-ducking, titles, and deterministic transcript subtitle remapping into any writable NLE format or `.nleproject`/`.nleprojz` (`--manifest`, `--clamp`, `--strict`, `--validate-only`, `--flatten-nested`, `--dump-ir`, `--json`).
-  - `draft-schema`: emits Draft 2020-12 JSON Schema for `draft`, `manifest`, or `nleproject`.
+  - `patch`: non-destructively applies a `PatchSpec` (markers, B-roll, subtitles, selects) to an existing `.nleproject`, `.drp`, or `.prproj` project.
+  - `draft-schema`: emits Draft 2020-12 JSON Schema for `draft`, `manifest`, `nleproject`, or `patch`.
   - `plugins`: scans and lists locally installed cross-NLE third-party plugins (`--all`, `--json`).
   - `demo`: generates a synthetic `.prproj` sample project for testing.
+  - `nle-mcp`: thin stdio Model Context Protocol server exposing scan, init-draft, validate, assemble, inspect, convert, patch, and schema tools with optional `--allowed-root` sandbox restrictions.
 
 ---
 

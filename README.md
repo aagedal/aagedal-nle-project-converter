@@ -2,7 +2,7 @@
 
 # Aagedal NLE Project Converter
 
-> **Latest Release: [`v0.4.0-beta.1`](https://github.com/aagedal/aagedal-nle-project-converter/releases/tag/v0.4.0-beta.1)** — Signed & notarized **macOS** desktop app (Apple Silicon & Intel `.dmg`/`.zip`) + **Linux** and **Windows** `nle-convert` CLI builds. ([All Releases](https://github.com/aagedal/aagedal-nle-project-converter/releases))
+> **Latest Release: [`v0.5.0-beta.1`](https://github.com/aagedal/aagedal-nle-project-converter/releases/tag/v0.5.0-beta.1)** — Signed & notarized **macOS** desktop app (Apple Silicon & Intel `.dmg`/`.zip`) + **Linux** and **Windows** `nle-convert` CLI & `nle-mcp` server builds. ([All Releases](https://github.com/aagedal/aagedal-nle-project-converter/releases) · [Changelog](CHANGELOG.md))
 
 > **Beta Release** — Core Adobe Premiere Pro ↔ DaVinci Resolve, Final Cut Pro, Kdenlive, and Avid Media Composer conversions are actively tested against live NLE builds, though edge cases remain. **Always convert copies of production projects** and keep original project backups.
 
@@ -48,7 +48,7 @@ Traditional FCP7 XML and FCPXML round-trips drop critical editorial, color, audi
 
 ## Building & Running
 
-Pre-built signed & notarized macOS apps and Linux/Windows CLI archives are available on the **[Releases page](https://github.com/aagedal/aagedal-nle-project-converter/releases/tag/v0.4.0-beta.1)**.
+Pre-built signed & notarized macOS apps and Linux/Windows CLI & MCP archives are available on the **[Releases page](https://github.com/aagedal/aagedal-nle-project-converter/releases/tag/v0.5.0-beta.1)**.
 
 To build from source, you need the Rust toolchain (`cargo` / `rustc`, Rust edition 2024):
 
@@ -59,8 +59,8 @@ cargo test --workspace
 # Launch the native GPUI desktop GUI
 cargo run -p nle-gui
 
-# Build release binaries (GUI + CLI)
-cargo build --release -p nle-gui -p nle-cli
+# Build release binaries (GUI + CLI + MCP)
+cargo build --release -p nle-gui -p nle-cli -p nle-mcp
 
 # Package a macOS .app bundle, .dmg, and .zip into dist/
 # (set CODESIGN_IDENTITY and --notarize-profile for Developer ID signing & Apple notarization)
@@ -110,6 +110,7 @@ cargo run -p nle-mcp
 
 ## Documentation & Workspace Layout
 
+- **[CHANGELOG.md](CHANGELOG.md)** — Version history and release notes
 - **[docs/SUPPORTED_FEATURES.md](docs/SUPPORTED_FEATURES.md)** — Complete feature compatibility matrix and known limitations
 - **[docs/DRAFT_SPEC.md](docs/DRAFT_SPEC.md)** — Declarative `DraftSpec` v1 rough-cut assembly & `.nleproject` universal format guide
 - **[TODO.md](TODO.md)** — Roadmap, open live-NLE verification items, and completed milestones
@@ -124,6 +125,7 @@ cargo run -p nle-mcp
 | `crates/nle-premiere` | Direct Adobe Premiere Pro `.prproj` reader, native `.prproj` writer, & demo fixture generator |
 | `crates/nle-resolve` | Direct DaVinci Resolve `.drp` / `.drt` native reader & writer |
 | `crates/nle-interchange` | Pure-Rust `.fcpbundle`, FCPXML 1.8–1.15, Avid Media Composer (`.avp`/`.avb`), Kdenlive (`.kdenlive`), OTIO, FCP7 XMEML, CMX 3600 EDL, AAF, and `.nleproject`/`.nleprojz` readers & writers |
+| `crates/nle-pipeline` | Shared project load/write dispatch, sequence filtering, `.otioz` media extraction, effect policy/preset resolution, & end-to-end conversion pipeline |
 | `crates/nle-cli` | `nle-convert` CLI (`inspect` + `--timeline`, `convert`, `scan`, `init-draft`, `assemble`, `patch`, `draft-schema`, `plugins`, `demo`) |
 | `crates/nle-mcp` | Thin stdio Model Context Protocol (MCP) server (`nle-mcp`) exposing scan, init, validate, assemble, inspect, convert, patch, and schema tools |
 | `crates/nle-gui` | Native GPUI desktop app (`aagedal-nle-converter`) |

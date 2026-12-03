@@ -1,3 +1,4 @@
+pub mod downgrade;
 pub mod fixture;
 pub mod lumetri;
 pub mod masks;
@@ -5,6 +6,23 @@ pub mod reader;
 pub mod text;
 pub mod writer;
 
+pub use downgrade::{
+    DEFAULT_WRITER_PROJECT_VERSION, DowngradeCompatibilityItem, DowngradeImpact,
+    DowngradedPrprojXml, FIRST_PRODUCTION_PROJECT_VERSION, FIRST_UTF8_PRODSET_VERSION,
+    LAST_DENSE_SERIALIZATION_VERSION, PREMIERE_RELEASES, PremiereDowngradePreview,
+    PremiereRelease, PremiereVersionInfo, ProdsetDowngradeReport, ProdsetVersionInfo,
+    ProductionDowngradeReport, PrprojDowngradeReport, default_downgraded_prodset_path,
+    default_downgraded_production_dir, default_downgraded_prproj_path,
+    detect_prodset_version_file, detect_prproj_version_file, detect_prproj_version_from_xml,
+    downgrade_prodset_bytes, downgrade_prodset_file, downgrade_production_dir,
+    downgrade_prproj_file, downgrade_prproj_xml, find_top_level_prodset, format_premiere_version,
+    inspect_premiere_version, is_premiere_production_dir, known_release_names,
+    needs_field_reinsertion, newest_known_project_version, premiere_releases,
+    preview_prodset_downgrade_file, preview_production_downgrade_dir,
+    preview_project_premiere_compatibility, preview_prproj_downgrade_file,
+    preview_prproj_downgrade_xml, previous_premiere_release, release_for_project_version,
+    resolve_premiere_release,
+};
 pub use fixture::{sample_prproj_xml, write_sample_prproj};
 pub use reader::{PremiereReader, parse_prproj_xml, read_prproj_file};
 pub use writer::{PremiereWriter, build_prproj_xml, write_prproj_file};

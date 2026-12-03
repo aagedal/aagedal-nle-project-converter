@@ -4173,3 +4173,186 @@ fn cli_convert_refuses_in_place_clobber_without_flag() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_downgrade_prproj_production_and_convert_premiere_version() {
+    let dir = std::env::temp_dir().join(format!(
+        "aagedal_cli_premiere_downgrade_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let bin = env!("CARGO_BIN_EXE_nle-convert");
+
+    // 1. --list-versions --json lists Premiere Pro 2026 (v45) and 2025 (v43)
+    let list_out = std::process::Command::new(bin)
+        .args(["downgrade", "--list-versions", "--json"])
+        .output()
+        .expect("run downgrade --list-versions");
+    assert!(list_out.status.success());
+    let releases: serde_json::Value =
+        serde_json::from_slice(&list_out.stdout).expect("parse releases JSON");
+    assert!(releases.as_array().unwrap().iter().any(|r| r["project_version"] == 45));
+    assert!(releases.as_array().unwrap().iter().any(|r| r["project_version"] == 43));
+
+    // 2. Downgrade a sparse v45 .prproj to Premiere Pro 2025 (v43)
+    let sparse_prproj = dir.join("Edit_2026.prproj");
+    let sparse_xml = r#"<?xml version="1.0" encoding="UTF-8" ?>
+<PremiereData Version="3">
+	<Project ObjectRef="1"/>
+	<Project ObjectID="1" ClassID="62ad66dd-0dcd-42da-a660-6d8fbde94876" Version="45">
+		<Node Version="1"/>
+	</Project>
+	<VideoComponentParam ObjectID="10" ClassID="fe47129e-6c94-4fc0-95d5-c056a517aaf3" Version="9">
+		<Node Version="1"/>
+		<Name>Scale</Name>
+	</VideoComponentParam>
+	<VideoFilterComponent ObjectID="20">
+		<MatchName>AE.Impact_Blur_FX</MatchName>
+		<DisplayName>Gaussian Blur</DisplayName>
+	</VideoFilterComponent>
+</PremiereData>
+"#;
+    std::fs::write(&sparse_prproj, sparse_xml).unwrap();
+
+    // 2a. --dry-run compatibility preview does not write output and flags Impact Blur + sparse bounds
+    let dry = std::process::Command::new(bin)
+        .args([
+            "downgrade",
+            sparse_prproj.to_str().unwrap(),
+            "--to",
+            "2025",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .expect("run downgrade --dry-run");
+    assert!(
+        dry.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let preview: serde_json::Value =
+        serde_json::from_slice(&dry.stdout).expect("parse preview JSON");
+    assert_eq!(preview["loss_count"], 1);
+    assert_eq!(preview["auto_handled_count"], 1);
+    assert!(
+        preview["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["code"] == "film_impact_fx")
+    );
+
+    // Refuse in-place without --in-place
+    let clobber = std::process::Command::new(bin)
+        .args([
+            "downgrade",
+            sparse_prproj.to_str().unwrap(),
+            "-o",
+            sparse_prproj.to_str().unwrap(),
+            "--to",
+            "2025",
+        ])
+        .output()
+        .expect("run in-place downgrade");
+    assert!(!clobber.status.success());
+
+    let out_2025 = dir.join("Edit_2025.prproj");
+    let dg = std::process::Command::new(bin)
+        .args([
+            "downgrade",
+            sparse_prproj.to_str().unwrap(),
+            "-o",
+            out_2025.to_str().unwrap(),
+            "--to",
+            "2025",
+            "--json",
+        ])
+        .output()
+        .expect("run downgrade");
+    assert!(
+        dg.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&dg.stderr)
+    );
+    let rep: serde_json::Value = serde_json::from_slice(&dg.stdout).expect("parse downgrade JSON");
+    assert_eq!(rep["kind"], "project");
+    assert_eq!(rep["source_version"], 45);
+    assert_eq!(rep["target_version"], 43);
+    assert_eq!(rep["sparse_reconstruction_applied"], true);
+    assert_eq!(
+        nle_premiere::detect_prproj_version_file(&out_2025).unwrap(),
+        43
+    );
+
+    // 3. Downgrade a Premiere Production folder
+    let prod_src = dir.join("DocuSeries");
+    let prod_dst = dir.join("DocuSeries_2025");
+    std::fs::create_dir_all(&prod_src).unwrap();
+    std::fs::write(
+        prod_src.join("DocuSeries.prodset"),
+        r#"{"mMinCompatibleProjectVersion":45,"mProjectVersion":45}"#,
+    )
+    .unwrap();
+    std::fs::write(prod_src.join("Ep1.prproj"), sparse_xml).unwrap();
+    let prod_dg = std::process::Command::new(bin)
+        .args([
+            "downgrade",
+            prod_src.to_str().unwrap(),
+            "-o",
+            prod_dst.to_str().unwrap(),
+            "--to",
+            "2025",
+            "--json",
+        ])
+        .output()
+        .expect("run production downgrade");
+    assert!(
+        prod_dg.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&prod_dg.stderr)
+    );
+    let prod_rep: serde_json::Value = serde_json::from_slice(&prod_dg.stdout).unwrap();
+    assert_eq!(prod_rep["kind"], "production");
+    assert_eq!(prod_rep["projects_downgraded"], 1);
+    assert!(prod_dst.join("DocuSeries_2025.prodset").exists());
+    assert_eq!(
+        nle_premiere::detect_prproj_version_file(&prod_dst.join("Ep1.prproj")).unwrap(),
+        43
+    );
+
+    // 4. Cross-NLE convert directly to older Premiere Pro 2024 (v42) via --premiere-version
+    let demo_pr = dir.join("demo.prproj");
+    nle_premiere::write_sample_prproj(&demo_pr).unwrap();
+    let drp = dir.join("demo.drp");
+    let to_drp = std::process::Command::new(bin)
+        .args(["convert", demo_pr.to_str().unwrap(), "-o", drp.to_str().unwrap()])
+        .output()
+        .expect("convert demo to drp");
+    assert!(to_drp.status.success());
+
+    let pr_2024 = dir.join("from_resolve_2024.prproj");
+    let to_pr24 = std::process::Command::new(bin)
+        .args([
+            "convert",
+            drp.to_str().unwrap(),
+            "-o",
+            pr_2024.to_str().unwrap(),
+            "--premiere-version",
+            "2024",
+        ])
+        .output()
+        .expect("convert drp to premiere 2024");
+    assert!(
+        to_pr24.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&to_pr24.stderr)
+    );
+    assert_eq!(
+        nle_premiere::detect_prproj_version_file(&pr_2024).unwrap(),
+        42
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

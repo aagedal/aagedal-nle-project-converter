@@ -4349,6 +4349,7 @@ dependencies = [
  "nle-interchange",
  "nle-premiere",
  "nle-resolve",
+ "serde",
  "serde_json",
 ]
 
@@ -4360,6 +4361,7 @@ dependencies = [
  "flate2",
  "nle-core",
  "roxmltree 0.20.0",
+ "serde",
  "serde_json",
  "uuid",
 ]

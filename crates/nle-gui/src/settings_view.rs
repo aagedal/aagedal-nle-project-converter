@@ -413,7 +413,13 @@ impl SettingsView {
             state.set_value("", window, cx);
         });
 
-        self.mutate_settings(cx, |s| *s = defaults);
+        self.mutate_settings(cx, |s| {
+            let recent_projects = std::mem::take(&mut s.recent_projects);
+            let last_directory = s.last_directory.take();
+            *s = defaults;
+            s.recent_projects = recent_projects;
+            s.last_directory = last_directory;
+        });
         self.save_feedback = Some("Restored all settings to their defaults.".to_string());
         cx.notify();
     }

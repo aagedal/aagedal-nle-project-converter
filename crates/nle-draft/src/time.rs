@@ -24,6 +24,18 @@ pub enum ExplicitTime {
     Tc(String),
 }
 
+/// Maximum absolute frame count accepted by DraftSpec/PatchSpec time resolution (~3+ years at 100fps),
+/// preventing `i64` overflow/wraparound in downstream cursor and endpoint math.
+const MAX_DRAFT_FRAMES: i64 = 1_000_000_000_000;
+
+fn validate_frame_range(f: i64) -> Result<i64, String> {
+    if (-MAX_DRAFT_FRAMES..=MAX_DRAFT_FRAMES).contains(&f) {
+        Ok(f)
+    } else {
+        Err(format!("Frame count {f} exceeds supported range (±{MAX_DRAFT_FRAMES})"))
+    }
+}
+
 impl TimeValue {
     /// Resolve this time value as a relative duration / elapsed offset in frames at `fps`.
     ///
@@ -33,9 +45,10 @@ impl TimeValue {
         match self {
             Self::Seconds(s) => seconds_to_frames(*s, fps),
             Self::Explicit(ExplicitTime::Sec(s)) => seconds_to_frames(*s, fps),
-            Self::Explicit(ExplicitTime::Frames(f)) => Ok(*f),
+            Self::Explicit(ExplicitTime::Frames(f)) => validate_frame_range(*f),
             Self::Explicit(ExplicitTime::Tc(tc)) => timecode_to_frames(tc, fps)
-                .ok_or_else(|| format!("Invalid SMPTE timecode '{tc}'")),
+                .ok_or_else(|| format!("Invalid SMPTE timecode '{tc}'"))
+                .and_then(validate_frame_range),
             Self::String(raw) => parse_time_string_to_frames(raw, fps, None),
         }
     }
@@ -55,11 +68,11 @@ impl TimeValue {
         match self {
             Self::Seconds(s) => seconds_to_frames(*s, asset_fps),
             Self::Explicit(ExplicitTime::Sec(s)) => seconds_to_frames(*s, asset_fps),
-            Self::Explicit(ExplicitTime::Frames(f)) => Ok(*f),
+            Self::Explicit(ExplicitTime::Frames(f)) => validate_frame_range(*f),
             Self::Explicit(ExplicitTime::Tc(tc)) => {
                 let abs = timecode_to_frames(tc, asset_fps)
                     .ok_or_else(|| format!("Invalid SMPTE timecode '{tc}'"))?;
-                Ok(abs - asset_start_tc_frame)
+                validate_frame_range(abs.saturating_sub(asset_start_tc_frame))
             }
             Self::String(raw) => {
                 parse_time_string_to_frames(raw, asset_fps, Some(asset_start_tc_frame))
@@ -117,7 +130,11 @@ pub fn seconds_to_frames(sec: f64, fps: Rational) -> Result<i64, String> {
     if !sec.is_finite() {
         return Err("Time value in seconds must be finite".into());
     }
-    Ok((sec * fps.as_f64()).round() as i64)
+    let prod = (sec * fps.as_f64()).round();
+    if !prod.is_finite() || prod.abs() > MAX_DRAFT_FRAMES as f64 {
+        return Err(format!("Time value {sec}s exceeds supported frame range"));
+    }
+    Ok(prod as i64)
 }
 
 fn parse_time_string_to_frames(
@@ -133,7 +150,7 @@ fn parse_time_string_to_frames(
     if let Some(f_str) = trimmed.strip_suffix('f')
         && let Ok(f) = f_str.trim().parse::<i64>()
     {
-        return Ok(f);
+        return validate_frame_range(f);
     }
     // Check for plain numeric or "12.5s"
     if let Some(s_str) = trimmed.strip_suffix('s')
@@ -153,8 +170,8 @@ fn parse_time_string_to_frames(
         if sep_count == 3 {
             let abs = timecode_to_frames(trimmed, fps)
                 .ok_or_else(|| format!("Invalid SMPTE timecode '{raw}'"))?;
-            return Ok(match subtract_tc_base {
-                Some(base) => abs - base,
+            return validate_frame_range(match subtract_tc_base {
+                Some(base) => abs.saturating_sub(base),
                 None => abs,
             });
         }
@@ -268,7 +285,7 @@ impl Anchor {
                     Some(tv) => tv.to_relative_frames(fps)?,
                     None => 0,
                 };
-                Ok(base + delta)
+                Ok(base.saturating_add(delta))
             }
             Self::Time(TimeValue::String(s)) if s.trim().starts_with('@') => {
                 resolve_at_shorthand(s.trim(), fps, anchors)
@@ -340,7 +357,7 @@ fn resolve_at_shorthand(
     } else {
         0
     };
-    Ok(base + delta)
+    Ok(base.saturating_add(delta))
 }
 
 /// Frame rate specification (`"auto"`, numeric `23.976` / `25`, rational string `"24000/1001"`,

@@ -486,7 +486,14 @@ fn inspect_lumetri_blob_bytes(bytes: &[u8], data: &mut LumetriData) {
     let Ok(xml_str) = std::str::from_utf8(bytes) else {
         return;
     };
-    let Ok(doc) = roxmltree::Document::parse(xml_str) else {
+    let Ok(cleaned) = nle_core::strip_safe_xml_doctype(xml_str) else {
+        return;
+    };
+    let opts = roxmltree::ParsingOptions {
+        allow_dtd: false,
+        nodes_limit: 4_000_000,
+    };
+    let Ok(doc) = roxmltree::Document::parse_with_options(&cleaned, opts) else {
         return;
     };
     let root = doc.root_element();

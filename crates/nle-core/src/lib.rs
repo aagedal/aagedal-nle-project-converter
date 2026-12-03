@@ -10,12 +10,57 @@ pub use flatten::{FlattenSummary, flatten_nested_and_multicam_clips};
 pub use mask::*;
 pub use model::*;
 pub use report::*;
-pub use time::{ADOBE_TICKS_PER_SECOND, Rational, frames_to_timecode, timecode_to_frames};
+pub use time::{
+    ADOBE_TICKS_PER_SECOND, Rational, convert_frames, frames_to_timecode, timecode_to_frames,
+};
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+thread_local! {
+    /// Optional thread-scoped allowlist of canonical root directories for opportunistic local media
+    /// probing (`probe_mov_mp4_rotation`, Resolve MXF header sniffing, `.nleproject` auto-relink).
+    /// `None` means unrestricted (CLI / GUI default); `Some(roots)` restricts opportunistic probes
+    /// strictly to canonicalized paths inside one of `roots` (used by sandboxed `nle-mcp`).
+    static LOCAL_MEDIA_PROBE_ROOTS: RefCell<Option<Vec<PathBuf>>> = const { RefCell::new(None) };
+}
+
+/// Execute `f` with opportunistic local media probing restricted to `roots` on the current thread.
+/// Restores the previous scope even if `f` panics.
+pub fn with_local_media_probe_roots<R>(roots: Vec<PathBuf>, f: impl FnOnce() -> R) -> R {
+    struct ResetGuard(Option<Vec<PathBuf>>);
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            LOCAL_MEDIA_PROBE_ROOTS.with(|cell| {
+                *cell.borrow_mut() = self.0.take();
+            });
+        }
+    }
+    let prev = LOCAL_MEDIA_PROBE_ROOTS.with(|cell| cell.borrow_mut().replace(roots));
+    let _guard = ResetGuard(prev);
+    f()
+}
+
+/// Returns `true` if opportunistic local filesystem probing/auto-relinking of `path` is permitted
+/// in the current thread's probe-root scope.
+pub fn local_media_probe_allowed(path: &Path) -> bool {
+    LOCAL_MEDIA_PROBE_ROOTS.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(roots) = borrow.as_ref() else {
+            return true;
+        };
+        if roots.is_empty() {
+            return false;
+        }
+        let Ok(canon) = std::fs::canonicalize(path) else {
+            return false;
+        };
+        roots.iter().any(|root| canon.starts_with(root))
+    })
+}
 
 /// Read all bytes from `reader` up to `limit` bytes, failing with `NleError::Archive` if the
 /// stream produces more than `limit` bytes (defending against decompression bombs).
@@ -435,13 +480,21 @@ pub fn probe_mov_mp4_rotation(path: &str) -> Option<u16> {
     if trimmed.is_empty() {
         return None;
     }
-    let fs_path = if let Some(rest) = trimmed.strip_prefix("file://localhost") {
+    let mut fs_path = if let Some(rest) = trimmed.strip_prefix("file://localhost") {
         percent_decode_path(rest)
     } else if let Some(rest) = trimmed.strip_prefix("file://") {
         percent_decode_path(rest)
     } else {
         trimmed.to_string()
     };
+    // Strip leading `/` before a Windows drive letter (`file:///C:/...` -> `C:/...`).
+    if fs_path.len() >= 3
+        && fs_path.as_bytes()[0] == b'/'
+        && fs_path.as_bytes()[1].is_ascii_alphabetic()
+        && fs_path.as_bytes()[2] == b':'
+    {
+        fs_path.remove(0);
+    }
     let ext = Path::new(&fs_path)
         .extension()
         .and_then(|s| s.to_str())
@@ -451,6 +504,9 @@ pub fn probe_mov_mp4_rotation(path: &str) -> Option<u16> {
     }
     // Avoid opening FIFOs, device nodes, or UNC shares (`\\server\share`) from untrusted project metadata.
     if fs_path.starts_with("\\\\") || fs_path.starts_with("//") {
+        return None;
+    }
+    if !local_media_probe_allowed(Path::new(&fs_path)) {
         return None;
     }
     let meta = std::fs::metadata(&fs_path).ok()?;

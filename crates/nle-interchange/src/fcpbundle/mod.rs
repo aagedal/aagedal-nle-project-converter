@@ -627,8 +627,8 @@ fn read_event_assets_and_containers(
                     .get("FFMediaAudioSourceChannelCountKey")
                     .and_then(PlistValue::as_i64)
                     .unwrap_or(1)
-                    .max(1) as u32;
-                total_audio_ch += ch;
+                    .clamp(1, 256) as u32;
+                total_audio_ch = total_audio_ch.saturating_add(ch);
             }
         }
         let audio_channels = if !has_audio {
@@ -4874,7 +4874,7 @@ fn extract_bundle_audio_components(
                     .map(|arr| {
                         arr.iter()
                             .filter_map(PlistValue::as_i64)
-                            .filter(|&c| c >= 0)
+                            .filter(|&c| (0..=255).contains(&c))
                             .map(|c| (c as u32) + 1)
                             .collect()
                     })
@@ -4970,7 +4970,11 @@ fn parse_video_props(val: &PlistValue) -> Option<(u32, u32, Rational, Option<Str
     // Interlaced FCP video formats (e.g. FFVideoFormat1440x1080i50) report field duration
     // (1/50s = 50 fields/sec) in FRD; convert field rate to true frame rate (25 fps).
     if is_interlaced_format && fps.as_f64() > 45.0 {
-        fps = Rational::new(fps.num, fps.den * 2);
+        if let Some(den2) = fps.den.checked_mul(2) {
+            fps = Rational::new(fps.num, den2);
+        } else {
+            fps = Rational::new((fps.num / 2).max(1), fps.den);
+        }
     }
 
     let color_space = format_name
@@ -5017,7 +5021,7 @@ fn parse_video_format_name(name: &str) -> Option<(u32, u32, Rational, Option<Str
             1080 => 1920,
             720 => 1280,
             2160 => 3840,
-            _ => (h * 16) / 9,
+            _ => ((h as u64).saturating_mul(16) / 9).min(u32::MAX as u64) as u32,
         };
         (w, h)
     };

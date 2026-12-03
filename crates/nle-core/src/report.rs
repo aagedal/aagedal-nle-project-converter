@@ -331,7 +331,7 @@ impl TimelineMarkerInspection {
             frame: m.frame,
             duration_frames: m.duration_frames,
             time_sec: frames_to_sec(m.frame, seq_fps),
-            tc: frames_to_timecode(seq_start_tc_frame + m.frame, seq_fps),
+            tc: frames_to_timecode(seq_start_tc_frame.saturating_add(m.frame), seq_fps),
             name: m.name.clone(),
             comment: m.comment.clone(),
             color: m.color.clone(),
@@ -354,7 +354,7 @@ pub struct TimelineTransitionInspection {
 
 impl TimelineTransitionInspection {
     fn from_transition(t: &Transition, seq_fps: Rational, seq_start_tc_frame: i64) -> Self {
-        let dur = (t.end_frame - t.start_frame).max(0);
+        let dur = t.end_frame.saturating_sub(t.start_frame).max(0);
         Self {
             name: t.name.clone(),
             start_frame: t.start_frame,
@@ -362,7 +362,7 @@ impl TimelineTransitionInspection {
             duration_frames: dur,
             start_sec: frames_to_sec(t.start_frame, seq_fps),
             duration_sec: frames_to_sec(dur, seq_fps),
-            start_tc: frames_to_timecode(seq_start_tc_frame + t.start_frame, seq_fps),
+            start_tc: frames_to_timecode(seq_start_tc_frame.saturating_add(t.start_frame), seq_fps),
             alignment: t.alignment.clone(),
         }
     }
@@ -496,8 +496,14 @@ impl TimelineClipInspection {
             start_sec: frames_to_sec(clip.start_frame, seq_fps),
             end_sec: frames_to_sec(clip.end_frame, seq_fps),
             duration_sec: frames_to_sec(dur_frames, seq_fps),
-            start_tc: frames_to_timecode(seq_start_tc_frame + clip.start_frame, seq_fps),
-            end_tc: frames_to_timecode(seq_start_tc_frame + clip.end_frame, seq_fps),
+            start_tc: frames_to_timecode(
+                seq_start_tc_frame.saturating_add(clip.start_frame),
+                seq_fps,
+            ),
+            end_tc: frames_to_timecode(
+                seq_start_tc_frame.saturating_add(clip.end_frame),
+                seq_fps,
+            ),
             source_in_frame: clip.source_in_frame,
             source_out_frame: clip.source_out_frame,
             source_in_sec: frames_to_sec(clip.source_in_frame, src_fps),
@@ -626,8 +632,11 @@ impl TimelineSubtitleCueInspection {
             end_frame: cue.end_frame,
             start_sec: frames_to_sec(cue.start_frame, seq_fps),
             end_sec: frames_to_sec(cue.end_frame, seq_fps),
-            start_tc: frames_to_timecode(seq_start_tc_frame + cue.start_frame, seq_fps),
-            end_tc: frames_to_timecode(seq_start_tc_frame + cue.end_frame, seq_fps),
+            start_tc: frames_to_timecode(
+                seq_start_tc_frame.saturating_add(cue.start_frame),
+                seq_fps,
+            ),
+            end_tc: frames_to_timecode(seq_start_tc_frame.saturating_add(cue.end_frame), seq_fps),
             text: cue.text.clone(),
             enabled: cue.enabled,
         }

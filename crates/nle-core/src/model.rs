@@ -254,7 +254,7 @@ pub struct SubtitleCue {
 
 impl SubtitleCue {
     pub fn duration_frames(&self) -> i64 {
-        (self.end_frame - self.start_frame).max(0)
+        self.end_frame.saturating_sub(self.start_frame).max(0)
     }
 }
 
@@ -1302,7 +1302,7 @@ impl Default for Clip {
 
 impl Clip {
     pub fn duration_frames(&self) -> i64 {
-        (self.end_frame - self.start_frame).max(0)
+        self.end_frame.saturating_sub(self.start_frame).max(0)
     }
 }
 

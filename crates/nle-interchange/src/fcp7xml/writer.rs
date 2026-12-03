@@ -327,14 +327,19 @@ fn render_sequence_xml(
     // Pre-assign deterministic clipitem IDs and build per-sequence link groups for <link> emission
     let seq_xml_id = format!("sequence-{}", *id_counter);
     *id_counter += 1;
+    let mut video_clip_orders: Vec<Vec<usize>> = Vec::with_capacity(seq.video_tracks.len());
+    let mut audio_clip_orders: Vec<Vec<usize>> = Vec::with_capacity(seq.audio_tracks.len());
     let mut video_clip_ids: Vec<Vec<String>> = Vec::with_capacity(seq.video_tracks.len());
     let mut audio_clip_ids: Vec<Vec<String>> = Vec::with_capacity(seq.audio_tracks.len());
     let mut link_groups: HashMap<String, Vec<(String, &'static str, usize, usize)>> =
         HashMap::new();
 
     for (ti, track) in seq.video_tracks.iter().enumerate() {
-        let mut ids = Vec::with_capacity(track.clips.len());
-        for (ci, clip) in track.clips.iter().enumerate() {
+        let mut order: Vec<usize> = (0..track.clips.len()).collect();
+        order.sort_by_key(|&i| track.clips[i].start_frame);
+        let mut ids = vec![String::new(); track.clips.len()];
+        for (pos, &ci) in order.iter().enumerate() {
+            let clip = &track.clips[ci];
             let cid = format!("clipitem-{}", *id_counter);
             *id_counter += 1;
             if let Some(lg) = clip.link_group_id.as_deref().filter(|s| !s.is_empty()) {
@@ -342,16 +347,20 @@ fn render_sequence_xml(
                     cid.clone(),
                     "video",
                     ti + 1,
-                    ci + 1,
+                    pos + 1,
                 ));
             }
-            ids.push(cid);
+            ids[ci] = cid;
         }
+        video_clip_orders.push(order);
         video_clip_ids.push(ids);
     }
     for (ti, track) in seq.audio_tracks.iter().enumerate() {
-        let mut ids = Vec::with_capacity(track.clips.len());
-        for (ci, clip) in track.clips.iter().enumerate() {
+        let mut order: Vec<usize> = (0..track.clips.len()).collect();
+        order.sort_by_key(|&i| track.clips[i].start_frame);
+        let mut ids = vec![String::new(); track.clips.len()];
+        for (pos, &ci) in order.iter().enumerate() {
+            let clip = &track.clips[ci];
             let cid = format!("clipitem-{}", *id_counter);
             *id_counter += 1;
             if let Some(lg) = clip.link_group_id.as_deref().filter(|s| !s.is_empty()) {
@@ -359,11 +368,12 @@ fn render_sequence_xml(
                     cid.clone(),
                     "audio",
                     ti + 1,
-                    ci + 1,
+                    pos + 1,
                 ));
             }
-            ids.push(cid);
+            ids[ci] = cid;
         }
+        audio_clip_orders.push(order);
         audio_clip_ids.push(ids);
     }
 
@@ -406,8 +416,7 @@ fn render_sequence_xml(
         let track_transitions = collect_fcp7_transitions_with_fades(track, false);
         let mut emitted_tr = vec![false; track_transitions.len()];
         let seq_fps_f = seq.frame_rate.as_f64().max(1.0);
-        let mut clip_order: Vec<usize> = (0..track.clips.len()).collect();
-        clip_order.sort_by_key(|&i| track.clips[i].start_frame);
+        let clip_order = &video_clip_orders[ti];
         for (pos, &ci) in clip_order.iter().enumerate() {
             let clip = &track.clips[ci];
             let next_clip = clip_order.get(pos + 1).map(|&ni| &track.clips[ni]);
@@ -474,20 +483,6 @@ fn render_sequence_xml(
             } else {
                 String::new()
             };
-            let links_xml = render_links(clip, &link_groups);
-            let filters_xml = format!(
-                "{}{}{}{}",
-                render_motion_filter(clip, seq.frame_rate),
-                render_crop_filter(clip, seq.frame_rate),
-                render_opacity_filter(clip, seq.frame_rate),
-                render_speed_filter(clip, false),
-            );
-            let markers_xml = if options.include_markers {
-                total_markers += clip.markers.len();
-                render_markers(&clip.markers, &clip_marker_indent)
-            } else {
-                String::new()
-            };
             let src_fps_f = clip.source_fps.as_f64();
             let (in_seq, out_seq) = if src_fps_f > 0.0 && (src_fps_f - seq_fps_f).abs() > 1e-3 {
                 let ratio = seq_fps_f / src_fps_f;
@@ -497,6 +492,20 @@ fn render_sequence_xml(
                 )
             } else {
                 (clip.source_in_frame, clip.source_out_frame)
+            };
+            let links_xml = render_links(clip, &link_groups);
+            let filters_xml = format!(
+                "{}{}{}{}",
+                render_motion_filter(clip, in_seq, seq.frame_rate),
+                render_crop_filter(clip, in_seq, seq.frame_rate),
+                render_opacity_filter(clip, in_seq, seq.frame_rate),
+                render_speed_filter(clip, false),
+            );
+            let markers_xml = if options.include_markers {
+                total_markers += clip.markers.len();
+                render_markers(&clip.markers, &clip_marker_indent)
+            } else {
+                String::new()
             };
             let start_val = if has_head_tr { -1 } else { clip.start_frame };
             let end_val = if has_tail_tr { -1 } else { clip.end_frame };
@@ -531,8 +540,7 @@ fn render_sequence_xml(
         let track_transitions = collect_fcp7_transitions_with_fades(track, true);
         let mut emitted_tr = vec![false; track_transitions.len()];
         let seq_fps_f = seq.frame_rate.as_f64().max(1.0);
-        let mut clip_order: Vec<usize> = (0..track.clips.len()).collect();
-        clip_order.sort_by_key(|&i| track.clips[i].start_frame);
+        let clip_order = &audio_clip_orders[ti];
         for (pos, &ci) in clip_order.iter().enumerate() {
             let clip = &track.clips[ci];
             let next_clip = clip_order.get(pos + 1).map(|&ni| &track.clips[ni]);
@@ -578,10 +586,20 @@ fn render_sequence_xml(
                 id_counter,
             );
             let enabled_str = if clip.enabled { "TRUE" } else { "FALSE" };
+            let src_fps_f = clip.source_fps.as_f64();
+            let (in_seq, out_seq) = if src_fps_f > 0.0 && (src_fps_f - seq_fps_f).abs() > 1e-3 {
+                let ratio = seq_fps_f / src_fps_f;
+                (
+                    ((clip.source_in_frame as f64) * ratio).round() as i64,
+                    ((clip.source_out_frame as f64) * ratio).round() as i64,
+                )
+            } else {
+                (clip.source_in_frame, clip.source_out_frame)
+            };
             let links_xml = render_links(clip, &link_groups);
             let speed_xml = format!(
                 "{}{}",
-                render_audio_levels_filter(clip, seq.frame_rate),
+                render_audio_levels_filter(clip, in_seq, seq.frame_rate),
                 render_speed_filter(clip, true),
             );
             let label_xml = if options.include_clip_colors {
@@ -598,16 +616,6 @@ fn render_sequence_xml(
                 render_markers(&clip.markers, &clip_marker_indent)
             } else {
                 String::new()
-            };
-            let src_fps_f = clip.source_fps.as_f64();
-            let (in_seq, out_seq) = if src_fps_f > 0.0 && (src_fps_f - seq_fps_f).abs() > 1e-3 {
-                let ratio = seq_fps_f / src_fps_f;
-                (
-                    ((clip.source_in_frame as f64) * ratio).round() as i64,
-                    ((clip.source_out_frame as f64) * ratio).round() as i64,
-                )
-            } else {
-                (clip.source_in_frame, clip.source_out_frame)
             };
             let start_val = if has_head_tr { -1 } else { clip.start_frame };
             let end_val = if has_tail_tr { -1 } else { clip.end_frame };
@@ -750,12 +758,12 @@ fn collect_fcp7_transitions_with_fades(track: &nle_core::Track, is_audio: bool) 
     out
 }
 
-fn fcp7_when_frame(clip: &Clip, time_sec: f64, seq_fps: Rational) -> i64 {
-    let fps = clip.source_fps.as_f64().max(seq_fps.as_f64()).max(1.0);
-    clip.source_in_frame + (time_sec.max(0.0) * fps).round() as i64
+fn fcp7_when_frame(in_seq: i64, time_sec: f64, seq_fps: Rational) -> i64 {
+    let fps = seq_fps.as_f64().max(1.0);
+    in_seq + (time_sec.max(0.0) * fps).round() as i64
 }
 
-fn render_motion_filter(clip: &Clip, seq_fps: Rational) -> String {
+fn render_motion_filter(clip: &Clip, in_seq: i64, seq_fps: Rational) -> String {
     let m = &clip.motion;
     let has_basic = (m.scale - 100.0).abs() > 1e-4
         || m.position_x.abs() > 1e-4
@@ -775,7 +783,7 @@ fn render_motion_filter(clip: &Clip, seq_fps: Rational) -> String {
         let mut kfs_xml = String::new();
         if m.scale_keyframes.len() > 1 {
             for kf in &m.scale_keyframes {
-                let when = fcp7_when_frame(clip, kf.time_sec, seq_fps);
+                let when = fcp7_when_frame(in_seq, kf.time_sec, seq_fps);
                 kfs_xml.push_str(&format!(
                     "<keyframe><when>{when}</when><value>{:.4}</value></keyframe>",
                     kf.value
@@ -791,7 +799,7 @@ fn render_motion_filter(clip: &Clip, seq_fps: Rational) -> String {
         let mut kfs_xml = String::new();
         if m.rotation_keyframes.len() > 1 {
             for kf in &m.rotation_keyframes {
-                let when = fcp7_when_frame(clip, kf.time_sec, seq_fps);
+                let when = fcp7_when_frame(in_seq, kf.time_sec, seq_fps);
                 kfs_xml.push_str(&format!(
                     "<keyframe><when>{when}</when><value>{:.4}</value></keyframe>",
                     kf.value
@@ -808,7 +816,7 @@ fn render_motion_filter(clip: &Clip, seq_fps: Rational) -> String {
         let mut kfs_xml = String::new();
         if m.position_keyframes.len() > 1 {
             for kf in &m.position_keyframes {
-                let when = fcp7_when_frame(clip, kf.time_sec, seq_fps);
+                let when = fcp7_when_frame(in_seq, kf.time_sec, seq_fps);
                 kfs_xml.push_str(&format!(
                     "<keyframe><when>{when}</when><value><horiz>{:.6}</horiz><vert>{:.6}</vert></value></keyframe>",
                     kf.x, -kf.y
@@ -825,7 +833,7 @@ fn render_motion_filter(clip: &Clip, seq_fps: Rational) -> String {
         let mut kfs_xml = String::new();
         if m.anchor_keyframes.len() > 1 {
             for kf in &m.anchor_keyframes {
-                let when = fcp7_when_frame(clip, kf.time_sec, seq_fps);
+                let when = fcp7_when_frame(in_seq, kf.time_sec, seq_fps);
                 kfs_xml.push_str(&format!(
                     "<keyframe><when>{when}</when><value><horiz>{:.6}</horiz><vert>{:.6}</vert></value></keyframe>",
                     kf.x, kf.y
@@ -842,7 +850,7 @@ fn render_motion_filter(clip: &Clip, seq_fps: Rational) -> String {
     )
 }
 
-fn render_crop_filter(clip: &Clip, seq_fps: Rational) -> String {
+fn render_crop_filter(clip: &Clip, in_seq: i64, seq_fps: Rational) -> String {
     let m = &clip.motion;
     let has_kfs = m.crop_left_keyframes.len() > 1
         || m.crop_right_keyframes.len() > 1
@@ -867,7 +875,7 @@ fn render_crop_filter(clip: &Clip, seq_fps: Rational) -> String {
         let mut kfs_xml = String::new();
         if kfs.len() > 1 {
             for kf in kfs {
-                let when = fcp7_when_frame(clip, kf.time_sec, seq_fps);
+                let when = fcp7_when_frame(in_seq, kf.time_sec, seq_fps);
                 kfs_xml.push_str(&format!(
                     "<keyframe><when>{when}</when><value>{:.4}</value></keyframe>",
                     kf.value.clamp(0.0, 100.0)
@@ -884,14 +892,14 @@ fn render_crop_filter(clip: &Clip, seq_fps: Rational) -> String {
     )
 }
 
-fn render_opacity_filter(clip: &Clip, seq_fps: Rational) -> String {
+fn render_opacity_filter(clip: &Clip, in_seq: i64, seq_fps: Rational) -> String {
     if (clip.opacity - 100.0).abs() < 1e-4 && clip.opacity_keyframes.len() <= 1 {
         return String::new();
     }
     let mut kfs_xml = String::new();
     if clip.opacity_keyframes.len() > 1 {
         for kf in &clip.opacity_keyframes {
-            let when = fcp7_when_frame(clip, kf.time_sec, seq_fps);
+            let when = fcp7_when_frame(in_seq, kf.time_sec, seq_fps);
             kfs_xml.push_str(&format!(
                 "<keyframe><when>{when}</when><value>{:.4}</value></keyframe>",
                 kf.value.clamp(0.0, 100.0)
@@ -904,14 +912,14 @@ fn render_opacity_filter(clip: &Clip, seq_fps: Rational) -> String {
     )
 }
 
-fn render_audio_levels_filter(clip: &Clip, seq_fps: Rational) -> String {
+fn render_audio_levels_filter(clip: &Clip, in_seq: i64, seq_fps: Rational) -> String {
     if clip.volume_db.abs() < 1e-3 && clip.volume_keyframes.len() <= 1 {
         return String::new();
     }
     let mut kfs_xml = String::new();
     if clip.volume_keyframes.len() > 1 {
         for kf in &clip.volume_keyframes {
-            let when = fcp7_when_frame(clip, kf.time_sec, seq_fps);
+            let when = fcp7_when_frame(in_seq, kf.time_sec, seq_fps);
             kfs_xml.push_str(&format!(
                 "<keyframe><when>{when}</when><value>{:.6}</value></keyframe>",
                 db_to_linear(kf.value)

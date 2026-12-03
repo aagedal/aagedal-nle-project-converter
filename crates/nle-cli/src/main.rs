@@ -161,7 +161,36 @@ enum Commands {
         /// Allow overwriting the input project file in place (off by default to protect source files)
         #[arg(long)]
         in_place: bool,
+        /// Target Adobe Premiere Pro version when writing `.prproj` (e.g. 2026, 2025, 2024, 2023, CS6, or v43)
+        #[arg(long)]
+        premiere_version: Option<String>,
         /// Emit machine-readable JSON ConversionReport output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Downgrade an Adobe Premiere Pro project (.prproj), .prodset, or Production folder to an older Premiere Pro version (lossless XML-preserving downgrade with Premiere 2026 sparse-field reconstruction)
+    Downgrade {
+        /// Path to a .prproj file, .prodset file, or Premiere Pro Production folder (omit with --list-versions)
+        input: Option<PathBuf>,
+        /// Output file or Production folder path (defaults to a non-colliding sibling next to input)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Target Premiere Pro release (e.g. 2025, 2024, 2023, 2022, CC2019, CS6, or v43; defaults to the release immediately below the source)
+        #[arg(long = "to")]
+        to: Option<String>,
+        /// Allow overwriting an existing file at --output (or overwriting the input file in place when combined with --in-place)
+        #[arg(long)]
+        overwrite: bool,
+        /// Allow overwriting the input file in place (off by default to protect source files)
+        #[arg(long)]
+        in_place: bool,
+        /// Preview compatibility impact (what features may be lost, degraded, or auto-reconstructed) without writing any files
+        #[arg(long, visible_alias = "preview")]
+        dry_run: bool,
+        /// List all supported Adobe Premiere Pro releases and internal schema versions
+        #[arg(long)]
+        list_versions: bool,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
@@ -254,6 +283,9 @@ enum Commands {
         /// Optional path to dump the compiled canonical `nle_core::Project` IR JSON
         #[arg(long)]
         dump_ir: Option<PathBuf>,
+        /// Target Adobe Premiere Pro version when writing `.prproj` (e.g. 2026, 2025, 2024, 2023, CS6, or v43)
+        #[arg(long)]
+        premiere_version: Option<String>,
         /// Emit machine-readable JSON output (DraftReport + optional ConversionReport)
         #[arg(long)]
         json: bool,
@@ -466,10 +498,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
 
+            let version_suffix = inspection
+                .source_version
+                .as_deref()
+                .map(|v| format!(" · {v}"))
+                .unwrap_or_default();
             println!(
-                "Project: {} ({})",
+                "Project: {} ({}{})",
                 inspection.name,
-                inspection.source_format.display_name()
+                inspection.source_format.display_name(),
+                version_suffix
             );
             println!(
                 "Bins: {} | Media: {} ({} missing) | Sequences: {}",
@@ -591,6 +629,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             no_grades,
             no_fx_markers,
             in_place,
+            premiere_version,
             json,
         } => {
             if !in_place && paths_refer_to_same_file(&input, &output) {
@@ -606,6 +645,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "Unsupported output extension '.{out_ext}'. Supported writable outputs: .drp, .prproj, .fcpxml, .kdenlive, .otio, .xml, .edl, .aaf, .nleproject, .nleprojz"
                 )
             })?;
+            let premiere_target_version = match premiere_version {
+                Some(spec) => {
+                    if target_fmt != NleFormat::PremierePro {
+                        return Err(format!(
+                            "--premiere-version only applies when converting to .prproj (output format is {})",
+                            target_fmt.display_name()
+                        )
+                        .into());
+                    }
+                    Some(nle_pipeline::resolve_premiere_release(&spec)?)
+                }
+                None => None,
+            };
 
             let mut relink_rules = Vec::with_capacity(relink.len());
             for r in relink {
@@ -654,6 +706,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 inject_effect_review_markers: !no_fx_markers,
                 flatten_nested_and_multicam: flatten_nested,
                 relink_rules,
+                premiere_target_version,
             };
 
             let report = nle_pipeline::convert_project_owned(
@@ -685,6 +738,222 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
                 for msg in &report.messages {
                     println!("  [{:?}] {} ({})", msg.severity, msg.message, msg.code);
+                }
+            }
+        }
+        Commands::Downgrade {
+            input,
+            output,
+            to,
+            overwrite,
+            in_place,
+            dry_run,
+            list_versions,
+            json,
+        } => {
+            if list_versions {
+                let releases: Vec<_> = nle_pipeline::premiere_releases().iter().rev().collect();
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&releases)?);
+                } else {
+                    println!("Supported Adobe Premiere Pro releases (newest first):");
+                    for rel in releases {
+                        let note = if rel.project_version
+                            == nle_pipeline::PREMIERE_LAST_DENSE_VERSION
+                        {
+                            "  [dense serialization boundary]"
+                        } else if rel.project_version
+                            == nle_pipeline::PREMIERE_FIRST_PRODUCTION_VERSION
+                        {
+                            "  [minimum version for Productions]"
+                        } else {
+                            ""
+                        };
+                        let aliases = if rel.aliases.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" (aliases: {})", rel.aliases.join(", "))
+                        };
+                        println!(
+                            "  • Premiere Pro {:<8}  v{}{}{}",
+                            rel.name, rel.project_version, aliases, note
+                        );
+                    }
+                }
+                return Ok(());
+            }
+
+            let input = input.ok_or(
+                "Missing <INPUT> path to a .prproj file, .prodset file, or Premiere Production folder (or pass --list-versions).",
+            )?;
+            let target_version = match to {
+                Some(spec) => Some(nle_pipeline::resolve_premiere_release(&spec)?),
+                None => None,
+            };
+
+            if dry_run {
+                let preview =
+                    nle_pipeline::preview_premiere_downgrade_path(&input, target_version)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&preview)?);
+                } else {
+                    println!(
+                        "Downgrade Compatibility Preview: {} -> {} ({})",
+                        preview.source_release, preview.target_release, preview.kind
+                    );
+                    if preview.kind == "production" {
+                        println!(
+                            "  Projects to downgrade: {} | Already compatible (copied unchanged): {}",
+                            preview.projects_to_downgrade, preview.projects_already_compatible
+                        );
+                    }
+                    println!(
+                        "  Summary: {} feature(s) may be lost | {} partial/degraded | {} auto-handled",
+                        preview.loss_count, preview.partial_count, preview.auto_handled_count
+                    );
+                    if preview.items.is_empty() {
+                        println!("  No known version-specific compatibility issues detected.");
+                    } else {
+                        for item in &preview.items {
+                            let tag = match item.impact {
+                                nle_pipeline::DowngradeImpact::Loss => "LOSS",
+                                nle_pipeline::DowngradeImpact::Partial => "PARTIAL",
+                                nle_pipeline::DowngradeImpact::AutoHandled => "AUTO",
+                            };
+                            let count_str = if item.count > 0 {
+                                format!(" ({}x)", item.count)
+                            } else {
+                                String::new()
+                            };
+                            let examples = if item.examples.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" [{}]", item.examples.join(", "))
+                            };
+                            println!(
+                                "  [{tag}] {}{}{} (requires {}+)",
+                                item.feature, count_str, examples, item.introduced_in_release
+                            );
+                            println!("      {}", item.detail);
+                        }
+                    }
+                    for w in &preview.warnings {
+                        println!("  [Warning] {w}");
+                    }
+                }
+                return Ok(());
+            }
+
+            if let Some(out) = output.as_deref()
+                && !in_place
+                && paths_refer_to_same_file(&input, out)
+            {
+                return Err(format!(
+                    "Refusing to overwrite input '{}' in place; specify a different -o/--output path (or pass --in-place to overwrite explicitly)",
+                    input.display()
+                )
+                .into());
+            }
+            let preview_before = if !json {
+                nle_pipeline::preview_premiere_downgrade_path(&input, target_version).ok()
+            } else {
+                None
+            };
+            let allow_overwrite = overwrite || in_place;
+            let outcome = nle_pipeline::downgrade_premiere_path(
+                &input,
+                output.as_deref(),
+                target_version,
+                allow_overwrite,
+            )?;
+
+            if json {
+                println!("{}", serde_json::to_string_pretty(&outcome)?);
+            } else {
+                match outcome {
+                    nle_pipeline::PremiereDowngradeOutcome::Project(rep) => {
+                        println!(
+                            "Downgraded {} -> {}",
+                            rep.input_path, rep.output_path
+                        );
+                        println!(
+                            "  Version: {} -> {}",
+                            rep.source_release, rep.target_release
+                        );
+                        if rep.sparse_reconstruction_applied {
+                            let total: usize = rep.fields_reinserted.values().sum();
+                            println!(
+                                "  Sparse-to-dense reconstruction: re-inserted {total} VideoComponentParam bound field(s)"
+                            );
+                        }
+                        for w in &rep.warnings {
+                            println!("  [Warning] {w}");
+                        }
+                    }
+                    nle_pipeline::PremiereDowngradeOutcome::Prodset(rep) => {
+                        println!(
+                            "Downgraded {} -> {}",
+                            rep.input_path, rep.output_path
+                        );
+                        println!(
+                            "  Version: {} -> {} (encoding: {})",
+                            rep.source_release,
+                            rep.target_release,
+                            if rep.encoded_as_utf16_le {
+                                "UTF-16LE"
+                            } else {
+                                "UTF-8"
+                            }
+                        );
+                        for w in &rep.warnings {
+                            println!("  [Warning] {w}");
+                        }
+                    }
+                    nle_pipeline::PremiereDowngradeOutcome::Production(rep) => {
+                        println!(
+                            "Downgraded Premiere Production {} -> {}",
+                            rep.input_dir, rep.output_dir
+                        );
+                        println!(
+                            "  Version: {} -> {} (settings: {})",
+                            rep.source_release, rep.target_release, rep.prodset_renamed_to
+                        );
+                        println!(
+                            "  Projects downgraded: {} | Already compatible (copied): {} | Other files copied: {}",
+                            rep.projects_downgraded,
+                            rep.projects_copied_unchanged,
+                            rep.other_files_copied
+                        );
+                        let total: usize = rep.fields_reinserted.values().sum();
+                        if total > 0 {
+                            println!(
+                                "  Sparse-to-dense reconstruction: re-inserted {total} VideoComponentParam bound field(s)"
+                            );
+                        }
+                        for w in &rep.warnings {
+                            println!("  [Warning] {w}");
+                        }
+                    }
+                }
+                if let Some(preview) = preview_before
+                    && (preview.loss_count > 0 || preview.partial_count > 0)
+                {
+                    println!(
+                        "  Compatibility notes ({} may be lost, {} partial/degraded):",
+                        preview.loss_count, preview.partial_count
+                    );
+                    for item in preview
+                        .items
+                        .iter()
+                        .filter(|i| i.impact != nle_pipeline::DowngradeImpact::AutoHandled)
+                    {
+                        let tag = match item.impact {
+                            nle_pipeline::DowngradeImpact::Loss => "LOSS",
+                            nle_pipeline::DowngradeImpact::Partial => "PARTIAL",
+                            nle_pipeline::DowngradeImpact::AutoHandled => "AUTO",
+                        };
+                        println!("    [{tag}] {} ({}x) — {}", item.feature, item.count, item.detail);
+                    }
                 }
             }
         }
@@ -975,6 +1244,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 inject_effect_review_markers: false,
                 flatten_nested_and_multicam: false,
                 relink_rules: Vec::new(),
+                premiere_target_version: None,
             };
 
             let conv_report = if fmt == NleFormat::NleProject {
@@ -1159,6 +1429,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             no_markers,
             no_clip_colors,
             dump_ir,
+            premiere_version,
             json,
         } => {
             if !validate_only && output.is_none() {
@@ -1176,6 +1447,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 })?)
             } else {
                 None
+            };
+            let premiere_target_version = match premiere_version {
+                Some(spec) => {
+                    if let Some(fmt) = target_fmt
+                        && fmt != NleFormat::PremierePro
+                    {
+                        return Err(format!(
+                            "--premiere-version only applies when assembling to .prproj (output format is {})",
+                            fmt.display_name()
+                        )
+                        .into());
+                    }
+                    Some(nle_pipeline::resolve_premiere_release(&spec)?)
+                }
+                None => None,
             };
 
             let spec_text = if spec.as_os_str() == "-" {
@@ -1303,6 +1589,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 inject_effect_review_markers: false,
                 flatten_nested_and_multicam: false,
                 relink_rules: Vec::new(),
+                premiere_target_version,
             };
 
             if let Some(parent) = out_path.parent()

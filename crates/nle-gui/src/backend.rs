@@ -1,11 +1,15 @@
 use nle_core::{
-    ConversionOptions, ConversionReport, NleFormat, Project, ProjectInspection,
-    detect_common_media_prefix_from_inspection, preview_relink_path,
+    ConversionMessage, ConversionOptions, ConversionReport, NleFormat, Project, ProjectInspection,
+    Severity, detect_common_media_prefix_from_inspection, preview_relink_path,
 };
 use nle_effects::{
     EffectMappingPlan, EffectMappingPreset, UserEffectDecisions, analyze_project_effects,
 };
-use nle_pipeline::{ConversionPipelineParams, EffectPolicy};
+use nle_pipeline::{
+    ConversionPipelineParams, EffectPolicy, PremiereDowngradeOutcome, PremiereDowngradePreview,
+    PremiereVersionInfo,
+};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub const SUPPORTED_TARGETS: &[(NleFormat, &str)] = &[
@@ -30,10 +34,33 @@ pub struct LoadedProject {
     pub effect_plan: EffectMappingPlan,
     /// Cached common media prefix computed off-thread from `inspection` (avoids UI-thread `stat()` calls).
     pub detected_prefix: Option<String>,
-    /// Original disk path (when loaded from disk rather than built-in demo), used for `.otioz` media extraction.
+    /// Original disk path (when loaded from disk rather than built-in demo), used for `.otioz` media extraction and direct Premiere downgrades.
     pub source_path_buf: Option<PathBuf>,
     /// Number of embedded media files inside a `.otioz` bundle, if applicable.
     pub otioz_embedded_media_count: usize,
+    /// Internal Adobe Premiere Pro `<Project Version="N">` when the loaded project is a `.prproj`.
+    pub premiere_source_version: Option<u32>,
+    /// Maps each sequence ID to the set of `media_asset.id`s referenced directly or transitively (via nested/compound/multicam clips).
+    pub sequence_media_ids: HashMap<String, HashSet<String>>,
+    /// Maps each `media_asset.id` to the ordered list of sequence names referencing it.
+    pub media_sequence_names: HashMap<String, Vec<String>>,
+}
+
+/// Metadata for a loaded Premiere Pro Production folder or standalone `.prodset` file.
+#[derive(Debug, Clone)]
+pub struct LoadedPremiereProduction {
+    pub name: String,
+    pub source_path: PathBuf,
+    pub is_folder: bool,
+    pub version_info: PremiereVersionInfo,
+    pub prproj_count: usize,
+}
+
+/// Result of opening a path in the GUI (either a standard NLE project or a Premiere Production).
+#[derive(Debug, Clone)]
+pub enum LoadedInput {
+    Project(Box<LoadedProject>),
+    PremiereProduction(LoadedPremiereProduction),
 }
 
 pub fn load_project_from_disk(path: &Path) -> Result<Project, String> {
@@ -42,6 +69,75 @@ pub fn load_project_from_disk(path: &Path) -> Result<Project, String> {
 
 pub fn effective_target_for(source_format: NleFormat, requested_target: NleFormat) -> NleFormat {
     nle_pipeline::effective_target_for(source_format, requested_target)
+}
+
+fn count_prproj_files_recursive(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0usize;
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if ft.is_dir() {
+            total += count_prproj_files_recursive(&path);
+        } else if ft.is_file()
+            && path
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("prproj"))
+        {
+            total += 1;
+        }
+    }
+    total
+}
+
+/// Load either a Premiere Pro Production folder / `.prodset` or any supported NLE project file.
+pub fn load_and_inspect_input(
+    path: &Path,
+    requested_target: NleFormat,
+) -> Result<LoadedInput, String> {
+    let is_prodset = path.is_file()
+        && path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("prodset"));
+    let is_production_dir = path.is_dir() && nle_pipeline::is_premiere_production_dir(path);
+    if is_prodset || is_production_dir {
+        let version_info =
+            nle_pipeline::inspect_premiere_version(path).map_err(|e| e.to_string())?;
+        let prproj_count = if is_production_dir {
+            count_prproj_files_recursive(path)
+        } else {
+            0
+        };
+        let name = if is_production_dir {
+            path.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Premiere Production")
+                .to_string()
+        } else {
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Production Settings")
+                .to_string()
+        };
+        return Ok(LoadedInput::PremiereProduction(LoadedPremiereProduction {
+            name,
+            source_path: path.to_path_buf(),
+            is_folder: is_production_dir,
+            version_info,
+            prproj_count,
+        }));
+    }
+
+    load_and_inspect_project(path, requested_target).map(|p| LoadedInput::Project(Box::new(p)))
 }
 
 pub fn load_and_inspect_project(
@@ -57,7 +153,12 @@ pub fn load_and_inspect_project(
         .get("otioz_embedded_media_count")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(0);
+    let premiere_source_version = project
+        .metadata
+        .get("premiere_project_version")
+        .and_then(|s| s.parse::<u32>().ok());
     let effect_plan = analyze_project_effects(&project, &[], target);
+    let (sequence_media_ids, media_sequence_names) = build_sequence_media_index(&project);
     Ok(LoadedProject {
         project,
         inspection,
@@ -65,6 +166,9 @@ pub fn load_and_inspect_project(
         detected_prefix,
         source_path_buf: Some(path.to_path_buf()),
         otioz_embedded_media_count,
+        premiere_source_version,
+        sequence_media_ids,
+        media_sequence_names,
     })
 }
 
@@ -73,7 +177,12 @@ pub fn load_demo_project(requested_target: NleFormat) -> Result<LoadedProject, S
     let target = effective_target_for(project.source_format, requested_target);
     let inspection = ProjectInspection::from_project(&project);
     let detected_prefix = detect_common_media_prefix_from_inspection(&inspection);
+    let premiere_source_version = project
+        .metadata
+        .get("premiere_project_version")
+        .and_then(|s| s.parse::<u32>().ok());
     let effect_plan = analyze_project_effects(&project, &[], target);
+    let (sequence_media_ids, media_sequence_names) = build_sequence_media_index(&project);
     Ok(LoadedProject {
         project,
         inspection,
@@ -81,7 +190,172 @@ pub fn load_demo_project(requested_target: NleFormat) -> Result<LoadedProject, S
         detected_prefix,
         source_path_buf: None,
         otioz_embedded_media_count: 0,
+        premiere_source_version,
+        sequence_media_ids,
+        media_sequence_names,
     })
+}
+
+/// Run a lossless XML-preserving Adobe Premiere Pro downgrade on a `.prproj`, `.prodset`, or
+/// Production folder and summarize the result as a [`ConversionReport`] for the GUI report panel.
+pub fn run_direct_premiere_downgrade(
+    input_path: &Path,
+    output_path: &Path,
+    target_version: u32,
+    overwrite: bool,
+    inspection: Option<&ProjectInspection>,
+) -> Result<ConversionReport, String> {
+    let outcome = nle_pipeline::downgrade_premiere_path(
+        input_path,
+        Some(output_path),
+        Some(target_version),
+        overwrite,
+    )?;
+
+    let mut messages = Vec::new();
+    let out_str = outcome.output_path().to_string();
+    match outcome {
+        PremiereDowngradeOutcome::Project(rep) => {
+            messages.push(ConversionMessage {
+                severity: Severity::Info,
+                code: "PREMIERE_DOWNGRADE".into(),
+                sequence: None,
+                clip: None,
+                message: format!(
+                    "Losslessly downgraded {} → {} (native XML preserved verbatim).",
+                    rep.source_release, rep.target_release
+                ),
+            });
+            if rep.sparse_reconstruction_applied {
+                let total: usize = rep.fields_reinserted.values().sum();
+                messages.push(ConversionMessage {
+                    severity: Severity::Info,
+                    code: "PREMIERE_SPARSE_RECONSTRUCT".into(),
+                    sequence: None,
+                    clip: None,
+                    message: format!(
+                        "Re-inserted {total} sparse VideoComponentParam bound field(s) (LowerBound/UpperBound) for dense legacy compatibility and verified fixpoint round-trip."
+                    ),
+                });
+            }
+            for w in rep.warnings {
+                messages.push(ConversionMessage {
+                    severity: Severity::Warning,
+                    code: "PREMIERE_DOWNGRADE_WARNING".into(),
+                    sequence: None,
+                    clip: None,
+                    message: w,
+                });
+            }
+        }
+        PremiereDowngradeOutcome::Prodset(rep) => {
+            messages.push(ConversionMessage {
+                severity: Severity::Info,
+                code: "PREMIERE_PRODSET_DOWNGRADE".into(),
+                sequence: None,
+                clip: None,
+                message: format!(
+                    "Downgraded Production settings {} → {} (encoded as {}).",
+                    rep.source_release,
+                    rep.target_release,
+                    if rep.encoded_as_utf16_le {
+                        "UTF-16LE"
+                    } else {
+                        "UTF-8"
+                    }
+                ),
+            });
+            for w in rep.warnings {
+                messages.push(ConversionMessage {
+                    severity: Severity::Warning,
+                    code: "PREMIERE_DOWNGRADE_WARNING".into(),
+                    sequence: None,
+                    clip: None,
+                    message: w,
+                });
+            }
+        }
+        PremiereDowngradeOutcome::Production(rep) => {
+            messages.push(ConversionMessage {
+                severity: Severity::Info,
+                code: "PREMIERE_PRODUCTION_DOWNGRADE".into(),
+                sequence: None,
+                clip: None,
+                message: format!(
+                    "Downgraded Premiere Production {} → {} ({} project(s) downgraded, {} already-compatible copied, {} other file(s) copied, settings '{}').",
+                    rep.source_release,
+                    rep.target_release,
+                    rep.projects_downgraded,
+                    rep.projects_copied_unchanged,
+                    rep.other_files_copied,
+                    rep.prodset_renamed_to
+                ),
+            });
+            let total: usize = rep.fields_reinserted.values().sum();
+            if total > 0 {
+                messages.push(ConversionMessage {
+                    severity: Severity::Info,
+                    code: "PREMIERE_SPARSE_RECONSTRUCT".into(),
+                    sequence: None,
+                    clip: None,
+                    message: format!(
+                        "Re-inserted {total} sparse VideoComponentParam bound field(s) across downgraded projects."
+                    ),
+                });
+            }
+            for w in rep.warnings {
+                messages.push(ConversionMessage {
+                    severity: Severity::Warning,
+                    code: "PREMIERE_DOWNGRADE_WARNING".into(),
+                    sequence: None,
+                    clip: None,
+                    message: w,
+                });
+            }
+        }
+    }
+
+    let (seqs, vclips, aclips, media, bins, markers) = inspection
+        .map(|i| {
+            let v = i.sequences.iter().map(|s| s.video_clip_count).sum();
+            let a = i.sequences.iter().map(|s| s.audio_clip_count).sum();
+            let mk = i.sequences.iter().map(|s| s.marker_count).sum();
+            (i.sequences.len(), v, a, i.media_count, i.bin_count, mk)
+        })
+        .unwrap_or((0, 0, 0, 0, 0, 0));
+
+    Ok(ConversionReport {
+        output_path: out_str,
+        source_format: NleFormat::PremierePro,
+        target_format: NleFormat::PremierePro,
+        sequences_converted: seqs,
+        video_clips_converted: vclips,
+        audio_clips_converted: aclips,
+        media_assets_linked: media,
+        bins_created: bins,
+        markers_written: markers,
+        grades_attached: 0,
+        effect_markers_injected: 0,
+        messages,
+    })
+}
+
+/// Preview what features may be lost, degraded, or auto-reconstructed when downgrading a
+/// `.prproj`, `.prodset`, or Premiere Production folder on disk.
+pub fn preview_premiere_downgrade_path(
+    input_path: &Path,
+    target_version: u32,
+) -> Result<PremiereDowngradePreview, String> {
+    nle_pipeline::preview_premiere_downgrade_path(input_path, Some(target_version))
+}
+
+/// Preview Premiere Pro version compatibility when exporting a loaded canonical [`Project`] IR
+/// to an older Premiere Pro version.
+pub fn preview_project_premiere_compatibility(
+    project: &Project,
+    target_version: u32,
+) -> PremiereDowngradePreview {
+    nle_pipeline::preview_project_premiere_compatibility(project, target_version)
 }
 
 #[cfg(test)]
@@ -139,6 +413,7 @@ pub fn detect_common_media_prefix(project: &Project) -> Option<String> {
 }
 
 /// Return a sample `(before, after)` path pair showing how the active relink rules rewrite a real media path.
+#[allow(dead_code)]
 pub fn preview_relink_sample(
     project: &Project,
     rules: &[nle_core::PathRelinkRule],
@@ -152,6 +427,135 @@ pub fn preview_relink_sample(
         }
     }
     None
+}
+
+/// Build maps relating each sequence to all `media_asset.id`s it uses (including transitively
+/// through nested sequences, compound clips, and multicam clips) and vice versa.
+pub fn build_sequence_media_index(
+    project: &Project,
+) -> (HashMap<String, HashSet<String>>, HashMap<String, Vec<String>>) {
+    let media_ids: HashSet<&str> = project
+        .media_assets
+        .iter()
+        .map(|m| m.id.as_str())
+        .collect();
+    let seq_by_id: HashMap<&str, &nle_core::Sequence> = project
+        .sequences
+        .iter()
+        .map(|s| (s.id.as_str(), s))
+        .collect();
+
+    fn collect_seq_media<'a>(
+        seq: &'a nle_core::Sequence,
+        media_ids: &HashSet<&str>,
+        seq_by_id: &HashMap<&str, &'a nle_core::Sequence>,
+        visited: &mut HashSet<&'a str>,
+        out: &mut HashSet<String>,
+    ) {
+        if !visited.insert(seq.id.as_str()) {
+            return;
+        }
+        for clip in seq
+            .video_tracks
+            .iter()
+            .chain(seq.audio_tracks.iter())
+            .flat_map(|t| t.clips.iter())
+        {
+            if clip.media_id.is_empty() {
+                continue;
+            }
+            if media_ids.contains(clip.media_id.as_str()) {
+                out.insert(clip.media_id.clone());
+            } else if let Some(nested) = seq_by_id.get(clip.media_id.as_str()) {
+                collect_seq_media(nested, media_ids, seq_by_id, visited, out);
+            }
+        }
+    }
+
+    let mut sequence_media_ids: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut media_sequence_names: HashMap<String, Vec<String>> = HashMap::new();
+
+    for seq in &project.sequences {
+        let mut used = HashSet::new();
+        let mut visited = HashSet::new();
+        collect_seq_media(seq, &media_ids, &seq_by_id, &mut visited, &mut used);
+        for mid in &used {
+            media_sequence_names
+                .entry(mid.clone())
+                .or_default()
+                .push(seq.name.clone());
+        }
+        sequence_media_ids.insert(seq.id.clone(), used);
+    }
+
+    (sequence_media_ids, media_sequence_names)
+}
+
+/// Evaluate active relink rules against each `(media_id, original_path, orig_exists)` entry off the
+/// UI thread, checking on disk whether any rewritten path exists.
+pub fn verify_relinked_media_paths(
+    items: &[(String, String, bool)],
+    rules: &[nle_core::PathRelinkRule],
+) -> HashMap<String, (Option<String>, bool)> {
+    let mut out = HashMap::with_capacity(items.len());
+    for (id, orig_path, orig_exists) in items {
+        if let Some(rewritten) = preview_relink_path(orig_path, rules) {
+            let exists = !rewritten.is_empty() && Path::new(&rewritten).exists();
+            out.insert(id.clone(), (Some(rewritten), exists));
+        } else {
+            out.insert(id.clone(), (None, *orig_exists));
+        }
+    }
+    out
+}
+
+/// Infer the broadest useful [`nle_core::PathRelinkRule`] when a user manually locates a single
+/// missing media file on disk.
+///
+/// If the filename (and any shared trailing subdirectories) match case-insensitively, returns a
+/// folder-prefix rule so sibling clips in the same folder tree relink automatically. Otherwise
+/// falls back to an exact file-path rule.
+pub fn infer_relink_rule(old_path: &str, new_path: &str) -> nle_core::PathRelinkRule {
+    let old_norm = old_path.trim().replace('\\', "/");
+    let new_norm = new_path.trim().replace('\\', "/");
+
+    let old_parts: Vec<&str> = old_norm.split('/').collect();
+    let new_parts: Vec<&str> = new_norm.split('/').collect();
+
+    let old_file = old_parts.last().copied().unwrap_or("");
+    let new_file = new_parts.last().copied().unwrap_or("");
+
+    if !old_file.is_empty() && old_file.eq_ignore_ascii_case(new_file) {
+        let mut matched_tail = 0usize;
+        let max_tail = old_parts.len().min(new_parts.len());
+        while matched_tail < max_tail {
+            let a = old_parts[old_parts.len() - 1 - matched_tail];
+            let b = new_parts[new_parts.len() - 1 - matched_tail];
+            if a.is_empty() || b.is_empty() || !a.eq_ignore_ascii_case(b) {
+                break;
+            }
+            matched_tail += 1;
+        }
+        if matched_tail > 0 {
+            let old_prefix_parts = &old_parts[..old_parts.len() - matched_tail];
+            let new_prefix_parts = &new_parts[..new_parts.len() - matched_tail];
+            let old_prefix = old_prefix_parts.join("/");
+            let new_prefix = new_prefix_parts.join("/");
+            let old_nonempty = !old_prefix.trim_matches('/').is_empty();
+            let new_nonempty = !new_prefix.trim_matches('/').is_empty();
+            if old_nonempty && new_nonempty && !old_prefix.eq_ignore_ascii_case(&new_prefix) {
+                return nle_core::PathRelinkRule {
+                    from_prefix: old_prefix,
+                    to_prefix: new_prefix,
+                };
+            }
+        }
+    }
+
+    nle_core::PathRelinkRule {
+        from_prefix: old_path.trim().to_string(),
+        to_prefix: new_path.trim().to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -361,6 +765,109 @@ mod tests {
         );
         assert_eq!(reloaded_kdenlive.inspection.sequences.len(), 1);
 
+        // Verify direct Premiere Pro .prproj & Production downgrade helpers
+        let demo_pr = dir.join("gui_demo_2026.prproj");
+        nle_pipeline::write_demo_project(&demo_pr).expect("write demo prproj");
+        let loaded_pr = match load_and_inspect_input(&demo_pr, NleFormat::DaVinciResolve)
+            .expect("load demo prproj")
+        {
+            LoadedInput::Project(p) => p,
+            LoadedInput::PremiereProduction(_) => panic!("expected Project"),
+        };
+        assert_eq!(loaded_pr.premiere_source_version, Some(45));
+        let preview_pr =
+            preview_premiere_downgrade_path(&demo_pr, 27).expect("preview downgrade prproj");
+        assert!(preview_pr.loss_count >= 1);
+        let ir_preview = preview_project_premiere_compatibility(&loaded_pr.project, 27);
+        assert!(ir_preview.loss_count >= 1);
+        let dg_pr = dir.join("gui_demo_2025.prproj");
+        let dg_rep = run_direct_premiere_downgrade(
+            &demo_pr,
+            &dg_pr,
+            43,
+            true,
+            Some(&loaded_pr.inspection),
+        )
+        .expect("direct downgrade prproj");
+        assert_eq!(dg_rep.target_format, NleFormat::PremierePro);
+        assert_eq!(
+            nle_pipeline::inspect_premiere_version(&dg_pr)
+                .unwrap()
+                .project_version,
+            43
+        );
+
+        let prod_dir = dir.join("GuiProd");
+        let prod_out = dir.join("GuiProd_2025");
+        let _ = std::fs::remove_dir_all(&prod_dir);
+        let _ = std::fs::remove_dir_all(&prod_out);
+        std::fs::create_dir_all(&prod_dir).unwrap();
+        std::fs::write(
+            prod_dir.join("GuiProd.prodset"),
+            r#"{"mMinCompatibleProjectVersion":45,"mProjectVersion":45}"#,
+        )
+        .unwrap();
+        std::fs::copy(&demo_pr, prod_dir.join("Cut.prproj")).unwrap();
+        let loaded_prod = match load_and_inspect_input(&prod_dir, NleFormat::DaVinciResolve)
+            .expect("load premiere production")
+        {
+            LoadedInput::PremiereProduction(p) => p,
+            LoadedInput::Project(_) => panic!("expected PremiereProduction"),
+        };
+        assert!(loaded_prod.is_folder);
+        assert_eq!(loaded_prod.prproj_count, 1);
+        assert_eq!(loaded_prod.version_info.project_version, 45);
+        let prod_rep = run_direct_premiere_downgrade(&prod_dir, &prod_out, 43, false, None)
+            .expect("downgrade production");
+        assert!(
+            Path::new(&prod_rep.output_path)
+                .join("GuiProd_2025.prodset")
+                .exists()
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn infer_relink_rule_extracts_folder_prefix_and_falls_back_to_exact_file() {
+        let r1 = infer_relink_rule(
+            "/Volumes/OldRAID/ShootA/Day1/A001C001.MXF",
+            "/Users/editor/Media/Day1/A001C001.MXF",
+        );
+        assert_eq!(r1.from_prefix, "/Volumes/OldRAID/ShootA");
+        assert_eq!(r1.to_prefix, "/Users/editor/Media");
+
+        let r2 = infer_relink_rule(
+            r"D:\Footage\Interview\Clip01.mov",
+            "/Volumes/SSD/Interview/Clip01.mov",
+        );
+        assert_eq!(r2.from_prefix, "D:/Footage");
+        assert_eq!(r2.to_prefix, "/Volumes/SSD");
+
+        let r3 = infer_relink_rule(
+            "/Volumes/Old/Clip01.mov",
+            "/Volumes/New/Clip01_renamed.mov",
+        );
+        assert_eq!(r3.from_prefix, "/Volumes/Old/Clip01.mov");
+        assert_eq!(r3.to_prefix, "/Volumes/New/Clip01_renamed.mov");
+    }
+
+    #[test]
+    fn sequence_media_index_maps_demo_project_timelines() {
+        let loaded = load_demo_project(NleFormat::DaVinciResolve).expect("load demo");
+        assert!(!loaded.inspection.sequences.is_empty());
+        let first_seq = &loaded.inspection.sequences[0];
+        let used = loaded
+            .sequence_media_ids
+            .get(&first_seq.id)
+            .expect("sequence entry exists");
+        assert!(!used.is_empty());
+        for mid in used {
+            let names = loaded
+                .media_sequence_names
+                .get(mid)
+                .expect("reverse mapping exists");
+            assert!(names.contains(&first_seq.name));
+        }
     }
 }

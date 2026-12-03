@@ -283,6 +283,15 @@ pub fn parse_prproj_xml(xml_text: &str, project_name: &str) -> NleResult<Project
         }
     }
 
+    let mut project_metadata = BTreeMap::new();
+    if let Ok(ver) = crate::downgrade::detect_prproj_version_from_xml(xml_text) {
+        project_metadata.insert("premiere_project_version".into(), ver.to_string());
+        project_metadata.insert(
+            "source_version".into(),
+            crate::downgrade::format_premiere_version(ver),
+        );
+    }
+
     Ok(Project {
         name: project_name.to_string(),
         source_format: NleFormat::PremierePro,
@@ -292,7 +301,7 @@ pub fn parse_prproj_xml(xml_text: &str, project_name: &str) -> NleResult<Project
         bins,
         media_assets: media_map.into_values().collect(),
         sequences,
-        metadata: BTreeMap::new(),
+        metadata: project_metadata,
         custom_metadata_schema,
     })
 }
@@ -1449,6 +1458,18 @@ fn parse_sequence(
         .map(|t| frame_rate.adobe_ticks_to_frames(t))
         .unwrap_or(0);
 
+    let mut metadata = BTreeMap::new();
+    let seq_color = video_tg
+        .map(extract_color_config)
+        .and_then(|c| c.working_space.or(c.output_space))
+        .or_else(|| {
+            let c = extract_color_config(seq_node);
+            c.working_space.or(c.output_space)
+        });
+    if let Some(cs) = seq_color {
+        metadata.insert("color_space".to_string(), cs);
+    }
+
     Sequence {
         id,
         name,
@@ -1465,7 +1486,7 @@ fn parse_sequence(
         subtitle_tracks,
         audio_buses,
         markers,
-        metadata: BTreeMap::new(),
+        metadata,
     }
 }
 

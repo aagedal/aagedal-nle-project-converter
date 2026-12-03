@@ -486,6 +486,135 @@ pub fn convert_project_owned(
     Ok(report)
 }
 
+// ── Direct Adobe Premiere Pro Project & Production Downgrading ─────────
+
+pub use nle_premiere::{
+    DEFAULT_WRITER_PROJECT_VERSION as PREMIERE_DEFAULT_PROJECT_VERSION, DowngradeCompatibilityItem,
+    DowngradeImpact, FIRST_PRODUCTION_PROJECT_VERSION as PREMIERE_FIRST_PRODUCTION_VERSION,
+    LAST_DENSE_SERIALIZATION_VERSION as PREMIERE_LAST_DENSE_VERSION, PremiereDowngradePreview,
+    PremiereRelease, PremiereVersionInfo, ProdsetDowngradeReport, ProductionDowngradeReport,
+    PrprojDowngradeReport, default_downgraded_prodset_path, default_downgraded_production_dir,
+    default_downgraded_prproj_path, format_premiere_version, inspect_premiere_version,
+    is_premiere_production_dir, known_release_names as known_premiere_release_names,
+    needs_field_reinsertion as premiere_needs_field_reinsertion, premiere_releases,
+    preview_project_premiere_compatibility, previous_premiere_release, release_for_project_version,
+    resolve_premiere_release,
+};
+
+/// Result of downgrading a Premiere Pro `.prproj`, `.prodset`, or Production folder.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PremiereDowngradeOutcome {
+    Project(PrprojDowngradeReport),
+    Prodset(ProdsetDowngradeReport),
+    Production(ProductionDowngradeReport),
+}
+
+impl PremiereDowngradeOutcome {
+    pub fn output_path(&self) -> &str {
+        match self {
+            Self::Project(r) => &r.output_path,
+            Self::Prodset(r) => &r.output_path,
+            Self::Production(r) => &r.output_dir,
+        }
+    }
+
+    pub fn source_release(&self) -> &str {
+        match self {
+            Self::Project(r) => &r.source_release,
+            Self::Prodset(r) => &r.source_release,
+            Self::Production(r) => &r.source_release,
+        }
+    }
+
+    pub fn target_release(&self) -> &str {
+        match self {
+            Self::Project(r) => &r.target_release,
+            Self::Prodset(r) => &r.target_release,
+            Self::Production(r) => &r.target_release,
+        }
+    }
+}
+
+/// Directly downgrade an Adobe Premiere Pro `.prproj`, `.prodset`, or Production folder without
+/// canonical IR loss, preserving 100% of native project XML and re-inserting Premiere 2026
+/// sparse bounds when crossing the v45 → v43 boundary.
+///
+/// - When `target_version` is `None`, targets the release one step below the source.
+/// - When `output` is `None`, chooses a non-colliding sibling path next to `input`.
+/// - When `overwrite` is `false`, refuses to clobber an existing file or folder.
+pub fn downgrade_premiere_path(
+    input: &Path,
+    output: Option<&Path>,
+    target_version: Option<u32>,
+    overwrite: bool,
+) -> Result<PremiereDowngradeOutcome, String> {
+    if !input.exists() {
+        return Err(format!("Input path '{}' does not exist", input.display()));
+    }
+
+    if input.is_dir() {
+        let info = inspect_premiere_version(input).map_err(|e| e.to_string())?;
+        let effective_target = target_version.or(info.suggested_downgrade_version);
+        let dst = output
+            .map(PathBuf::from)
+            .unwrap_or_else(|| default_downgraded_production_dir(input, effective_target));
+        let rep = nle_premiere::downgrade_production_dir(input, &dst, target_version)
+            .map_err(|e| e.to_string())?;
+        return Ok(PremiereDowngradeOutcome::Production(rep));
+    }
+
+    let ext = input
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "prodset" {
+        let info = inspect_premiere_version(input).map_err(|e| e.to_string())?;
+        let effective_target = target_version.or(info.suggested_downgrade_version);
+        let dst = output
+            .map(PathBuf::from)
+            .unwrap_or_else(|| default_downgraded_prodset_path(input, effective_target));
+        let rep = nle_premiere::downgrade_prodset_file(input, &dst, target_version, overwrite)
+            .map_err(|e| e.to_string())?;
+        return Ok(PremiereDowngradeOutcome::Prodset(rep));
+    }
+
+    let info = inspect_premiere_version(input).map_err(|e| e.to_string())?;
+    let effective_target = target_version.or(info.suggested_downgrade_version);
+    let dst = output
+        .map(PathBuf::from)
+        .unwrap_or_else(|| default_downgraded_prproj_path(input, effective_target));
+    let rep = nle_premiere::downgrade_prproj_file(input, &dst, target_version, overwrite)
+        .map_err(|e| e.to_string())?;
+    Ok(PremiereDowngradeOutcome::Project(rep))
+}
+
+/// Preview what features may be lost, degraded, or automatically reconstructed when downgrading a
+/// `.prproj` file, `.prodset` file, or Premiere Pro Production folder to `target_version`.
+pub fn preview_premiere_downgrade_path(
+    input: &Path,
+    target_version: Option<u32>,
+) -> Result<PremiereDowngradePreview, String> {
+    if !input.exists() {
+        return Err(format!("Input path '{}' does not exist", input.display()));
+    }
+    if input.is_dir() {
+        return nle_premiere::preview_production_downgrade_dir(input, target_version)
+            .map_err(|e| e.to_string());
+    }
+    let ext = input
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "prodset" {
+        return nle_premiere::preview_prodset_downgrade_file(input, target_version)
+            .map_err(|e| e.to_string());
+    }
+    nle_premiere::preview_prproj_downgrade_file(input, target_version).map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

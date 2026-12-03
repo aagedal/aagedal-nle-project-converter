@@ -11,7 +11,11 @@ use std::path::Path;
 pub fn sample_prproj_xml() -> String {
     r#"<?xml version="1.0" encoding="UTF-8"?>
 <PremiereData Version="3">
-  <ProjectSettings ObjectID="1">
+  <Project ObjectRef="1"/>
+  <Project ObjectID="1" ClassID="62ad66dd-0dcd-42da-a660-6d8fbde94876" Version="45">
+    <Node Version="1"/>
+  </Project>
+  <ProjectSettings ObjectID="999">
     <ShouldScaleMedia>true</ShouldScaleMedia>
   </ProjectSettings>
   <WorkingColorSpace>{"baseColorProfile":{"colorProfileName":"Rec. 709"}}</WorkingColorSpace>

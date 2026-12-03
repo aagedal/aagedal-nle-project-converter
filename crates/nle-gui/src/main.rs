@@ -16,7 +16,7 @@ use actions::{
     SelectAllSequences,
 };
 use app::ConverterApp;
-use gpui_kit::*;
+use gpui_kit::{component::TitleBar, *};
 use settings::{AppSettings, AppSettingsGlobal};
 use settings_view::SettingsSection;
 use std::cell::RefCell;
@@ -98,15 +98,14 @@ impl Global for MainWindowRef {}
 
 fn open_main_window(cx: &mut App) -> Option<(AnyWindowHandle, Entity<ConverterApp>)> {
     let bounds = Bounds::centered(None, size(px(1220.), px(840.)), cx);
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
-        window_min_size: Some(size(px(960.), px(640.))),
-        titlebar: Some(TitlebarOptions {
-            title: Some("Aagedal NLE Project Converter".into()),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
+    let mut options = TitleBar::window_options();
+    options.window_bounds = Some(WindowBounds::Windowed(bounds));
+    options.window_min_size = Some(size(px(960.), px(640.)));
+    if let Some(titlebar) = options.titlebar.as_mut() {
+        titlebar.title = Some("Aagedal NLE Project Converter".into());
+        // Center macOS traffic lights vertically inside the 40px unified title bar.
+        titlebar.traffic_light_position = Some(point(px(12.), px(12.)));
+    }
 
     match gpui_kit::open_window(options, cx, |window, cx| {
         cx.new(|cx| ConverterApp::new(window, cx))

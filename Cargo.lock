@@ -4261,6 +4261,7 @@ dependencies = [
  "nle-draft",
  "nle-effects",
  "nle-interchange",
+ "nle-pipeline",
  "nle-premiere",
  "nle-resolve",
  "serde_json",
@@ -4304,8 +4305,7 @@ dependencies = [
  "nle-core",
  "nle-effects",
  "nle-interchange",
- "nle-premiere",
- "nle-resolve",
+ "nle-pipeline",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
@@ -4335,9 +4335,20 @@ dependencies = [
  "nle-draft",
  "nle-effects",
  "nle-interchange",
+ "nle-pipeline",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nle-pipeline"
+version = "0.4.0-beta.1"
+dependencies = [
+ "nle-core",
+ "nle-effects",
+ "nle-interchange",
  "nle-premiere",
  "nle-resolve",
- "serde",
  "serde_json",
 ]
 

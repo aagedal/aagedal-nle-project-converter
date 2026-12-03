@@ -29,7 +29,7 @@ impl ProjectReader for FcpXmlReader {
 /// Read a Final Cut Pro `.fcpxml` file or `.fcpxmld` bundle directory into the canonical `Project` IR.
 pub fn read_fcpxml_file(path: &Path) -> NleResult<Project> {
     let (xml_path, default_name) = resolve_fcpxml_input(path)?;
-    let xml = fs::read_to_string(&xml_path)?;
+    let xml = crate::read_file_string_bounded(&xml_path, ".fcpxml file")?;
     let mut project = parse_fcpxml_str(&xml, &default_name)?;
     project.source_path = Some(path.to_string_lossy().into_owned());
     Ok(project)
@@ -3255,7 +3255,7 @@ impl ParseContext {
                                 enabled: mnode.attribute("enabled").map(|v| v != "0").unwrap_or(true),
                                 blend_mode,
                                 inverted: false,
-                                opacity: 1.0,
+                                opacity: 100.0,
                                 feather: 0.0,
                                 expansion: 0.0,
                                 geometry: MaskGeometry::AiMask {

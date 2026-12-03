@@ -36,7 +36,7 @@ pub fn read_otio_file(path: &Path) -> NleResult<Project> {
 
     if path.is_dir() {
         let content_path = resolve_otiod_content(path)?;
-        let json_str = fs::read_to_string(&content_path)?;
+        let json_str = crate::read_file_string_bounded(&content_path, ".otiod content.otio")?;
         let mut project = parse_otio_str_with_base(&json_str, &default_name, Some(path))?;
         project.source_path = Some(path.to_string_lossy().into_owned());
         return Ok(project);
@@ -81,7 +81,7 @@ pub fn read_otio_file(path: &Path) -> NleResult<Project> {
         return Ok(project);
     }
 
-    let json_str = fs::read_to_string(path)?;
+    let json_str = crate::read_file_string_bounded(path, ".otio file")?;
     let mut project = parse_otio_str_with_base(&json_str, &default_name, path.parent())?;
     project.source_path = Some(path.to_string_lossy().into_owned());
     Ok(project)
@@ -2388,26 +2388,7 @@ fn map_otio_transition(raw_name: &str, tr_type: &str, track_kind: TrackKind) -> 
 }
 
 fn convert_frames(frames: i64, from_fps: Rational, to_fps: Rational) -> i64 {
-    if from_fps == to_fps
-        || frames == 0
-        || from_fps.num <= 0
-        || from_fps.den <= 0
-        || to_fps.num <= 0
-        || to_fps.den <= 0
-    {
-        return frames;
-    }
-    let num = (frames as i128) * (to_fps.num as i128) * (from_fps.den as i128);
-    let den = (from_fps.num as i128) * (to_fps.den as i128);
-    if den <= 0 {
-        return frames;
-    }
-    let scaled = if num >= 0 {
-        (num + den / 2) / den
-    } else {
-        -((-num + den / 2) / den)
-    };
-    scaled.clamp(i64::MIN as i128, i64::MAX as i128) as i64
+    nle_core::convert_frames(frames, from_fps, to_fps)
 }
 
 fn guess_effect_category(match_name: &str, display_name: &str, kind: TrackKind) -> EffectCategory {

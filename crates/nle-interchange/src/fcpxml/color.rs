@@ -983,13 +983,26 @@ fn parse_color_wheels_node(node: Node<'_, '_>, display_name: &str) -> Option<Lum
         let Some(pl) = decode_ozml_channel_plist(b64) else {
             return (0.5, 0.5, 0.0, 0.0);
         };
-        let light = pl.get("light").and_then(PlistValue::as_f64).unwrap_or(0.5);
+        let light = pl
+            .get("light")
+            .and_then(PlistValue::as_f64)
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.5);
         let sat = pl
             .get("saturation")
             .and_then(PlistValue::as_f64)
+            .filter(|v| v.is_finite())
             .unwrap_or(0.5);
-        let radius = pl.get("radius").and_then(PlistValue::as_f64).unwrap_or(0.0);
-        let theta = pl.get("theta").and_then(PlistValue::as_f64).unwrap_or(0.0);
+        let radius = pl
+            .get("radius")
+            .and_then(PlistValue::as_f64)
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        let theta = pl
+            .get("theta")
+            .and_then(PlistValue::as_f64)
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
         (light, sat, radius, theta)
     };
 

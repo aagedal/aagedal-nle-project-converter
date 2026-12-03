@@ -799,12 +799,17 @@ pub fn write_drp_file(
                                 .contains("subspacestabilizer")
                             || e.match_name.to_ascii_lowercase().contains("stabiliz"))
                 });
+                let drx_in_frame = if is_still {
+                    resolve_in_frame
+                } else {
+                    clip.source_in_frame.max(0)
+                };
                 if let Some(body) = build_grade_and_effects_body(
                     lumetri_slice,
                     &clip.effects,
                     enable_stabilization,
-                    resolve_in_frame,
-                    seq_fps,
+                    drx_in_frame,
+                    src_fps,
                     seq.width,
                     seq.height,
                 ) {
@@ -1885,6 +1890,9 @@ fn infer_resolve_codecs(
 fn read_mxf_header_64k(full_path: &str) -> Option<Vec<u8>> {
     use std::io::Read;
     if full_path.starts_with("\\\\") || full_path.starts_with("//") {
+        return None;
+    }
+    if !nle_core::local_media_probe_allowed(Path::new(full_path)) {
         return None;
     }
     let meta = std::fs::metadata(full_path).ok()?;

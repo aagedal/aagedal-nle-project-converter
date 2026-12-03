@@ -27,7 +27,7 @@ impl ProjectReader for KdenliveReader {
 /// Read a Kdenlive (`.kdenlive` MLT XML) project file from disk into the canonical `Project` IR.
 /// Also resolves companion `.ass` / `.srt` subtitle sidecar files when referenced.
 pub fn read_kdenlive_file(path: &Path) -> NleResult<Project> {
-    let xml = fs::read_to_string(path)?;
+    let xml = crate::read_file_string_bounded(path, ".kdenlive file")?;
     let default_name = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -464,18 +464,20 @@ pub(crate) fn parse_mlt_time_to_secs(raw: &str, fps: Rational) -> Option<f64> {
     // 3-part clock time HH:MM:SS.mmm (or HH:MM:SS,mmm)
     if colon_count == 2 {
         let mut parts = s.split(':');
-        let h = parts.next()?.trim().parse::<f64>().ok()?;
-        let m = parts.next()?.trim().parse::<f64>().ok()?;
+        let h = parts.next()?.trim().parse::<f64>().ok().filter(|v| v.is_finite())?;
+        let m = parts.next()?.trim().parse::<f64>().ok().filter(|v| v.is_finite())?;
         let sec = parse_f64_locale(parts.next()?)?;
-        return Some(h * 3600.0 + m * 60.0 + sec);
+        let total = h * 3600.0 + m * 60.0 + sec;
+        return total.is_finite().then_some(total);
     }
 
     // 2-part clock time MM:SS.mmm
     if colon_count == 1 {
         let mut parts = s.split(':');
-        let m = parts.next()?.trim().parse::<f64>().ok()?;
+        let m = parts.next()?.trim().parse::<f64>().ok().filter(|v| v.is_finite())?;
         let sec = parse_f64_locale(parts.next()?)?;
-        return Some(m * 60.0 + sec);
+        let total = m * 60.0 + sec;
+        return total.is_finite().then_some(total);
     }
 
     // Plain float -> seconds
@@ -1947,7 +1949,7 @@ fn parse_playlist_clips(
                     for bm in bms {
                         if bm.frame >= src_lo && bm.frame <= src_hi {
                             let mut m = bm.clone();
-                            m.frame = start_frame + (bm.frame - src_lo);
+                            m.frame = bm.frame - src_lo;
                             clip_markers.push(m);
                         }
                     }
@@ -2749,7 +2751,8 @@ fn parse_markers_json(
 // ── Kdenlive Title XML (`<kdenlivetitle>`) ───────────────────────────────────
 
 fn parse_kdenlive_title_xml(xmldata: &str) -> Option<TitleData> {
-    let doc = Document::parse(xmldata.trim()).ok()?;
+    let cleaned = nle_core::strip_safe_xml_doctype(xmldata.trim()).ok()?;
+    let doc = Document::parse_with_options(&cleaned, crate::SAFE_XML_OPTIONS).ok()?;
     let root = doc.root_element();
     if root.tag_name().name() != "kdenlivetitle" {
         return None;
@@ -3047,8 +3050,10 @@ fn resolve_subtitle_sidecar(
             }
         }
     }
-    // Companion `<project>.kdenlive.ass` / `.srt` next to the opened `.kdenlive` file
-    if let Some(proj_path) = project_file_path {
+    // Companion `<project>.kdenlive.ass` / `.srt` fallback only when no explicit subtitle path was configured.
+    if trimmed.is_empty()
+        && let Some(proj_path) = project_file_path
+    {
         let base = proj_path.to_string_lossy();
         candidates.push(PathBuf::from(format!("{base}.ass")));
         candidates.push(PathBuf::from(format!("{base}.srt")));
@@ -3246,10 +3251,11 @@ pub(crate) fn parse_ass_subtitles(
 fn parse_ass_timestamp(raw: &str) -> Option<f64> {
     let s = raw.trim();
     let mut parts = s.split(':');
-    let h = parts.next()?.trim().parse::<f64>().ok()?;
-    let m = parts.next()?.trim().parse::<f64>().ok()?;
-    let sec = parse_f64_locale(parts.next()?)?;
-    Some(h * 3600.0 + m * 60.0 + sec)
+    let h = parts.next()?.trim().parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0)?;
+    let m = parts.next()?.trim().parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0)?;
+    let sec = parse_f64_locale(parts.next()?).filter(|v| *v >= 0.0)?;
+    let total = h * 3600.0 + m * 60.0 + sec;
+    total.is_finite().then_some(total)
 }
 
 fn parse_ass_color(raw: &str) -> Option<[u8; 3]> {
@@ -3293,8 +3299,22 @@ pub(crate) fn parse_srt_subtitles(
     let fps_f = fps.as_f64().max(1.0);
     let mut cues = Vec::new();
     let norm = content.replace("\r\n", "\n");
-    for block in norm.split("\n\n") {
-        let lines: Vec<&str> = block.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let mut blocks: Vec<Vec<&str>> = Vec::new();
+    let mut cur_block: Vec<&str> = Vec::new();
+    for line in norm.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            if !cur_block.is_empty() {
+                blocks.push(std::mem::take(&mut cur_block));
+            }
+        } else {
+            cur_block.push(t);
+        }
+    }
+    if !cur_block.is_empty() {
+        blocks.push(cur_block);
+    }
+    for lines in blocks {
         if lines.len() < 2 {
             continue;
         }

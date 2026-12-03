@@ -9,7 +9,6 @@ use nle_core::{
 };
 use roxmltree::{Document, Node};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs;
 use std::path::Path;
 use uuid::Uuid;
 
@@ -27,7 +26,7 @@ impl ProjectReader for Fcp7XmlReader {
 
 /// Read an FCP7 XML (XMEML v4/v5 `.xml`) file into the canonical `Project` IR.
 pub fn read_fcp7_xml_file(path: &Path) -> NleResult<Project> {
-    let xml = fs::read_to_string(path)?;
+    let xml = crate::read_file_string_bounded(path, "FCP7 .xml file")?;
     let default_name = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -425,6 +424,20 @@ impl Fcp7ParseCtx {
 
             // In Resolve/classic FCP7 XML (without PremiereTrackType attributes), multi-mono
             // tracks each carry one channel via `<sourcetrack><trackindex>1..N</trackindex>`.
+            // Only coerce tracks that actually participate in multi-mono channel splitting.
+            let multimono_media: HashSet<String> = audio_tracks
+                .iter()
+                .flat_map(|t| t.clips.iter())
+                .filter(|c| c.audio_channel > 1)
+                .map(|c| {
+                    if !c.media_id.is_empty() {
+                        c.media_id.clone()
+                    } else {
+                        c.media_path.clone()
+                    }
+                })
+                .filter(|k| !k.is_empty())
+                .collect();
             let has_multimono_refs = audio_tracks.len() > 1
                 && audio_tracks
                     .iter()
@@ -433,7 +446,15 @@ impl Fcp7ParseCtx {
             if has_multimono_refs {
                 for (tr, is_stereo) in audio_tracks.iter_mut().zip(explicit_stereo.iter()) {
                     if !*is_stereo {
-                        tr.audio_channels = 1;
+                        let uses_multimono = tr.clips.iter().any(|c| {
+                            c.audio_channel > 1
+                                || (!c.media_id.is_empty() && multimono_media.contains(&c.media_id))
+                                || (!c.media_path.is_empty()
+                                    && multimono_media.contains(&c.media_path))
+                        });
+                        if uses_multimono {
+                            tr.audio_channels = 1;
+                        }
                     }
                 }
             }
@@ -1508,7 +1529,19 @@ fn parse_timecode_frame(tc_node: Node<'_, '_>, fallback_fps: Rational) -> Option
     if let Some(f) = child_i64(tc_node, "frame").filter(|&f| f >= 0) {
         return Some(f);
     }
-    child_text(tc_node, "string").and_then(|s| timecode_to_frames(&s, fps))
+    let is_df = child_text(tc_node, "displayformat")
+        .is_some_and(|df| df.trim().eq_ignore_ascii_case("DF"));
+    child_text(tc_node, "string").and_then(|s| {
+        if is_df
+            && !s.contains(';')
+            && let Some(last_colon) = s.rfind(':')
+        {
+            let mut normalized = s;
+            normalized.replace_range(last_colon..=last_colon, ";");
+            return timecode_to_frames(&normalized, fps);
+        }
+        timecode_to_frames(&s, fps)
+    })
 }
 
 fn parse_pixel_aspect_ratio(raw: &str) -> Option<f64> {
@@ -2206,26 +2239,7 @@ fn child_bool(node: Node<'_, '_>, tag: &str) -> Option<bool> {
 }
 
 fn convert_frames(frames: i64, from_fps: Rational, to_fps: Rational) -> i64 {
-    if from_fps == to_fps
-        || frames == 0
-        || from_fps.num <= 0
-        || from_fps.den <= 0
-        || to_fps.num <= 0
-        || to_fps.den <= 0
-    {
-        return frames;
-    }
-    let num = (frames as i128) * (to_fps.num as i128) * (from_fps.den as i128);
-    let den = (from_fps.num as i128) * (to_fps.den as i128);
-    if den <= 0 {
-        return frames;
-    }
-    let scaled = if num >= 0 {
-        (num + den / 2) / den
-    } else {
-        -((-num + den / 2) / den)
-    };
-    scaled.clamp(i64::MIN as i128, i64::MAX as i128) as i64
+    nle_core::convert_frames(frames, from_fps, to_fps)
 }
 
 fn guess_fcp7_effect_category(

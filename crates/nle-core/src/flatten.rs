@@ -4,6 +4,7 @@ use crate::time::Rational;
 use std::collections::{HashMap, HashSet};
 
 const MAX_FLATTEN_DEPTH: usize = 8;
+const MAX_FLATTENED_CLIPS_PER_SEQUENCE: usize = 50_000;
 
 #[derive(Debug, Clone, Default)]
 pub struct FlattenSummary {
@@ -60,6 +61,8 @@ pub fn flatten_nested_and_multicam_clips(project: &mut Project) -> FlattenSummar
         let seq_name = seq.name.clone();
         let seq_fps = seq.frame_rate;
 
+        let mut remaining_budget = MAX_FLATTENED_CLIPS_PER_SEQUENCE;
+
         flatten_track_set(
             &mut seq.video_tracks,
             TrackKind::Video,
@@ -69,6 +72,7 @@ pub fn flatten_nested_and_multicam_clips(project: &mut Project) -> FlattenSummar
             &seq_snapshot,
             &mut flattened_target_ids,
             &mut next_id_counter,
+            &mut remaining_budget,
             &mut summary,
         );
         flatten_track_set(
@@ -80,6 +84,7 @@ pub fn flatten_nested_and_multicam_clips(project: &mut Project) -> FlattenSummar
             &seq_snapshot,
             &mut flattened_target_ids,
             &mut next_id_counter,
+            &mut remaining_budget,
             &mut summary,
         );
         seq.duration_frames = seq.computed_duration_frames();
@@ -145,6 +150,7 @@ fn flatten_track_set(
     seq_snapshot: &HashMap<String, Sequence>,
     flattened_target_ids: &mut HashSet<String>,
     next_id_counter: &mut usize,
+    remaining_budget: &mut usize,
     summary: &mut FlattenSummary,
 ) {
     // Collect overflow clips destined for upper tracks: (preferred_track_idx, clip, preferred_channels)
@@ -171,6 +177,7 @@ fn flatten_track_set(
                 &mut visited,
                 0,
                 next_id_counter,
+                remaining_budget,
             ) {
                 Ok(layers) => {
                     flattened_target_ids.insert(clip.media_id.clone());
@@ -213,13 +220,14 @@ fn flatten_track_set(
     }
 
     // Place overflow clips onto non-overlapping tracks, adding tracks if needed.
+    let zero_based = tracks.first().is_some_and(|t| t.index == 0);
     for (pref_idx, clip, pref_ch) in overflow {
         let mut idx = pref_idx;
         loop {
             while tracks.len() <= idx {
                 let n = tracks.len() + 1;
                 tracks.push(Track {
-                    index: n,
+                    index: if zero_based { tracks.len() } else { n },
                     kind,
                     name: if kind == TrackKind::Video {
                         format!("V{n}")
@@ -243,11 +251,15 @@ fn flatten_track_set(
                     markers: Vec::new(),
                 });
             }
+            let channel_compatible = kind != TrackKind::Audio
+                || pref_ch == 0
+                || tracks[idx].audio_channels == 0
+                || tracks[idx].audio_channels == pref_ch;
             let overlaps = tracks[idx]
                 .clips
                 .iter()
                 .any(|c| c.start_frame < clip.end_frame && clip.start_frame < c.end_frame);
-            if !overlaps {
+            if channel_compatible && !overlaps {
                 tracks[idx].clips.push(clip);
                 tracks[idx].clips.sort_by_key(|c| c.start_frame);
                 break;
@@ -258,6 +270,7 @@ fn flatten_track_set(
 }
 
 /// Expand a single nested/compound/multicam clip into `(layer_offset, flat_clip, track_channels)`.
+#[allow(clippy::too_many_arguments)]
 fn expand_container_clip(
     outer: &Clip,
     kind: TrackKind,
@@ -266,6 +279,7 @@ fn expand_container_clip(
     visited: &mut HashSet<String>,
     depth: usize,
     next_id: &mut usize,
+    remaining_budget: &mut usize,
 ) -> Result<Vec<(usize, Clip, u32)>, String> {
     if depth >= MAX_FLATTEN_DEPTH {
         return Err(format!(
@@ -421,18 +435,26 @@ fn expand_container_clip(
             } else {
                 1.0
             };
-            let src_fps_ratio = inner.source_fps.as_f64().max(1.0) / inner_fps_f;
+            let inner_src_fps_f = if inner.source_fps.num > 0 && inner.source_fps.den > 0 {
+                inner.source_fps.as_f64().max(1.0)
+            } else {
+                inner_fps_f
+            };
+            let src_fps_ratio = inner_src_fps_f / inner_fps_f;
 
             let (new_src_in, new_src_out) = if inner_is_freeze {
                 let s_in = inner.source_in_frame.max(0);
-                (s_in, s_in + 1)
+                (s_in, s_in.saturating_add(1))
             } else if inner.reversed {
                 let trim_src_from_out =
                     (trim_head_inner * inner_speed_abs * src_fps_ratio).round() as i64;
                 let trim_src_from_in =
                     (trim_tail_inner * inner_speed_abs * src_fps_ratio).round() as i64;
-                let s_in = (inner.source_in_frame + trim_src_from_in).max(0);
-                let s_out = (inner.source_out_frame - trim_src_from_out).max(s_in + 1);
+                let s_in = inner.source_in_frame.saturating_add(trim_src_from_in).max(0);
+                let s_out = inner
+                    .source_out_frame
+                    .saturating_sub(trim_src_from_out)
+                    .max(s_in.saturating_add(1));
                 (s_in, s_out)
             } else {
                 let trim_src_head =
@@ -440,8 +462,8 @@ fn expand_container_clip(
                 let span_src = ((overlap_end - overlap_start) * inner_speed_abs * src_fps_ratio)
                     .round()
                     .max(1.0) as i64;
-                let s_in = (inner.source_in_frame + trim_src_head).max(0);
-                (s_in, s_in + span_src)
+                let s_in = inner.source_in_frame.saturating_add(trim_src_head).max(0);
+                (s_in, s_in.saturating_add(span_src))
             };
 
             let composed_reversed = inner.reversed ^ outer.reversed;
@@ -461,7 +483,8 @@ fn expand_container_clip(
 
             let inner_t_start = trim_head_inner / inner_fps_f;
             let inner_t_end = ((overlap_end - ic_start).max(1.0)) / inner_fps_f;
-            let needs_inner_remap = trim_head_inner > 0.5
+            let needs_inner_remap = is_freeze
+                || trim_head_inner > 0.5
                 || trim_tail_inner > 0.5
                 || (outer_abs_speed - 1.0).abs() > 1e-4
                 || outer.reversed;
@@ -471,7 +494,9 @@ fn expand_container_clip(
             let needs_outer_remap = clipped_start > outer.start_frame || clipped_end < outer.end_frame;
 
             let mut inner_motion = inner.motion.clone();
-            if needs_inner_remap {
+            if is_freeze {
+                freeze_motion_at(&mut inner_motion, inner_t_start);
+            } else if needs_inner_remap {
                 remap_motion_keyframes(
                     &mut inner_motion,
                     inner_t_start,
@@ -492,37 +517,121 @@ fn expand_container_clip(
                 inner_motion
             } else {
                 let mut m = inner_motion;
+                let inner_base_scale = m.scale;
                 let sx_mul = outer_motion.scale / 100.0;
                 let sy_mul = outer_motion.scale_y.unwrap_or(outer_motion.scale) / 100.0;
+                let (sin_o, cos_o) = outer_motion.rotation.to_radians().sin_cos();
+                let sx_signed = if outer_motion.flip_h { -sx_mul } else { sx_mul };
+                let sy_signed = if outer_motion.flip_v { -sy_mul } else { sy_mul };
+                let xform_pos = |ix: f64, iy: f64| -> (f64, f64) {
+                    let sx = ix * sx_signed;
+                    let sy = iy * sy_signed;
+                    (
+                        sx * cos_o - sy * sin_o + outer_motion.position_x,
+                        sx * sin_o + sy * cos_o + outer_motion.position_y,
+                    )
+                };
+
                 m.scale *= sx_mul;
                 if let Some(sy) = m.scale_y.as_mut() {
                     *sy *= sy_mul;
                 } else if (sx_mul - sy_mul).abs() > 1e-4 {
-                    m.scale_y = Some(inner.motion.scale * sy_mul);
+                    m.scale_y = Some(inner_base_scale * sy_mul);
                 }
-                for kf in &mut m.scale_keyframes {
-                    kf.value *= sx_mul;
+                if !m.scale_keyframes.is_empty() {
+                    for kf in &mut m.scale_keyframes {
+                        kf.value *= sx_mul;
+                    }
+                } else if !outer_motion.scale_keyframes.is_empty() {
+                    let inner_sx = inner_base_scale / 100.0;
+                    m.scale_keyframes = outer_motion
+                        .scale_keyframes
+                        .iter()
+                        .map(|kf| crate::ScalarKeyframe {
+                            time_sec: kf.time_sec,
+                            value: kf.value * inner_sx,
+                        })
+                        .collect();
                 }
-                for kf in &mut m.scale_y_keyframes {
-                    kf.value *= sy_mul;
+                if !m.scale_y_keyframes.is_empty() {
+                    for kf in &mut m.scale_y_keyframes {
+                        kf.value *= sy_mul;
+                    }
+                } else if !outer_motion.scale_y_keyframes.is_empty() {
+                    let inner_sy = m.scale_y.unwrap_or(inner_base_scale) / 100.0;
+                    m.scale_y_keyframes = outer_motion
+                        .scale_y_keyframes
+                        .iter()
+                        .map(|kf| crate::ScalarKeyframe {
+                            time_sec: kf.time_sec,
+                            value: kf.value * inner_sy,
+                        })
+                        .collect();
                 }
-                for kf in &mut m.position_keyframes {
-                    kf.x += outer_motion.position_x;
-                    kf.y += outer_motion.position_y;
+                let (base_px, base_py) = (m.position_x, m.position_y);
+                if !m.position_keyframes.is_empty() {
+                    for kf in &mut m.position_keyframes {
+                        let (nx, ny) = xform_pos(kf.x, kf.y);
+                        kf.x = nx;
+                        kf.y = ny;
+                    }
+                } else if !outer_motion.position_keyframes.is_empty() {
+                    let sx = base_px * sx_signed;
+                    let sy = base_py * sy_signed;
+                    let rx = sx * cos_o - sy * sin_o;
+                    let ry = sx * sin_o + sy * cos_o;
+                    m.position_keyframes = outer_motion
+                        .position_keyframes
+                        .iter()
+                        .map(|kf| crate::PointKeyframe {
+                            time_sec: kf.time_sec,
+                            x: rx + kf.x,
+                            y: ry + kf.y,
+                        })
+                        .collect();
                 }
-                for kf in &mut m.rotation_keyframes {
-                    kf.value += outer_motion.rotation;
+                let (nx, ny) = xform_pos(base_px, base_py);
+                m.position_x = nx;
+                m.position_y = ny;
+
+                if !m.rotation_keyframes.is_empty() {
+                    for kf in &mut m.rotation_keyframes {
+                        kf.value += outer_motion.rotation;
+                    }
+                } else if !outer_motion.rotation_keyframes.is_empty() {
+                    let base_rot = m.rotation;
+                    m.rotation_keyframes = outer_motion
+                        .rotation_keyframes
+                        .iter()
+                        .map(|kf| crate::ScalarKeyframe {
+                            time_sec: kf.time_sec,
+                            value: base_rot + kf.value,
+                        })
+                        .collect();
                 }
-                m.position_x += outer_motion.position_x;
-                m.position_y += outer_motion.position_y;
                 m.rotation += outer_motion.rotation;
+                m.crop_left = m.crop_left.max(outer_motion.crop_left);
+                m.crop_right = m.crop_right.max(outer_motion.crop_right);
+                m.crop_top = m.crop_top.max(outer_motion.crop_top);
+                m.crop_bottom = m.crop_bottom.max(outer_motion.crop_bottom);
+                if m.anchor_x.abs() < 1e-4 && m.anchor_y.abs() < 1e-4 {
+                    m.anchor_x = outer_motion.anchor_x;
+                    m.anchor_y = outer_motion.anchor_y;
+                }
                 m.flip_h ^= outer_motion.flip_h;
                 m.flip_v ^= outer_motion.flip_v;
+                m.has_keyframes = m.has_any_keyframes();
                 m
             };
 
             let mut composed_effects = inner.effects.clone();
-            if needs_inner_remap {
+            if is_freeze {
+                for fx in &mut composed_effects {
+                    for mask in &mut fx.masks {
+                        freeze_mask_at(&mut mask.keyframes, inner_t_start);
+                    }
+                }
+            } else if needs_inner_remap {
                 for fx in &mut composed_effects {
                     for mask in &mut fx.masks {
                         remap_mask_keyframes(
@@ -552,7 +661,13 @@ fn expand_container_clip(
             }
 
             let mut composed_lumetri = inner.lumetri_effects.clone();
-            if needs_inner_remap {
+            if is_freeze {
+                for lum in &mut composed_lumetri {
+                    for mask in &mut lum.masks {
+                        freeze_mask_at(&mut mask.keyframes, inner_t_start);
+                    }
+                }
+            } else if needs_inner_remap {
                 for lum in &mut composed_lumetri {
                     for mask in &mut lum.masks {
                         remap_mask_keyframes(
@@ -583,8 +698,34 @@ fn expand_container_clip(
                 composed_lumetri.push(l);
             }
 
-            let mut composed_markers = inner.markers.clone();
-            composed_markers.extend(outer.markers.iter().cloned());
+            let fade_scale = (outer_abs_speed * fps_ratio).max(1e-4);
+            let overlap_len_inner = (overlap_end - overlap_start).max(1.0);
+            let mut composed_markers = Vec::new();
+            for marker in &inner.markers {
+                let m_rel = marker.frame as f64 - trim_head_inner;
+                if m_rel >= -0.5 && m_rel <= overlap_len_inner + 0.5 {
+                    let mut m = marker.clone();
+                    let clamped_inner = m_rel.clamp(0.0, overlap_len_inner);
+                    let mapped_inner = if outer.reversed {
+                        overlap_len_inner - clamped_inner
+                    } else {
+                        clamped_inner
+                    };
+                    m.frame = (mapped_inner / fade_scale).round().max(0.0) as i64;
+                    m.duration_frames =
+                        ((m.duration_frames.max(0) as f64) / fade_scale).round().max(0.0) as i64;
+                    composed_markers.push(m);
+                }
+            }
+            let outer_slice_start = clipped_start.saturating_sub(outer.start_frame);
+            let outer_slice_end = clipped_end.saturating_sub(outer.start_frame);
+            for marker in &outer.markers {
+                if marker.frame >= outer_slice_start && marker.frame <= outer_slice_end {
+                    let mut m = marker.clone();
+                    m.frame = marker.frame.saturating_sub(outer_slice_start);
+                    composed_markers.push(m);
+                }
+            }
 
             let cid = format!("flat-{}-{}", inner.id, *next_id);
             *next_id += 1;
@@ -593,62 +734,86 @@ fn expand_container_clip(
             flat.id = cid;
             flat.start_frame = clipped_start;
             flat.end_frame = clipped_end;
-            flat.source_in_frame = new_src_in;
-            flat.source_out_frame = new_src_out;
-            flat.source_in_ticks = None;
-            flat.source_out_ticks = None;
-            flat.speed_percent = composed_speed;
-            flat.reversed = composed_reversed;
             if is_freeze {
-                flat.speed_keyframes.clear();
-            } else if inner.speed_keyframes.len() >= 2 && needs_inner_remap {
-                let slice_dur_inner = (overlap_end - overlap_start).max(1.0) / inner_fps_f;
-                if let Some(sliced) =
-                    crate::slice_speed_curve(&inner.speed_keyframes, inner_t_start, slice_dur_inner)
-                {
-                    let inner_src_fps_f = inner.source_fps.as_f64().max(1.0);
-                    if let Some(hold_sec) = sliced.freeze_hold_sec {
-                        let h = (hold_sec.max(0.0) * inner_src_fps_f).round() as i64;
-                        flat.source_in_frame = h;
-                        flat.source_out_frame = h.saturating_add(1);
-                        flat.speed_percent = 0.0;
-                        flat.reversed = false;
-                        flat.speed_keyframes.clear();
-                    } else {
-                        let s_in = (sliced.source_min_sec.max(0.0) * inner_src_fps_f).round() as i64;
-                        let s_out = ((sliced
-                            .source_max_sec
-                            .max(sliced.source_min_sec)
-                            * inner_src_fps_f)
-                            .round() as i64)
-                            .max(s_in.saturating_add(1));
-                        flat.source_in_frame = s_in;
-                        flat.source_out_frame = s_out;
-                        let sliced_rev = sliced.reversed ^ outer.reversed;
-                        let sliced_mag =
-                            (sliced.speed_percent.abs() * outer_abs_speed).clamp(0.1, 10_000.0);
-                        flat.reversed = sliced_rev;
-                        flat.speed_percent = if sliced_rev { -sliced_mag } else { sliced_mag };
-
-                        let mut remapped_kfs = sliced.speed_keyframes;
-                        if (outer_abs_speed - 1.0).abs() > 1e-4 {
-                            for kf in &mut remapped_kfs {
-                                kf.timeline_sec /= outer_abs_speed;
-                                kf.ease_in_sec /= outer_abs_speed;
-                                kf.ease_out_sec /= outer_abs_speed;
-                            }
-                        }
-                        if outer.reversed && !remapped_kfs.is_empty() {
-                            let total_t = slice_dur_inner / outer_abs_speed;
-                            for kf in &mut remapped_kfs {
-                                kf.timeline_sec = (total_t - kf.timeline_sec).max(0.0);
-                                std::mem::swap(&mut kf.ease_in_sec, &mut kf.ease_out_sec);
-                            }
-                            remapped_kfs.reverse();
-                        }
-                        flat.speed_keyframes = remapped_kfs;
-                    }
+                if inner.speed_keyframes.len() >= 2 {
+                    let held_sec = crate::eval_speed_curve(&inner.speed_keyframes, inner_t_start);
+                    let h = (held_sec.max(0.0) * inner_src_fps_f).round() as i64;
+                    flat.source_in_frame = h;
+                    flat.source_out_frame = h.saturating_add(1);
+                } else {
+                    flat.source_in_frame = new_src_in;
+                    flat.source_out_frame = new_src_in.saturating_add(1);
                 }
+                flat.source_in_ticks = None;
+                flat.source_out_ticks = None;
+                flat.speed_percent = 0.0;
+                flat.reversed = false;
+                flat.speed_keyframes.clear();
+            } else if inner.speed_keyframes.len() >= 2 {
+                flat.source_in_ticks = None;
+                flat.source_out_ticks = None;
+                if needs_inner_remap {
+                    let slice_dur_inner = overlap_len_inner / inner_fps_f;
+                    if let Some(sliced) = crate::slice_speed_curve(
+                        &inner.speed_keyframes,
+                        inner_t_start,
+                        slice_dur_inner,
+                    ) {
+                        if let Some(hold_sec) = sliced.freeze_hold_sec {
+                            let h = (hold_sec.max(0.0) * inner_src_fps_f).round() as i64;
+                            flat.source_in_frame = h;
+                            flat.source_out_frame = h.saturating_add(1);
+                            flat.speed_percent = 0.0;
+                            flat.reversed = false;
+                            flat.speed_keyframes.clear();
+                        } else {
+                            let s_in =
+                                (sliced.source_min_sec.max(0.0) * inner_src_fps_f).round() as i64;
+                            let s_out = ((sliced
+                                .source_max_sec
+                                .max(sliced.source_min_sec)
+                                * inner_src_fps_f)
+                                .round() as i64)
+                                .max(s_in.saturating_add(1));
+                            flat.source_in_frame = s_in;
+                            flat.source_out_frame = s_out;
+                            let sliced_rev = sliced.reversed ^ outer.reversed;
+                            let sliced_mag = (sliced.speed_percent.abs() * outer_abs_speed)
+                                .clamp(0.1, 10_000.0);
+                            flat.reversed = sliced_rev;
+                            flat.speed_percent = if sliced_rev { -sliced_mag } else { sliced_mag };
+
+                            let mut remapped_kfs = sliced.speed_keyframes;
+                            if (outer_abs_speed - 1.0).abs() > 1e-4 {
+                                for kf in &mut remapped_kfs {
+                                    kf.timeline_sec /= outer_abs_speed;
+                                    kf.ease_in_sec /= outer_abs_speed;
+                                    kf.ease_out_sec /= outer_abs_speed;
+                                }
+                            }
+                            if outer.reversed && !remapped_kfs.is_empty() {
+                                let total_t = slice_dur_inner / outer_abs_speed;
+                                for kf in &mut remapped_kfs {
+                                    kf.timeline_sec = (total_t - kf.timeline_sec).max(0.0);
+                                    std::mem::swap(&mut kf.ease_in_sec, &mut kf.ease_out_sec);
+                                }
+                                remapped_kfs.reverse();
+                            }
+                            flat.speed_keyframes = remapped_kfs;
+                        }
+                    }
+                } else {
+                    // Untrimmed 1x forward inner speed ramp: preserve exact source span & speed curve.
+                    flat.speed_percent = composed_speed;
+                    flat.reversed = composed_reversed;
+                }
+            } else {
+                flat.source_in_frame = new_src_in;
+                flat.source_out_frame = new_src_out;
+                flat.source_in_ticks = None;
+                flat.source_out_ticks = None;
+                flat.speed_percent = composed_speed;
+                flat.reversed = composed_reversed;
             }
             flat.enabled = outer.enabled && inner.enabled;
             flat.opacity = composed_opacity;
@@ -657,7 +822,23 @@ fn expand_container_clip(
             flat.pan = (inner.pan + outer.pan).clamp(-100.0, 100.0);
             flat.pitch_semitones =
                 (inner.pitch_semitones + outer.pitch_semitones).clamp(-24.0, 24.0);
-            if needs_inner_remap {
+            if is_freeze {
+                if !flat.opacity_keyframes.is_empty() {
+                    let v = eval_scalar_at(&flat.opacity_keyframes, inner_t_start);
+                    flat.opacity = (v * (outer.opacity / 100.0)).clamp(0.0, 100.0);
+                    flat.opacity_keyframes.clear();
+                }
+                if !flat.volume_keyframes.is_empty() {
+                    let v = eval_scalar_at(&flat.volume_keyframes, inner_t_start);
+                    flat.volume_db = (v + outer.volume_db).clamp(crate::AUDIO_SILENCE_DB, 24.0);
+                    flat.volume_keyframes.clear();
+                }
+                if !flat.pan_keyframes.is_empty() {
+                    let v = eval_scalar_at(&flat.pan_keyframes, inner_t_start);
+                    flat.pan = (v + outer.pan).clamp(-100.0, 100.0);
+                    flat.pan_keyframes.clear();
+                }
+            } else if needs_inner_remap {
                 remap_scalar_keyframes(
                     &mut flat.opacity_keyframes,
                     inner_t_start,
@@ -694,24 +875,88 @@ fn expand_container_clip(
                     flat.pan_keyframes.clear();
                 }
             }
-            // Fold static outer opacity / volume / pan onto remaining inner keyframe curves
-            if !flat.opacity_keyframes.is_empty() && (outer.opacity - 100.0).abs() > 1e-4 {
+            // Compose outer opacity / volume / pan keyframes (or static values) onto flat clip
+            let mut outer_op_kfs = outer.opacity_keyframes.clone();
+            if needs_outer_remap {
+                remap_scalar_keyframes(&mut outer_op_kfs, outer_t_start, outer_t_end, 1.0, false);
+            }
+            if !outer_op_kfs.is_empty() {
+                if flat.opacity_keyframes.is_empty() {
+                    let factor = flat.opacity / (outer.opacity.max(1e-4));
+                    flat.opacity_keyframes = outer_op_kfs
+                        .into_iter()
+                        .map(|kf| crate::ScalarKeyframe {
+                            time_sec: kf.time_sec,
+                            value: (kf.value * factor).clamp(0.0, 100.0),
+                        })
+                        .collect();
+                } else {
+                    flat.opacity_keyframes = combine_scalar_curves(
+                        &flat.opacity_keyframes,
+                        &outer_op_kfs,
+                        |a, b| ((a / 100.0) * (b / 100.0) * 100.0).clamp(0.0, 100.0),
+                    );
+                }
+            } else if !flat.opacity_keyframes.is_empty() && (outer.opacity - 100.0).abs() > 1e-4 {
                 let factor = outer.opacity / 100.0;
                 for kf in &mut flat.opacity_keyframes {
                     kf.value = (kf.value * factor).clamp(0.0, 100.0);
                 }
             }
-            if !flat.volume_keyframes.is_empty() && outer.volume_db.abs() > 1e-4 {
+
+            let mut outer_vol_kfs = outer.volume_keyframes.clone();
+            if needs_outer_remap {
+                remap_scalar_keyframes(&mut outer_vol_kfs, outer_t_start, outer_t_end, 1.0, false);
+            }
+            if !outer_vol_kfs.is_empty() {
+                if flat.volume_keyframes.is_empty() {
+                    let inner_vol = inner.volume_db;
+                    flat.volume_keyframes = outer_vol_kfs
+                        .into_iter()
+                        .map(|kf| crate::ScalarKeyframe {
+                            time_sec: kf.time_sec,
+                            value: (inner_vol + kf.value).clamp(crate::AUDIO_SILENCE_DB, 24.0),
+                        })
+                        .collect();
+                } else {
+                    flat.volume_keyframes = combine_scalar_curves(
+                        &flat.volume_keyframes,
+                        &outer_vol_kfs,
+                        |a, b| (a + b).clamp(crate::AUDIO_SILENCE_DB, 24.0),
+                    );
+                }
+            } else if !flat.volume_keyframes.is_empty() && outer.volume_db.abs() > 1e-4 {
                 for kf in &mut flat.volume_keyframes {
                     kf.value = (kf.value + outer.volume_db).clamp(crate::AUDIO_SILENCE_DB, 24.0);
                 }
             }
-            if !flat.pan_keyframes.is_empty() && outer.pan.abs() > 1e-4 {
+
+            let mut outer_pan_kfs = outer.pan_keyframes.clone();
+            if needs_outer_remap {
+                remap_scalar_keyframes(&mut outer_pan_kfs, outer_t_start, outer_t_end, 1.0, false);
+            }
+            if !outer_pan_kfs.is_empty() {
+                if flat.pan_keyframes.is_empty() {
+                    let inner_pan = inner.pan;
+                    flat.pan_keyframes = outer_pan_kfs
+                        .into_iter()
+                        .map(|kf| crate::ScalarKeyframe {
+                            time_sec: kf.time_sec,
+                            value: (inner_pan + kf.value).clamp(-100.0, 100.0),
+                        })
+                        .collect();
+                } else {
+                    flat.pan_keyframes = combine_scalar_curves(
+                        &flat.pan_keyframes,
+                        &outer_pan_kfs,
+                        |a, b| (a + b).clamp(-100.0, 100.0),
+                    );
+                }
+            } else if !flat.pan_keyframes.is_empty() && outer.pan.abs() > 1e-4 {
                 for kf in &mut flat.pan_keyframes {
                     kf.value = (kf.value + outer.pan).clamp(-100.0, 100.0);
                 }
             }
-            let fade_scale = (outer_abs_speed * fps_ratio).max(1e-4);
             let mut fade_in = if trim_head_inner > 0.5 {
                 (flat.fade_in_frames - trim_head_inner.round() as i64).max(0)
             } else {
@@ -726,6 +971,13 @@ fn expand_container_clip(
             fade_out = ((fade_out as f64) / fade_scale).round().max(0.0) as i64;
             if outer.reversed {
                 std::mem::swap(&mut fade_in, &mut fade_out);
+            }
+            let flat_len = (clipped_end - clipped_start).max(0);
+            if clipped_start == outer.start_frame && outer.fade_in_frames > 0 {
+                fade_in = fade_in.max(outer.fade_in_frames.min(flat_len));
+            }
+            if clipped_end == outer.end_frame && outer.fade_out_frames > 0 {
+                fade_out = fade_out.max(outer.fade_out_frames.min(flat_len));
             }
             flat.fade_in_frames = fade_in;
             flat.fade_out_frames = fade_out;
@@ -763,17 +1015,26 @@ fn expand_container_clip(
                     visited,
                     depth + 1,
                     next_id,
+                    remaining_budget,
                 ) {
                     Ok(nested_layers) => {
                         for (sub_layer, sub_clip, sub_ch) in nested_layers {
                             out_layers.push((layer_idx + sub_layer, sub_clip, sub_ch));
                         }
                     }
-                    Err(_) => {
-                        out_layers.push((layer_idx, flat, ch));
+                    Err(reason) => {
+                        visited.remove(&target_seq.id);
+                        return Err(reason);
                     }
                 }
             } else {
+                if *remaining_budget == 0 {
+                    visited.remove(&target_seq.id);
+                    return Err(format!(
+                        "exceeded maximum flattened clip budget ({MAX_FLATTENED_CLIPS_PER_SEQUENCE})"
+                    ));
+                }
+                *remaining_budget -= 1;
                 out_layers.push((layer_idx, flat, ch));
             }
         }
@@ -885,6 +1146,111 @@ fn remap_motion_keyframes(
         motion.crop_bottom = motion.crop_bottom_keyframes[0].value;
         motion.crop_bottom_keyframes.clear();
     }
+    motion.has_keyframes = motion.has_any_keyframes();
+}
+
+fn freeze_motion_at(motion: &mut crate::MotionTransform, t: f64) {
+    if !motion.position_keyframes.is_empty() {
+        let mut s = motion.position_keyframes.clone();
+        s.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+        let (x, y) = eval_point_at(&s, t);
+        motion.position_x = x;
+        motion.position_y = y;
+        motion.position_keyframes.clear();
+    }
+    if !motion.scale_keyframes.is_empty() {
+        let mut s = motion.scale_keyframes.clone();
+        s.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+        motion.scale = eval_scalar_at(&s, t);
+        motion.scale_keyframes.clear();
+    }
+    if !motion.scale_y_keyframes.is_empty() {
+        let mut s = motion.scale_y_keyframes.clone();
+        s.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+        motion.scale_y = Some(eval_scalar_at(&s, t));
+        motion.scale_y_keyframes.clear();
+    }
+    if !motion.rotation_keyframes.is_empty() {
+        let mut s = motion.rotation_keyframes.clone();
+        s.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+        motion.rotation = eval_scalar_at(&s, t);
+        motion.rotation_keyframes.clear();
+    }
+    if !motion.anchor_keyframes.is_empty() {
+        let mut s = motion.anchor_keyframes.clone();
+        s.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+        let (ax, ay) = eval_point_at(&s, t);
+        motion.anchor_x = ax;
+        motion.anchor_y = ay;
+        motion.anchor_keyframes.clear();
+    }
+    if !motion.crop_left_keyframes.is_empty() {
+        let mut s = motion.crop_left_keyframes.clone();
+        s.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+        motion.crop_left = eval_scalar_at(&s, t);
+        motion.crop_left_keyframes.clear();
+    }
+    if !motion.crop_right_keyframes.is_empty() {
+        let mut s = motion.crop_right_keyframes.clone();
+        s.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+        motion.crop_right = eval_scalar_at(&s, t);
+        motion.crop_right_keyframes.clear();
+    }
+    if !motion.crop_top_keyframes.is_empty() {
+        let mut s = motion.crop_top_keyframes.clone();
+        s.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+        motion.crop_top = eval_scalar_at(&s, t);
+        motion.crop_top_keyframes.clear();
+    }
+    if !motion.crop_bottom_keyframes.is_empty() {
+        let mut s = motion.crop_bottom_keyframes.clone();
+        s.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+        motion.crop_bottom = eval_scalar_at(&s, t);
+        motion.crop_bottom_keyframes.clear();
+    }
+    motion.has_keyframes = false;
+}
+
+fn freeze_mask_at(kfs: &mut Vec<crate::MaskKeyframe>, t: f64) {
+    if kfs.is_empty() {
+        return;
+    }
+    let mut s = kfs.clone();
+    s.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+    let mut held = sample_mask_at(&s, t);
+    held.time_sec = 0.0;
+    *kfs = vec![held];
+}
+
+fn combine_scalar_curves(
+    a: &[crate::ScalarKeyframe],
+    b: &[crate::ScalarKeyframe],
+    combine: impl Fn(f64, f64) -> f64,
+) -> Vec<crate::ScalarKeyframe> {
+    let mut sa = a.to_vec();
+    sa.sort_by(|x, y| x.time_sec.total_cmp(&y.time_sec));
+    let mut sb = b.to_vec();
+    sb.sort_by(|x, y| x.time_sec.total_cmp(&y.time_sec));
+    let mut times: Vec<f64> = sa
+        .iter()
+        .chain(sb.iter())
+        .map(|k| k.time_sec)
+        .filter(|t| t.is_finite())
+        .collect();
+    times.sort_by(|x, y| x.total_cmp(y));
+    let mut deduped: Vec<f64> = Vec::with_capacity(times.len());
+    for t in times {
+        if deduped.last().is_none_or(|&prev| (t - prev).abs() > 1e-4) {
+            deduped.push(t);
+        }
+    }
+    deduped
+        .into_iter()
+        .map(|t| crate::ScalarKeyframe {
+            time_sec: t,
+            value: combine(eval_scalar_at(&sa, t), eval_scalar_at(&sb, t)),
+        })
+        .collect()
 }
 
 fn eval_scalar_at(sorted: &[crate::ScalarKeyframe], t: f64) -> f64 {
@@ -1939,5 +2305,67 @@ mod tests {
         assert_eq!(fa.pan_keyframes.len(), 2);
         assert!((fa.pan_keyframes[0].value - 10.0).abs() < 1e-4);
         assert!((fa.pan_keyframes[1].value - 30.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn flatten_cyclic_nested_emits_warning_and_preserves_helper_sequence() {
+        let mut a_to_b = make_media_clip("c-ab", "CompB", "", 0, 50, 0, 50);
+        a_to_b.source_kind = ClipSourceKind::CompoundClip;
+        a_to_b.media_id = "seq-b".into();
+
+        let mut b_to_a = make_media_clip("c-ba", "MainA", "", 0, 50, 0, 50);
+        b_to_a.source_kind = ClipSourceKind::NestedSequence;
+        b_to_a.media_id = "seq-a".into();
+
+        let seq_a = Sequence {
+            id: "seq-a".into(),
+            name: "MainA".into(),
+            kind: SequenceKind::Timeline,
+            width: 1920,
+            height: 1080,
+            frame_rate: Rational::FPS_25,
+            duration_frames: 50,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![make_track(1, "V1", TrackKind::Video, vec![a_to_b])],
+            audio_tracks: Vec::new(),
+            subtitle_tracks: Vec::new(),
+            audio_buses: Vec::new(),
+            markers: Vec::new(),
+            metadata: BTreeMap::new(),
+        };
+        let seq_b = Sequence {
+            id: "seq-b".into(),
+            name: "CompB".into(),
+            kind: SequenceKind::CompoundClip,
+            width: 1920,
+            height: 1080,
+            frame_rate: Rational::FPS_25,
+            duration_frames: 50,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![make_track(1, "V1", TrackKind::Video, vec![b_to_a])],
+            audio_tracks: Vec::new(),
+            subtitle_tracks: Vec::new(),
+            audio_buses: Vec::new(),
+            markers: Vec::new(),
+            metadata: BTreeMap::new(),
+        };
+
+        let mut proj = Project {
+            sequences: vec![seq_a, seq_b],
+            ..Default::default()
+        };
+        let summary = flatten_nested_and_multicam_clips(&mut proj);
+        assert!(
+            summary.messages.iter().any(|m| m.code == "FLATTEN_UNRESOLVED"),
+            "cycle must emit FLATTEN_UNRESOLVED warning"
+        );
+        // Helper sequence `seq-b` must NOT be deleted when expansion failed due to cycle
+        assert!(proj.sequences.iter().any(|s| s.id == "seq-b"));
+        let main = proj.sequences.iter().find(|s| s.id == "seq-a").unwrap();
+        assert_eq!(main.video_tracks[0].clips[0].media_id, "seq-b");
     }
 }

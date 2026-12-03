@@ -8,7 +8,6 @@ use nle_core::{
     Sequence, SequenceKind, Track, TrackKind, Transition, frames_to_timecode, linear_to_db,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs;
 use std::path::Path;
 use uuid::Uuid;
 
@@ -26,7 +25,7 @@ impl ProjectReader for AafReader {
 
 /// Read an Advanced Authoring Format (`.aaf` Structured Storage) file into the canonical `Project` IR.
 pub fn read_aaf_file(path: &Path) -> NleResult<Project> {
-    let bytes = fs::read(path)?;
+    let bytes = crate::read_file_bytes_bounded(path, ".aaf file")?;
     let default_name = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -512,7 +511,20 @@ impl<'a> AafBuildCtx<'a> {
         }
 
         // If multiple audio tracks split channels of multi-mono sources (referencing channel > 1),
-        // treat all tracks referencing those multi-mono sources as mono (`1`).
+        // treat tracks referencing those multi-mono sources as mono (`1`), leaving unrelated stereo tracks intact.
+        let multimono_media: HashSet<String> = audio_tracks
+            .iter()
+            .flat_map(|t| t.clips.iter())
+            .filter(|c| c.audio_channel > 1)
+            .map(|c| {
+                if !c.media_id.is_empty() {
+                    c.media_id.clone()
+                } else {
+                    c.media_path.clone()
+                }
+            })
+            .filter(|k| !k.is_empty())
+            .collect();
         let has_multimono_refs = audio_tracks.len() > 1
             && audio_tracks
                 .iter()
@@ -520,7 +532,14 @@ impl<'a> AafBuildCtx<'a> {
                 .any(|c| c.audio_channel > 1);
         if has_multimono_refs {
             for tr in &mut audio_tracks {
-                tr.audio_channels = 1;
+                let uses_multimono = tr.clips.iter().any(|c| {
+                    c.audio_channel > 1
+                        || (!c.media_id.is_empty() && multimono_media.contains(&c.media_id))
+                        || (!c.media_path.is_empty() && multimono_media.contains(&c.media_path))
+                });
+                if uses_multimono {
+                    tr.audio_channels = 1;
+                }
             }
         }
 
@@ -1806,24 +1825,5 @@ fn resolve_transition_name(
 }
 
 fn convert_frames(frames: i64, from_fps: Rational, to_fps: Rational) -> i64 {
-    if from_fps == to_fps
-        || frames == 0
-        || from_fps.num <= 0
-        || from_fps.den <= 0
-        || to_fps.num <= 0
-        || to_fps.den <= 0
-    {
-        return frames;
-    }
-    let num = (frames as i128) * (to_fps.num as i128) * (from_fps.den as i128);
-    let den = (from_fps.num as i128) * (to_fps.den as i128);
-    if den <= 0 {
-        return frames;
-    }
-    let scaled = if num >= 0 {
-        (num + den / 2) / den
-    } else {
-        -((-num + den / 2) / den)
-    };
-    scaled.clamp(i64::MIN as i128, i64::MAX as i128) as i64
+    nle_core::convert_frames(frames, from_fps, to_fps)
 }

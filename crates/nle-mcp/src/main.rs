@@ -35,6 +35,13 @@ fn main() {
         }
     }
 
+    if config.allowed_roots.is_empty() {
+        eprintln!(
+            "nle-mcp note: running without --allowed-root (unrestricted filesystem access). \
+             Pass --allowed-root <DIR> or set NLE_MCP_ALLOWED_ROOT to restrict file access."
+        );
+    }
+
     if let Err(err) = nle_mcp::run_stdio_with_config(&config) {
         eprintln!("nle-mcp fatal error: {err}");
         std::process::exit(1);

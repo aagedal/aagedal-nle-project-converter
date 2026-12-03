@@ -257,10 +257,12 @@ pub fn parse_bplist(data: &[u8]) -> Option<PlistValue> {
     let offset_table_offset =
         usize::try_from(u64::from_be_bytes(trailer[24..32].try_into().ok()?)).ok()?;
 
+    const MAX_BPLIST_OBJECTS: usize = 500_000;
     if offset_int_size == 0
         || offset_int_size > 8
         || object_ref_size == 0
         || object_ref_size > 8
+        || num_objects > MAX_BPLIST_OBJECTS
         || top_object >= num_objects
     {
         return None;

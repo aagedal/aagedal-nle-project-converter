@@ -823,8 +823,8 @@ pub fn build_sequence_setup_blob(width: u32, height: u32, fps_int: u32) -> Vec<u
     buf[40..48].copy_from_slice(&w);
     buf[48..56].copy_from_slice(&h);
     buf[76..84].copy_from_slice(&f);
-    buf[244..252].copy_from_slice(&w);
-    buf[252..260].copy_from_slice(&h);
+    buf[228..236].copy_from_slice(&w);
+    buf[236..244].copy_from_slice(&h);
     buf
 }
 
@@ -858,11 +858,14 @@ pub fn patch_project_setup_defaults(
     let wrapped_len =
         u32::from_be_bytes(fields[prefix_len..prefix_len + 4].try_into().unwrap()) as usize;
     let value_end = prefix_len + 4 + wrapped_len;
-    if wrapped_len < 9 || value_end > fields.len() || fields[prefix_len + 4 + 8] != 0x80 {
+    if wrapped_len < 9 || value_end > fields.len() {
         return Ok(project_xml.to_string());
     }
 
-    let raw_payload = &fields[prefix_len + 4 + 9..value_end];
+    let Ok(raw_payload_vec) = decode_wrapper_bytes(&fields[prefix_len + 4..value_end]) else {
+        return Ok(project_xml.to_string());
+    };
+    let raw_payload = raw_payload_vec.as_slice();
     let mut updates = BTreeMap::new();
     if width > 0 {
         updates.insert(2u32, (width as u64) * 2);

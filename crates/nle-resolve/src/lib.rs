@@ -464,6 +464,17 @@ mod tests {
         assert_eq!(u64::from_be_bytes(setup[40..48].try_into().unwrap()), 1080);
         assert_eq!(u64::from_be_bytes(setup[48..56].try_into().unwrap()), 1920);
         assert_eq!(u64::from_be_bytes(setup[76..84].try_into().unwrap()), 25);
+        assert_eq!(u64::from_be_bytes(setup[228..236].try_into().unwrap()), 1080);
+        assert_eq!(u64::from_be_bytes(setup[236..244].try_into().unwrap()), 1920);
+
+        let setup_uhd = state::build_sequence_setup_blob(3840, 2160, 24);
+        assert_eq!(u64::from_be_bytes(setup_uhd[40..48].try_into().unwrap()), 3840);
+        assert_eq!(u64::from_be_bytes(setup_uhd[48..56].try_into().unwrap()), 2160);
+        assert_eq!(u64::from_be_bytes(setup_uhd[76..84].try_into().unwrap()), 24);
+        assert_eq!(u64::from_be_bytes(setup_uhd[228..236].try_into().unwrap()), 3840);
+        assert_eq!(u64::from_be_bytes(setup_uhd[236..244].try_into().unwrap()), 2160);
+        assert_eq!(u64::from_be_bytes(setup_uhd[244..252].try_into().unwrap()), 0);
+        assert_eq!(u64::from_be_bytes(setup_uhd[252..260].try_into().unwrap()), 0);
     }
 
     #[test]

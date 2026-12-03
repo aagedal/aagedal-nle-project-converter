@@ -952,11 +952,15 @@ pub fn probe_wav_reader<R: Read + Seek>(
         )));
     }
 
+    let is_uncompressed_pcm = matches!(audio_format, 1 | 3 | 0xFFFE);
     let duration_sec = match data_size {
-        Some(bytes) if sample_rate > 0 && block_align > 0 => {
+        Some(bytes) if is_uncompressed_pcm && sample_rate > 0 && block_align > 0 => {
             bytes as f64 / (sample_rate as f64 * block_align as f64)
         }
         Some(bytes) if byte_rate > 0 => bytes as f64 / byte_rate as f64,
+        Some(bytes) if sample_rate > 0 && block_align > 0 => {
+            bytes as f64 / (sample_rate as f64 * block_align as f64)
+        }
         _ => 0.0,
     };
 
@@ -1016,7 +1020,8 @@ pub fn probe_png_reader<R: Read + Seek>(
     reader.read_exact(&mut header).map_err(|e| {
         DraftError::Probe(format!("NativeProber: truncated PNG header in '{rel_path}': {e}"))
     })?;
-    if &header[0..8] != b"\x89PNG\r\n\x1a\n" || &header[12..16] != b"IHDR" {
+    let ihdr_len = u32::from_be_bytes(header[8..12].try_into().unwrap());
+    if &header[0..8] != b"\x89PNG\r\n\x1a\n" || ihdr_len != 13 || &header[12..16] != b"IHDR" {
         return Err(DraftError::Probe(format!(
             "NativeProber: '{}' is not a valid PNG image",
             rel_path
@@ -1024,6 +1029,12 @@ pub fn probe_png_reader<R: Read + Seek>(
     }
     let width = u32::from_be_bytes(header[16..20].try_into().unwrap());
     let height = u32::from_be_bytes(header[20..24].try_into().unwrap());
+    if width == 0 || height == 0 {
+        return Err(DraftError::Probe(format!(
+            "NativeProber: PNG '{}' has invalid zero dimensions ({width}x{height})",
+            rel_path
+        )));
+    }
 
     Ok(AssetEntry {
         path: normalize_rel_path(rel_path),

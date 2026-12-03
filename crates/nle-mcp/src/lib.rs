@@ -1,6 +1,6 @@
 use nle_core::{
     ConversionOptions, ConversionReport, NleFormat, PathRelinkRule, Project, ProjectInspection,
-    TimelineInspection, apply_relink_rules, detect_common_media_prefix_from_inspection,
+    TimelineInspection, detect_common_media_prefix_from_inspection,
     flatten_nested_and_multicam_clips,
 };
 use nle_draft::{
@@ -9,8 +9,10 @@ use nle_draft::{
     draft_spec_json_schema, init_draft_from_manifest, media_manifest_json_schema,
     patch_spec_json_schema, scan_media_folder,
 };
-use nle_effects::{
-    MappingAction, UserEffectDecisions, analyze_project_effects, apply_effect_decisions,
+use nle_effects::analyze_project_effects;
+use nle_pipeline::{
+    ConversionPipelineParams, EffectPolicy, default_target_for_source, paths_refer_to_same_file,
+    resolve_selected_sequences, writable_format_from_ext,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -165,16 +167,6 @@ fn resolve_path_for_containment(raw: &Path, is_write: bool) -> Result<PathBuf, S
     Ok(resolved)
 }
 
-fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(ca), Ok(cb)) => ca == cb,
-        _ => false,
-    }
-}
-
 fn validate_nested_path(
     config: &McpServerConfig,
     root: &Path,
@@ -291,6 +283,14 @@ fn validate_draft_spec_paths(
                 root,
                 tr,
                 &format!("media_annotations[{i}].transcript"),
+            )?;
+        }
+        if let Some(px) = ann.proxy.as_deref() {
+            validate_nested_path(
+                config,
+                root,
+                px,
+                &format!("media_annotations[{i}].proxy"),
             )?;
         }
     }
@@ -425,12 +425,7 @@ pub fn run_with_io_and_config<R: BufRead, W: Write>(
     writer: &mut W,
     config: &McpServerConfig,
 ) -> io::Result<()> {
-    let mut use_content_length_framing = false;
-
     while let Some((msg_bytes, was_framed)) = read_mcp_message(reader)? {
-        if was_framed {
-            use_content_length_framing = true;
-        }
         let trimmed = msg_bytes.trim();
         if trimmed.is_empty() {
             continue;
@@ -446,13 +441,13 @@ pub fn run_with_io_and_config<R: BufRead, W: Write>(
                         "message": format!("Parse error: {e}")
                     }
                 });
-                write_mcp_message(writer, &err_resp, use_content_length_framing)?;
+                write_mcp_message(writer, &err_resp, was_framed)?;
                 continue;
             }
         };
 
         if let Some(resp) = handle_jsonrpc_message_with_config(&parsed, config) {
-            write_mcp_message(writer, &resp, use_content_length_framing)?;
+            write_mcp_message(writer, &resp, was_framed)?;
         }
     }
 
@@ -623,6 +618,26 @@ pub fn handle_jsonrpc_message_with_config(msg: &Value, config: &McpServerConfig)
         ));
     }
     let id = msg.get("id").cloned();
+    if msg.get("jsonrpc").and_then(|v| v.as_str()) != Some("2.0") {
+        let valid_id = id
+            .filter(|v| v.is_string() || v.is_number())
+            .unwrap_or(Value::Null);
+        return Some(jsonrpc_error(
+            valid_id,
+            -32600,
+            "Invalid Request: 'jsonrpc' must be '2.0'",
+        ));
+    }
+    if let Some(ref id_v) = id
+        && !id_v.is_string()
+        && !id_v.is_number()
+    {
+        return Some(jsonrpc_error(
+            Value::Null,
+            -32600,
+            "Invalid Request: 'id' must be a string or number",
+        ));
+    }
     let method = msg.get("method").and_then(|m| m.as_str());
 
     let Some(method_name) = method else {
@@ -675,13 +690,31 @@ pub fn handle_jsonrpc_message_with_config(msg: &Value, config: &McpServerConfig)
                     "Invalid params: missing tool 'name'",
                 ));
             };
-            let args = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
+            let args = match params.get("arguments") {
+                None | Some(Value::Null) => json!({}),
+                Some(v) if v.is_object() => v.clone(),
+                Some(_) => {
+                    return Some(jsonrpc_error(
+                        id_val,
+                        -32602,
+                        "Invalid params: 'arguments' must be a JSON object",
+                    ));
+                }
+            };
 
             let dispatch_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                dispatch_tool_call(name, &args, config)
+                if config.allowed_roots.is_empty() {
+                    dispatch_tool_call(name, &args, config)
+                } else {
+                    let canon_roots: Vec<PathBuf> = config
+                        .allowed_roots
+                        .iter()
+                        .filter_map(|r| std::fs::canonicalize(r).ok())
+                        .collect();
+                    nle_core::with_local_media_probe_roots(canon_roots, || {
+                        dispatch_tool_call(name, &args, config)
+                    })
+                }
             }))
             .unwrap_or_else(|payload| {
                 let msg = payload
@@ -970,56 +1003,8 @@ fn parse_prober_mode(raw: Option<&str>) -> Result<ProberMode, String> {
     }
 }
 
-fn writable_format_from_ext(ext: &str) -> Option<NleFormat> {
-    match ext.trim_start_matches('.').to_ascii_lowercase().as_str() {
-        "prproj" => Some(NleFormat::PremierePro),
-        "drp" => Some(NleFormat::DaVinciResolve),
-        "fcpxml" => Some(NleFormat::FinalCutPro),
-        "kdenlive" => Some(NleFormat::Kdenlive),
-        "otio" => Some(NleFormat::OpenTimelineIo),
-        "xml" => Some(NleFormat::Fcp7Xml),
-        "edl" => Some(NleFormat::Edl),
-        "aaf" => Some(NleFormat::Aaf),
-        "nleproject" | "nleprojz" => Some(NleFormat::NleProject),
-        _ => None,
-    }
-}
-
-fn default_target_for_source(source: NleFormat) -> NleFormat {
-    match source {
-        NleFormat::DaVinciResolve => NleFormat::PremierePro,
-        _ => NleFormat::DaVinciResolve,
-    }
-}
-
 pub fn load_any_project(path: &Path) -> Result<Project, String> {
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if path.is_dir() && ext.is_empty() && nle_interchange::is_avid_project_dir(path) {
-        return nle_interchange::read_avid_project(path).map_err(|e| e.to_string());
-    }
-    match ext.as_str() {
-        "prproj" => nle_premiere::read_prproj_file(path).map_err(|e| e.to_string()),
-        "drp" | "drt" => nle_resolve::read_drp_file(path).map_err(|e| e.to_string()),
-        "fcpxml" | "fcpxmld" => nle_interchange::read_fcpxml_file(path).map_err(|e| e.to_string()),
-        "fcpbundle" => nle_interchange::read_fcpbundle_file(path).map_err(|e| e.to_string()),
-        "avp" | "avb" => nle_interchange::read_avid_project(path).map_err(|e| e.to_string()),
-        "kdenlive" => nle_interchange::read_kdenlive_file(path).map_err(|e| e.to_string()),
-        "otio" | "otiod" | "otioz" => nle_interchange::read_otio_file(path).map_err(|e| e.to_string()),
-        "xml" => nle_interchange::read_xml_interchange_file(path).map_err(|e| e.to_string()),
-        "edl" => nle_interchange::read_edl_file(path).map_err(|e| e.to_string()),
-        "aaf" => nle_interchange::read_aaf_file(path).map_err(|e| e.to_string()),
-        "nleproject" | "nleprojz" => {
-            nle_interchange::read_nleproject_file(path).map_err(|e| e.to_string())
-        }
-        _ if path.is_dir() && nle_interchange::is_avid_project_dir(path) => {
-            nle_interchange::read_avid_project(path).map_err(|e| e.to_string())
-        }
-        _ => Err(format!("Unsupported project input format '.{ext}'")),
-    }
+    nle_pipeline::load_project(path)
 }
 
 pub fn write_any_project(
@@ -1028,79 +1013,14 @@ pub fn write_any_project(
     output: &Path,
     options: &ConversionOptions,
 ) -> Result<ConversionReport, String> {
-    if let Some(parent) = output.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    match target_fmt {
-        NleFormat::PremierePro => {
-            nle_premiere::write_prproj_file(project, output, options).map_err(|e| e.to_string())
-        }
-        NleFormat::DaVinciResolve => {
-            nle_resolve::write_drp_file(project, output, options).map_err(|e| e.to_string())
-        }
-        NleFormat::FinalCutPro => {
-            nle_interchange::write_fcpxml_file(project, output, options).map_err(|e| e.to_string())
-        }
-        NleFormat::Kdenlive => {
-            nle_interchange::write_kdenlive_file(project, output, options).map_err(|e| e.to_string())
-        }
-        NleFormat::OpenTimelineIo => {
-            nle_interchange::write_otio_file(project, output, options).map_err(|e| e.to_string())
-        }
-        NleFormat::Fcp7Xml => {
-            nle_interchange::write_fcp7_xml_file(project, output, options).map_err(|e| e.to_string())
-        }
-        NleFormat::Edl => {
-            nle_interchange::write_edl_file(project, output, options).map_err(|e| e.to_string())
-        }
-        NleFormat::Aaf => {
-            nle_interchange::write_aaf_file(project, output, options).map_err(|e| e.to_string())
-        }
-        NleFormat::NleProject => {
-            nle_interchange::write_nleproject_file(project, output, options).map_err(|e| e.to_string())
-        }
-        NleFormat::AvidMediaComposer => Err(
-            "Writing native Avid .avp/.avb bins is not supported yet; export to .aaf instead."
-                .to_string(),
-        ),
-    }
+    nle_pipeline::write_project(project, target_fmt, output, options)
 }
 
-fn resolve_selected_sequences(project: &Project, selectors: &[String]) -> Result<Vec<String>, String> {
-    if selectors.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut selected = Vec::new();
-    let mut unmatched = Vec::new();
-    for q in selectors {
-        let mut matched_any = false;
-        for s in &project.sequences {
-            if q == &s.id || q.eq_ignore_ascii_case(&s.name) {
-                if !selected.contains(&s.id) {
-                    selected.push(s.id.clone());
-                }
-                matched_any = true;
-            }
-        }
-        if !matched_any {
-            unmatched.push(q.as_str());
-        }
-    }
-    if !unmatched.is_empty() {
-        let available: Vec<&str> = project.sequences.iter().map(|s| s.name.as_str()).collect();
-        return Err(format!(
-            "Sequence(s) not found: {}. Available sequences: {}",
-            unmatched.join(", "),
-            if available.is_empty() {
-                "(none)".to_string()
-            } else {
-                available.join(", ")
-            }
-        ));
-    }
-    Ok(selected)
+fn read_json_file_bounded(path: &Path, label: &str) -> Result<String, String> {
+    let mut f = std::fs::File::open(path)
+        .map_err(|e| format!("Failed to read {label} '{}': {e}", path.display()))?;
+    nle_core::read_to_string_bounded(&mut f, MAX_MCP_MESSAGE_BYTES, label)
+        .map_err(|e| format!("Failed to read {label} '{}': {e}", path.display()))
 }
 
 fn load_draft_spec_and_manifest(
@@ -1108,16 +1028,20 @@ fn load_draft_spec_and_manifest(
     config: &McpServerConfig,
 ) -> Result<(DraftSpec, String, MediaManifest, PathBuf), String> {
     reject_untrusted_ffprobe_arg(args)?;
+    let has_inline_spec = args.get("spec").is_some_and(|v| !v.is_null());
+    let spec_path_arg = str_arg(args, "spec_path");
+    if has_inline_spec && spec_path_arg.is_some() {
+        return Err("Provide only one of 'spec' or 'spec_path', not both".into());
+    }
     let (draft_spec, spec_text, spec_parent): (DraftSpec, String, Option<PathBuf>) =
         if let Some(inline) = args.get("spec").filter(|v| !v.is_null()) {
             let text = serde_json::to_string_pretty(inline).map_err(|e| e.to_string())?;
             let parsed: DraftSpec =
                 serde_json::from_value(inline.clone()).map_err(|e| format!("Invalid DraftSpec: {e}"))?;
             (parsed, text, None)
-        } else if let Some(sp) = str_arg(args, "spec_path") {
+        } else if let Some(sp) = spec_path_arg {
             let p = config.validate_path(Path::new(sp), false)?;
-            let text = std::fs::read_to_string(&p)
-                .map_err(|e| format!("Failed to read spec_path '{}': {e}", p.display()))?;
+            let text = read_json_file_bounded(&p, "spec_path")?;
             let parsed: DraftSpec =
                 serde_json::from_str(&text).map_err(|e| format!("Invalid DraftSpec JSON: {e}"))?;
             let parent = p
@@ -1138,8 +1062,7 @@ fn load_draft_spec_and_manifest(
 
     let (manifest, resolved_root) = if let Some(mf_path) = str_arg(args, "manifest_path") {
         let mf_p = config.validate_path(Path::new(mf_path), false)?;
-        let text = std::fs::read_to_string(&mf_p)
-            .map_err(|e| format!("Failed to read manifest_path '{mf_path}': {e}"))?;
+        let text = read_json_file_bounded(&mf_p, "manifest_path")?;
         let mf: MediaManifest =
             serde_json::from_str(&text).map_err(|e| format!("Invalid MediaManifest JSON: {e}"))?;
         let root = media_root_override
@@ -1221,15 +1144,23 @@ fn tool_init_draft(args: &Value, config: &McpServerConfig) -> Result<Value, Stri
 
     let manifest = if let Some(mf_path) = str_arg(args, "manifest_path") {
         let mf_p = config.validate_path(Path::new(mf_path), false)?;
-        let text = std::fs::read_to_string(&mf_p)
-            .map_err(|e| format!("Failed to read manifest_path '{mf_path}': {e}"))?;
+        let text = read_json_file_bounded(&mf_p, "manifest_path")?;
         let mut mf: MediaManifest =
             serde_json::from_str(&text).map_err(|e| format!("Invalid MediaManifest JSON: {e}"))?;
-        if let Some(dir) = str_arg(args, "dir") {
+        let check_root = if let Some(dir) = str_arg(args, "dir") {
             let p = config.validate_path(Path::new(dir), false)?;
             let canon = std::fs::canonicalize(&p).unwrap_or(p);
             mf.media_root = canon.to_string_lossy().into_owned();
-        }
+            canon
+        } else if !mf.media_root.is_empty() {
+            config.validate_path(Path::new(&mf.media_root), false)?
+        } else {
+            mf_p.parent()
+                .filter(|d| !d.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."))
+        };
+        validate_manifest_paths(&mf, &check_root, config)?;
         mf
     } else {
         let dir = str_arg(args, "dir")
@@ -1473,7 +1404,7 @@ fn tool_convert_project(args: &Value, config: &McpServerConfig) -> Result<Value,
         )
     })?;
 
-    let mut project = load_any_project(&input_path)?;
+    let project = load_any_project(&input_path)?;
 
     let seq_selectors: Vec<String> = args
         .get("sequences")
@@ -1504,7 +1435,9 @@ fn tool_convert_project(args: &Value, config: &McpServerConfig) -> Result<Value,
         }
     }
 
-    let mut options = ConversionOptions {
+    let effect_policy = EffectPolicy::parse(str_arg(args, "effect_policy").unwrap_or("recommended"))?;
+
+    let options = ConversionOptions {
         target_format: target_fmt,
         project_name: str_arg(args, "project_name").map(str::to_string),
         selected_sequence_ids: selected_ids,
@@ -1518,73 +1451,18 @@ fn tool_convert_project(args: &Value, config: &McpServerConfig) -> Result<Value,
         relink_rules,
     };
 
-    apply_relink_rules(&mut project, &options.relink_rules);
-
-    let mut pre_messages = Vec::new();
-    if options.flatten_nested_and_multicam {
-        let flat = flatten_nested_and_multicam_clips(&mut project);
-        pre_messages.extend(flat.messages);
-        options.flatten_nested_and_multicam = false;
-    }
-
-    let plan = analyze_project_effects(&project, &options.selected_sequence_ids, target_fmt);
-    let mut decisions = UserEffectDecisions::default();
-    match str_arg(args, "effect_policy").unwrap_or("recommended") {
-        "recommended" => {}
-        "markers" => {
-            for fx in &plan.effects {
-                if fx.fidelity != nle_effects::MappingFidelity::NativeAutomatic {
-                    decisions
-                        .actions
-                        .insert(fx.key.clone(), MappingAction::PlaceMarkerOnly);
-                }
-            }
-        }
-        "skip" => {
-            for fx in &plan.effects {
-                if fx.fidelity != nle_effects::MappingFidelity::NativeAutomatic {
-                    decisions.actions.insert(fx.key.clone(), MappingAction::Skip);
-                }
-            }
-        }
-        other => {
-            return Err(format!(
-                "Invalid effect_policy '{other}'; expected 'recommended', 'markers', or 'skip'"
-            ));
-        }
-    }
-    // Decouple source timeline markers from injected effect review markers (matching nle-cli & nle-gui):
-    // if the caller disabled source markers, strip them now so injected effect review markers still survive.
-    if !options.include_markers {
-        for seq in &mut project.sequences {
-            seq.markers.clear();
-            for tr in seq.video_tracks.iter_mut().chain(seq.audio_tracks.iter_mut()) {
-                tr.markers.clear();
-                for clip in &mut tr.clips {
-                    clip.markers.clear();
-                }
-            }
-        }
-    }
-
-    let fx_summary = apply_effect_decisions(
-        &mut project,
-        &plan,
-        &decisions,
-        options.inject_effect_review_markers,
-    );
-    if fx_summary.disable_lumetri_native {
-        options.include_lumetri_grades = false;
-    }
-    if fx_summary.markers_injected > 0 {
-        options.include_markers = true;
-    }
-
-    let mut report = write_any_project(&project, target_fmt, &output_path, &options)?;
-    report.effect_markers_injected = fx_summary.markers_injected;
-    pre_messages.append(&mut report.messages);
-    pre_messages.extend(fx_summary.messages);
-    report.messages = pre_messages;
+    let report = nle_pipeline::convert_project_owned(
+        project,
+        ConversionPipelineParams {
+            output_path: &output_path,
+            options,
+            effect_policy,
+            decision_overrides: None,
+            pre_messages: Vec::new(),
+            source_archive_path: Some(&input_path),
+            extract_bundle_media: false,
+        },
+    )?;
 
     serde_json::to_value(report).map_err(|e| e.to_string())
 }
@@ -1612,12 +1490,16 @@ fn tool_patch_project(args: &Value, config: &McpServerConfig) -> Result<Value, S
         None
     };
 
+    let has_inline_patch = args.get("patch").is_some_and(|v| !v.is_null());
+    let patch_path_arg = str_arg(args, "patch_path");
+    if has_inline_patch && patch_path_arg.is_some() {
+        return Err("Provide only one of 'patch' or 'patch_path', not both".into());
+    }
     let patch_spec: PatchSpec = if let Some(inline) = args.get("patch").filter(|v| !v.is_null()) {
         serde_json::from_value(inline.clone()).map_err(|e| format!("Invalid PatchSpec: {e}"))?
-    } else if let Some(pp) = str_arg(args, "patch_path") {
+    } else if let Some(pp) = patch_path_arg {
         let patch_p = config.validate_path(Path::new(pp), false)?;
-        let text = std::fs::read_to_string(&patch_p)
-            .map_err(|e| format!("Failed to read patch_path '{pp}': {e}"))?;
+        let text = read_json_file_bounded(&patch_p, "patch_path")?;
         serde_json::from_str(&text).map_err(|e| format!("Invalid PatchSpec JSON: {e}"))?
     } else {
         return Err("Provide either 'patch' (inline PatchSpec object) or 'patch_path'".into());
@@ -1644,8 +1526,7 @@ fn tool_patch_project(args: &Value, config: &McpServerConfig) -> Result<Value, S
 
     let loaded_manifest = if let Some(mf_path) = str_arg(args, "manifest_path") {
         let mf_p = config.validate_path(Path::new(mf_path), false)?;
-        let text = std::fs::read_to_string(&mf_p)
-            .map_err(|e| format!("Failed to read manifest_path '{mf_path}': {e}"))?;
+        let text = read_json_file_bounded(&mf_p, "manifest_path")?;
         Some(
             serde_json::from_str::<MediaManifest>(&text)
                 .map_err(|e| format!("Invalid MediaManifest JSON: {e}"))?,
@@ -2207,7 +2088,7 @@ mod tests {
             serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(conv_json["effect_markers_injected"], 1);
         assert_eq!(conv_json["markers_written"], 1);
-        let reread = nle_resolve::read_drp_file(&out_drp).unwrap();
+        let reread = load_any_project(&out_drp).unwrap();
         assert_eq!(reread.sequences[0].markers.len(), 1);
         assert_ne!(reread.sequences[0].markers[0].name, "SourceMarker");
 
@@ -2243,5 +2124,34 @@ mod tests {
             }))
             .is_none()
         );
+
+        // 5. Wrong jsonrpc version, null/object id, and non-object arguments return JSON-RPC errors
+        let bad_ver = handle_jsonrpc_message(&json!({
+            "jsonrpc": "1.0",
+            "id": 1,
+            "method": "ping"
+        }))
+        .unwrap();
+        assert_eq!(bad_ver["error"]["code"], -32600);
+
+        let bad_id = handle_jsonrpc_message(&json!({
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "method": "ping"
+        }))
+        .unwrap();
+        assert_eq!(bad_id["error"]["code"], -32600);
+
+        let bad_args = handle_jsonrpc_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "list_formats",
+                "arguments": "not-an-object"
+            }
+        }))
+        .unwrap();
+        assert_eq!(bad_args["error"]["code"], -32602);
     }
 }

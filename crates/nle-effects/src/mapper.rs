@@ -1,6 +1,6 @@
 use crate::catalog::{
     MappingFidelity, TargetEffectOption, builtin_effect_catalog_ref,
-    find_catalog_rule_for_source_and_kind,
+    find_catalog_rule_for_conversion,
 };
 use crate::plugins::{InstalledPlugin, InstalledPluginRegistry};
 use nle_core::{
@@ -231,7 +231,7 @@ where
                 } else {
                     tr.effect_id.clone()
                 };
-                let key = match_name.to_ascii_lowercase();
+                let key = match_name.trim().to_ascii_lowercase();
                 let acc = groups.entry(key).or_insert_with(|| Accum {
                     match_name,
                     display_name: tr.name.clone(),
@@ -290,9 +290,10 @@ where
             Vec::new()
         };
         let rule = if installed_first.is_empty() {
-            find_catalog_rule_for_source_and_kind(
+            find_catalog_rule_for_conversion(
                 catalog,
                 project.source_format,
+                target_format,
                 acc.media_kind,
                 &acc.match_name,
                 &acc.display_name,
@@ -480,9 +481,14 @@ fn is_likely_third_party_effect(match_name: &str) -> bool {
     }
     // Check explicit third-party FCP FxPlug / user Motion template markers BEFORE excluding `fcp.`
     // because FCPXML and `.fcpbundle` readers prefix all FCP effect IDs with `fcp.`.
+    // Built-in FCP `.moef` effects use `.../Effects.localized/...` (or live inside Final Cut Pro.app / Motion.app),
+    // while user/third-party templates live under `~/Effects.localized/...` or `.../Motion Templates.localized/...`.
     if lower.contains("fxplug:")
         || lower.contains("~/effects.localized")
-        || (lower.contains(".moef") && !lower.contains("/motion templates.localized/effects.localized/"))
+        || (lower.contains(".moef")
+            && lower.contains("motion templates.localized")
+            && !lower.contains("final cut pro.app")
+            && !lower.contains("motion.app"))
     {
         return true;
     }
@@ -490,13 +496,30 @@ fn is_likely_third_party_effect(match_name: &str) -> bool {
         || lower.starts_with("premiere.")
         || lower.starts_with("resolve.")
         || lower.starts_with("fcp.")
+        || lower.starts_with("avid.")
+        || lower.starts_with("kdenlive.")
+        || lower.starts_with("mlt.")
+        || lower.starts_with("frei0r.")
+        || lower.starts_with("avfilter.")
+        || lower.starts_with("com.blackmagicdesign.")
+        || lower.starts_with("com.apple.")
+        || lower.starts_with("com.adobe.")
+        || lower.starts_with("com.avid.")
     {
         return false;
     }
-    lower.starts_with("ae.")
+    if lower.starts_with("ae.")
         || lower.starts_with("ofx:")
         || lower.starts_with("au:")
         || lower.starts_with("vst3:")
+    {
+        return true;
+    }
+    // Resolve Color/Edit page third-party OFX plugins use raw reverse-DNS identifiers
+    // (e.g. `com.borisfx.BCCGaussianBlur`, `me.aagedal.ofx.MultiLayerAnonymizer`).
+    !lower.contains(char::is_whitespace)
+        && lower.matches('.').count() >= 2
+        && lower.split('.').all(|seg| !seg.is_empty())
 }
 
 fn format_lumetri_summary(grades: &[nle_core::LumetriData]) -> String {
@@ -1038,7 +1061,7 @@ pub fn apply_effect_decisions(
                 } else {
                     tr.effect_id.as_str()
                 };
-                let key = match_name.to_ascii_lowercase();
+                let key = match_name.trim().to_ascii_lowercase();
                 let action = resolved
                     .get(&key)
                     .cloned()
@@ -1221,6 +1244,7 @@ pub fn is_standard_native_transition(effect_id: &str, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog::find_catalog_rule_for_source_and_kind;
     use nle_core::*;
 
     #[test]
@@ -1951,5 +1975,39 @@ mod tests {
             "expected FX_SKIPPED for mixed-case decision key, got: {:?}",
             summary.messages
         );
+    }
+
+    #[test]
+    fn third_party_detection_and_cross_nle_premiere_fallback_work() {
+        // Built-in FCP .moef is NOT third-party; user Motion template IS third-party
+        assert!(!is_likely_third_party_effect(
+            "fcp..../Effects.localized/Blur.localized/Gaussian.localized/Gaussian.moef"
+        ));
+        assert!(is_likely_third_party_effect(
+            "fcp.../Users/me/Movies/Motion Templates.localized/Effects.localized/Custom/Custom.moef"
+        ));
+        // Resolve reverse-DNS third-party OFX IS third-party; built-in Blackmagic OFX is NOT
+        assert!(is_likely_third_party_effect("com.borisfx.BCCGaussianBlur"));
+        assert!(is_likely_third_party_effect(
+            "me.aagedal.ofx.MultiLayerAnonymizer"
+        ));
+        assert!(!is_likely_third_party_effect(
+            "com.blackmagicdesign.resolvefx.gaussianblur"
+        ));
+
+        // OTIO Gaussian Blur targeting Premiere Pro should map to premiere.gaussian_blur (not Unmapped)
+        let catalog = builtin_effect_catalog_ref();
+        let rule = find_catalog_rule_for_conversion(
+            catalog,
+            NleFormat::OpenTimelineIo,
+            NleFormat::PremierePro,
+            TrackKind::Video,
+            "Gaussian Blur",
+            "Gaussian Blur",
+        )
+        .expect("fallback rule");
+        assert!(rule.targets.iter().any(|t| {
+            t.target_nle == NleFormat::PremierePro && t.id == "premiere.gaussian_blur"
+        }));
     }
 }

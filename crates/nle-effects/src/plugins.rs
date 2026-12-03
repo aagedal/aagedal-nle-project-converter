@@ -774,7 +774,7 @@ fn scan_premiere_mediacore_dir_depth(dir: &Path, depth: usize, out: &mut Vec<Ins
             .unwrap_or("")
             .to_ascii_lowercase();
         if ext != "plugin" {
-            if entry.file_type().is_ok_and(|ft| ft.is_dir()) && !is_bundle_or_package_ext(&ext) {
+            if path.is_dir() && !is_bundle_or_package_ext(&ext) {
                 scan_premiere_mediacore_dir_depth(&path, depth + 1, out);
             }
             continue;
@@ -790,10 +790,10 @@ fn scan_premiere_mediacore_dir_depth(dir: &Path, depth: usize, out: &mut Vec<Ins
         let mut pipl: Option<PiplMetadata> = None;
         if let Ok(res_entries) = fs::read_dir(path.join("Contents/Resources")) {
             for re in res_entries.flatten() {
-                if !re.file_type().is_ok_and(|ft| ft.is_file()) {
+                let rp = re.path();
+                if !rp.is_file() {
                     continue;
                 }
-                let rp = re.path();
                 if rp
                     .extension()
                     .and_then(|s| s.to_str())
@@ -887,7 +887,7 @@ fn scan_ofx_dir(dir: &Path, depth: usize, out: &mut Vec<InstalledPlugin>) {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+        if !path.is_dir() {
             continue;
         }
         let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
@@ -982,7 +982,7 @@ fn scan_fxplug_dir(dir: &Path, out: &mut Vec<InstalledPlugin>) {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+        if !path.is_dir() {
             continue;
         }
         let ext = path
@@ -1325,7 +1325,14 @@ fn parse_bplist_dict(data: &[u8]) -> Option<XmlPlistDict> {
     let top_object = usize::try_from(u64::from_be_bytes(trailer[16..24].try_into().ok()?)).ok()?;
     let off_table = usize::try_from(u64::from_be_bytes(trailer[24..32].try_into().ok()?)).ok()?;
 
-    if off_size == 0 || off_size > 8 || ref_size == 0 || ref_size > 8 || top_object >= num_objects {
+    const MAX_BPLIST_OBJECTS: usize = 100_000;
+    if off_size == 0
+        || off_size > 8
+        || ref_size == 0
+        || ref_size > 8
+        || num_objects > MAX_BPLIST_OBJECTS
+        || top_object >= num_objects
+    {
         return None;
     }
     let table_end = off_table.checked_add(num_objects.checked_mul(off_size)?)?;
@@ -1335,7 +1342,7 @@ fn parse_bplist_dict(data: &[u8]) -> Option<XmlPlistDict> {
     let read_be = |slice: &[u8]| -> u64 {
         slice.iter().fold(0u64, |acc, &b| (acc << 8) | (b as u64))
     };
-    let mut offsets = Vec::with_capacity(num_objects.min(65_536));
+    let mut offsets = Vec::with_capacity(num_objects);
     for i in 0..num_objects {
         let s = off_table + i * off_size;
         offsets.push(usize::try_from(read_be(&data[s..s + off_size])).ok()?);
@@ -1350,6 +1357,9 @@ fn parse_bplist_dict(data: &[u8]) -> Option<XmlPlistDict> {
             return None;
         }
         let nbytes = 1usize.checked_shl((m & 0x0f) as u32)?;
+        if nbytes > 8 {
+            return None;
+        }
         let start = off.checked_add(2)?;
         let end = start.checked_add(nbytes)?;
         let slice = data.get(start..end)?;

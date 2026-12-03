@@ -331,6 +331,9 @@ enum Commands {
         /// Validate and dry-run the patch without writing an output file
         #[arg(long)]
         validate_only: bool,
+        /// Allow overwriting the input project file in place (off by default to protect source files)
+        #[arg(long)]
+        in_place: bool,
         /// Emit machine-readable JSON output (PatchReport + optional ConversionReport)
         #[arg(long)]
         json: bool,
@@ -1026,6 +1029,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             clamp,
             strict,
             validate_only,
+            in_place,
             json,
         } => {
             if !validate_only && output.is_none() {
@@ -1033,6 +1037,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "Missing required --output <path> (or pass --validate-only to dry-run without writing)."
                         .into(),
                 );
+            }
+            if !validate_only
+                && !in_place
+                && let Some(out_path) = &output
+                && paths_refer_to_same_file(&input, out_path)
+            {
+                return Err(format!(
+                    "Refusing to overwrite input project '{}' in place; specify a different -o/--output path (or pass --in-place to overwrite explicitly)",
+                    input.display()
+                )
+                .into());
             }
             let target_fmt = if let Some(out_path) = &output {
                 let out_ext = out_path.extension().and_then(|s| s.to_str()).unwrap_or("");
@@ -1382,7 +1397,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let out_ext = out_path.extension().and_then(|s| s.to_str()).unwrap_or("");
                 Some(writable_format_from_ext(out_ext).ok_or_else(|| {
                     format!(
-                        "Unsupported output extension '.{out_ext}'. Supported writable outputs: .drp, .prproj, .fcpxml, .kdenlive, .otio, .xml, .edl, .aaf"
+                        "Unsupported output extension '.{out_ext}'. Supported writable outputs: .drp, .prproj, .fcpxml, .kdenlive, .otio, .xml, .edl, .aaf, .nleproject, .nleprojz"
                     )
                 })?)
             } else {

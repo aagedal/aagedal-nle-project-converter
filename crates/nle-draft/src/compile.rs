@@ -1441,13 +1441,23 @@ fn compile_sequence(
     }
 
     // Apply auto-ducking keyframes now that all audio tracks are populated
+    let extra_zero_based = extra_duck_tracks.iter().any(|t| t.index == 0);
     for duck in pending_ducks {
         let mut active_intervals: Vec<(i64, i64)> = Vec::new();
         for target_name in &duck.target_tracks {
             let mut found_any = false;
-            for t in audio_tracks_map.values().chain(extra_duck_tracks.iter()) {
+            for (t, is_extra) in audio_tracks_map
+                .values()
+                .map(|t| (t, false))
+                .chain(extra_duck_tracks.iter().map(|t| (t, true)))
+            {
+                let disp_idx = if is_extra && extra_zero_based {
+                    t.index + 1
+                } else {
+                    t.index
+                };
                 if t.name.eq_ignore_ascii_case(target_name)
-                    || format!("A{}", t.index).eq_ignore_ascii_case(target_name)
+                    || format!("A{disp_idx}").eq_ignore_ascii_case(target_name)
                 {
                     found_any = true;
                     for c in &t.clips {
@@ -1896,6 +1906,15 @@ fn compile_spine_clip(
                     seg_note: cur_note.take(),
                     seg_color: cur_color.clone(),
                 });
+            } else {
+                diags.push(Diagnostic::warning(
+                    "DUPLICATE_MULTICAM_CUT",
+                    Some(format!("{item_path}.cuts")),
+                    format!(
+                        "Duplicate multicam cut at source frame {}; later cut overrides angle to '{}'.",
+                        pt.src_frame, pt.angle
+                    ),
+                ));
             }
             cur_s = pt.src_frame;
             cur_v_angle = Some(pt.angle);
@@ -2003,15 +2022,32 @@ fn compile_spine_clip(
                     .filter(|a| !a.eq_ignore_ascii_case("follow_video"))
                     .map(str::to_string)
                     .or_else(|| v_ang.clone());
+                let (a_start, a_end, a_src_in, a_src_out) = apply_jl_cut_offsets(
+                    seg_tl_cursor,
+                    seg_end,
+                    *s_in,
+                    *s_out,
+                    src_dur_frames,
+                    src_fps,
+                    seq_fps,
+                    speed_abs,
+                    sc.audio_in_offset.as_ref().filter(|_| seg_idx == 0),
+                    sc.audio_out_offset
+                        .as_ref()
+                        .filter(|_| seg_idx + 1 == total_segs),
+                    item_path,
+                    options.clamp,
+                    diags,
+                );
                 let mut aclip = make_source_clip(
                     format!("{seq_id}-a-{}", *clip_uid),
                     &source,
                     records,
                     containers,
-                    seg_tl_cursor,
-                    seg_end,
-                    *s_in,
-                    *s_out,
+                    a_start,
+                    a_end,
+                    a_src_in,
+                    a_src_out,
                     true,
                 );
                 aclip.active_angle = eff_a_ang;
@@ -2019,6 +2055,9 @@ fn compile_spine_clip(
                 aclip.speed_percent = speed_percent;
                 aclip.reversed = reversed;
                 aclip.enabled = sc.enabled;
+                if let Some(n) = &sc.name {
+                    aclip.name = n.clone();
+                }
                 apply_audio_styling(
                     &mut aclip,
                     sc.volume_db,
@@ -2031,6 +2070,9 @@ fn compile_spine_clip(
                     item_path,
                     diags,
                 );
+                if seg_idx + 1 == total_segs && a_end > seg_end {
+                    l_cut_audio_clip_ids.insert(aclip.id.clone());
+                }
                 audio_tracks_map.get_mut(&1).unwrap().clips.push(aclip);
             }
 
@@ -2039,6 +2081,12 @@ fn compile_spine_clip(
         }
 
         let effective_end = seg_tl_cursor.max(end_frame);
+        if effective_end != end_frame
+            && let Some(id) = &sc.id
+            && let Some(span) = anchors.get_mut(id)
+        {
+            span.end_frame = effective_end;
+        }
 
         // Emit single continuous audio clip when audio is locked to a master angle
         if include_audio && !audio_follows_video {
@@ -2073,6 +2121,9 @@ fn compile_spine_clip(
             aclip.speed_percent = speed_percent;
             aclip.reversed = reversed;
             aclip.enabled = sc.enabled;
+            if let Some(n) = &sc.name {
+                aclip.name = n.clone();
+            }
             apply_audio_styling(
                 &mut aclip,
                 sc.volume_db,
@@ -2135,7 +2186,13 @@ fn compile_spine_clip(
                         let target_idx = a_clips
                             .iter()
                             .position(|c| abs_frame >= c.start_frame && abs_frame < c.end_frame)
-                            .unwrap_or(0);
+                            .unwrap_or_else(|| {
+                                if abs_frame < a_clips[0].start_frame {
+                                    0
+                                } else {
+                                    a_clips.len() - 1
+                                }
+                            });
                         mk.frame = (abs_frame - a_clips[target_idx].start_frame).max(0);
                         a_clips[target_idx].markers.push(mk);
                     }

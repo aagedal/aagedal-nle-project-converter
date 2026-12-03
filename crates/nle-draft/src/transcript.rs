@@ -58,9 +58,15 @@ impl Default for SubtitleRemapConfig {
     }
 }
 
-/// Load a `.srt` or Whisper `.json` transcript file from disk.
+/// Load a `.srt` or Whisper `.json` transcript file from disk (bounded to 64 MiB).
 pub fn load_transcript_file(path: &Path) -> DraftResult<Transcript> {
-    let raw = std::fs::read_to_string(path)?;
+    const MAX_TRANSCRIPT_BYTES: usize = 64 * 1024 * 1024;
+    let mut file = std::fs::File::open(path)?;
+    let raw = nle_core::read_to_string_bounded(&mut file, MAX_TRANSCRIPT_BYTES, "transcript file")
+        .map_err(|e| DraftError::Transcript {
+            path: path.display().to_string(),
+            message: e.to_string(),
+        })?;
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
@@ -140,7 +146,7 @@ pub fn parse_srt(input: &str) -> Result<Transcript, String> {
             .ok_or_else(|| format!("Invalid SRT start timestamp '{start_str}'"))?;
         let end_sec = parse_hms_seconds(end_str)
             .ok_or_else(|| format!("Invalid SRT end timestamp '{end_str}'"))?;
-        if end_sec <= start_sec {
+        if start_sec < 0.0 || end_sec <= start_sec {
             continue;
         }
         let text = lines[ts_idx + 1..].join("\n").trim().to_string();
@@ -297,7 +303,7 @@ fn parse_whisper_segments(arr: &[serde_json::Value], segments: &mut Vec<Transcri
                 }
             }
         }
-        if end > start && (!text.is_empty() || !words.is_empty()) {
+        if start >= 0.0 && end > start && (!text.is_empty() || !words.is_empty()) {
             let effective_text = if text.is_empty() {
                 join_words(&words)
             } else {
@@ -316,6 +322,9 @@ fn parse_whisper_segments(arr: &[serde_json::Value], segments: &mut Vec<Transcri
 fn parse_word_obj(w: &serde_json::Value) -> Option<TranscriptWord> {
     let start_sec = w.get("start").and_then(json_num)?;
     let end_sec = w.get("end").and_then(json_num)?;
+    if start_sec < 0.0 || end_sec < 0.0 {
+        return None;
+    }
     let raw = w
         .get("word")
         .or_else(|| w.get("text"))
@@ -465,7 +474,9 @@ fn group_words_into_cues(
     words: &[TranscriptWord],
     cfg: SubtitleRemapConfig,
 ) -> Vec<(f64, f64, String)> {
-    let max_total_chars = (cfg.max_chars_per_line.max(10)) * (cfg.max_lines.max(1));
+    let max_chars = cfg.max_chars_per_line.clamp(10, 10_000);
+    let max_lines = cfg.max_lines.clamp(1, 100);
+    let max_total_chars = max_chars.saturating_mul(max_lines);
     let mut out = Vec::new();
     let mut cur: Vec<&TranscriptWord> = Vec::new();
     let mut cur_len = 0usize;
@@ -485,10 +496,10 @@ fn group_words_into_cues(
             .is_some_and(|p| p.word.ends_with(['.', '!', '?']));
 
         let should_flush = !cur.is_empty()
-            && (cur_len + 1 + w_len > max_total_chars
+            && (cur_len.saturating_add(1).saturating_add(w_len) > max_total_chars
                 || pause_gap > 0.75
                 || cur_dur > cfg.max_cue_sec
-                || (prev_sentence_end && cur_len >= cfg.max_chars_per_line / 2));
+                || (prev_sentence_end && cur_len >= max_chars / 2));
 
         if should_flush {
             flush_word_group(&cur, cfg, &mut out);
@@ -497,9 +508,9 @@ fn group_words_into_cues(
         }
 
         if cur_len > 0 {
-            cur_len += 1;
+            cur_len = cur_len.saturating_add(1);
         }
-        cur_len += w_len;
+        cur_len = cur_len.saturating_add(w_len);
         cur.push(w);
     }
 
@@ -527,7 +538,7 @@ fn flush_word_group(
     }
 }
 
-fn wrap_text(raw: &str, max_chars: usize, max_lines: usize) -> String {
+pub(crate) fn wrap_text(raw: &str, max_chars: usize, max_lines: usize) -> String {
     let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.is_empty() || max_chars == 0 || max_lines <= 1 {
         return collapsed;
@@ -540,7 +551,10 @@ fn wrap_text(raw: &str, max_chars: usize, max_lines: usize) -> String {
     for word in collapsed.split_whitespace() {
         let cur_len = cur.chars().count();
         let w_len = word.chars().count();
-        if !cur.is_empty() && cur_len + 1 + w_len > max_chars && lines.len() + 1 < max_lines {
+        if !cur.is_empty()
+            && cur_len.saturating_add(1).saturating_add(w_len) > max_chars
+            && lines.len().saturating_add(1) < max_lines
+        {
             lines.push(std::mem::take(&mut cur));
         }
         if !cur.is_empty() {

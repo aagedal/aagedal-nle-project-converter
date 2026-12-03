@@ -224,7 +224,7 @@ pub fn write_fcpxml_file(
     for seq in &ordered_media_seqs {
         if let Some(mid) = res.media_seq_ids.get(&seq.id).cloned() {
             if seq.kind == SequenceKind::MulticamClip {
-                write_multicam_media_resource(seq, &mid, &res, options, &mut xml);
+                write_multicam_media_resource(seq, &mid, &res, options, &mut xml, &mut dummy_stats);
             } else {
                 xml.push_str(&format!(
                     "    <media id=\"{mid}\" name=\"{}\">\n",
@@ -249,7 +249,10 @@ pub fn write_fcpxml_file(
     xml.push_str("  <library>\n");
     xml.push_str(&format!("    <event name=\"{}\">\n", xml_escape(proj_name)));
 
-    let mut stats = WriteStats::default();
+    let mut stats = WriteStats {
+        used_text_style_ids: std::mem::take(&mut dummy_stats.used_text_style_ids),
+        ..WriteStats::default()
+    };
     let timeline_seqs: Vec<&Sequence> = selected
         .iter()
         .copied()
@@ -317,6 +320,24 @@ struct WriteStats {
     audio_clips_converted: usize,
     markers_written: usize,
     grades_attached: usize,
+    used_text_style_ids: HashSet<String>,
+}
+
+impl WriteStats {
+    fn alloc_text_style_id(&mut self, prefix: &str, raw_id: &str) -> String {
+        let base = format!("{prefix}_{}", sanitize_xml_id(raw_id));
+        if self.used_text_style_ids.insert(base.clone()) {
+            return base;
+        }
+        let mut suffix = 2usize;
+        loop {
+            let candidate = format!("{base}_{suffix}");
+            if self.used_text_style_ids.insert(candidate.clone()) {
+                return candidate;
+            }
+            suffix += 1;
+        }
+    }
 }
 
 fn collect_target_sequences<'a>(
@@ -1120,6 +1141,7 @@ fn write_multicam_media_resource(
     res: &ResourceRegistry<'_>,
     options: &ConversionOptions,
     xml: &mut String,
+    stats: &mut WriteStats,
 ) {
     let fmt_id = res.format_id_for(seq.width, seq.height, seq.frame_rate);
     let tc_start = FcpTime::from_frames(seq.start_tc_frame.max(0), seq.frame_rate);
@@ -1157,7 +1179,6 @@ fn write_multicam_media_resource(
                 ));
             }
             let off = tc_start + FcpTime::from_frames(clip.start_frame.max(0), seq.frame_rate);
-            let mut stats = WriteStats::default();
             write_clip_element(
                 clip,
                 off,
@@ -1173,7 +1194,7 @@ fn write_multicam_media_resource(
                 &[],
                 10,
                 xml,
-                &mut stats,
+                stats,
             );
             cursor = clip.end_frame.max(cursor);
         }
@@ -1571,7 +1592,7 @@ fn write_sequence_element(
                                 cap.cue.start_frame - slot.start_frame,
                                 seq.frame_rate,
                             );
-                        write_caption_element(cap, rel_off, seq.frame_rate, indent + 6, xml);
+                        write_caption_element(cap, rel_off, seq.frame_rate, indent + 6, xml, stats);
                     }
                     for m in &slot.markers {
                         let m_start = slot.local_start
@@ -1611,10 +1632,11 @@ fn write_sequence_element(
     // Emit any trailing V1/A1 fade-out transitions at the end of the spine
     for (tr_idx, tr) in v1_transitions.iter().enumerate() {
         if !emitted_v_tr.contains(&tr_idx) {
-            let paired_audio = a1_transitions
-                .iter()
-                .enumerate()
-                .find(|(a_idx, _)| !emitted_a_tr.contains(a_idx));
+            let paired_audio = a1_transitions.iter().enumerate().find(|(a_idx, atr)| {
+                !emitted_a_tr.contains(a_idx)
+                    && ((atr.end_frame - tr.end_frame).abs() <= 1
+                        || (atr.start_frame < tr.end_frame && tr.start_frame < atr.end_frame))
+            });
             let include_audio = if let Some((a_idx, _)) = paired_audio {
                 emitted_a_tr.insert(a_idx);
                 true
@@ -1884,7 +1906,7 @@ fn write_clip_element(
         let text = td.map(|t| t.text.as_str()).unwrap_or(&clip.name);
         let default_style = TextStyle::default();
         let style = td.map(|t| &t.style).unwrap_or(&default_style);
-        let ts_id = format!("ts_{}", sanitize_xml_id(&clip.id));
+        let ts_id = stats.alloc_text_style_id("ts", &clip.id);
         write_fcpxml_text_and_style_def(text, style, &ts_id, &cpad, xml);
     }
     let is_mc_clip = tag == "mc-clip";
@@ -2282,7 +2304,7 @@ fn write_clip_element(
     for cap in captions {
         let rel_off = local_start
             + FcpTime::from_frames(cap.cue.start_frame - clip.start_frame, seq.frame_rate);
-        write_caption_element(cap, rel_off, seq.frame_rate, indent + 2, xml);
+        write_caption_element(cap, rel_off, seq.frame_rate, indent + 2, xml, stats);
     }
 
     // 7. Sequence markers falling within this clip + clip-level markers
@@ -2576,6 +2598,7 @@ fn write_caption_element(
     seq_fps: Rational,
     indent: usize,
     xml: &mut String,
+    stats: &mut WriteStats,
 ) {
     let pad = " ".repeat(indent);
     let cpad = " ".repeat(indent + 2);
@@ -2604,7 +2627,7 @@ fn write_caption_element(
         xml_escape(&role),
     ));
     let style = cap.cue.style_override.as_ref().unwrap_or(&cap.track.style);
-    let ts_id = format!("cap_{}", sanitize_xml_id(&cap.cue.id));
+    let ts_id = stats.alloc_text_style_id("cap", &cap.cue.id);
     write_fcpxml_text_and_style_def(&cap.cue.text, style, &ts_id, &cpad, xml);
     xml.push_str(&format!("{pad}</caption>\n"));
 }
@@ -2829,7 +2852,7 @@ fn write_mask_shape_elements(
         } else {
             mask.name.clone()
         };
-        let (cx, cy, rx, ry, rot_deg) = mask.geometry.bounding_center_and_radii();
+        let (cx, cy, rx, ry, rot_deg) = mask.geometry.bounding_center_and_radii_in_frame(w, h);
         let curvature = match mask.geometry {
             nle_core::MaskGeometry::Ellipse { .. } => "1",
             _ => "0",

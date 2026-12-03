@@ -660,12 +660,14 @@ pub fn scan_media_folder(
 
     let mut media_files: Vec<(PathBuf, String)> = Vec::new();
     let mut transcript_files: Vec<(PathBuf, String)> = Vec::new();
+    let mut scan_warnings: Vec<String> = Vec::new();
     collect_files(
         &canon_root,
         &canon_root,
         options,
         &mut media_files,
         &mut transcript_files,
+        &mut scan_warnings,
     )?;
 
     media_files.sort_by(|a, b| a.1.cmp(&b.1));
@@ -723,7 +725,7 @@ pub fn scan_media_folder(
     }
 
     let mut assets = Vec::new();
-    let mut warnings = Vec::new();
+    let mut warnings = scan_warnings;
     for (_, res) in probed {
         match res {
             Ok(asset) => assets.push(asset),
@@ -759,8 +761,26 @@ fn collect_files(
     options: &ScanOptions,
     media_files: &mut Vec<(PathBuf, String)>,
     transcript_files: &mut Vec<(PathBuf, String)>,
+    warnings: &mut Vec<String>,
 ) -> DraftResult<()> {
-    let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if dir == root => return Err(e.into()),
+        Err(e) => {
+            warnings.push(format!("Skipped unreadable directory '{}': {e}", dir.display()));
+            return Ok(());
+        }
+    };
+    let mut entries = Vec::new();
+    for item in rd {
+        match item {
+            Ok(entry) => entries.push(entry),
+            Err(e) => warnings.push(format!(
+                "Skipped unreadable directory entry in '{}': {e}",
+                dir.display()
+            )),
+        }
+    }
     entries.sort_by_key(|e| e.file_name());
 
     for entry in entries {
@@ -770,7 +790,13 @@ fn collect_files(
             continue;
         }
         let path = entry.path();
-        let ft = entry.file_type()?;
+        let ft = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(e) => {
+                warnings.push(format!("Skipped unreadable path '{}': {e}", path.display()));
+                continue;
+            }
+        };
         if ft.is_dir() {
             if options.recursive {
                 // Skip macOS bundle packages like .fcpbundle or .app
@@ -778,7 +804,7 @@ fn collect_files(
                 if lower.ends_with(".fcpbundle") || lower.ends_with(".app") {
                     continue;
                 }
-                collect_files(root, &path, options, media_files, transcript_files)?;
+                collect_files(root, &path, options, media_files, transcript_files, warnings)?;
             }
             continue;
         }
@@ -873,6 +899,7 @@ fn pair_transcripts(
             .map(|s| (*s).to_string())
     };
 
+    // Pass 1: Exact same folder + stem
     for asset in assets.iter_mut() {
         let p = Path::new(&asset.path);
         let dir = p
@@ -887,20 +914,65 @@ fn pair_transcripts(
         if stem.is_empty() {
             continue;
         }
-        // 1. Exact same folder + stem
-        if let Some(cands) = by_dir_stem.get(&(dir, stem.clone()))
+        if let Some(cands) = by_dir_stem.get(&(dir, stem))
             && let Some(best) = pick_best(cands)
         {
             used.insert(best.clone());
             asset.transcript = Some(best);
+        }
+    }
+
+    // Pass 2: Unique unused stem match anywhere in folder tree (e.g. Transcripts/A001.whisper.json).
+    // Only pair when both the remaining unmatched assets with this stem and the remaining unused
+    // transcript folder for this stem are unambiguous.
+    let mut unmatched_stem_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for asset in assets.iter() {
+        if asset.transcript.is_some() {
             continue;
         }
-        // 2. Unique stem match anywhere in folder tree (e.g. Transcripts/A001.whisper.json)
-        if let Some(cands) = by_stem.get(&stem)
-            && let Some(best) = pick_best(cands)
-        {
-            used.insert(best.clone());
-            asset.transcript = Some(best);
+        let stem = Path::new(&asset.path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !stem.is_empty() {
+            *unmatched_stem_counts.entry(stem).or_insert(0) += 1;
+        }
+    }
+
+    for asset in assets.iter_mut() {
+        if asset.transcript.is_some() {
+            continue;
+        }
+        let stem = Path::new(&asset.path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if stem.is_empty() || unmatched_stem_counts.get(&stem).copied().unwrap_or(0) != 1 {
+            continue;
+        }
+        if let Some(cands) = by_stem.get(&stem) {
+            let unused: Vec<&str> = cands
+                .iter()
+                .copied()
+                .filter(|c| !used.contains(*c))
+                .collect();
+            let distinct_dirs: BTreeSet<String> = unused
+                .iter()
+                .map(|rel| {
+                    Path::new(rel)
+                        .parent()
+                        .map(|d| d.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or_default()
+                })
+                .collect();
+            if distinct_dirs.len() == 1
+                && let Some(best) = pick_best(&unused)
+            {
+                used.insert(best.clone());
+                asset.transcript = Some(best);
+            }
         }
     }
 }

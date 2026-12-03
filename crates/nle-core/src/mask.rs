@@ -179,8 +179,22 @@ impl MaskLayer {
 pub const BEZIER_CIRCLE_KAPPA: f64 = 0.552_284_749_830_793_6;
 
 impl MaskGeometry {
-    /// Center `(cx, cy)` and approximate semi-axes `(rx, ry)` in normalized `[0..1]` coords.
+    /// Center `(cx, cy)` and approximate semi-axes `(rx, ry)` in normalized `[0..1]` coords
+    /// (assuming square frame aspect; prefer [`Self::bounding_center_and_radii_in_frame`] when
+    /// frame dimensions are known).
     pub fn bounding_center_and_radii(&self) -> (f64, f64, f64, f64, f64) {
+        self.bounding_center_and_radii_in_frame(1.0, 1.0)
+    }
+
+    /// Center `(cx, cy)`, semi-axes `(rx, ry)` in normalized `[0..1]` coords, and clockwise
+    /// pixel-space rotation `rot_deg`, properly accounting for frame aspect ratio `frame_w / frame_h`.
+    pub fn bounding_center_and_radii_in_frame(
+        &self,
+        frame_w: f64,
+        frame_h: f64,
+    ) -> (f64, f64, f64, f64, f64) {
+        let fw = frame_w.max(1.0);
+        let fh = frame_h.max(1.0);
         match self {
             Self::Ellipse {
                 center_x,
@@ -192,16 +206,17 @@ impl MaskGeometry {
             Self::Quad { corners } => {
                 let cx = corners.iter().map(|c| c.0).sum::<f64>() * 0.25;
                 let cy = corners.iter().map(|c| c.1).sum::<f64>() * 0.25;
-                // Estimate width/height and angle from top edge (0->1) and left edge (0->3).
-                let top_dx = corners[1].0 - corners[0].0;
-                let top_dy = corners[1].1 - corners[0].1;
-                let left_dx = corners[3].0 - corners[0].0;
-                let left_dy = corners[3].1 - corners[0].1;
-                let w = top_dx.hypot(top_dy);
-                let h = left_dx.hypot(left_dy);
-                let rot = top_dy.atan2(top_dx).to_degrees();
-                if w > 1e-6 && h > 1e-6 {
-                    (cx, cy, w * 0.5, h * 0.5, rot)
+                // Measure top edge (0->1) and left edge (0->3) in isotropic pixel space so
+                // rotation angle and semi-axes are not skewed by non-square frame aspect ratios.
+                let top_dx_px = (corners[1].0 - corners[0].0) * fw;
+                let top_dy_px = (corners[1].1 - corners[0].1) * fh;
+                let left_dx_px = (corners[3].0 - corners[0].0) * fw;
+                let left_dy_px = (corners[3].1 - corners[0].1) * fh;
+                let w_px = top_dx_px.hypot(top_dy_px);
+                let h_px = left_dx_px.hypot(left_dy_px);
+                let rot = top_dy_px.atan2(top_dx_px).to_degrees();
+                if w_px > 1e-6 && h_px > 1e-6 {
+                    (cx, cy, (w_px / fw) * 0.5, (h_px / fh) * 0.5, rot)
                 } else {
                     let min_x = corners.iter().map(|c| c.0).fold(f64::INFINITY, f64::min);
                     let max_x = corners
@@ -390,13 +405,16 @@ pub fn homography_norm_to_resolve_px(h_norm: &[f64; 9], frame_w: f64, frame_h: f
 }
 
 /// Decompose a canonical normalized `[0..1]` homography `h_norm` applied to an ellipse centered at
-/// `(cx0, cy0)` with semi-axes `(rx0, ry0)` into approximate tracked `(cx, cy, rx, ry, rot_deg)`.
+/// `(cx0, cy0)` with semi-axes `(rx0, ry0)` and initial clockwise rotation `rot0_deg` into
+/// approximate tracked `(cx, cy, rx, ry, rot_deg)`.
+#[allow(clippy::too_many_arguments)]
 pub fn decompose_homography_for_ellipse(
     h_norm: &[f64; 9],
     cx0: f64,
     cy0: f64,
     rx0: f64,
     ry0: f64,
+    rot0_deg: f64,
     frame_w: f64,
     frame_h: f64,
 ) -> (f64, f64, f64, f64, f64) {
@@ -411,12 +429,18 @@ pub fn decompose_homography_for_ellipse(
         let yp = (h_norm[3] * x + h_norm[4] * y + h_norm[5]) / wp;
         (xp.is_finite() && yp.is_finite()).then_some((xp, yp))
     };
-    let (Some((cx, cy)), Some((px_r, py_r)), Some((px_b, py_b))) = (
-        eval(cx0, cy0),
-        eval(cx0 + rx0, cy0),
-        eval(cx0, cy0 + ry0),
-    ) else {
-        return (cx0, cy0, rx0.max(1e-4), ry0.max(1e-4), 0.0);
+    let (sin0, cos0) = rot0_deg.to_radians().sin_cos();
+    let rx_px = rx0 * w;
+    let ry_px = ry0 * h;
+    let r_tip_x = cx0 + (rx_px * cos0) / w;
+    let r_tip_y = cy0 + (rx_px * sin0) / h;
+    let b_tip_x = cx0 - (ry_px * sin0) / w;
+    let b_tip_y = cy0 + (ry_px * cos0) / h;
+
+    let (Some((cx, cy)), Some((px_r, py_r)), Some((px_b, py_b))) =
+        (eval(cx0, cy0), eval(r_tip_x, r_tip_y), eval(b_tip_x, b_tip_y))
+    else {
+        return (cx0, cy0, rx0.max(1e-4), ry0.max(1e-4), rot0_deg);
     };
     let dx_r_px = (px_r - cx) * w;
     let dy_r_px = (py_r - cy) * h;
@@ -426,7 +450,7 @@ pub fn decompose_homography_for_ellipse(
     let ry = (dx_b_px.hypot(dy_b_px) / h).max(1e-4);
     let rot_deg = dy_r_px.atan2(dx_r_px).to_degrees();
     if !rx.is_finite() || !ry.is_finite() || !rot_deg.is_finite() {
-        return (cx0, cy0, rx0.max(1e-4), ry0.max(1e-4), 0.0);
+        return (cx0, cy0, rx0.max(1e-4), ry0.max(1e-4), rot0_deg);
     }
     (cx, cy, rx, ry, rot_deg)
 }
@@ -491,5 +515,42 @@ mod tests {
             mask.normalized_blend_and_invert(),
             (MaskBlendMode::Subtract, false)
         );
+    }
+
+    #[test]
+    fn quad_aspect_and_homography_preserve_rotation_on_16_9() {
+        // 200x200 pixel square rotated 45° CW at center of 1920x1080 frame
+        let w = 1920.0;
+        let h = 1080.0;
+        let (s, c) = 45.0_f64.to_radians().sin_cos();
+        let half = 100.0;
+        let rot = |dx: f64, dy: f64| -> (f64, f64) {
+            let rx = dx * c - dy * s;
+            let ry = dx * s + dy * c;
+            (0.5 + rx / w, 0.5 + ry / h)
+        };
+        let quad = MaskGeometry::Quad {
+            corners: [
+                rot(-half, -half),
+                rot(half, -half),
+                rot(half, half),
+                rot(-half, half),
+            ],
+        };
+        let (cx, cy, rx, ry, rot_deg) = quad.bounding_center_and_radii_in_frame(w, h);
+        assert!((cx - 0.5).abs() < 1e-6);
+        assert!((cy - 0.5).abs() < 1e-6);
+        assert!((rx * w - half).abs() < 1e-4);
+        assert!((ry * h - half).abs() < 1e-4);
+        assert!((rot_deg - 45.0).abs() < 1e-4, "expected 45 deg, got {rot_deg}");
+
+        let ident = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        let (dcx, dcy, drx, dry, drot) =
+            decompose_homography_for_ellipse(&ident, 0.4, 0.6, 0.08, 0.12, 33.0, w, h);
+        assert!((dcx - 0.4).abs() < 1e-6);
+        assert!((dcy - 0.6).abs() < 1e-6);
+        assert!((drx - 0.08).abs() < 1e-6);
+        assert!((dry - 0.12).abs() < 1e-6);
+        assert!((drot - 33.0).abs() < 1e-4, "expected 33 deg, got {drot}");
     }
 }

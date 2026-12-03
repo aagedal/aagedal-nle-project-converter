@@ -833,7 +833,7 @@ Scene = {
         let a1 = &seq.audio_tracks[0];
         assert_eq!(a1.audio_channels, 1);
         assert_eq!(a1.clips.len(), 1);
-        assert_eq!(a1.clips[0].audio_channel, 0);
+        assert_eq!(a1.clips[0].audio_channel, 1);
         assert_eq!(a1.clips[0].volume_keyframes.len(), 2);
         assert!((a1.clips[0].volume_keyframes[0].value - (-2.0)).abs() < 0.05);
         assert!((a1.clips[0].volume_keyframes[1].value - (-8.0)).abs() < 0.05);
@@ -844,7 +844,7 @@ Scene = {
         assert_eq!(a2.clips.len(), 2);
         assert_eq!(a2.clips[0].start_frame, 12);
         assert_eq!(a2.clips[0].end_frame, 80);
-        assert_eq!(a2.clips[0].audio_channel, 1);
+        assert_eq!(a2.clips[0].audio_channel, 2);
         assert!((a2.clips[0].pan - 25.0).abs() < 0.2);
         assert_eq!(a2.clips[1].start_frame, 80);
         assert_eq!(a2.clips[1].end_frame, 130);

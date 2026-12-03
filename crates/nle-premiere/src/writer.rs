@@ -408,7 +408,7 @@ impl<'a> PrprojBuilder<'a> {
                             if clip.audio_channel > 0 {
                                 let e = media_max_audio_ch.entry(k.to_string()).or_insert(0);
                                 *e = (*e).max(clip.audio_channel);
-                                if at.audio_channels == 1 || clip.audio_channel > 1 {
+                                if at.audio_channels == 1 {
                                     media_uses_discrete_mono.insert(k.to_string());
                                 }
                             }
@@ -451,7 +451,8 @@ impl<'a> PrprojBuilder<'a> {
                 self.media_by_id.insert(asset.id.clone(), handle.clone());
             }
             if !asset.path.is_empty() {
-                self.media_by_path.insert(asset.path.clone(), handle);
+                self.media_by_path
+                    .insert(asset.path.replace('\\', "/").to_ascii_lowercase(), handle);
             }
             report.media_assets_linked += 1;
         }
@@ -772,7 +773,7 @@ impl<'a> PrprojBuilder<'a> {
                 AlphaMode::Straight => ("false", 1),
                 AlphaMode::Premultiplied => ("false", 2),
                 AlphaMode::None => ("true", 0),
-                AlphaMode::Default => ("true", 3),
+                AlphaMode::Default => ("false", 3),
             };
             let par_xml = if let Some(par) = asset.pixel_aspect_ratio {
                 if par.is_finite() && par > 0.0 && (par - 1.0).abs() > 1e-4 {
@@ -817,7 +818,8 @@ impl<'a> PrprojBuilder<'a> {
 
         let escaped_path = xml_escape(&asset.path);
         let display_name = if asset.name.is_empty() {
-            Path::new(&asset.path)
+            let norm_path = asset.path.replace('\\', "/");
+            Path::new(&norm_path)
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("Media")
@@ -2649,9 +2651,13 @@ impl<'a> PrprojBuilder<'a> {
         let start_ch = clip.audio_channel.saturating_sub(1);
         let ch_count = if track_channels == 6 && clip.audio_channel <= 1 {
             6
-        } else if is_multi_mono || track_channels == 1 || clip.audio_channel > 1 {
+        } else if track_channels == 1 {
             1
-        } else if track_channels >= 2 || (is_stereo && start_ch == 0) {
+        } else if track_channels >= 2 {
+            2
+        } else if is_multi_mono {
+            1
+        } else if is_stereo && start_ch == 0 {
             2
         } else {
             1
@@ -2662,7 +2668,7 @@ impl<'a> PrprojBuilder<'a> {
         } else {
             String::new()
         };
-        let orig_ch_grp = if is_multi_mono || (ch_count == 1 && start_ch > 0) {
+        let orig_ch_grp = if is_multi_mono || start_ch > 0 {
             start_ch
         } else {
             0
@@ -2822,10 +2828,11 @@ impl<'a> PrprojBuilder<'a> {
             return Some((src_id, sh.master_clip_uid, empty_markers, 0, angle_idx));
         }
 
+        let norm_clip_path = clip.media_path.replace('\\', "/").to_ascii_lowercase();
         let handle = self
             .media_by_id
             .get(&clip.media_id)
-            .or_else(|| self.media_by_path.get(&clip.media_path))
+            .or_else(|| self.media_by_path.get(&norm_clip_path))
             .cloned()?;
         let src_id = if kind == TrackKind::Video {
             handle.video_source_id.or(handle.audio_source_id)?
@@ -3580,6 +3587,7 @@ impl<'a> PrprojBuilder<'a> {
             self.push(format!(
                 "\t<AudioComponentParam ObjectID=\"{level_param_id}\" ClassID=\"a714635e-a628-4b27-9d59-77eba47dbc1a\" Version=\"10\">\n\
                  \t\t<CurrentValue>{cur_amp:.12}</CurrentValue>\n\
+                 \t\t<IsTimeVarying>true</IsTimeVarying>\n\
                  \t\t<Keyframes>{kfs_str}</Keyframes>\n\
                  \t\t<Name>Level</Name>\n\
                  \t\t<UnitsString>dB</UnitsString>\n\
@@ -3818,9 +3826,20 @@ impl<'a> PrprojBuilder<'a> {
         report: &mut ConversionReport,
     ) -> u64 {
         let mut comp_ids: Vec<u64> = Vec::new();
+        let opacity_masks: Vec<nle_core::MaskLayer> = clip
+            .effects
+            .iter()
+            .filter(|e| {
+                e.enabled
+                    && e.media_kind == TrackKind::Video
+                    && e.match_name.to_ascii_lowercase().contains("adbe opacity")
+            })
+            .flat_map(|e| e.masks.iter().cloned())
+            .collect();
         let has_custom_opacity = (clip.opacity - 100.0).abs() > 1e-3
             || !clip.blend_mode.is_normal()
-            || clip.opacity_keyframes.len() > 1;
+            || clip.opacity_keyframes.len() > 1
+            || !opacity_masks.is_empty();
         let m = &clip.motion;
         let has_custom_motion = (m.scale - 100.0).abs() >= 1e-6
             || m.scale_y.is_some()
@@ -3855,9 +3874,12 @@ impl<'a> PrprojBuilder<'a> {
                 clip.opacity,
                 &clip.opacity_keyframes,
                 clip.blend_mode,
+                &opacity_masks,
                 in_ticks,
                 speed_factor,
                 clip_dur_sec,
+                seq_w.max(1) as f64,
+                seq_h.max(1) as f64,
             ));
         }
         let mut next_comp_id = 4u32;
@@ -4410,14 +4432,18 @@ impl<'a> PrprojBuilder<'a> {
         cid
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_opacity_component(
         &mut self,
         opacity: f64,
         opacity_keyframes: &[ScalarKeyframe],
         blend_mode: BlendMode,
+        masks: &[nle_core::MaskLayer],
         in_ticks: i64,
         speed_factor: f64,
         clip_dur_sec: f64,
+        frame_w: f64,
+        frame_h: f64,
     ) -> u64 {
         let clamped = opacity.clamp(0.0, 100.0);
         let (bm_param2, bm_param3) = blend_mode.to_premiere_params();
@@ -4443,10 +4469,25 @@ impl<'a> PrprojBuilder<'a> {
         );
         let p_bm1 = self.emit_enum_param("Blend Mode", 2, bm_param2 as i32, 0, 27, Some(10));
         let p_bm2 = self.emit_enum_param("Blend Mode", 3, bm_param3 as i32, 0, 31, None);
+        let (sub_xml, mask_count) =
+            self.emit_mask_subcomponents(masks, in_ticks, speed_factor, frame_w, frame_h);
+        let node_props_xml = if mask_count > 0 {
+            format!(
+                "\t\t\t<Node Version=\"1\">\n\
+                 \t\t\t\t<Properties Version=\"1\">\n\
+                 \t\t\t\t\t<BE.VideoFilterComponent.NextComponentNumber>{}</BE.VideoFilterComponent.NextComponentNumber>\n\
+                 \t\t\t\t</Properties>\n\
+                 \t\t\t</Node>\n",
+                mask_count + 1
+            )
+        } else {
+            String::new()
+        };
         let cid = self.alloc_id();
         self.push(format!(
             "\t<VideoFilterComponent ObjectID=\"{cid}\" ClassID=\"d10da199-beea-4dd1-b941-ed3a78766d50\" Version=\"9\">\n\
              \t\t<Component Version=\"7\">\n\
+             {node_props_xml}\
              \t\t\t<Params Version=\"1\">\n\
              \t\t\t\t<Param Index=\"0\" ObjectRef=\"{p_op}\" />\n\
              \t\t\t\t<Param Index=\"1\" ObjectRef=\"{p_bm1}\" />\n\
@@ -4456,6 +4497,7 @@ impl<'a> PrprojBuilder<'a> {
              \t\t\t<Intrinsic>true</Intrinsic>\n\
              \t\t\t<DisplayName>Opacity</DisplayName>\n\
              \t\t</Component>\n\
+             {sub_xml}\
              \t\t<VideoFilterType>2</VideoFilterType>\n\
              \t\t<MatchName>AE.ADBE Opacity</MatchName>\n\
              \t</VideoFilterComponent>"
@@ -5590,7 +5632,8 @@ impl<'a> PrprojBuilder<'a> {
                     items.extend(sub.iter().cloned());
                 }
                 for path in &bin.media_paths {
-                    if let Some(mh) = self.media_by_path.get(path)
+                    let norm_path = path.replace('\\', "/").to_ascii_lowercase();
+                    if let Some(mh) = self.media_by_path.get(&norm_path)
                         && placed_cpis.insert(mh.clip_project_item_uid.clone())
                     {
                         items.push(mh.clip_project_item_uid.clone());

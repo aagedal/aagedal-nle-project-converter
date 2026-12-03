@@ -113,7 +113,7 @@ pub fn read_avid_project(path: &Path) -> NleResult<Project> {
     let mut metadata = BTreeMap::new();
 
     if let Some(ref avp_path) = explicit_avp
-        && let Ok(bytes) = std::fs::read(avp_path)
+        && let Ok(bytes) = crate::read_file_bytes_bounded(avp_path, ".avp file")
         && let Ok(info) = parse_avp_bytes(&bytes)
     {
         if let Some(w) = info.raster_width {
@@ -152,7 +152,7 @@ pub fn read_avid_project(path: &Path) -> NleResult<Project> {
 
     // Check `<ProjectName> Settings.xml` or any `*Settings.xml` in project_dir
     if let Some(settings_path) = find_settings_xml(&project_dir)
-        && let Ok(xml) = std::fs::read_to_string(&settings_path)
+        && let Ok(xml) = crate::read_file_string_bounded(&settings_path, "Avid Settings.xml")
         && let Some((w, h, fps)) = parse_settings_format_hint(&xml)
     {
         default_width = w;
@@ -207,7 +207,7 @@ pub fn read_avid_project(path: &Path) -> NleResult<Project> {
     let mut seq_counter = 0_usize;
 
     for (bin_idx, (bin_path, rel_folder)) in bin_files.iter().enumerate() {
-        let raw = std::fs::read(bin_path)?;
+        let raw = crate::read_file_bytes_bounded(bin_path, ".avb bin file")?;
         let bin_name = bin_path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -1348,7 +1348,7 @@ fn parse_track_sequence(
                     source_width: src_w,
                     source_height: src_h,
                     audio_channel: if track_kind == TrackKind::Audio {
-                        sclp.track_id.saturating_sub(1) as u32
+                        (sclp.track_id as u32).max(1)
                     } else {
                         0
                     },

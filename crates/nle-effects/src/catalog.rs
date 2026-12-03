@@ -188,6 +188,14 @@ fn build_builtin_effect_catalog() -> Vec<EffectRule> {
                     studio_only: false,
                     notes: "Written natively as FCP Gaussian Blur with <filter-video-mask> shape masks.".into(),
                 },
+                TargetEffectOption {
+                    id: "premiere.gaussian_blur".into(),
+                    display_name: "Video Effects → Blur & Sharpen → Gaussian Blur".into(),
+                    target_nle: NleFormat::PremierePro,
+                    category: EffectCategory::Blur,
+                    studio_only: false,
+                    notes: "Written natively as Premiere Gaussian Blur with tracked & negative masks.".into(),
+                },
             ],
         },
         EffectRule {
@@ -218,6 +226,14 @@ fn build_builtin_effect_catalog() -> Vec<EffectRule> {
                     category: EffectCategory::Stylize,
                     studio_only: false,
                     notes: "Written natively as FCP Pixellate with <filter-video-mask> shape masks.".into(),
+                },
+                TargetEffectOption {
+                    id: "premiere.mosaic".into(),
+                    display_name: "Video Effects → Stylize → Mosaic".into(),
+                    target_nle: NleFormat::PremierePro,
+                    category: EffectCategory::Stylize,
+                    studio_only: false,
+                    notes: "Written natively as Premiere Mosaic with tracked & negative masks.".into(),
                 },
             ],
         },
@@ -253,6 +269,14 @@ fn build_builtin_effect_catalog() -> Vec<EffectRule> {
                     category: EffectCategory::Keying,
                     studio_only: false,
                     notes: "Automatic green/blue screen keyer in FCP.".into(),
+                },
+                TargetEffectOption {
+                    id: "premiere.ultra_key".into(),
+                    display_name: "Video Effects → Keying → Ultra Key".into(),
+                    target_nle: NleFormat::PremierePro,
+                    category: EffectCategory::Keying,
+                    studio_only: false,
+                    notes: "Built-in Premiere Pro chroma keyer.".into(),
                 },
             ],
         },
@@ -1340,6 +1364,48 @@ fn rule_matches_media_kind(rule: &EffectRule, media_kind: nle_core::TrackKind) -
     }
 }
 
+/// Find the best matching catalog rule preferring rules authored for `source_nle` and matching
+/// `media_kind`. During cross-NLE fallback, prefers rules that provide a target for `target_nle`.
+pub fn find_catalog_rule_for_conversion<'a>(
+    catalog: &'a [EffectRule],
+    source_nle: NleFormat,
+    target_nle: NleFormat,
+    media_kind: nle_core::TrackKind,
+    match_name: &str,
+    display_name: &str,
+) -> Option<&'a EffectRule> {
+    let m_lower = match_name.to_ascii_lowercase();
+    let d_lower = display_name.to_ascii_lowercase();
+    let matches_pattern = |rule: &EffectRule| {
+        rule.match_patterns
+            .iter()
+            .any(|pat| m_lower.contains(pat) || d_lower.contains(pat))
+    };
+    let is_fallback_eligible = |rule: &EffectRule| {
+        (rule.fidelity != MappingFidelity::NativeAutomatic
+            || matches!(rule.id.as_str(), "pr_motion" | "pr_lumetri"))
+            && rule_matches_media_kind(rule, media_kind)
+            && matches_pattern(rule)
+    };
+    catalog
+        .iter()
+        .find(|rule| {
+            rule.source_nle == source_nle
+                && rule_matches_media_kind(rule, media_kind)
+                && matches_pattern(rule)
+        })
+        .or_else(|| {
+            // Prefer a cross-NLE fallback rule that actually has a target for `target_nle`
+            // (or is a canonical IR native rule like `pr_motion` / `pr_lumetri`).
+            catalog.iter().find(|rule| {
+                is_fallback_eligible(rule)
+                    && (matches!(rule.id.as_str(), "pr_motion" | "pr_lumetri")
+                        || rule.targets.iter().any(|t| t.target_nle == target_nle))
+            })
+        })
+        .or_else(|| catalog.iter().find(|rule| is_fallback_eligible(rule)))
+}
+
 /// Find the best matching catalog rule preferring rules authored for `source_nle` and matching `media_kind`.
 pub fn find_catalog_rule_for_source_and_kind<'a>(
     catalog: &'a [EffectRule],
@@ -1348,32 +1414,14 @@ pub fn find_catalog_rule_for_source_and_kind<'a>(
     match_name: &str,
     display_name: &str,
 ) -> Option<&'a EffectRule> {
-    let m_lower = match_name.to_ascii_lowercase();
-    let d_lower = display_name.to_ascii_lowercase();
-    catalog
-        .iter()
-        .find(|rule| {
-            rule.source_nle == source_nle
-                && rule_matches_media_kind(rule, media_kind)
-                && rule
-                    .match_patterns
-                    .iter()
-                    .any(|pat| m_lower.contains(pat) || d_lower.contains(pat))
-        })
-        .or_else(|| {
-            // Cross-NLE fallback: only allow canonical IR native rules (`pr_motion`, `pr_lumetri`)
-            // or non-NativeAutomatic rules so NLE-specific display-name patterns (e.g. Avid
-            // "color correction") cannot silently swallow unrelated NLE effects without a marker.
-            catalog.iter().find(|rule| {
-                (rule.fidelity != MappingFidelity::NativeAutomatic
-                    || matches!(rule.id.as_str(), "pr_motion" | "pr_lumetri"))
-                    && rule_matches_media_kind(rule, media_kind)
-                    && rule
-                        .match_patterns
-                        .iter()
-                        .any(|pat| m_lower.contains(pat) || d_lower.contains(pat))
-            })
-        })
+    find_catalog_rule_for_conversion(
+        catalog,
+        source_nle,
+        source_nle,
+        media_kind,
+        match_name,
+        display_name,
+    )
 }
 
 /// Find the best matching catalog rule preferring rules authored for `source_nle`.

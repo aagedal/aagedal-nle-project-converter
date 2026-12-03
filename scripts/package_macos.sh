@@ -139,11 +139,11 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
   <array>
     <dict>
       <key>CFBundleTypeName</key>
-      <string>Adobe Premiere Pro Project</string>
+      <string>Adobe Premiere Pro Project / Production</string>
       <key>CFBundleTypeRole</key>
       <string>Viewer</string>
       <key>CFBundleTypeExtensions</key>
-      <array><string>prproj</string></array>
+      <array><string>prproj</string><string>prodset</string></array>
     </dict>
     <dict>
       <key>CFBundleTypeName</key>

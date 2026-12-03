@@ -865,6 +865,7 @@ pub fn list_tools() -> Vec<Value> {
                     "include_unused_media": { "type": "boolean", "default": true },
                     "include_markers": { "type": "boolean", "default": true },
                     "include_clip_colors": { "type": "boolean", "default": true },
+                    "premiere_version": { "type": "string", "description": "Optional target Premiere Pro release when output_path is .prproj (e.g. '2026', '2025', '2024', '2023', 'CS6', or 'v43')." },
                     "prober": { "type": "string", "enum": ["auto", "ffprobe", "native"], "default": "auto" }
                 }
             }
@@ -913,7 +914,23 @@ pub fn list_tools() -> Vec<Value> {
                     "include_markers": { "type": "boolean", "default": true },
                     "include_clip_colors": { "type": "boolean", "default": true },
                     "include_grades": { "type": "boolean", "default": true },
-                    "inject_fx_markers": { "type": "boolean", "default": true }
+                    "inject_fx_markers": { "type": "boolean", "default": true },
+                    "premiere_version": { "type": "string", "description": "Optional target Premiere Pro release when output_path is .prproj (e.g. '2026', '2025', '2024', '2023', 'CS6', or 'v43')." }
+                }
+            }
+        }),
+        json!({
+            "name": "downgrade_premiere_project",
+            "description": "Losslessly downgrade an Adobe Premiere Pro project (.prproj), .prodset, or Production folder to an older Premiere Pro version (CS4 through 2026), preserving 100% of native project XML and automatically reconstructing Premiere 2026 sparse parameter bounds for Premiere 2025 and older. Pass dry_run=true to preview what features may be lost, degraded, or auto-handled without writing any files.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["input_path"],
+                "properties": {
+                    "input_path": { "type": "string", "description": "Path to a .prproj file, .prodset file, or Premiere Pro Production folder." },
+                    "output_path": { "type": "string", "description": "Optional output file or Production folder path (defaults to a non-colliding sibling next to input_path)." },
+                    "target_version": { "type": "string", "description": "Target Premiere Pro release (e.g. '2025', '2024', '2023', 'CC2019', 'CS6', or 'v43'). Omit to target the release immediately below the source." },
+                    "dry_run": { "type": "boolean", "default": false, "description": "Preview downgrade compatibility (features that may be lost, degraded, or auto-reconstructed) without writing any files." },
+                    "overwrite": { "type": "boolean", "default": false, "description": "Allow overwriting an existing file at output_path (never overwrites input_path in place)." }
                 }
             }
         }),
@@ -977,6 +994,9 @@ fn dispatch_tool_call(
         }
         "convert_project" => {
             tool_convert_project(args, config).map_err(ToolDispatchError::Execution)
+        }
+        "downgrade_premiere_project" => {
+            tool_downgrade_premiere_project(args, config).map_err(ToolDispatchError::Execution)
         }
         "patch_project" => tool_patch_project(args, config).map_err(ToolDispatchError::Execution),
         "get_schema" => tool_get_schema(args).map_err(ToolDispatchError::Execution),
@@ -1280,6 +1300,19 @@ fn tool_assemble_draft(args: &Value, config: &McpServerConfig) -> Result<Value, 
         pre_messages.extend(flat.messages);
     }
 
+    let premiere_target_version = match str_arg(args, "premiere_version") {
+        Some(spec) => {
+            if target_fmt != NleFormat::PremierePro {
+                return Err(format!(
+                    "'premiere_version' only applies when assembling to .prproj (output format is {})",
+                    target_fmt.display_name()
+                ));
+            }
+            Some(nle_pipeline::resolve_premiere_release(spec)?)
+        }
+        None => None,
+    };
+
     let options = ConversionOptions {
         target_format: target_fmt,
         project_name,
@@ -1293,6 +1326,7 @@ fn tool_assemble_draft(args: &Value, config: &McpServerConfig) -> Result<Value, 
         inject_effect_review_markers: false,
         flatten_nested_and_multicam: false,
         relink_rules: Vec::new(),
+        premiere_target_version,
     };
 
     if let Some(parent) = out_path.parent()
@@ -1436,6 +1470,18 @@ fn tool_convert_project(args: &Value, config: &McpServerConfig) -> Result<Value,
     }
 
     let effect_policy = EffectPolicy::parse(str_arg(args, "effect_policy").unwrap_or("recommended"))?;
+    let premiere_target_version = match str_arg(args, "premiere_version") {
+        Some(spec) => {
+            if target_fmt != NleFormat::PremierePro {
+                return Err(format!(
+                    "'premiere_version' only applies when converting to .prproj (output format is {})",
+                    target_fmt.display_name()
+                ));
+            }
+            Some(nle_pipeline::resolve_premiere_release(spec)?)
+        }
+        None => None,
+    };
 
     let options = ConversionOptions {
         target_format: target_fmt,
@@ -1449,6 +1495,7 @@ fn tool_convert_project(args: &Value, config: &McpServerConfig) -> Result<Value,
         inject_effect_review_markers: bool_arg(args, "inject_fx_markers", true),
         flatten_nested_and_multicam: bool_arg(args, "flatten_nested", false),
         relink_rules,
+        premiere_target_version,
     };
 
     let report = nle_pipeline::convert_project_owned(
@@ -1465,6 +1512,58 @@ fn tool_convert_project(args: &Value, config: &McpServerConfig) -> Result<Value,
     )?;
 
     serde_json::to_value(report).map_err(|e| e.to_string())
+}
+
+fn tool_downgrade_premiere_project(
+    args: &Value,
+    config: &McpServerConfig,
+) -> Result<Value, String> {
+    let input_str = str_arg(args, "input_path").ok_or("Missing required argument 'input_path'")?;
+    let input_path = config.validate_path(Path::new(input_str), false)?;
+    let target_version = match str_arg(args, "target_version").or_else(|| str_arg(args, "to")) {
+        Some(spec) => Some(nle_pipeline::resolve_premiere_release(spec)?),
+        None => None,
+    };
+    if bool_arg(args, "dry_run", false) {
+        let preview = nle_pipeline::preview_premiere_downgrade_path(&input_path, target_version)?;
+        return serde_json::to_value(preview).map_err(|e| e.to_string());
+    }
+    let overwrite = bool_arg(args, "overwrite", false);
+
+    let output_path = if let Some(out_str) = str_arg(args, "output_path") {
+        config.validate_path(Path::new(out_str), true)?
+    } else {
+        let info = nle_pipeline::inspect_premiere_version(&input_path)
+            .map_err(|e| e.to_string())?;
+        let effective = target_version.or(info.suggested_downgrade_version);
+        let suggested = if input_path.is_dir() {
+            nle_pipeline::default_downgraded_production_dir(&input_path, effective)
+        } else if input_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("prodset"))
+        {
+            nle_pipeline::default_downgraded_prodset_path(&input_path, effective)
+        } else {
+            nle_pipeline::default_downgraded_prproj_path(&input_path, effective)
+        };
+        config.validate_path(&suggested, true)?
+    };
+
+    if paths_refer_to_same_file(&input_path, &output_path) {
+        return Err(format!(
+            "Refusing to overwrite input '{}' in place; specify a different 'output_path'",
+            input_path.display()
+        ));
+    }
+
+    let outcome = nle_pipeline::downgrade_premiere_path(
+        &input_path,
+        Some(&output_path),
+        target_version,
+        overwrite,
+    )?;
+    serde_json::to_value(outcome).map_err(|e| e.to_string())
 }
 
 fn tool_patch_project(args: &Value, config: &McpServerConfig) -> Result<Value, String> {
@@ -1609,6 +1708,7 @@ fn tool_patch_project(args: &Value, config: &McpServerConfig) -> Result<Value, S
         inject_effect_review_markers: false,
         flatten_nested_and_multicam: false,
         relink_rules: Vec::new(),
+        premiere_target_version: None,
     };
 
     let conv_report = if fmt == NleFormat::NleProject {
@@ -2091,6 +2191,91 @@ mod tests {
         let reread = load_any_project(&out_drp).unwrap();
         assert_eq!(reread.sequences[0].markers.len(), 1);
         assert_ne!(reread.sequences[0].markers[0].name, "SourceMarker");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn mcp_downgrade_premiere_project_and_convert_premiere_version() {
+        let base = std::env::temp_dir().join(format!(
+            "aagedal_mcp_premiere_downgrade_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let cfg = McpServerConfig {
+            allowed_roots: vec![std::fs::canonicalize(&base).unwrap()],
+            ffprobe_bin: PathBuf::from("ffprobe"),
+        };
+
+        let demo_pr = base.join("demo_2026.prproj");
+        nle_pipeline::write_demo_project(&demo_pr).unwrap();
+        let out_2025 = base.join("demo_2025.prproj");
+
+        // Dry-run compatibility preview returns structured PremiereDowngradePreview without writing
+        let preview_req = json!({
+            "jsonrpc": "2.0",
+            "id": 98,
+            "method": "tools/call",
+            "params": {
+                "name": "downgrade_premiere_project",
+                "arguments": {
+                    "input_path": demo_pr.to_string_lossy(),
+                    "target_version": "2014",
+                    "dry_run": true
+                }
+            }
+        });
+        let preview_resp = handle_jsonrpc_message_with_config(&preview_req, &cfg).unwrap();
+        assert_ne!(preview_resp["result"]["isError"], true, "resp: {preview_resp}");
+        let preview_body: Value = serde_json::from_str(
+            preview_resp["result"]["content"][0]["text"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(preview_body["source_version"], 45);
+        assert_eq!(preview_body["target_version"], 27);
+        assert!(preview_body["loss_count"].as_u64().unwrap() >= 1);
+
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {
+                "name": "downgrade_premiere_project",
+                "arguments": {
+                    "input_path": demo_pr.to_string_lossy(),
+                    "output_path": out_2025.to_string_lossy(),
+                    "target_version": "2025"
+                }
+            }
+        });
+        let resp = handle_jsonrpc_message_with_config(&req, &cfg).unwrap();
+        assert_ne!(resp["result"]["isError"], true, "resp: {resp}");
+        let body: Value =
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["kind"], "project");
+        assert_eq!(body["source_version"], 45);
+        assert_eq!(body["target_version"], 43);
+
+        // Convert demo.prproj -> demo_2023.prproj with premiere_version="2023"
+        let out_2023 = base.join("converted_2023.prproj");
+        let conv_req = json!({
+            "jsonrpc": "2.0",
+            "id": 100,
+            "method": "tools/call",
+            "params": {
+                "name": "convert_project",
+                "arguments": {
+                    "input_path": demo_pr.to_string_lossy(),
+                    "output_path": out_2023.to_string_lossy(),
+                    "premiere_version": "2023"
+                }
+            }
+        });
+        let conv_resp = handle_jsonrpc_message_with_config(&conv_req, &cfg).unwrap();
+        assert_ne!(conv_resp["result"]["isError"], true, "resp: {conv_resp}");
+        let ver_info = nle_pipeline::inspect_premiere_version(&out_2023).unwrap();
+        assert_eq!(ver_info.project_version, 41);
 
         let _ = std::fs::remove_dir_all(&base);
     }

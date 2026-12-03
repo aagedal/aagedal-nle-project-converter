@@ -7,14 +7,14 @@ use crate::actions::{
     ZoomWindow,
 };
 use crate::assets;
-use crate::backend::{self, LoadedProject, SUPPORTED_TARGETS};
+use crate::backend::{self, LoadedInput, LoadedPremiereProduction, LoadedProject, SUPPORTED_TARGETS};
 use crate::settings::{AppSettings, AppSettingsGlobal, DefaultEffectPolicy};
 use crate::settings_view::{SettingsSection, SettingsView, SettingsViewEvent};
 use crate::theme::{self, PillTone};
 use gpui_kit::{
     component::{
         ActiveTheme as _, Disableable as _, Icon, IconName, IndexPath, Selectable as _,
-        Sizable as _,
+        Sizable as _, TitleBar,
         button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
         h_flex,
@@ -22,6 +22,7 @@ use gpui_kit::{
         kbd::Kbd,
         scroll::ScrollableElement as _,
         select::{Select, SelectEvent, SelectItem, SelectState},
+        tooltip::Tooltip,
         v_flex,
     },
     prelude::FluentBuilder as _,
@@ -34,7 +35,7 @@ use nle_effects::{
     CrossNlePluginSummary, DetectedEffectGroup, EffectMappingPreset, InstalledPluginRegistry,
     MappingAction, MappingFidelity, UserEffectDecisions, analyze_project_effects,
 };
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,6 +59,39 @@ enum EffectFilter {
     Native,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MediaStatusFilter {
+    All,
+    Linked,
+    Missing,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MediaTimelineFilter {
+    All,
+    SelectedTimelines,
+    Timeline(String),
+    Unused,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MediaTimelineItem {
+    filter: MediaTimelineFilter,
+    label: SharedString,
+}
+
+impl SelectItem for MediaTimelineItem {
+    type Value = MediaTimelineFilter;
+
+    fn title(&self) -> SharedString {
+        self.label.clone()
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.filter
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TargetFormatItem {
     format: NleFormat,
@@ -74,6 +108,76 @@ impl SelectItem for TargetFormatItem {
     fn value(&self) -> &Self::Value {
         &self.format
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PremiereVersionItem {
+    version: u32,
+    label: SharedString,
+}
+
+impl SelectItem for PremiereVersionItem {
+    type Value = u32;
+
+    fn title(&self) -> SharedString {
+        self.label.clone()
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.version
+    }
+}
+
+fn premiere_version_items(current_version: Option<u32>) -> Vec<PremiereVersionItem> {
+    let mut items = Vec::new();
+    if let Some(cur) = current_version
+        && nle_pipeline::release_for_project_version(cur).is_none()
+    {
+        items.push(PremiereVersionItem {
+            version: cur,
+            label: format!("Premiere v{cur} — Current").into(),
+        });
+    }
+    for rel in nle_pipeline::premiere_releases().iter().rev() {
+        let suffix = if current_version == Some(rel.project_version) {
+            " — Current"
+        } else {
+            ""
+        };
+        items.push(PremiereVersionItem {
+            version: rel.project_version,
+            label: format!("Premiere {} (v{}){suffix}", rel.name, rel.project_version).into(),
+        });
+    }
+    items
+}
+
+fn premiere_production_version_items(current_version: Option<u32>) -> Vec<PremiereVersionItem> {
+    let mut items = Vec::new();
+    if let Some(cur) = current_version
+        && nle_pipeline::release_for_project_version(cur).is_none()
+    {
+        items.push(PremiereVersionItem {
+            version: cur,
+            label: format!("Premiere v{cur} — Current").into(),
+        });
+    }
+    for rel in nle_pipeline::premiere_releases()
+        .iter()
+        .rev()
+        .filter(|rel| rel.project_version >= nle_pipeline::PREMIERE_FIRST_PRODUCTION_VERSION)
+    {
+        let suffix = if current_version == Some(rel.project_version) {
+            " — Current"
+        } else {
+            ""
+        };
+        items.push(PremiereVersionItem {
+            version: rel.project_version,
+            label: format!("Premiere {} (v{}){suffix}", rel.name, rel.project_version).into(),
+        });
+    }
+    items
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -124,10 +228,28 @@ fn format_conversion_log(rep: &ConversionReport) -> String {
         .join("\n")
 }
 
-fn shortcut_hint_badge(keystroke: &'static str) -> Option<Kbd> {
-    Keystroke::parse(keystroke)
-        .ok()
-        .map(|s| Kbd::new(s).outline())
+fn shortcut_hint_badge(keystroke: &'static str, on_primary: bool) -> Option<impl IntoElement> {
+    Keystroke::parse(keystroke).ok().map(|s| {
+        let mut kbd = Kbd::new(s)
+            .ml(px(4.))
+            .px(px(5.))
+            .py(px(1.))
+            .text_size(px(11.))
+            .rounded(px(4.))
+            .border_1();
+        if on_primary {
+            kbd = kbd
+                .bg(theme::color_alpha(0xffffff, 0.16))
+                .border_color(theme::color_alpha(0xffffff, 0.24))
+                .text_color(theme::color_alpha(0xffffff, 0.92));
+        } else {
+            kbd = kbd
+                .bg(theme::color_alpha(0xffffff, 0.06))
+                .border_color(theme::color_alpha(0xffffff, 0.12))
+                .text_color(rgb(theme::MUTED));
+        }
+        kbd
+    })
 }
 
 fn target_items() -> Vec<TargetFormatItem> {
@@ -173,7 +295,10 @@ pub struct ConverterApp {
     settings_view: Entity<SettingsView>,
 
     loaded: Option<LoadedProject>,
+    loaded_production: Option<LoadedPremiereProduction>,
     target_format: NleFormat,
+    premiere_target_version: u32,
+    production_target_version: u32,
     selected_seq_ids: HashSet<String>,
     decisions: BTreeMap<String, MappingAction>,
 
@@ -189,18 +314,32 @@ pub struct ConverterApp {
 
     // Inputs & Selects
     target_select: Entity<SelectState<Vec<TargetFormatItem>>>,
+    premiere_version_select: Entity<SelectState<Vec<PremiereVersionItem>>>,
+    production_version_select: Entity<SelectState<Vec<PremiereVersionItem>>>,
     output_name_input: Entity<InputState>,
     seq_search_input: Entity<InputState>,
     effect_search_input: Entity<InputState>,
+    media_search_input: Entity<InputState>,
+    media_timeline_select: Entity<SelectState<Vec<MediaTimelineItem>>>,
     relink_rows: Vec<(Entity<InputState>, Entity<InputState>)>,
     relink_subscriptions: Vec<(Subscription, Subscription)>,
     effect_selects: BTreeMap<String, Entity<SelectState<Vec<EffectActionItem>>>>,
     effect_filter: EffectFilter,
     report_severity_filter: Option<Severity>,
-    show_missing_media: bool,
+    show_report_log: bool,
+    show_media_link_overlay: bool,
+    media_status_filter: MediaStatusFilter,
+    media_timeline_filter: MediaTimelineFilter,
+    media_relink_status: HashMap<String, (Option<String>, bool)>,
+    media_verify_epoch: u64,
+    media_verifying: bool,
+    expanded_info: HashSet<String>,
 
     // Subscriptions
     _base_subscriptions: Vec<Subscription>,
+    _premiere_ver_subscription: Subscription,
+    _production_ver_subscription: Subscription,
+    _media_timeline_subscription: Subscription,
     effect_subscriptions: Vec<Subscription>,
 
     // Status & Report
@@ -213,6 +352,9 @@ pub struct ConverterApp {
     project_epoch: u64,
     analysis_epoch: u64,
     plugins_epoch: u64,
+    downgrade_preview_epoch: u64,
+    downgrade_preview_loading: bool,
+    downgrade_preview: Option<nle_pipeline::PremiereDowngradePreview>,
     report: Option<ConversionReport>,
     cross_plugins: Option<Vec<CrossNlePluginSummary>>,
 }
@@ -241,6 +383,36 @@ impl ConverterApp {
             SelectState::new(
                 targets,
                 Some(IndexPath::default().row(initial_target_row)),
+                window,
+                cx,
+            )
+        });
+
+        let premiere_versions = premiere_version_items(None);
+        let default_pr_ver = nle_pipeline::PREMIERE_DEFAULT_PROJECT_VERSION;
+        let default_pr_row = premiere_versions
+            .iter()
+            .position(|item| item.version == default_pr_ver)
+            .unwrap_or(0);
+        let premiere_version_select = cx.new(|cx| {
+            SelectState::new(
+                premiere_versions,
+                Some(IndexPath::default().row(default_pr_row)),
+                window,
+                cx,
+            )
+        });
+
+        let production_versions = premiere_production_version_items(None);
+        let default_prod_ver = nle_pipeline::PREMIERE_LAST_DENSE_VERSION;
+        let default_prod_row = production_versions
+            .iter()
+            .position(|item| item.version == default_prod_ver)
+            .unwrap_or(0);
+        let production_version_select = cx.new(|cx| {
+            SelectState::new(
+                production_versions,
+                Some(IndexPath::default().row(default_prod_row)),
                 window,
                 cx,
             )
@@ -276,14 +448,29 @@ impl ConverterApp {
         let effect_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Filter effects or match names...")
         });
+        let media_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Search filename or path...")
+        });
+        let media_timeline_items = vec![MediaTimelineItem {
+            filter: MediaTimelineFilter::All,
+            label: "All Project Media".into(),
+        }];
+        let media_timeline_select = cx.new(|cx| {
+            SelectState::new(
+                media_timeline_items,
+                Some(IndexPath::default()),
+                window,
+                cx,
+            )
+        });
 
         let settings_view = cx.new(|cx| SettingsView::new(window, cx));
 
-        let relink_from_obs = cx.observe(&relink_from, |_, _, cx| {
-            cx.notify();
+        let relink_from_obs = cx.observe(&relink_from, |this, _, cx| {
+            this.refresh_media_relink_status(cx);
         });
-        let relink_to_obs = cx.observe(&relink_to, |_, _, cx| {
-            cx.notify();
+        let relink_to_obs = cx.observe(&relink_to, |this, _, cx| {
+            this.refresh_media_relink_status(cx);
         });
         let seq_search_obs = cx.observe(&seq_search_input, |_, _, cx| {
             cx.notify();
@@ -291,6 +478,19 @@ impl ConverterApp {
         let effect_search_obs = cx.observe(&effect_search_input, |_, _, cx| {
             cx.notify();
         });
+        let media_search_obs = cx.observe(&media_search_input, |_, _, cx| {
+            cx.notify();
+        });
+        let media_timeline_sub = cx.subscribe_in(
+            &media_timeline_select,
+            window,
+            |this, _select, event: &SelectEvent<Vec<MediaTimelineItem>>, _window, cx| {
+                if let SelectEvent::Confirm(Some(new_filter)) = event {
+                    this.media_timeline_filter = new_filter.clone();
+                    cx.notify();
+                }
+            },
+        );
         let relink_rows = vec![(relink_from, relink_to)];
         let relink_subscriptions = vec![(relink_from_obs, relink_to_obs)];
 
@@ -302,7 +502,39 @@ impl ConverterApp {
                     && *new_fmt != this.target_format
                 {
                     this.target_format = *new_fmt;
+                    if *new_fmt == NleFormat::PremierePro {
+                        this.sync_default_premiere_target_version(window, cx);
+                    }
                     this.reanalyze_effects(window, cx);
+                    this.refresh_downgrade_preview(window, cx);
+                }
+            },
+        );
+
+        let premiere_ver_sub = cx.subscribe_in(
+            &premiere_version_select,
+            window,
+            |this, _select, event: &SelectEvent<Vec<PremiereVersionItem>>, window, cx| {
+                if let SelectEvent::Confirm(Some(new_ver)) = event
+                    && *new_ver != this.premiere_target_version
+                {
+                    this.premiere_target_version = *new_ver;
+                    this.refresh_downgrade_preview(window, cx);
+                    cx.notify();
+                }
+            },
+        );
+
+        let production_ver_sub = cx.subscribe_in(
+            &production_version_select,
+            window,
+            |this, _select, event: &SelectEvent<Vec<PremiereVersionItem>>, window, cx| {
+                if let SelectEvent::Confirm(Some(new_ver)) = event
+                    && *new_ver != this.production_target_version
+                {
+                    this.production_target_version = *new_ver;
+                    this.refresh_downgrade_preview(window, cx);
+                    cx.notify();
                 }
             },
         );
@@ -360,7 +592,10 @@ impl ConverterApp {
             active_page: ActivePage::Converter,
             settings_view,
             loaded: None,
+            loaded_production: None,
             target_format: initial_target,
+            premiere_target_version: default_pr_ver,
+            production_target_version: default_prod_ver,
             selected_seq_ids: HashSet::new(),
             decisions: BTreeMap::new(),
             include_bins: initial_settings.default_include_bins,
@@ -372,16 +607,36 @@ impl ConverterApp {
             flatten_nested_and_multicam: initial_settings.default_flatten_nested,
             extract_bundle_media: initial_settings.default_extract_bundle_media,
             target_select,
+            premiere_version_select,
+            production_version_select,
             output_name_input,
             seq_search_input,
             effect_search_input,
+            media_search_input,
+            media_timeline_select,
             relink_rows,
             relink_subscriptions,
             effect_selects: BTreeMap::new(),
             effect_filter: EffectFilter::All,
             report_severity_filter: None,
-            show_missing_media: false,
-            _base_subscriptions: vec![target_sub, settings_sub, seq_search_obs, effect_search_obs],
+            show_report_log: false,
+            show_media_link_overlay: false,
+            media_status_filter: MediaStatusFilter::All,
+            media_timeline_filter: MediaTimelineFilter::All,
+            media_relink_status: HashMap::new(),
+            media_verify_epoch: 0,
+            media_verifying: false,
+            expanded_info: HashSet::new(),
+            _base_subscriptions: vec![
+                target_sub,
+                settings_sub,
+                seq_search_obs,
+                effect_search_obs,
+                media_search_obs,
+            ],
+            _premiere_ver_subscription: premiere_ver_sub,
+            _production_ver_subscription: production_ver_sub,
+            _media_timeline_subscription: media_timeline_sub,
             effect_subscriptions: Vec::new(),
             busy: false,
             analyzing_effects: false,
@@ -392,6 +647,9 @@ impl ConverterApp {
             project_epoch: 0,
             analysis_epoch: 0,
             plugins_epoch: 0,
+            downgrade_preview_epoch: 0,
+            downgrade_preview_loading: false,
+            downgrade_preview: None,
             report: None,
             cross_plugins: None,
         }
@@ -596,11 +854,15 @@ impl ConverterApp {
                 .placeholder("To prefix (e.g. /Volumes/RAID)")
                 .default_value(initial_to)
         });
-        let from_obs = cx.observe(&from_input, |_, _, cx| cx.notify());
-        let to_obs = cx.observe(&to_input, |_, _, cx| cx.notify());
+        let from_obs = cx.observe(&from_input, |this, _, cx| {
+            this.refresh_media_relink_status(cx);
+        });
+        let to_obs = cx.observe(&to_input, |this, _, cx| {
+            this.refresh_media_relink_status(cx);
+        });
         self.relink_rows.push((from_input, to_input));
         self.relink_subscriptions.push((from_obs, to_obs));
-        cx.notify();
+        self.refresh_media_relink_status(cx);
     }
 
     fn remove_relink_row(&mut self, idx: usize, cx: &mut Context<Self>) {
@@ -611,7 +873,7 @@ impl ConverterApp {
         if idx < self.relink_subscriptions.len() {
             let _ = self.relink_subscriptions.remove(idx);
         }
-        cx.notify();
+        self.refresh_media_relink_status(cx);
     }
 
     fn clear_relink_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -621,7 +883,7 @@ impl ConverterApp {
             first_from.update(cx, |s, cx| s.set_value("", window, cx));
             first_to.update(cx, |s, cx| s.set_value("", window, cx));
         }
-        cx.notify();
+        self.refresh_media_relink_status(cx);
     }
 
     fn apply_detected_relink_prefix(
@@ -636,7 +898,7 @@ impl ConverterApp {
             .find(|(f, _)| f.read(cx).value().trim().is_empty())
         {
             from_input.update(cx, |input, cx| input.set_value(prefix, window, cx));
-            cx.notify();
+            self.refresh_media_relink_status(cx);
         } else {
             self.add_relink_row(prefix, String::new(), window, cx);
         }
@@ -660,6 +922,253 @@ impl ConverterApp {
             .collect()
     }
 
+    fn rebuild_media_timeline_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut items = Vec::new();
+        if let Some(loaded) = self.loaded.as_ref() {
+            let total_media = loaded.inspection.media_preview.len();
+            items.push(MediaTimelineItem {
+                filter: MediaTimelineFilter::All,
+                label: format!("All Project Media ({total_media})").into(),
+            });
+            if loaded.inspection.sequences.len() > 1 {
+                items.push(MediaTimelineItem {
+                    filter: MediaTimelineFilter::SelectedTimelines,
+                    label: "Checked Timelines".into(),
+                });
+            }
+            for seq in &loaded.inspection.sequences {
+                let count = loaded
+                    .sequence_media_ids
+                    .get(&seq.id)
+                    .map(|set| set.len())
+                    .unwrap_or(0);
+                items.push(MediaTimelineItem {
+                    filter: MediaTimelineFilter::Timeline(seq.id.clone()),
+                    label: format!("{} ({count})", seq.name).into(),
+                });
+            }
+            let unused_count = loaded
+                .inspection
+                .media_preview
+                .iter()
+                .filter(|m| {
+                    loaded
+                        .media_sequence_names
+                        .get(&m.id)
+                        .is_none_or(|names| names.is_empty())
+                })
+                .count();
+            if unused_count > 0 {
+                items.push(MediaTimelineItem {
+                    filter: MediaTimelineFilter::Unused,
+                    label: format!("Unused in Timelines ({unused_count})").into(),
+                });
+            }
+        } else {
+            items.push(MediaTimelineItem {
+                filter: MediaTimelineFilter::All,
+                label: "All Project Media".into(),
+            });
+        }
+
+        self.media_timeline_filter = MediaTimelineFilter::All;
+        let select = cx.new(|cx| {
+            SelectState::new(items, Some(IndexPath::default()), window, cx)
+        });
+        let sub = cx.subscribe_in(
+            &select,
+            window,
+            |this, _select, event: &SelectEvent<Vec<MediaTimelineItem>>, _window, cx| {
+                if let SelectEvent::Confirm(Some(new_filter)) = event {
+                    this.media_timeline_filter = new_filter.clone();
+                    cx.notify();
+                }
+            },
+        );
+        self.media_timeline_select = select;
+        self._media_timeline_subscription = sub;
+    }
+
+    fn refresh_media_relink_status(&mut self, cx: &mut Context<Self>) {
+        self.media_verify_epoch = self.media_verify_epoch.wrapping_add(1);
+        let epoch = self.media_verify_epoch;
+        let rules = self.active_relink_rules(cx);
+        let Some(loaded) = self.loaded.as_ref() else {
+            self.media_relink_status.clear();
+            self.media_verifying = false;
+            cx.notify();
+            return;
+        };
+        if rules.is_empty() {
+            self.media_relink_status.clear();
+            self.media_verifying = false;
+            cx.notify();
+            return;
+        }
+        let items: Vec<(String, String, bool)> = loaded
+            .inspection
+            .media_preview
+            .iter()
+            .map(|m| (m.id.clone(), m.path.clone(), m.exists_on_disk))
+            .collect();
+        self.media_verifying = true;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            // Brief debounce so typing a prefix stays 60fps without spawning stat() per keystroke.
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(120))
+                .await;
+            let still_current = this
+                .read_with(cx, |this, _| this.media_verify_epoch == epoch)
+                .unwrap_or(false);
+            if !still_current {
+                return;
+            }
+            let status = cx
+                .background_executor()
+                .spawn(async move { backend::verify_relinked_media_paths(&items, &rules) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.media_verify_epoch == epoch {
+                    this.media_relink_status = status;
+                    this.media_verifying = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn media_effective_status(&self, media: &nle_core::MediaSummary) -> (Option<&str>, bool) {
+        if let Some((rewritten, exists)) = self.media_relink_status.get(&media.id) {
+            (rewritten.as_deref(), *exists)
+        } else {
+            (None, media.exists_on_disk)
+        }
+    }
+
+    /// Returns `(linked_count, missing_count, relinked_verified_count)` across all project media.
+    fn effective_media_counts(&self, loaded: &LoadedProject) -> (usize, usize, usize) {
+        let mut linked = 0usize;
+        let mut missing = 0usize;
+        let mut relinked_verified = 0usize;
+        for m in &loaded.inspection.media_preview {
+            let (rewritten, exists) = self.media_effective_status(m);
+            if exists {
+                linked += 1;
+                if rewritten.is_some() && !m.exists_on_disk {
+                    relinked_verified += 1;
+                }
+            } else {
+                missing += 1;
+            }
+        }
+        (linked, missing, relinked_verified)
+    }
+
+    fn media_matches_timeline_filter(&self, loaded: &LoadedProject, media_id: &str) -> bool {
+        match &self.media_timeline_filter {
+            MediaTimelineFilter::All => true,
+            MediaTimelineFilter::SelectedTimelines => self.selected_seq_ids.iter().any(|sid| {
+                loaded
+                    .sequence_media_ids
+                    .get(sid)
+                    .is_some_and(|set| set.contains(media_id))
+            }),
+            MediaTimelineFilter::Timeline(sid) => loaded
+                .sequence_media_ids
+                .get(sid)
+                .is_some_and(|set| set.contains(media_id)),
+            MediaTimelineFilter::Unused => loaded
+                .media_sequence_names
+                .get(media_id)
+                .is_none_or(|names| names.is_empty()),
+        }
+    }
+
+    fn on_locate_media_file(
+        &mut self,
+        media_name: String,
+        old_path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let epoch = self.project_epoch;
+        let initial_dir = self
+            .relink_rows
+            .iter()
+            .rev()
+            .find_map(|(_, to)| {
+                let v = to.read(cx).value().trim().to_string();
+                (!v.is_empty()).then(|| PathBuf::from(v))
+            })
+            .or_else(|| self.current_settings(cx).last_dir_path());
+
+        cx.spawn_in(window, async move |this, cx| {
+            let valid_dir = cx
+                .background_executor()
+                .spawn(async move {
+                    initial_dir.and_then(|p| {
+                        if p.is_dir() {
+                            Some(p)
+                        } else {
+                            p.parent().filter(|parent| parent.is_dir()).map(Path::to_path_buf)
+                        }
+                    })
+                })
+                .await;
+            let mut dialog =
+                rfd::AsyncFileDialog::new().set_title(format!("Locate \"{media_name}\""));
+            if let Some(dir) = valid_dir {
+                dialog = dialog.set_directory(dir);
+            }
+            let Some(handle) = dialog.pick_file().await else {
+                return;
+            };
+            let picked = handle.path().to_path_buf();
+            let picked_str = picked.to_string_lossy().into_owned();
+            let rule = backend::infer_relink_rule(&old_path, &picked_str);
+
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.project_epoch != epoch {
+                    return;
+                }
+                this.remember_directory(&picked, cx);
+                // Avoid adding a duplicate rule if an identical one already exists.
+                let already_present = this.relink_rows.iter().any(|(f, t)| {
+                    f.read(cx)
+                        .value()
+                        .trim()
+                        .eq_ignore_ascii_case(rule.from_prefix.trim())
+                        && t.read(cx)
+                            .value()
+                            .trim()
+                            .eq_ignore_ascii_case(rule.to_prefix.trim())
+                });
+                if !already_present {
+                    if let Some((empty_from, empty_to)) = this.relink_rows.iter().find(|(f, t)| {
+                        f.read(cx).value().trim().is_empty() && t.read(cx).value().trim().is_empty()
+                    }) {
+                        let rf = empty_from.clone();
+                        let rt = empty_to.clone();
+                        rf.update(cx, |i, cx| i.set_value(rule.from_prefix.clone(), window, cx));
+                        rt.update(cx, |i, cx| i.set_value(rule.to_prefix.clone(), window, cx));
+                    } else {
+                        this.add_relink_row(
+                            rule.from_prefix.clone(),
+                            rule.to_prefix.clone(),
+                            window,
+                            cx,
+                        );
+                    }
+                }
+                this.refresh_media_relink_status(cx);
+            });
+        })
+        .detach();
+    }
+
     pub fn enqueue_pending_settings_for_quit(&mut self, cx: &mut Context<Self>) {
         self.settings_view
             .update(cx, |view, cx| view.enqueue_pending_settings_sync(cx));
@@ -669,6 +1178,8 @@ impl ConverterApp {
         if self.active_page == ActivePage::Settings {
             self.settings_view
                 .update(cx, |view, cx| view.flush_pending_settings(cx));
+        } else {
+            self.show_media_link_overlay = false;
         }
         self.active_page = match self.active_page {
             ActivePage::Converter => ActivePage::Settings,
@@ -678,6 +1189,7 @@ impl ConverterApp {
     }
 
     pub fn open_settings_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
+        self.show_media_link_overlay = false;
         self.active_page = ActivePage::Settings;
         self.settings_view.update(cx, |view, cx| {
             view.set_section(section, cx);
@@ -706,21 +1218,31 @@ impl ConverterApp {
     }
 
     pub fn trigger_close_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.loaded.is_none() || self.busy {
+        if (self.loaded.is_none() && self.loaded_production.is_none()) || self.busy {
             return;
         }
         let settings = self.current_settings(cx);
         self.project_epoch = self.project_epoch.wrapping_add(1);
         self.analysis_epoch = self.analysis_epoch.wrapping_add(1);
+        self.downgrade_preview_epoch = self.downgrade_preview_epoch.wrapping_add(1);
+        self.downgrade_preview_loading = false;
+        self.downgrade_preview = None;
         self.analyzing_effects = false;
         self.loaded = None;
+        self.loaded_production = None;
         self.selected_seq_ids.clear();
         self.decisions.clear();
         self.effect_selects.clear();
         self.effect_subscriptions.clear();
         self.effect_filter = EffectFilter::All;
         self.report_severity_filter = None;
-        self.show_missing_media = false;
+        self.show_report_log = false;
+        self.show_media_link_overlay = false;
+        self.media_status_filter = MediaStatusFilter::All;
+        self.media_relink_status.clear();
+        self.media_verify_epoch = self.media_verify_epoch.wrapping_add(1);
+        self.media_verifying = false;
+        self.expanded_info.clear();
         self.include_bins = settings.default_include_bins;
         self.include_unused_media = settings.default_include_unused_media;
         self.include_markers = settings.default_include_markers;
@@ -733,6 +1255,12 @@ impl ConverterApp {
         self.target_select.update(cx, |state, cx| {
             state.set_selected_value(&settings.default_target_format, window, cx);
         });
+        let default_pr = nle_pipeline::PREMIERE_DEFAULT_PROJECT_VERSION;
+        self.premiere_target_version = default_pr;
+        self.rebuild_premiere_version_select(None, default_pr, window, cx);
+        let default_prod = nle_pipeline::PREMIERE_LAST_DENSE_VERSION;
+        self.production_target_version = default_prod;
+        self.rebuild_production_version_select(None, default_prod, window, cx);
         self.output_name_input
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.seq_search_input
@@ -819,6 +1347,9 @@ impl ConverterApp {
         let settings = self.current_settings(cx);
         self.project_epoch = self.project_epoch.wrapping_add(1);
         self.analysis_epoch = self.analysis_epoch.wrapping_add(1);
+        self.downgrade_preview_epoch = self.downgrade_preview_epoch.wrapping_add(1);
+        self.downgrade_preview_loading = false;
+        self.downgrade_preview = None;
         self.analyzing_effects = false;
         let seq_set: HashSet<String> = payload
             .inspection
@@ -843,6 +1374,7 @@ impl ConverterApp {
         }
 
         self.target_format = target_fmt;
+        self.loaded_production = None;
         self.selected_seq_ids = seq_set;
         self.decisions = default_actions;
         self.include_bins = settings.default_include_bins;
@@ -855,7 +1387,13 @@ impl ConverterApp {
         self.extract_bundle_media = settings.default_extract_bundle_media;
         self.effect_filter = EffectFilter::All;
         self.report_severity_filter = None;
-        self.show_missing_media = false;
+        self.show_report_log = false;
+        self.show_media_link_overlay = false;
+        self.media_status_filter = MediaStatusFilter::All;
+        self.media_relink_status.clear();
+        self.media_verify_epoch = self.media_verify_epoch.wrapping_add(1);
+        self.media_verifying = false;
+        self.expanded_info.clear();
         self.report = None;
         self.error_msg = None;
         self.status_toast = None;
@@ -868,6 +1406,8 @@ impl ConverterApp {
         self.seq_search_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.effect_search_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.media_search_input
             .update(cx, |input, cx| input.set_value("", window, cx));
 
         // Reset relink rows when switching projects, then auto-fill defaults if enabled
@@ -888,7 +1428,267 @@ impl ConverterApp {
         self.target_select.update(cx, |state, cx| {
             state.set_selected_value(&target_fmt, window, cx);
         });
+        self.sync_default_premiere_target_version(window, cx);
         self.rebuild_effect_selects(window, cx);
+        self.rebuild_media_timeline_select(window, cx);
+        self.refresh_downgrade_preview(window, cx);
+        self.refresh_media_relink_status(cx);
+        cx.notify();
+    }
+
+    fn apply_loaded_production(
+        &mut self,
+        production: LoadedPremiereProduction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.project_epoch = self.project_epoch.wrapping_add(1);
+        self.analysis_epoch = self.analysis_epoch.wrapping_add(1);
+        self.downgrade_preview_epoch = self.downgrade_preview_epoch.wrapping_add(1);
+        self.downgrade_preview_loading = false;
+        self.downgrade_preview = None;
+        self.analyzing_effects = false;
+        self.loaded = None;
+        self.selected_seq_ids.clear();
+        self.decisions.clear();
+        self.effect_selects.clear();
+        self.effect_subscriptions.clear();
+        self.report = None;
+        self.report_severity_filter = None;
+        self.show_report_log = false;
+        self.show_media_link_overlay = false;
+        self.media_relink_status.clear();
+        self.media_verify_epoch = self.media_verify_epoch.wrapping_add(1);
+        self.media_verifying = false;
+        self.expanded_info.clear();
+        self.error_msg = None;
+        self.status_toast = None;
+        self.active_page = ActivePage::Converter;
+
+        let target_ver = production
+            .version_info
+            .suggested_downgrade_version
+            .unwrap_or(nle_pipeline::PREMIERE_FIRST_PRODUCTION_VERSION);
+        let current_ver = Some(production.version_info.project_version);
+        self.production_target_version = target_ver;
+        self.rebuild_production_version_select(current_ver, target_ver, window, cx);
+        self.loaded_production = Some(production);
+        self.settings_view
+            .update(cx, |v, cx| v.set_has_loaded_project(false, cx));
+        self.refresh_downgrade_preview(window, cx);
+        cx.notify();
+    }
+
+    fn rebuild_premiere_version_select(
+        &mut self,
+        current_version: Option<u32>,
+        selected_version: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let items = premiere_version_items(current_version);
+        let row = items
+            .iter()
+            .position(|item| item.version == selected_version)
+            .unwrap_or(0);
+        let select = cx.new(|cx| {
+            SelectState::new(items, Some(IndexPath::default().row(row)), window, cx)
+        });
+        let sub = cx.subscribe_in(
+            &select,
+            window,
+            |this, _select, event: &SelectEvent<Vec<PremiereVersionItem>>, window, cx| {
+                if let SelectEvent::Confirm(Some(new_ver)) = event
+                    && *new_ver != this.premiere_target_version
+                {
+                    this.premiere_target_version = *new_ver;
+                    this.refresh_downgrade_preview(window, cx);
+                    cx.notify();
+                }
+            },
+        );
+        self.premiere_version_select = select;
+        self._premiere_ver_subscription = sub;
+    }
+
+    fn rebuild_production_version_select(
+        &mut self,
+        current_version: Option<u32>,
+        selected_version: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let items = premiere_production_version_items(current_version);
+        let row = items
+            .iter()
+            .position(|item| item.version == selected_version)
+            .unwrap_or(0);
+        let select = cx.new(|cx| {
+            SelectState::new(items, Some(IndexPath::default().row(row)), window, cx)
+        });
+        let sub = cx.subscribe_in(
+            &select,
+            window,
+            |this, _select, event: &SelectEvent<Vec<PremiereVersionItem>>, window, cx| {
+                if let SelectEvent::Confirm(Some(new_ver)) = event
+                    && *new_ver != this.production_target_version
+                {
+                    this.production_target_version = *new_ver;
+                    this.refresh_downgrade_preview(window, cx);
+                    cx.notify();
+                }
+            },
+        );
+        self.production_version_select = select;
+        self._production_ver_subscription = sub;
+    }
+
+    fn apply_loaded_input(
+        &mut self,
+        input: LoadedInput,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match input {
+            LoadedInput::Project(payload) => self.apply_loaded_project(*payload, window, cx),
+            LoadedInput::PremiereProduction(prod) => {
+                self.apply_loaded_production(prod, window, cx)
+            }
+        }
+    }
+
+    fn sync_default_premiere_target_version(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current_version = self.loaded.as_ref().and_then(|loaded| {
+            (loaded.inspection.source_format == NleFormat::PremierePro)
+                .then_some(loaded.premiere_source_version)
+                .flatten()
+        });
+        let desired = if let Some(src_v) = current_version {
+            nle_pipeline::previous_premiere_release(src_v)
+                .map(|r| r.project_version)
+                .unwrap_or(nle_pipeline::PREMIERE_DEFAULT_PROJECT_VERSION)
+        } else {
+            nle_pipeline::PREMIERE_DEFAULT_PROJECT_VERSION
+        };
+        self.premiere_target_version = desired;
+        self.rebuild_premiere_version_select(current_version, desired, window, cx);
+    }
+
+    /// True when the loaded project is a disk `.prproj` being downgraded to an older Premiere Pro
+    /// version — handled via lossless XML-preserving downgrade instead of IR round-trip.
+    fn is_direct_premiere_downgrade(&self) -> bool {
+        let Some(loaded) = self.loaded.as_ref() else {
+            return false;
+        };
+        loaded.inspection.source_format == NleFormat::PremierePro
+            && self.target_format == NleFormat::PremierePro
+            && loaded.source_path_buf.is_some()
+            && loaded
+                .premiere_source_version
+                .is_some_and(|src_v| self.premiere_target_version < src_v)
+    }
+
+    fn refresh_downgrade_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.downgrade_preview_epoch = self.downgrade_preview_epoch.wrapping_add(1);
+        let epoch = self.downgrade_preview_epoch;
+
+        // Case 1: Premiere Production folder or .prodset loaded
+        if let Some(prod) = self.loaded_production.as_ref() {
+            let target_ver = self.production_target_version;
+            if target_ver >= prod.version_info.project_version
+                || target_ver < nle_pipeline::PREMIERE_FIRST_PRODUCTION_VERSION
+            {
+                self.downgrade_preview_loading = false;
+                self.downgrade_preview = None;
+                cx.notify();
+                return;
+            }
+            let src_path = prod.source_path.clone();
+            self.downgrade_preview_loading = true;
+            cx.notify();
+            cx.spawn_in(window, async move |this, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        backend::preview_premiere_downgrade_path(&src_path, target_ver)
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.downgrade_preview_epoch != epoch {
+                        return;
+                    }
+                    this.downgrade_preview_loading = false;
+                    this.downgrade_preview = res.ok();
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+
+        // Case 2: Direct lossless .prproj downgrade (scan raw XML on disk)
+        if self.is_direct_premiere_downgrade()
+            && let Some(loaded) = self.loaded.as_ref()
+            && let Some(src_path) = loaded.source_path_buf.clone()
+        {
+            let target_ver = self.premiere_target_version;
+            self.downgrade_preview_loading = true;
+            cx.notify();
+            cx.spawn_in(window, async move |this, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        backend::preview_premiere_downgrade_path(&src_path, target_ver)
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.downgrade_preview_epoch != epoch {
+                        return;
+                    }
+                    this.downgrade_preview_loading = false;
+                    this.downgrade_preview = res.ok();
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+
+        // Case 3: Cross-NLE (or demo) export targeting an older Premiere Pro release (< v45)
+        if let Some(loaded) = self.loaded.as_ref()
+            && self.target_format == NleFormat::PremierePro
+            && self.premiere_target_version < nle_pipeline::PREMIERE_DEFAULT_PROJECT_VERSION
+        {
+            let target_ver = self.premiere_target_version;
+            let project_clone = loaded.project.clone();
+            self.downgrade_preview_loading = true;
+            cx.notify();
+            cx.spawn_in(window, async move |this, cx| {
+                let preview = cx
+                    .background_executor()
+                    .spawn(async move {
+                        backend::preview_project_premiere_compatibility(&project_clone, target_ver)
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.downgrade_preview_epoch != epoch {
+                        return;
+                    }
+                    this.downgrade_preview_loading = false;
+                    this.downgrade_preview = Some(preview);
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+
+        self.downgrade_preview_loading = false;
+        self.downgrade_preview = None;
         cx.notify();
     }
 
@@ -1074,7 +1874,7 @@ impl ConverterApp {
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { backend::load_and_inspect_project(&path, requested_target) })
+                .spawn(async move { backend::load_and_inspect_input(&path, requested_target) })
                 .await;
 
             let _ = this.update_in(cx, |this, window, cx| {
@@ -1083,7 +1883,7 @@ impl ConverterApp {
                 match result {
                     Ok(payload) => {
                         this.record_opened_project_path(&remembered_path, cx);
-                        this.apply_loaded_project(payload, window, cx);
+                        this.apply_loaded_input(payload, window, cx);
                         if let Some(msg) = post_toast {
                             this.set_toast(msg, cx);
                         }
@@ -1138,6 +1938,7 @@ impl ConverterApp {
                         "NLE Projects",
                         &[
                             "prproj",
+                            "prodset",
                             "drp",
                             "drt",
                             "fcpbundle",
@@ -1156,7 +1957,7 @@ impl ConverterApp {
                             "nleprojz",
                         ],
                     )
-                    .add_filter("Premiere Pro Project", &["prproj"])
+                    .add_filter("Premiere Pro Project / Production", &["prproj", "prodset"])
                     .add_filter("DaVinci Resolve Project", &["drp", "drt"])
                     .add_filter(
                         "Final Cut Pro Library / XML",
@@ -1191,7 +1992,7 @@ impl ConverterApp {
             let remembered_path = path.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { backend::load_and_inspect_project(&path, requested_target) })
+                .spawn(async move { backend::load_and_inspect_input(&path, requested_target) })
                 .await;
 
             let _ = this.update_in(cx, |this, window, cx| {
@@ -1200,7 +2001,7 @@ impl ConverterApp {
                 match result {
                     Ok(payload) => {
                         this.record_opened_project_path(&remembered_path, cx);
-                        this.apply_loaded_project(payload, window, cx);
+                        this.apply_loaded_input(payload, window, cx);
                     }
                     Err(err) => {
                         this.error_msg = Some(err);
@@ -1230,7 +2031,7 @@ impl ConverterApp {
                 .spawn(async move { last_dir.filter(|p| p.is_dir()) })
                 .await;
             let mut dialog = rfd::AsyncFileDialog::new()
-                .set_title("Open Project Folder / Bundle (Avid Project, .fcpbundle, .fcpxmld, .otiod)");
+                .set_title("Open Project Folder / Bundle (Premiere Production, Avid Project, .fcpbundle, .fcpxmld, .otiod)");
             if let Some(dir) = valid_dir {
                 dialog = dialog.set_directory(dir);
             }
@@ -1249,7 +2050,7 @@ impl ConverterApp {
             let remembered_path = path.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { backend::load_and_inspect_project(&path, requested_target) })
+                .spawn(async move { backend::load_and_inspect_input(&path, requested_target) })
                 .await;
 
             let _ = this.update_in(cx, |this, window, cx| {
@@ -1258,7 +2059,7 @@ impl ConverterApp {
                 match result {
                     Ok(payload) => {
                         this.record_opened_project_path(&remembered_path, cx);
-                        this.apply_loaded_project(payload, window, cx);
+                        this.apply_loaded_input(payload, window, cx);
                     }
                     Err(err) => {
                         this.error_msg = Some(err);
@@ -1305,6 +2106,14 @@ impl ConverterApp {
         if self.busy || self.analyzing_effects {
             return;
         }
+        if self.loaded_production.is_some() {
+            self.on_downgrade_production(window, cx);
+            return;
+        }
+        if self.is_direct_premiere_downgrade() {
+            self.on_direct_premiere_downgrade(window, cx);
+            return;
+        }
         let Some(loaded) = self.loaded.as_ref() else {
             return;
         };
@@ -1342,6 +2151,9 @@ impl ConverterApp {
         let extract_bundle_media = self.extract_bundle_media;
         let source_archive_path = loaded.source_path_buf.clone();
 
+        let premiere_target_version =
+            (target_format == NleFormat::PremierePro).then_some(self.premiere_target_version);
+
         let options = ConversionOptions {
             target_format,
             project_name: Some(effective_name),
@@ -1354,6 +2166,7 @@ impl ConverterApp {
             inject_effect_review_markers: self.inject_fx_markers,
             flatten_nested_and_multicam: self.flatten_nested_and_multicam,
             relink_rules,
+            premiere_target_version,
         };
         let decisions = UserEffectDecisions {
             actions: self.decisions.clone(),
@@ -1481,6 +2294,311 @@ impl ConverterApp {
                             cx.reveal_path(Path::new(&report.output_path));
                         }
                         this.report_severity_filter = None;
+                        this.show_report_log = false;
+                        this.report = Some(report);
+                    }
+                    Err(err) => {
+                        this.error_msg = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn on_direct_premiere_downgrade(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(loaded) = self.loaded.as_ref() else {
+            return;
+        };
+        let Some(src_path) = loaded.source_path_buf.clone() else {
+            return;
+        };
+        let target_ver = self.premiere_target_version;
+        let inspection_clone = loaded.inspection.clone();
+        let edited_name = self.output_name_input.read(cx).value().trim().to_string();
+        let base_name = if edited_name.is_empty() {
+            loaded.inspection.name.clone()
+        } else {
+            edited_name
+        };
+        let safe_stem: String = base_name
+            .chars()
+            .map(|c| if "\\/:*?\"<>|".contains(c) { '_' } else { c })
+            .collect();
+        let safe_stem = safe_stem.trim();
+        let release_tag = nle_pipeline::release_for_project_version(target_ver)
+            .map(|r| r.name.to_string())
+            .unwrap_or_else(|| format!("v{target_ver}"));
+        let default_name = format!(
+            "{}_Premiere_{}.prproj",
+            if safe_stem.is_empty() {
+                "Project"
+            } else {
+                safe_stem
+            },
+            release_tag
+        );
+
+        self.busy = true;
+        self.busy_label = Some("Choose save location...".into());
+        self.error_msg = None;
+        self.status_toast = None;
+        let settings = self.current_settings(cx);
+        let default_dir = src_path
+            .parent()
+            .map(Path::to_path_buf)
+            .or_else(|| settings.last_dir_path());
+        let auto_reveal = settings.auto_reveal_output;
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let valid_dir = cx
+                .background_executor()
+                .spawn(async move { default_dir.filter(|p| p.is_dir()) })
+                .await;
+            let mut dialog = rfd::AsyncFileDialog::new()
+                .set_title("Save Downgraded Premiere Pro Project")
+                .set_file_name(&default_name)
+                .add_filter("Adobe Premiere Pro Project", &["prproj"]);
+            if let Some(dir) = valid_dir {
+                dialog = dialog.set_directory(dir);
+            }
+            let saved = dialog.save_file().await;
+
+            let Some(handle) = saved else {
+                let _ = this.update(cx, |this, cx| {
+                    this.busy = false;
+                    this.busy_label = None;
+                    cx.notify();
+                });
+                return;
+            };
+
+            let chosen_path = handle.path().to_path_buf();
+            let output_path = ensure_file_extension(chosen_path.clone(), &["prproj"], "prproj");
+            let check_src = src_path.clone();
+            let check_out = output_path.clone();
+            let check_chosen = chosen_path.clone();
+            let (same_as_source, appended_ext_exists) = cx
+                .background_executor()
+                .spawn(async move {
+                    let same = nle_pipeline::paths_refer_to_same_file(&check_src, &check_out);
+                    let clobber = check_out != check_chosen && check_out.exists();
+                    (same, clobber)
+                })
+                .await;
+            if same_as_source {
+                let _ = this.update(cx, |this, cx| {
+                    this.busy = false;
+                    this.busy_label = None;
+                    this.error_msg = Some(
+                        "Cannot overwrite the currently open source project file in place. Choose a different output filename."
+                            .into(),
+                    );
+                    cx.notify();
+                });
+                return;
+            }
+            if appended_ext_exists {
+                let _ = this.update(cx, |this, cx| {
+                    this.busy = false;
+                    this.busy_label = None;
+                    this.error_msg = Some(format!(
+                        "Refusing to overwrite existing file '{}' after appending '.prproj'. Choose the file explicitly or pick a different name.",
+                        output_path.display()
+                    ));
+                    cx.notify();
+                });
+                return;
+            }
+
+            let _ = this.update(cx, |this, cx| {
+                this.busy_label = Some(format!(
+                    "Downgrading to {}...",
+                    nle_pipeline::format_premiere_version(target_ver)
+                )
+                .into());
+                cx.notify();
+            });
+
+            let remembered_path = output_path.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    backend::run_direct_premiere_downgrade(
+                        &src_path,
+                        &output_path,
+                        target_ver,
+                        true,
+                        Some(&inspection_clone),
+                    )
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                this.busy_label = None;
+                match result {
+                    Ok(report) => {
+                        this.remember_directory(&remembered_path, cx);
+                        if auto_reveal {
+                            cx.reveal_path(Path::new(&report.output_path));
+                        }
+                        this.report_severity_filter = None;
+                        this.show_report_log = false;
+                        this.report = Some(report);
+                    }
+                    Err(err) => {
+                        this.error_msg = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn on_downgrade_production(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(prod) = self.loaded_production.clone() else {
+            return;
+        };
+        let target_ver = self.production_target_version;
+        if target_ver >= prod.version_info.project_version {
+            self.error_msg = Some(format!(
+                "Select a Premiere Pro version older than {} to downgrade.",
+                prod.version_info.release_label
+            ));
+            cx.notify();
+            return;
+        }
+
+        self.busy = true;
+        self.busy_label = Some("Choose destination...".into());
+        self.error_msg = None;
+        self.status_toast = None;
+        let settings = self.current_settings(cx);
+        let auto_reveal = settings.auto_reveal_output;
+        let src_path = prod.source_path.clone();
+        let is_folder = prod.is_folder;
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let output_opt: Option<PathBuf> = if is_folder {
+                let default_parent = src_path.parent().map(Path::to_path_buf);
+                let valid_dir = cx
+                    .background_executor()
+                    .spawn(async move { default_parent.filter(|p| p.is_dir()) })
+                    .await;
+                let mut dialog = rfd::AsyncFileDialog::new()
+                    .set_title("Choose Parent Folder for Downgraded Premiere Production");
+                if let Some(dir) = valid_dir {
+                    dialog = dialog.set_directory(dir);
+                }
+                dialog.pick_folder().await.map(|h| {
+                    let parent = h.path().to_path_buf();
+                    let suggested = nle_pipeline::default_downgraded_production_dir(
+                        &src_path,
+                        Some(target_ver),
+                    );
+                    let folder_name = suggested
+                        .file_name()
+                        .map(|n| n.to_os_string())
+                        .unwrap_or_else(|| "Production_downgraded".into());
+                    let mut candidate = parent.join(&folder_name);
+                    if candidate.exists() {
+                        let base = folder_name.to_string_lossy();
+                        for n in 1u32.. {
+                            let next = parent.join(format!("{base}-{n}"));
+                            if !next.exists() {
+                                candidate = next;
+                                break;
+                            }
+                        }
+                    }
+                    candidate
+                })
+            } else {
+                let suggested =
+                    nle_pipeline::default_downgraded_prodset_path(&src_path, Some(target_ver));
+                let default_name = suggested
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Production_downgraded.prodset")
+                    .to_string();
+                let default_dir = src_path.parent().map(Path::to_path_buf);
+                let valid_dir = cx
+                    .background_executor()
+                    .spawn(async move { default_dir.filter(|p| p.is_dir()) })
+                    .await;
+                let mut dialog = rfd::AsyncFileDialog::new()
+                    .set_title("Save Downgraded Production Settings (.prodset)")
+                    .set_file_name(&default_name)
+                    .add_filter("Premiere Production Settings", &["prodset"]);
+                if let Some(dir) = valid_dir {
+                    dialog = dialog.set_directory(dir);
+                }
+                dialog.save_file().await.map(|h| {
+                    ensure_file_extension(h.path().to_path_buf(), &["prodset"], "prodset")
+                })
+            };
+
+            let Some(output_path) = output_opt else {
+                let _ = this.update(cx, |this, cx| {
+                    this.busy = false;
+                    this.busy_label = None;
+                    cx.notify();
+                });
+                return;
+            };
+
+            if nle_pipeline::paths_refer_to_same_file(&src_path, &output_path) {
+                let _ = this.update(cx, |this, cx| {
+                    this.busy = false;
+                    this.busy_label = None;
+                    this.error_msg = Some(
+                        "Cannot overwrite the source Production in place. Choose a different destination."
+                            .into(),
+                    );
+                    cx.notify();
+                });
+                return;
+            }
+
+            let _ = this.update(cx, |this, cx| {
+                this.busy_label = Some(format!(
+                    "Downgrading Production to {}...",
+                    nle_pipeline::format_premiere_version(target_ver)
+                )
+                .into());
+                cx.notify();
+            });
+
+            let remembered_path = output_path.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    backend::run_direct_premiere_downgrade(
+                        &src_path,
+                        &output_path,
+                        target_ver,
+                        !is_folder,
+                        None,
+                    )
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                this.busy_label = None;
+                match result {
+                    Ok(report) => {
+                        this.remember_directory(&remembered_path, cx);
+                        if auto_reveal {
+                            cx.reveal_path(Path::new(&report.output_path));
+                        }
+                        this.report_severity_filter = None;
+                        this.show_report_log = false;
                         this.report = Some(report);
                     }
                     Err(err) => {
@@ -1673,88 +2791,72 @@ impl ConverterApp {
         .detach();
     }
 
-    fn render_topbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_topbar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let show_hints = self.current_settings(cx).show_shortcut_hints;
         let in_settings = self.active_page == ActivePage::Settings;
+        let right_pad = if cfg!(target_os = "macos") {
+            px(12.)
+        } else {
+            px(8.)
+        };
 
-        h_flex()
-            .w_full()
-            .items_center()
-            .justify_between()
-            .px(px(22.))
-            .py(px(14.))
+        TitleBar::new()
+            .h(px(40.))
             .bg(rgb(theme::SURFACE))
-            .border_b_1()
             .border_color(rgb(theme::BORDER))
-            .gap(px(16.))
+            .when(cfg!(target_os = "macos") && window.is_fullscreen(), |tb| {
+                tb.pl(px(14.))
+            })
             .child(
                 h_flex()
                     .id("topbar-brand")
                     .items_center()
-                    .gap(px(12.))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if this.active_page == ActivePage::Settings {
-                            this.settings_view
-                                .update(cx, |view, cx| view.flush_pending_settings(cx));
-                            this.active_page = ActivePage::Converter;
-                            window.focus(&this.focus_handle, cx);
-                            cx.notify();
-                        } else {
-                            open_about_window(cx);
-                        }
-                    }))
+                    .gap(px(8.))
                     .child(
                         img(assets::APP_ICON_ASSET)
-                            .w(px(36.))
-                            .h(px(36.))
-                            .rounded(px(8.)),
+                            .w(px(20.))
+                            .h(px(20.))
+                            .rounded(px(5.)),
                     )
                     .child(
-                        v_flex()
-                            .child(
-                                div()
-                                    .text_size(px(15.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(theme::TEXT))
-                                    .child("Aagedal NLE Project Converter"),
-                            )
-                            .child(
-                                div().text_xs().text_color(rgb(theme::MUTED)).child(
-                                    "Direct Native Project Conversion",
-                                ),
-                            ),
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::TEXT))
+                            .child("Aagedal NLE Project Converter"),
                     ),
             )
             .child(
                 h_flex()
                     .items_center()
-                    .gap(px(8.))
-                    .when(!in_settings && self.loaded.is_some(), |row| {
-                        row.child(
-                            h_flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .child(
-                                    Button::new("topbar-open")
-                                        .icon(IconName::FolderOpen)
-                                        .label("Open Project...")
-                                        .disabled(self.busy)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.on_open_file(window, cx);
-                                        })),
-                                )
-                                .when(show_hints, |el| {
-                                    el.when_some(
-                                        shortcut_hint_badge(OPEN_PROJECT_KEYSTROKE),
-                                        |el, kbd| el.child(kbd),
-                                    )
-                                }),
-                        )
-                    })
+                    .gap(px(6.))
+                    .pr(right_pad)
+                    .when(
+                        !in_settings
+                            && (self.loaded.is_some() || self.loaded_production.is_some()),
+                        |row| {
+                            row.child(
+                                Button::new("topbar-open")
+                                    .small()
+                                    .icon(IconName::FolderOpen)
+                                    .label("Open Project...")
+                                    .disabled(self.busy)
+                                    .when(show_hints, |btn| {
+                                        btn.when_some(
+                                            shortcut_hint_badge(OPEN_PROJECT_KEYSTROKE, false),
+                                            |btn, kbd| btn.child(kbd),
+                                        )
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.on_open_file(window, cx);
+                                    })),
+                            )
+                        },
+                    )
                     .when(in_settings, |row| {
                         row.child(
                             Button::new("topbar-back-converter")
+                                .small()
                                 .primary()
                                 .icon(IconName::ArrowLeft)
                                 .label("Back to Converter")
@@ -1768,29 +2870,27 @@ impl ConverterApp {
                         )
                     })
                     .child(
-                        h_flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                Button::new("topbar-settings")
-                                    .icon(IconName::Settings)
-                                    .label("Settings")
-                                    .selected(in_settings)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.toggle_settings(cx);
-                                        if this.active_page == ActivePage::Converter {
-                                            window.focus(&this.focus_handle, cx);
-                                        }
-                                    })),
-                            )
-                            .when(show_hints && !in_settings, |el| {
-                                el.when_some(shortcut_hint_badge(SETTINGS_KEYSTROKE), |el, kbd| {
-                                    el.child(kbd)
-                                })
-                            }),
+                        Button::new("topbar-settings")
+                            .small()
+                            .icon(IconName::Settings)
+                            .label("Settings")
+                            .selected(in_settings)
+                            .when(show_hints && !in_settings, |btn| {
+                                btn.when_some(
+                                    shortcut_hint_badge(SETTINGS_KEYSTROKE, false),
+                                    |btn, kbd| btn.child(kbd),
+                                )
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_settings(cx);
+                                if this.active_page == ActivePage::Converter {
+                                    window.focus(&this.focus_handle, cx);
+                                }
+                            })),
                     )
                     .child(
                         Button::new("topbar-about")
+                            .small()
                             .icon(IconName::Info)
                             .tooltip("About Aagedal NLE Project Converter")
                             .on_click(|_, _, cx| {
@@ -1798,6 +2898,32 @@ impl ConverterApp {
                             }),
                     ),
             )
+    }
+
+    fn toggle_info(&mut self, key: &str, cx: &mut Context<Self>) {
+        if !self.expanded_info.remove(key) {
+            self.expanded_info.insert(key.to_string());
+        }
+        cx.notify();
+    }
+
+    fn is_info_open(&self, key: &str) -> bool {
+        self.expanded_info.contains(key)
+    }
+
+    fn render_info_callout(&self, text: impl Into<SharedString>) -> Div {
+        div()
+            .w_full()
+            .min_w_0()
+            .px(px(12.))
+            .py(px(8.))
+            .rounded(px(8.))
+            .bg(rgb(theme::SURFACE_2))
+            .border_1()
+            .border_color(rgb(theme::BORDER))
+            .text_xs()
+            .text_color(rgb(theme::MUTED))
+            .child(text.into())
     }
 
     fn render_banners(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -1826,10 +2952,11 @@ impl ConverterApp {
                         div()
                             .w(px(8.))
                             .h(px(8.))
+                            .flex_shrink_0()
                             .rounded_full()
                             .bg(rgb(theme::ACCENT_HOVER)),
                     )
-                    .child(label)
+                    .child(div().flex_1().min_w_0().child(label))
                     .into_any_element(),
             );
         }
@@ -1849,7 +2976,7 @@ impl ConverterApp {
                     .border_color(theme::color_alpha(theme::RED, 0.45))
                     .text_color(rgb(theme::RED_BANNER_TEXT))
                     .text_sm()
-                    .child(div().flex_1().child(err.clone()))
+                    .child(div().flex_1().min_w_0().child(err.clone()))
                     .child(
                         Button::new("dismiss-err")
                             .small()
@@ -1878,7 +3005,7 @@ impl ConverterApp {
                     .border_color(theme::color_alpha(theme::GREEN, 0.45))
                     .text_color(rgb(theme::GREEN_BANNER_TEXT))
                     .text_sm()
-                    .child(div().flex_1().child(msg.clone()))
+                    .child(div().flex_1().min_w_0().child(msg.clone()))
                     .child(
                         Button::new("dismiss-toast")
                             .small()
@@ -2052,14 +3179,13 @@ impl ConverterApp {
                             .text_color(rgb(theme::MUTED))
                             .text_center()
                             .child(
-                                "Premiere Pro · DaVinci Resolve · Final Cut Pro · Avid · Kdenlive · OTIO · XML · EDL · AAF",
+                                "Premiere Pro (+ Productions) · DaVinci Resolve · Final Cut Pro · Avid · Kdenlive · OTIO · XML · EDL · AAF",
                             ),
                     )
                     .child(
                         h_flex()
                             .items_center()
                             .justify_center()
-                            .gap(px(8.))
                             .pt(px(10.))
                             .child(
                                 Button::new("hero-open")
@@ -2067,16 +3193,16 @@ impl ConverterApp {
                                     .icon(IconName::FolderOpen)
                                     .label("Open Project...")
                                     .disabled(self.busy)
+                                    .when(show_hints, |btn| {
+                                        btn.when_some(
+                                            shortcut_hint_badge(OPEN_PROJECT_KEYSTROKE, true),
+                                            |btn, kbd| btn.child(kbd),
+                                        )
+                                    })
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.on_open_file(window, cx);
                                     })),
-                            )
-                            .when(show_hints, |el| {
-                                el.when_some(
-                                    shortcut_hint_badge(OPEN_PROJECT_KEYSTROKE),
-                                    |el, kbd| el.child(kbd),
-                                )
-                            }),
+                            ),
                     ),
             )
             .when_some(recent_card, |col, card| col.child(card))
@@ -2127,70 +3253,106 @@ impl ConverterApp {
             .filter(|m| m.severity == Severity::Error)
             .count();
         let sev_filter = self.report_severity_filter;
+        let show_log = self.show_report_log;
+
+        let log_btn_label: SharedString = if show_log {
+            "Hide Log".into()
+        } else if err_count > 0 && warn_count > 0 {
+            format!("Show Log ({err_count} err, {warn_count} warn)").into()
+        } else if err_count > 0 {
+            format!(
+                "Show Log ({err_count} error{})",
+                if err_count == 1 { "" } else { "s" }
+            )
+            .into()
+        } else if warn_count > 0 {
+            format!(
+                "Show Log ({warn_count} warning{})",
+                if warn_count == 1 { "" } else { "s" }
+            )
+            .into()
+        } else {
+            "Show Log".into()
+        };
 
         v_flex()
             .w_full()
             .bg(rgb(theme::SURFACE))
             .border_1()
-            .border_color(theme::color_alpha(theme::GREEN, 0.5))
+            .border_color(theme::color_alpha(theme::GREEN, 0.65))
             .rounded(px(12.))
-            .px(px(18.))
-            .py(px(16.))
-            .gap(px(12.))
+            .overflow_hidden()
             .child(
                 h_flex()
+                    .w_full()
                     .items_center()
                     .justify_between()
                     .flex_wrap()
                     .gap(px(12.))
+                    .px(px(18.))
+                    .py(px(14.))
+                    .bg(theme::color_alpha(theme::GREEN, 0.12))
+                    .border_b_1()
+                    .border_color(theme::color_alpha(theme::GREEN, 0.24))
                     .child(
-                        v_flex()
+                        h_flex()
                             .flex_1()
                             .min_w_0()
-                            .gap(px(4.))
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .flex_wrap()
-                                    .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(theme::GREEN_TEXT))
-                                            .child("Conversion Complete"),
-                                    )
-                                    .when(warn_count > 0, |row| {
-                                        row.child(theme::pill(
-                                            format!("{warn_count} warning(s)"),
-                                            PillTone::Amber,
-                                        ))
-                                    })
-                                    .when(err_count > 0, |row| {
-                                        row.child(theme::pill(
-                                            format!("{err_count} error(s)"),
-                                            PillTone::Red,
-                                        ))
-                                    }),
-                            )
+                            .items_center()
+                            .gap(px(12.))
                             .child(
                                 div()
-                                    .font_family(mono.clone())
-                                    .text_xs()
-                                    .text_color(rgb(theme::MUTED))
-                                    .child(rep.output_path.clone()),
+                                    .w(px(28.))
+                                    .h(px(28.))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(theme::color_alpha(theme::GREEN, 0.24))
+                                    .border_1()
+                                    .border_color(theme::color_alpha(theme::GREEN, 0.55))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(rgb(theme::GREEN_TEXT))
+                                    .child(Icon::new(IconName::Check).small()),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_size(px(17.))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(theme::GREEN_BANNER_TEXT))
+                                            .child("Conversion Complete"),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .font_family(mono.clone())
+                                            .text_xs()
+                                            .text_color(rgb(theme::MUTED))
+                                            .child(rep.output_path.clone()),
+                                    ),
                             ),
                     )
                     .child(
                         h_flex()
+                            .items_center()
                             .gap(px(8.))
+                            .flex_shrink_0()
                             .when(!rep.messages.is_empty(), |row| {
                                 row.child(
-                                    Button::new("report-copy-log")
+                                    Button::new("report-toggle-log")
                                         .small()
-                                        .label("Copy Log")
+                                        .icon(IconName::SquareTerminal)
+                                        .selected(show_log)
+                                        .label(log_btn_label)
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.trigger_copy_conversion_log(cx);
+                                            this.show_report_log = !this.show_report_log;
+                                            cx.notify();
                                         })),
                                 )
                             })
@@ -2207,177 +3369,247 @@ impl ConverterApp {
                                 cx.listener(|this, _, _, cx| {
                                     this.report = None;
                                     this.report_severity_filter = None;
+                                    this.show_report_log = false;
                                     cx.notify();
                                 }),
                             )),
                     ),
             )
             .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap(px(8.))
-                    .child(self.stat_box(rep.sequences_converted.to_string(), "Sequences", &mono))
-                    .child(self.stat_box(
-                        rep.video_clips_converted.to_string(),
-                        "Video Clips",
-                        &mono,
-                    ))
-                    .child(self.stat_box(
-                        rep.audio_clips_converted.to_string(),
-                        "Audio Clips",
-                        &mono,
-                    ))
-                    .child(self.stat_box(rep.bins_created.to_string(), "Bins", &mono))
-                    .child(self.stat_box(
-                        rep.grades_attached.to_string(),
-                        if rep.target_format == NleFormat::DaVinciResolve {
-                            "DRX Grades"
-                        } else {
-                            "Color Grades"
-                        },
-                        &mono,
-                    ))
-                    .child(self.stat_box(rep.markers_written.to_string(), "Markers", &mono))
-                    .child(self.stat_box(
-                        rep.effect_markers_injected.to_string(),
-                        "FX Markers",
-                        &mono,
-                    )),
-            )
-            .when(!rep.messages.is_empty(), |panel| {
-                let filtered_entries: Vec<_> = rep
-                    .messages
-                    .iter()
-                    .filter(|m| sev_filter.is_none_or(|s| m.severity == s))
-                    .enumerate()
-                    .map(|(idx, m)| {
-                        let color = match m.severity {
-                            Severity::Info => rgb(theme::INFO_LOG),
-                            Severity::Warning => rgb(theme::AMBER_TEXT),
-                            Severity::Error => rgb(theme::RED_TEXT),
-                        };
-                        let prefix = match (&m.sequence, &m.clip) {
-                            (Some(s), Some(c)) => format!("[{s} · {c}] "),
-                            (Some(s), None) => format!("[{s}] "),
-                            _ => String::new(),
-                        };
-                        div()
-                            .id(("log-entry", idx))
-                            .py(px(3.))
-                            .border_b_1()
-                            .border_color(theme::color_alpha(0xffffff, 0.04))
-                            .font_family(mono.clone())
-                            .text_xs()
-                            .text_color(color)
-                            .child(format!("{}{} ({})", prefix, m.message, m.code))
-                    })
-                    .collect();
-
-                panel
-                    .when(warn_count > 0 || err_count > 0, |panel| {
-                        panel.child(
-                            h_flex()
-                                .flex_wrap()
-                                .gap(px(6.))
-                                .child(
-                                    div()
-                                        .id("log-filter-all")
-                                        .cursor_pointer()
-                                        .rounded(px(999.))
-                                        .border_1()
-                                        .border_color(if sev_filter.is_none() {
-                                            theme::color_alpha(theme::ACCENT, 1.0)
-                                        } else {
-                                            theme::color_alpha(0xffffff, 0.0)
-                                        })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.report_severity_filter = None;
-                                            cx.notify();
-                                        }))
-                                        .child(theme::pill(
-                                            format!("All ({})", rep.messages.len()),
-                                            PillTone::Neutral,
-                                        )),
-                                )
-                                .when(warn_count > 0, |row| {
-                                    row.child(
-                                        div()
-                                            .id("log-filter-warn")
-                                            .cursor_pointer()
-                                            .rounded(px(999.))
-                                            .border_1()
-                                            .border_color(if sev_filter == Some(Severity::Warning) {
-                                                theme::color_alpha(theme::AMBER, 1.0)
-                                            } else {
-                                                theme::color_alpha(0xffffff, 0.0)
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.report_severity_filter =
-                                                    if this.report_severity_filter
-                                                        == Some(Severity::Warning)
-                                                    {
-                                                        None
-                                                    } else {
-                                                        Some(Severity::Warning)
-                                                    };
-                                                cx.notify();
-                                            }))
-                                            .child(theme::pill(
-                                                format!("Warnings ({warn_count})"),
-                                                PillTone::Amber,
-                                            )),
-                                    )
-                                })
-                                .when(err_count > 0, |row| {
-                                    row.child(
-                                        div()
-                                            .id("log-filter-err")
-                                            .cursor_pointer()
-                                            .rounded(px(999.))
-                                            .border_1()
-                                            .border_color(if sev_filter == Some(Severity::Error) {
-                                                theme::color_alpha(theme::RED, 1.0)
-                                            } else {
-                                                theme::color_alpha(0xffffff, 0.0)
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.report_severity_filter =
-                                                    if this.report_severity_filter
-                                                        == Some(Severity::Error)
-                                                    {
-                                                        None
-                                                    } else {
-                                                        Some(Severity::Error)
-                                                    };
-                                                cx.notify();
-                                            }))
-                                            .child(theme::pill(
-                                                format!("Errors ({err_count})"),
-                                                PillTone::Red,
-                                            )),
-                                    )
-                                }),
-                        )
-                    })
+                v_flex()
+                    .w_full()
+                    .px(px(18.))
+                    .py(px(14.))
+                    .gap(px(12.))
                     .child(
-                        div()
-                            .w_full()
-                            .max_h(px(220.))
-                            .bg(rgb(theme::BG))
-                            .border_1()
-                            .border_color(rgb(theme::BORDER))
-                            .rounded(px(8.))
-                            .px(px(12.))
-                            .py(px(10.))
-                            .child(
-                                v_flex()
-                                    .id("report-log-scroll")
-                                    .max_h(px(198.))
-                                    .overflow_y_scrollbar()
-                                    .children(filtered_entries),
-                            ),
+                        h_flex()
+                            .flex_wrap()
+                            .gap(px(8.))
+                            .child(self.stat_box(
+                                rep.sequences_converted.to_string(),
+                                "Sequences",
+                                &mono,
+                            ))
+                            .child(self.stat_box(
+                                rep.video_clips_converted.to_string(),
+                                "Video Clips",
+                                &mono,
+                            ))
+                            .child(self.stat_box(
+                                rep.audio_clips_converted.to_string(),
+                                "Audio Clips",
+                                &mono,
+                            ))
+                            .child(self.stat_box(rep.bins_created.to_string(), "Bins", &mono))
+                            .child(self.stat_box(
+                                rep.grades_attached.to_string(),
+                                if rep.target_format == NleFormat::DaVinciResolve {
+                                    "DRX Grades"
+                                } else {
+                                    "Color Grades"
+                                },
+                                &mono,
+                            ))
+                            .child(self.stat_box(
+                                rep.markers_written.to_string(),
+                                "Markers",
+                                &mono,
+                            ))
+                            .child(self.stat_box(
+                                rep.effect_markers_injected.to_string(),
+                                "FX Markers",
+                                &mono,
+                            )),
                     )
-            })
+                    .when(show_log && !rep.messages.is_empty(), |panel| {
+                        let filtered_entries: Vec<_> = rep
+                            .messages
+                            .iter()
+                            .filter(|m| sev_filter.is_none_or(|s| m.severity == s))
+                            .enumerate()
+                            .map(|(idx, m)| {
+                                let color = match m.severity {
+                                    Severity::Info => rgb(theme::INFO_LOG),
+                                    Severity::Warning => rgb(theme::AMBER_TEXT),
+                                    Severity::Error => rgb(theme::RED_TEXT),
+                                };
+                                let prefix = match (&m.sequence, &m.clip) {
+                                    (Some(s), Some(c)) => format!("[{s} · {c}] "),
+                                    (Some(s), None) => format!("[{s}] "),
+                                    _ => String::new(),
+                                };
+                                div()
+                                    .id(("log-entry", idx))
+                                    .py(px(3.))
+                                    .border_b_1()
+                                    .border_color(theme::color_alpha(0xffffff, 0.04))
+                                    .font_family(mono.clone())
+                                    .text_xs()
+                                    .text_color(color)
+                                    .child(format!("{}{} ({})", prefix, m.message, m.code))
+                            })
+                            .collect();
+
+                        panel
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .flex_wrap()
+                                    .gap(px(8.))
+                                    .child(
+                                        h_flex()
+                                            .flex_wrap()
+                                            .gap(px(6.))
+                                            .when(warn_count > 0 || err_count > 0, |row| {
+                                                row.child(
+                                                    div()
+                                                        .id("log-filter-all")
+                                                        .cursor_pointer()
+                                                        .rounded(px(999.))
+                                                        .border_1()
+                                                        .border_color(if sev_filter.is_none() {
+                                                            theme::color_alpha(theme::ACCENT, 1.0)
+                                                        } else {
+                                                            theme::color_alpha(0xffffff, 0.0)
+                                                        })
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.report_severity_filter = None;
+                                                            cx.notify();
+                                                        }))
+                                                        .child(theme::pill(
+                                                            format!("All ({})", rep.messages.len()),
+                                                            PillTone::Neutral,
+                                                        )),
+                                                )
+                                                .when(warn_count > 0, |row| {
+                                                    row.child(
+                                                        div()
+                                                            .id("log-filter-warn")
+                                                            .cursor_pointer()
+                                                            .rounded(px(999.))
+                                                            .border_1()
+                                                            .border_color(
+                                                                if sev_filter
+                                                                    == Some(Severity::Warning)
+                                                                {
+                                                                    theme::color_alpha(
+                                                                        theme::AMBER,
+                                                                        1.0,
+                                                                    )
+                                                                } else {
+                                                                    theme::color_alpha(
+                                                                        0xffffff, 0.0,
+                                                                    )
+                                                                },
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.report_severity_filter =
+                                                                        if this
+                                                                            .report_severity_filter
+                                                                            == Some(
+                                                                                Severity::Warning,
+                                                                            )
+                                                                        {
+                                                                            None
+                                                                        } else {
+                                                                            Some(Severity::Warning)
+                                                                        };
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .child(theme::pill(
+                                                                format!("Warnings ({warn_count})"),
+                                                                PillTone::Amber,
+                                                            )),
+                                                    )
+                                                })
+                                                .when(err_count > 0, |row| {
+                                                    row.child(
+                                                        div()
+                                                            .id("log-filter-err")
+                                                            .cursor_pointer()
+                                                            .rounded(px(999.))
+                                                            .border_1()
+                                                            .border_color(
+                                                                if sev_filter
+                                                                    == Some(Severity::Error)
+                                                                {
+                                                                    theme::color_alpha(
+                                                                        theme::RED,
+                                                                        1.0,
+                                                                    )
+                                                                } else {
+                                                                    theme::color_alpha(
+                                                                        0xffffff, 0.0,
+                                                                    )
+                                                                },
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.report_severity_filter =
+                                                                        if this
+                                                                            .report_severity_filter
+                                                                            == Some(Severity::Error)
+                                                                        {
+                                                                            None
+                                                                        } else {
+                                                                            Some(Severity::Error)
+                                                                        };
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .child(theme::pill(
+                                                                format!("Errors ({err_count})"),
+                                                                PillTone::Red,
+                                                            )),
+                                                    )
+                                                })
+                                            })
+                                            .when(warn_count == 0 && err_count == 0, |row| {
+                                                row.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgb(theme::MUTED))
+                                                        .child(format!(
+                                                            "Conversion Log ({} entries)",
+                                                            rep.messages.len()
+                                                        )),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("report-copy-log")
+                                            .small()
+                                            .label("Copy Log")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.trigger_copy_conversion_log(cx);
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .max_h(px(220.))
+                                    .bg(rgb(theme::BG))
+                                    .border_1()
+                                    .border_color(rgb(theme::BORDER))
+                                    .rounded(px(8.))
+                                    .px(px(12.))
+                                    .py(px(10.))
+                                    .child(
+                                        v_flex()
+                                            .id("report-log-scroll")
+                                            .max_h(px(198.))
+                                            .overflow_y_scrollbar()
+                                            .children(filtered_entries),
+                                    ),
+                            )
+                    }),
+            )
     }
 
     fn render_sticky_convert_bar(
@@ -2387,20 +3619,31 @@ impl ConverterApp {
     ) -> impl IntoElement {
         let insp = &loaded.inspection;
         let mono = cx.theme().mono_font_family.clone();
-        let color_label = insp
-            .working_color_space
-            .clone()
-            .unwrap_or_else(|| "Rec. 709 / Default".into());
 
+        let direct_downgrade = self.is_direct_premiere_downgrade();
         let convert_label: SharedString = if self.busy {
             self.busy_label
                 .clone()
                 .unwrap_or_else(|| "Converting...".into())
+        } else if direct_downgrade {
+            "Downgrade & Save...".into()
         } else {
             "Convert & Save...".into()
         };
 
         let same_format = insp.source_format == self.target_format;
+        let source_badge = if let Some(ver) = &insp.source_version {
+            if ver
+                .to_ascii_lowercase()
+                .starts_with(&insp.source_format.short_name().to_ascii_lowercase())
+            {
+                ver.clone()
+            } else {
+                format!("{} · {}", insp.source_format.short_name(), ver)
+            }
+        } else {
+            insp.source_format.display_name().to_string()
+        };
 
         div()
             .w_full()
@@ -2410,101 +3653,145 @@ impl ConverterApp {
             .px(px(22.))
             .py(px(12.))
             .child(
-                h_flex()
+                v_flex()
                     .w_full()
                     .max_w(px(1320.))
                     .mx_auto()
-                    .items_center()
-                    .justify_between()
-                    .flex_wrap()
-                    .gap(px(12.))
+                    .gap(px(8.))
                     .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w(px(280.))
-                            .gap(px(5.))
+                        h_flex()
+                            .w_full()
+                            .items_start()
+                            .justify_between()
+                            .flex_wrap()
+                            .gap(px(12.))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w(px(260.))
+                                    .gap(px(6.))
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .gap(px(8.))
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap(px(8.))
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(rgb(theme::MUTED))
+                                                            .child("Export name:"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w(px(220.))
+                                                            .child(
+                                                                Input::new(&self.output_name_input)
+                                                                    .small(),
+                                                            ),
+                                                    ),
+                                            )
+                                            .child(theme::pill(source_badge, PillTone::Purple))
+                                            .when(same_format && !direct_downgrade, |row| {
+                                                row.child(theme::pill(
+                                                    "Same as Source Format",
+                                                    PillTone::Amber,
+                                                ))
+                                            }),
+                                    ),
+                            )
                             .child(
                                 h_flex()
-                                    .items_center()
+                                    .items_start()
                                     .flex_wrap()
                                     .gap(px(8.))
                                     .child(
-                                        div()
-                                            .w(px(240.))
-                                            .child(Input::new(&self.output_name_input).small()),
+                                        v_flex()
+                                            .gap(px(6.))
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap(px(8.))
+                                                    .child(
+                                                        div()
+                                                            .w(px(68.))
+                                                            .text_right()
+                                                            .text_xs()
+                                                            .text_color(rgb(theme::MUTED))
+                                                            .child("Convert to:"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w(px(260.))
+                                                            .child(Select::new(&self.target_select)),
+                                                    ),
+                                            )
+                                            .when(self.target_format == NleFormat::PremierePro, |col| {
+                                                col.child(
+                                                    h_flex()
+                                                        .items_center()
+                                                        .gap(px(8.))
+                                                        .child(
+                                                            div()
+                                                                .w(px(68.))
+                                                                .text_right()
+                                                                .text_xs()
+                                                                .text_color(rgb(theme::MUTED))
+                                                                .child("Version:"),
+                                                        )
+                                                        .child(
+                                                            div().w(px(260.)).child(Select::new(
+                                                                &self.premiere_version_select,
+                                                            )),
+                                                        ),
+                                                )
+                                            }),
                                     )
-                                    .child(theme::pill(
-                                        insp.source_format.display_name(),
-                                        PillTone::Purple,
-                                    ))
-                                    .child(theme::pill(
-                                        format!("Color: {color_label}"),
-                                        PillTone::Neutral,
-                                    ))
-                                    .when(same_format, |row| {
-                                        row.child(theme::pill(
-                                            "Same as Source Format",
-                                            PillTone::Amber,
-                                        ))
-                                    }),
-                            )
-                            .when_some(insp.source_path.clone(), |el, path| {
-                                el.child(
-                                    div()
-                                        .font_family(mono.clone())
-                                        .text_xs()
-                                        .text_color(rgb(theme::MUTED))
-                                        .child(path),
-                                )
-                            }),
-                    )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .flex_wrap()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(theme::MUTED))
-                                    .child("Convert to:"),
-                            )
-                            .child(div().w(px(260.)).child(Select::new(&self.target_select)))
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap(px(6.))
                                     .child(
                                         Button::new("convert-btn")
                                             .primary()
                                             .label(convert_label)
                                             .disabled(
                                                 self.busy
-                                                    || self.analyzing_effects
-                                                    || self.selected_seq_ids.is_empty(),
+                                                    || (!direct_downgrade
+                                                        && (self.analyzing_effects
+                                                            || self.selected_seq_ids.is_empty())),
                                             )
+                                            .when(self.current_settings(cx).show_shortcut_hints, |btn| {
+                                                btn.when_some(
+                                                    shortcut_hint_badge(CONVERT_KEYSTROKE, true),
+                                                    |btn, kbd| btn.child(kbd),
+                                                )
+                                            })
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.on_convert(window, cx);
                                             })),
                                     )
-                                    .when(self.current_settings(cx).show_shortcut_hints, |el| {
-                                        el.when_some(
-                                            shortcut_hint_badge(CONVERT_KEYSTROKE),
-                                            |el, kbd| el.child(kbd),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                Button::new("close-project-btn")
-                                    .small()
-                                    .label("Close")
-                                    .tooltip("Close current project and return to start screen")
-                                    .disabled(self.busy)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.trigger_close_project(window, cx);
-                                    })),
+                                    .child(
+                                        Button::new("close-project-btn")
+                                            .label("Close")
+                                            .tooltip("Close current project and return to start screen")
+                                            .disabled(self.busy)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.trigger_close_project(window, cx);
+                                            })),
+                                    ),
                             ),
-                    ),
+                    )
+                    .when_some(insp.source_path.clone(), |col, path| {
+                        col.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .font_family(mono.clone())
+                                .text_xs()
+                                .text_color(rgb(theme::MUTED))
+                                .child(path),
+                        )
+                    }),
             )
     }
 
@@ -2532,10 +3819,13 @@ impl ConverterApp {
         let sequence_rows = filtered_seqs.into_iter().map(|(idx, seq)| {
             let sid = seq.id.clone();
             let is_selected = self.selected_seq_ids.contains(&sid);
-            let specs_line1 = format!(
+            let mut specs_line1 = format!(
                 "{}×{} · {} fps · {}",
                 seq.width, seq.height, seq.fps_label, seq.duration_tc
             );
+            if let Some(cs) = seq.color_space.as_deref().filter(|s| !s.trim().is_empty()) {
+                specs_line1.push_str(&format!(" · {cs}"));
+            }
             let mut specs_line2 = format!(
                 "V:{} ({} clips) · A:{} ({} clips) · {} mk · {} fx",
                 seq.video_track_count,
@@ -2567,15 +3857,21 @@ impl ConverterApp {
                 ));
             }
             let kind_badge = match seq.kind {
-                SequenceKind::CompoundClip => Some(theme::pill("Compound", PillTone::Cyan)),
-                SequenceKind::MulticamClip => Some(theme::pill("Multicam", PillTone::Purple)),
+                SequenceKind::CompoundClip => {
+                    Some(theme::pill("Compound", PillTone::Cyan).flex_shrink_0())
+                }
+                SequenceKind::MulticamClip => {
+                    Some(theme::pill("Multicam", PillTone::Purple).flex_shrink_0())
+                }
                 SequenceKind::Timeline => None,
             };
 
             let sid_text = sid.clone();
+            let full_seq_name = seq.name.clone();
             h_flex()
                 .id(("seq-row", idx))
                 .w_full()
+                .overflow_hidden()
                 .items_start()
                 .gap(px(10.))
                 .px(px(12.))
@@ -2614,20 +3910,30 @@ impl ConverterApp {
                         }))
                         .child(
                             h_flex()
+                                .w_full()
+                                .min_w_0()
                                 .items_center()
-                                .flex_wrap()
                                 .gap(px(6.))
                                 .child(
                                     div()
+                                        .id(("seq-name", idx))
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
                                         .text_sm()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(theme::TEXT))
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(full_seq_name.clone()).build(window, cx)
+                                        })
                                         .child(seq.name.clone()),
                                 )
                                 .when_some(kind_badge, |row, badge| row.child(badge)),
                         )
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .font_family(mono.clone())
                                 .text_xs()
                                 .text_color(rgb(theme::MUTED))
@@ -2635,6 +3941,8 @@ impl ConverterApp {
                         )
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .font_family(mono.clone())
                                 .text_xs()
                                 .text_color(rgb(theme::MUTED))
@@ -2666,75 +3974,74 @@ impl ConverterApp {
                     .child(self.stat_box(insp.bin_count.to_string(), "Bins", &mono))
                     .child(self.stat_box(insp.media_count.to_string(), "Media", &mono)),
             )
-            .when(insp.missing_media_count > 0, |panel| {
-                let missing_items: Vec<_> = insp
-                    .media_preview
-                    .iter()
-                    .filter(|m| !m.exists_on_disk)
-                    .collect();
-                let show_list = self.show_missing_media;
+            .when(insp.media_count > 0, |panel| {
+                let (linked_count, missing_count, relinked_verified) =
+                    self.effective_media_counts(loaded);
+                let missing_info_open = self.is_info_open("missing_media");
+                let (status_color, status_text) = if missing_count > 0 {
+                    (
+                        rgb(theme::AMBER_TEXT),
+                        format!("{missing_count} missing media file(s)"),
+                    )
+                } else if relinked_verified > 0 {
+                    (
+                        rgb(theme::GREEN_TEXT),
+                        format!("All {linked_count} media linked ({relinked_verified} relinked)"),
+                    )
+                } else {
+                    (
+                        rgb(theme::GREEN_TEXT),
+                        format!("All {linked_count} media linked"),
+                    )
+                };
                 panel
                     .child(
                         h_flex()
                             .w_full()
-                            .items_start()
+                            .items_center()
                             .justify_between()
                             .gap(px(8.))
                             .child(
-                                div()
+                                h_flex()
                                     .flex_1()
                                     .min_w_0()
-                                    .text_xs()
-                                    .text_color(rgb(theme::AMBER_TEXT))
-                                    .child(format!(
-                                        "{} media file(s) not found at original paths — use Path Relinker below if drives moved (offline conversion still works).",
-                                        insp.missing_media_count
-                                    )),
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(status_color)
+                                            .child(status_text),
+                                    )
+                                    .child(
+                                        Button::new("info-missing-media")
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(IconName::Info)
+                                            .selected(missing_info_open)
+                                            .tooltip("About media linking & offline conversion")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_info("missing_media", cx);
+                                            })),
+                                    ),
                             )
                             .child(
-                                Button::new("toggle-missing-media")
+                                Button::new("open-media-link")
                                     .small()
-                                    .label(if show_list { "Hide Paths" } else { "Show Paths" })
+                                    .icon(IconName::FolderOpen)
+                                    .label("Media Link...")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.show_missing_media = !this.show_missing_media;
+                                        this.show_media_link_overlay = true;
                                         cx.notify();
                                     })),
                             ),
                     )
-                    .when(show_list, |panel| {
-                        let rows = missing_items.iter().enumerate().map(|(i, m)| {
-                            div()
-                                .id(("missing-media-row", i))
-                                .py(px(3.))
-                                .border_b_1()
-                                .border_color(theme::color_alpha(0xffffff, 0.04))
-                                .font_family(mono.clone())
-                                .text_xs()
-                                .text_color(rgb(theme::MUTED))
-                                .child(if m.path.is_empty() {
-                                    format!("{} (no path)", m.name)
-                                } else {
-                                    m.path.clone()
-                                })
-                        });
-                        panel.child(
-                            div()
-                                .w_full()
-                                .max_h(px(130.))
-                                .bg(rgb(theme::BG))
-                                .border_1()
-                                .border_color(rgb(theme::BORDER))
-                                .rounded(px(8.))
-                                .px(px(10.))
-                                .py(px(8.))
-                                .child(
-                                    v_flex()
-                                        .id("missing-media-scroll")
-                                        .max_h(px(112.))
-                                        .overflow_y_scrollbar()
-                                        .children(rows),
-                                ),
-                        )
+                    .when(missing_info_open, |panel| {
+                        panel.child(self.render_info_callout(
+                            "Open Media Link to inspect all project media, filter by timeline or missing status, and relink moved drives or individual files. Offline conversion also works without local media.",
+                        ))
                     })
             })
             .when(loaded.otioz_embedded_media_count > 0, |panel| {
@@ -2963,227 +4270,12 @@ impl ConverterApp {
                 })
             });
 
-        let active_rules = self.active_relink_rules(cx);
-        let relink_has_input = self.relink_rows.len() > 1
-            || self.relink_rows.iter().any(|(f, t)| {
-                !f.read(cx).value().trim().is_empty() || !t.read(cx).value().trim().is_empty()
-            });
-        let (relink_matched, relink_total) =
-            backend::count_matching_relink_rules(&loaded.project, &active_rules);
-        let relink_preview = backend::preview_relink_sample(&loaded.project, &active_rules);
-        // Use the off-thread cached prefix from `LoadedProject` — never `stat()` on the UI thread.
-        let detected_prefix = loaded.detected_prefix.clone();
-        let show_remove = self.relink_rows.len() > 1;
-
-        let relink_input_rows = self.relink_rows.iter().enumerate().map(|(idx, (rf, rt))| {
-            h_flex()
-                .id(("relink-row", idx))
-                .w_full()
-                .items_center()
-                .gap(px(6.))
-                .child(div().flex_1().min_w_0().child(Input::new(rf).small()))
-                .child(div().flex_1().min_w_0().child(Input::new(rt).small()))
-                .child(
-                    Button::new(("relink-browse", idx))
-                        .small()
-                        .icon(IconName::FolderOpen)
-                        .tooltip("Choose destination folder for To prefix")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.on_browse_relink_to(idx, window, cx);
-                        })),
-                )
-                .when(show_remove, |row| {
-                    row.child(
-                        Button::new(("relink-remove", idx))
-                            .small()
-                            .label("×")
-                            .tooltip("Remove relink rule")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.remove_relink_row(idx, cx);
-                            })),
-                    )
-                })
-        });
-
-        let relink_panel = v_flex()
-            .w_full()
-            .bg(rgb(theme::SURFACE))
-            .border_1()
-            .border_color(rgb(theme::BORDER))
-            .rounded(px(12.))
-            .px(px(18.))
-            .py(px(16.))
-            .gap(px(10.))
-            .child(
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::TEXT))
-                            .child("Media Path Relinker (Optional)"),
-                    )
-                    .child(
-                        h_flex()
-                            .gap(px(6.))
-                            .child(
-                                Button::new("relink-add")
-                                    .small()
-                                    .label("+ Rule")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.add_relink_row(
-                                            String::new(),
-                                            String::new(),
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                            )
-                            .when(relink_has_input, |row| {
-                                row.child(
-                                    Button::new("relink-clear")
-                                        .small()
-                                        .label("Clear")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.clear_relink_rows(window, cx);
-                                        })),
-                                )
-                            }),
-                    ),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(theme::MUTED))
-                    .child("Rewrite one or more drive/folder prefixes across workstations (e.g. D:\\Media → /Volumes/RAID/Media)."),
-            )
-            .when_some(detected_prefix, |panel, prefix| {
-                let prefix_click = prefix.clone();
-                panel.child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.))
-                        .px(px(10.))
-                        .py(px(6.))
-                        .rounded(px(8.))
-                        .bg(rgb(theme::SURFACE_2))
-                        .border_1()
-                        .border_color(rgb(theme::BORDER))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .font_family(mono.clone())
-                                .text_xs()
-                                .text_color(rgb(theme::MUTED))
-                                .child(format!("Detected: {prefix}")),
-                        )
-                        .child(
-                            Button::new("relink-use-detected")
-                                .small()
-                                .label("Use Prefix")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.apply_detected_relink_prefix(
-                                        prefix_click.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                })),
-                        ),
-                )
-            })
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(theme::MUTED))
-                            .child("From prefix"),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(theme::MUTED))
-                            .child("To prefix"),
-                    )
-                    .child(div().w(px(28.))),
-            )
-            .child(v_flex().w_full().gap(px(8.)).children(relink_input_rows))
-            .when(!active_rules.is_empty(), |panel| {
-                let rule_suffix = if active_rules.len() > 1 {
-                    format!(" across {} rules", active_rules.len())
-                } else {
-                    String::new()
-                };
-                let (color, label) = if relink_matched > 0 {
-                    (
-                        rgb(theme::GREEN_TEXT),
-                        format!(
-                            "{relink_matched} of {relink_total} media paths match{rule_suffix}"
-                        ),
-                    )
-                } else {
-                    (
-                        rgb(theme::AMBER_TEXT),
-                        format!("0 of {relink_total} media paths match{rule_suffix}"),
-                    )
-                };
-                panel
-                    .child(div().text_xs().text_color(color).child(label))
-                    .when_some(relink_preview, |panel, (before, after)| {
-                        panel.child(
-                            v_flex()
-                                .w_full()
-                                .px(px(10.))
-                                .py(px(8.))
-                                .rounded(px(8.))
-                                .bg(rgb(theme::BG))
-                                .border_1()
-                                .border_color(rgb(theme::BORDER))
-                                .gap(px(2.))
-                                .child(
-                                    div()
-                                        .text_size(px(10.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(theme::MUTED))
-                                        .child("SAMPLE PREVIEW"),
-                                )
-                                .child(
-                                    div()
-                                        .font_family(mono.clone())
-                                        .text_xs()
-                                        .text_color(rgb(theme::MUTED))
-                                        .child(before),
-                                )
-                                .child(
-                                    div()
-                                        .font_family(mono.clone())
-                                        .text_xs()
-                                        .text_color(rgb(theme::GREEN_TEXT))
-                                        .child(format!("→ {after}")),
-                                ),
-                        )
-                    })
-            });
-
         let left_column = v_flex()
             .w(px(380.))
             .flex_shrink_0()
             .gap(px(16.))
             .child(overview_panel)
-            .child(options_panel)
-            .child(relink_panel);
+            .child(options_panel);
 
         // RIGHT COLUMN: Interactive Effect Mapping Review
         let active_filter = self.effect_filter;
@@ -3265,6 +4357,10 @@ impl ConverterApp {
                     .effect_selects
                     .get(&fx.key)
                     .map(|state| Select::new(state).into_any_element());
+                let has_notes = !fx.notes.trim().is_empty();
+                let fx_note_key = format!("fx_note_{}", fx.key);
+                let fx_note_open = self.is_info_open(&fx_note_key);
+                let fx_note_click_key = fx_note_key.clone();
 
                 v_flex()
                     .id(("fx-card", idx))
@@ -3295,11 +4391,14 @@ impl ConverterApp {
                                             .gap(px(10.))
                                             .child(
                                                 v_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
                                                     .gap(px(2.))
                                                     .child(
                                                         h_flex()
-                                                            .items_baseline()
-                                                            .gap(px(8.))
+                                                            .items_center()
+                                                            .flex_wrap()
+                                                            .gap(px(6.))
                                                             .child(
                                                                 div()
                                                                     .text_sm()
@@ -3317,7 +4416,28 @@ impl ConverterApp {
                                                                         "×{} clips",
                                                                         fx.clip_count
                                                                     )),
-                                                            ),
+                                                            )
+                                                            .when(has_notes, |row| {
+                                                                row.child(
+                                                                    Button::new((
+                                                                        "fx-note-info",
+                                                                        idx,
+                                                                    ))
+                                                                    .xsmall()
+                                                                    .ghost()
+                                                                    .icon(IconName::Info)
+                                                                    .selected(fx_note_open)
+                                                                    .tooltip("Effect details")
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            this.toggle_info(
+                                                                                &fx_note_click_key,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    )),
+                                                                )
+                                                            }),
                                                     )
                                                     .child(
                                                         div()
@@ -3329,12 +4449,16 @@ impl ConverterApp {
                                             )
                                             .child(theme::pill(badge_txt, badge_tone)),
                                     )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(theme::MUTED))
-                                            .child(fx.notes.clone()),
-                                    )
+                                    .when(has_notes && fx_note_open, |card| {
+                                        card.child(
+                                            div()
+                                                .w_full()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .text_color(rgb(theme::MUTED))
+                                                .child(fx.notes.clone()),
+                                        )
+                                    })
                                     .when_some(select_el, |card, el| {
                                         card.child(div().w_full().child(el))
                                     })
@@ -3358,7 +4482,7 @@ impl ConverterApp {
                 .into_any_element()
         };
 
-        let installed_plugin_banner = self
+        let installed_plugin_summary = self
             .cross_plugins
             .as_deref()
             .filter(|plugins| !plugins.is_empty())
@@ -3373,12 +4497,12 @@ impl ConverterApp {
                 } else {
                     String::new()
                 };
-                format!(
-                    "Cross-NLE third-party plugins detected on this machine ({}): {}{more}",
+                (
                     cross_plugins.len(),
-                    names.join(", ")
+                    format!("{}{more}", names.join(", ")),
                 )
             });
+        let fx_info_open = self.is_info_open("fx_mapping_help");
 
         let right_column = v_flex()
             .flex_1()
@@ -3392,41 +4516,49 @@ impl ConverterApp {
             .gap(px(14.))
             .child(
                 h_flex()
-                    .items_start()
+                    .items_center()
                     .justify_between()
                     .gap(px(12.))
                     .child(
-                        v_flex()
+                        h_flex()
                             .flex_1()
                             .min_w_0()
-                            .gap(px(3.))
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(6.))
                             .child(
                                 div()
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(theme::TEXT))
-                                    .child("Interactive Effect Translation & Mapping"),
+                                    .child("Effect Translation & Mapping"),
                             )
                             .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(theme::MUTED))
-                                    .child("App-exclusive effects and third-party plugins are detected automatically — matching plugins installed for the target NLE are matched and attached directly where supported."),
+                                Button::new("info-fx-mapping")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::Info)
+                                    .selected(fx_info_open)
+                                    .tooltip("About effect translation & local plugin detection")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_info("fx_mapping_help", cx);
+                                    })),
                             )
-                            .when_some(installed_plugin_banner, |col, txt| {
-                                col.child(
+                            .when_some(installed_plugin_summary.as_ref(), |row, (count, _)| {
+                                row.child(
                                     div()
                                         .id("workspace-plugins-banner")
                                         .cursor_pointer()
-                                        .text_xs()
-                                        .text_color(rgb(theme::CYAN_TEXT))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.open_settings_section(
                                                 SettingsSection::Plugins,
                                                 cx,
                                             );
                                         }))
-                                        .child(format!("{txt} · View all →")),
+                                        .child(theme::pill(
+                                            format!("{count} local plugins →"),
+                                            PillTone::Cyan,
+                                        )),
                                 )
                             }),
                     )
@@ -3452,6 +4584,19 @@ impl ConverterApp {
                             ),
                     ),
             )
+            .when(fx_info_open, |col| {
+                let plugin_note = installed_plugin_summary
+                    .as_ref()
+                    .map(|(count, names)| {
+                        format!(
+                            " Detected {count} cross-NLE plugin(s) installed on this machine: {names}."
+                        )
+                    })
+                    .unwrap_or_default();
+                col.child(self.render_info_callout(format!(
+                    "App-exclusive effects and third-party plugins are detected automatically — matching plugins installed for the target NLE are matched and attached directly where supported.{plugin_note}"
+                )))
+            })
             .child(
                 h_flex()
                     .items_center()
@@ -3615,6 +4760,9 @@ impl ConverterApp {
             .when_some(self.report.as_ref(), |el, rep| {
                 el.child(self.render_report_panel(rep, cx))
             })
+            .when_some(self.render_downgrade_preview_card(cx), |el, card| {
+                el.child(card)
+            })
             .child(
                 h_flex()
                     .w_full()
@@ -3624,10 +4772,1140 @@ impl ConverterApp {
                     .child(right_column),
             )
     }
+
+    fn render_downgrade_preview_card(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let mono = cx.theme().mono_font_family.clone();
+        if self.downgrade_preview_loading && self.downgrade_preview.is_none() {
+            return Some(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(px(10.))
+                    .bg(rgb(theme::SURFACE))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER))
+                    .rounded(px(12.))
+                    .px(px(18.))
+                    .py(px(12.))
+                    .text_xs()
+                    .text_color(rgb(theme::MUTED))
+                    .child("Scanning project for Premiere Pro version compatibility..."),
+            );
+        }
+
+        let preview = self.downgrade_preview.as_ref()?;
+        let border_color = if preview.loss_count > 0 {
+            theme::color_alpha(theme::RED, 0.45)
+        } else if preview.partial_count > 0 {
+            theme::color_alpha(theme::AMBER, 0.45)
+        } else {
+            theme::color_alpha(theme::GREEN, 0.40)
+        };
+
+        let header_title = if preview.kind == "ir_export" {
+            format!("Premiere Compatibility · → {}", preview.target_release)
+        } else {
+            format!(
+                "Downgrade Preview · {} → {}",
+                preview.source_release, preview.target_release
+            )
+        };
+
+        let card_info_open = self.is_info_open("downgrade_preview_help");
+        let card_info_text = if preview.kind == "ir_export" {
+            format!(
+                "Exporting to {} runs sparse-to-dense XML adaptation when targeting Premiere Pro 2025 (v43) or older. Click any row's info icon for feature details.",
+                preview.target_release
+            )
+        } else {
+            let sparse_note = if preview.sparse_reconstruction_needed {
+                " Premiere Pro 2026+ sparse VideoComponentParam bounds (LowerBound/UpperBound) are reconstructed automatically so older versions open the project without reporting damage."
+            } else {
+                ""
+            };
+            format!(
+                "Direct lossless downgrade saves a native copy preserving 100% of original XML, plugins, bins, effects, and workspaces without IR translation.{sparse_note} Click any row's info icon for details."
+            )
+        };
+
+        let rows: Vec<_> = preview
+            .items
+            .iter()
+            .enumerate()
+            .map(|(idx, item)| {
+                let (tone, badge_label) = match item.impact {
+                    nle_pipeline::DowngradeImpact::Loss => (PillTone::Red, "Will Be Lost"),
+                    nle_pipeline::DowngradeImpact::Partial => (PillTone::Amber, "Partial"),
+                    nle_pipeline::DowngradeImpact::AutoHandled => (PillTone::Green, "Auto-Handled"),
+                };
+                let title_with_count = if item.count > 0 {
+                    format!("{} · {}×", item.feature, item.count)
+                } else {
+                    item.feature.clone()
+                };
+                let examples_inline = (!item.examples.is_empty()).then(|| item.examples.join(", "));
+                let item_key = format!("dg_item_{}", item.code);
+                let item_info_open = self.is_info_open(&item_key);
+                let click_key = item_key.clone();
+
+                v_flex()
+                    .id(("dg-preview-item", idx))
+                    .w_full()
+                    .bg(rgb(theme::SURFACE_2))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER))
+                    .rounded(px(8.))
+                    .px(px(12.))
+                    .py(px(8.))
+                    .gap(px(6.))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .flex_wrap()
+                            .gap(px(8.))
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap(px(8.))
+                                    .child(theme::pill(badge_label, tone))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(theme::TEXT))
+                                            .child(title_with_count),
+                                    )
+                                    .when_some(examples_inline, |row, ex| {
+                                        row.child(
+                                            div()
+                                                .min_w_0()
+                                                .font_family(mono.clone())
+                                                .text_xs()
+                                                .text_color(rgb(theme::MUTED))
+                                                .child(ex),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .flex_shrink_0()
+                                    .child(theme::pill(
+                                        format!("Requires {}+", item.introduced_in_release),
+                                        PillTone::Neutral,
+                                    ))
+                                    .child(
+                                        Button::new(("dg-item-info", idx))
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(IconName::Info)
+                                            .selected(item_info_open)
+                                            .tooltip("Show details")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.toggle_info(&click_key, cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .when(item_info_open, |col| {
+                        col.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(rgb(theme::MUTED))
+                                .child(item.detail.clone()),
+                        )
+                    })
+            })
+            .collect();
+
+        let no_issues = preview.loss_count == 0 && preview.partial_count == 0;
+        let scanning_note = self
+            .downgrade_preview_loading
+            .then_some("Updating...");
+
+        Some(
+            v_flex()
+                .w_full()
+                .bg(rgb(theme::SURFACE))
+                .border_1()
+                .border_color(border_color)
+                .rounded(px(12.))
+                .px(px(18.))
+                .py(px(14.))
+                .gap(px(10.))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap(px(8.))
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(theme::TEXT))
+                                        .child(header_title),
+                                )
+                                .child(
+                                    Button::new("info-downgrade-preview")
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(IconName::Info)
+                                        .selected(card_info_open)
+                                        .tooltip("About lossless Premiere Pro downgrading")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_info("downgrade_preview_help", cx);
+                                        })),
+                                )
+                                .when_some(scanning_note, |row, note| {
+                                    row.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(theme::MUTED))
+                                            .child(note),
+                                    )
+                                }),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(6.))
+                                .when(preview.loss_count > 0, |row| {
+                                    row.child(theme::pill(
+                                        format!("{} May Be Lost", preview.loss_count),
+                                        PillTone::Red,
+                                    ))
+                                })
+                                .when(preview.partial_count > 0, |row| {
+                                    row.child(theme::pill(
+                                        format!("{} Partial", preview.partial_count),
+                                        PillTone::Amber,
+                                    ))
+                                })
+                                .when(preview.auto_handled_count > 0, |row| {
+                                    row.child(theme::pill(
+                                        format!("{} Auto-Handled", preview.auto_handled_count),
+                                        PillTone::Green,
+                                    ))
+                                })
+                                .when(no_issues, |row| {
+                                    row.child(theme::pill(
+                                        "No Known Feature Loss",
+                                        PillTone::Green,
+                                    ))
+                                }),
+                        ),
+                )
+                .when(card_info_open, |card| {
+                    card.child(self.render_info_callout(card_info_text))
+                })
+                .when(!preview.items.is_empty(), |card| {
+                    card.child(v_flex().w_full().gap(px(6.)).children(rows))
+                }),
+        )
+    }
+
+    fn render_production_workspace(
+        &self,
+        prod: &LoadedPremiereProduction,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mono = cx.theme().mono_font_family.clone();
+        let can_downgrade = self.production_target_version < prod.version_info.project_version
+            && self.production_target_version >= nle_pipeline::PREMIERE_FIRST_PRODUCTION_VERSION;
+        let btn_label: SharedString = if self.busy {
+            self.busy_label
+                .clone()
+                .unwrap_or_else(|| "Downgrading...".into())
+        } else if prod.is_folder {
+            "Downgrade Production...".into()
+        } else {
+            "Downgrade .prodset...".into()
+        };
+
+        v_flex()
+            .w_full()
+            .max_w(px(760.))
+            .mx_auto()
+            .gap(px(18.))
+            .when_some(self.report.as_ref(), |el, rep| {
+                el.child(self.render_report_panel(rep, cx))
+            })
+            .child(
+                v_flex()
+                    .w_full()
+                    .bg(rgb(theme::SURFACE))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER))
+                    .rounded(px(14.))
+                    .px(px(24.))
+                    .py(px(22.))
+                    .gap(px(16.))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .flex_wrap()
+                            .gap(px(12.))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(6.))
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .gap(px(8.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(18.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(theme::TEXT))
+                                                    .child(prod.name.clone()),
+                                            )
+                                            .child(theme::pill(
+                                                if prod.is_folder {
+                                                    "Premiere Pro Production"
+                                                } else {
+                                                    "Production Settings (.prodset)"
+                                                },
+                                                PillTone::Purple,
+                                            ))
+                                            .child(theme::pill(
+                                                prod.version_info.release_label.clone(),
+                                                PillTone::Neutral,
+                                            ))
+                                            .child(
+                                                Button::new("info-production-help")
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .icon(IconName::Info)
+                                                    .selected(self.is_info_open("production_help"))
+                                                    .tooltip("How Production downgrading works")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.toggle_info("production_help", cx);
+                                                    })),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(mono.clone())
+                                            .text_xs()
+                                            .text_color(rgb(theme::MUTED))
+                                            .child(prod.source_path.to_string_lossy().into_owned()),
+                                    ),
+                            )
+                            .child(
+                                Button::new("close-production-btn")
+                                    .label("Close")
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.trigger_close_project(window, cx);
+                                    })),
+                            ),
+                    )
+                    .when(self.is_info_open("production_help"), |card| {
+                        card.child(self.render_info_callout(if prod.is_folder {
+                            "Creates a complete copy of the Production folder, renames and re-encodes the .prodset settings (UTF-16LE for Premiere 2025 and older), downgrades every newer .prproj inside (reconstructing Premiere 2026 sparse parameter bounds), and leaves your original Production untouched."
+                        } else {
+                            "Rewrites mProjectVersion and mMinCompatibleProjectVersion in-place without re-escaping embedded XML and converts encoding (UTF-16LE for Premiere 2025 and older, UTF-8 for 2026+)."
+                        }))
+                    })
+                    .when(prod.is_folder, |card| {
+                        card.child(
+                            h_flex()
+                                .gap(px(8.))
+                                .child(self.stat_box(
+                                    prod.prproj_count.to_string(),
+                                    "Projects (.prproj)",
+                                    &mono,
+                                ))
+                                .child(self.stat_box(
+                                    format!("v{}", prod.version_info.project_version),
+                                    "Source Schema",
+                                    &mono,
+                                ))
+                                .child(self.stat_box(
+                                    prod.version_info
+                                        .min_compatible_project_version
+                                        .map(|v| format!("v{v}"))
+                                        .unwrap_or_else(|| "—".into()),
+                                    "Min Compatible",
+                                    &mono,
+                                )),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .flex_wrap()
+                            .gap(px(12.))
+                            .pt(px(4.))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(theme::TEXT))
+                                            .child("Target Premiere Pro Version:"),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(210.))
+                                            .child(Select::new(&self.production_version_select)),
+                                    ),
+                            )
+                            .child(
+                                Button::new("downgrade-production-btn")
+                                    .primary()
+                                    .label(btn_label)
+                                    .disabled(self.busy || !can_downgrade)
+                                    .when(self.current_settings(cx).show_shortcut_hints, |btn| {
+                                        btn.when_some(
+                                            shortcut_hint_badge(CONVERT_KEYSTROKE, true),
+                                            |btn, kbd| btn.child(kbd),
+                                        )
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.on_downgrade_production(window, cx);
+                                    })),
+                            ),
+                    )
+                    .when(!can_downgrade, |card| {
+                        card.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme::AMBER_TEXT))
+                                .child(format!(
+                                    "Choose a target release older than {} (Premiere Pro 2020.1 / v38 is the oldest release that supports Productions).",
+                                    prod.version_info.release_label
+                                )),
+                        )
+                    }),
+            )
+            .when_some(self.render_downgrade_preview_card(cx), |col, card| {
+                col.child(card)
+            })
+    }
+
+    fn render_media_link_overlay(
+        &self,
+        loaded: &LoadedProject,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let insp = &loaded.inspection;
+        let mono = cx.theme().mono_font_family.clone();
+        let (total_linked, total_missing, relinked_verified) = self.effective_media_counts(loaded);
+        let active_rules = self.active_relink_rules(cx);
+        let relink_has_input = self.relink_rows.len() > 1
+            || self.relink_rows.iter().any(|(f, t)| {
+                !f.read(cx).value().trim().is_empty() || !t.read(cx).value().trim().is_empty()
+            });
+        let (relink_matched, relink_total) =
+            backend::count_matching_relink_rules(&loaded.project, &active_rules);
+        let detected_prefix = loaded.detected_prefix.clone();
+        let show_remove = self.relink_rows.len() > 1;
+        let rules_info_open = self.is_info_open("media_link_rules_help");
+
+        let relink_input_rows = self.relink_rows.iter().enumerate().map(|(idx, (rf, rt))| {
+            h_flex()
+                .id(("relink-row", idx))
+                .w_full()
+                .items_center()
+                .gap(px(6.))
+                .child(div().flex_1().min_w_0().child(Input::new(rf).small()))
+                .child(div().flex_1().min_w_0().child(Input::new(rt).small()))
+                .child(
+                    Button::new(("relink-browse", idx))
+                        .small()
+                        .icon(IconName::FolderOpen)
+                        .tooltip("Choose destination folder for To prefix")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.on_browse_relink_to(idx, window, cx);
+                        })),
+                )
+                .when(show_remove, |row| {
+                    row.child(
+                        Button::new(("relink-remove", idx))
+                            .small()
+                            .label("×")
+                            .tooltip("Remove relink rule")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.remove_relink_row(idx, cx);
+                            })),
+                    )
+                })
+        });
+
+        let media_query = self
+            .media_search_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        let status_filter = self.media_status_filter;
+
+        // First scope by timeline filter so status pill counts reflect the active timeline view.
+        let timeline_scoped: Vec<&nle_core::MediaSummary> = insp
+            .media_preview
+            .iter()
+            .filter(|m| self.media_matches_timeline_filter(loaded, &m.id))
+            .collect();
+
+        let scoped_total = timeline_scoped.len();
+        let scoped_linked = timeline_scoped
+            .iter()
+            .filter(|m| self.media_effective_status(m).1)
+            .count();
+        let scoped_missing = scoped_total.saturating_sub(scoped_linked);
+
+        let filtered_media: Vec<&nle_core::MediaSummary> = timeline_scoped
+            .into_iter()
+            .filter(|m| {
+                let (rewritten, exists) = self.media_effective_status(m);
+                let matches_status = match status_filter {
+                    MediaStatusFilter::All => true,
+                    MediaStatusFilter::Linked => exists,
+                    MediaStatusFilter::Missing => !exists,
+                };
+                if !matches_status {
+                    return false;
+                }
+                if media_query.is_empty() {
+                    return true;
+                }
+                m.name.to_ascii_lowercase().contains(&media_query)
+                    || m.path.to_ascii_lowercase().contains(&media_query)
+                    || rewritten.is_some_and(|p| p.to_ascii_lowercase().contains(&media_query))
+            })
+            .collect();
+
+        let media_rows = filtered_media.iter().enumerate().map(|(idx, m)| {
+            let (rewritten_opt, exists) = self.media_effective_status(m);
+            let rewritten_owned = rewritten_opt.map(ToString::to_string);
+            let (status_label, status_tone) = if exists {
+                if rewritten_owned.is_some() && !m.exists_on_disk {
+                    ("Relinked", PillTone::Cyan)
+                } else {
+                    ("Linked", PillTone::Green)
+                }
+            } else {
+                ("Missing", PillTone::Amber)
+            };
+
+            let seq_names = loaded
+                .media_sequence_names
+                .get(&m.id)
+                .cloned()
+                .unwrap_or_default();
+            let usage_label = match seq_names.len() {
+                0 => "Unused".to_string(),
+                1 => "1 timeline".to_string(),
+                n => format!("{n} timelines"),
+            };
+            let usage_tooltip = if seq_names.is_empty() {
+                "Not used in any timeline (bin media only)".to_string()
+            } else {
+                format!("Used in: {}", seq_names.join(", "))
+            };
+            let usage_tone = if seq_names.is_empty() {
+                PillTone::Neutral
+            } else {
+                PillTone::Purple
+            };
+
+            let full_name = m.name.clone();
+            let orig_path_display = if m.path.is_empty() {
+                "(no recorded path)".to_string()
+            } else {
+                m.path.clone()
+            };
+            let full_orig_path = orig_path_display.clone();
+            let locate_name = m.name.clone();
+            let locate_old_path = m.path.clone();
+            let can_locate = !m.path.is_empty();
+
+            h_flex()
+                .id(("media-link-row", idx))
+                .w_full()
+                .overflow_hidden()
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .px(px(12.))
+                .py(px(9.))
+                .rounded(px(9.))
+                .bg(rgb(theme::SURFACE_2))
+                .border_1()
+                .border_color(rgb(theme::BORDER))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(3.))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(theme::pill(status_label, status_tone).flex_shrink_0())
+                                .child(
+                                    div()
+                                        .id(("media-link-name", idx))
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(theme::TEXT))
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(full_name.clone()).build(window, cx)
+                                        })
+                                        .child(m.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_family(mono.clone())
+                                        .text_xs()
+                                        .text_color(rgb(theme::MUTED))
+                                        .child(format!("{} · {} fps", m.resolution, m.fps_label)),
+                                )
+                                .child(
+                                    div()
+                                        .id(("media-link-usage", idx))
+                                        .flex_shrink_0()
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(usage_tooltip.clone()).build(window, cx)
+                                        })
+                                        .child(theme::pill(usage_label, usage_tone)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(("media-link-path", idx))
+                                .w_full()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(mono.clone())
+                                .text_xs()
+                                .text_color(rgb(theme::MUTED))
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(full_orig_path.clone()).build(window, cx)
+                                })
+                                .child(orig_path_display),
+                        )
+                        .when_some(rewritten_owned, |col, rewritten| {
+                            let full_rewritten = rewritten.clone();
+                            let color = if exists {
+                                rgb(theme::GREEN_TEXT)
+                            } else {
+                                rgb(theme::AMBER_TEXT)
+                            };
+                            col.child(
+                                div()
+                                    .id(("media-link-rewritten", idx))
+                                    .w_full()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(mono.clone())
+                                    .text_xs()
+                                    .text_color(color)
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(full_rewritten.clone()).build(window, cx)
+                                    })
+                                    .child(format!("→ {rewritten}")),
+                            )
+                        }),
+                )
+                .when(can_locate, |row| {
+                    row.child(
+                        Button::new(("media-locate", idx))
+                            .small()
+                            .label("Locate...")
+                            .tooltip("Locate this file on disk (auto-creates a matching folder prefix rule)")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.on_locate_media_file(
+                                    locate_name.clone(),
+                                    locate_old_path.clone(),
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    )
+                })
+        });
+
+        let list_body: AnyElement = if filtered_media.is_empty() {
+            v_flex()
+                .w_full()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .gap(px(8.))
+                .p(px(28.))
+                .rounded(px(10.))
+                .bg(rgb(theme::BG))
+                .border_1()
+                .border_color(rgb(theme::BORDER))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(theme::MUTED))
+                        .child("No media files match the current filters."),
+                )
+                .when(
+                    status_filter != MediaStatusFilter::All
+                        || !media_query.is_empty()
+                        || self.media_timeline_filter != MediaTimelineFilter::All,
+                    |col| {
+                        col.child(
+                            Button::new("media-link-reset-filters")
+                                .small()
+                                .label("Reset Filters")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.media_status_filter = MediaStatusFilter::All;
+                                    this.media_timeline_filter = MediaTimelineFilter::All;
+                                    this.media_timeline_select.update(cx, |s, cx| {
+                                        s.set_selected_value(&MediaTimelineFilter::All, window, cx);
+                                    });
+                                    this.media_search_input.update(cx, |i, cx| {
+                                        i.set_value("", window, cx);
+                                    });
+                                    cx.notify();
+                                })),
+                        )
+                    },
+                )
+                .into_any_element()
+        } else {
+            div()
+                .w_full()
+                .flex_1()
+                .min_h_0()
+                .rounded(px(10.))
+                .bg(rgb(theme::BG))
+                .border_1()
+                .border_color(rgb(theme::BORDER))
+                .p(px(10.))
+                .child(
+                    v_flex()
+                        .id("media-link-list-scroll")
+                        .size_full()
+                        .gap(px(6.))
+                        .overflow_y_scrollbar()
+                        .children(media_rows),
+                )
+                .into_any_element()
+        };
+
+        div()
+            .id("media-link-backdrop")
+            .absolute()
+            .top(px(40.))
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .bg(theme::color_alpha(0x000000, 0.64))
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(24.))
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.show_media_link_overlay = false;
+                    cx.notify();
+                }),
+            )
+            .child(
+                v_flex()
+                    .id("media-link-modal")
+                    .w_full()
+                    .max_w(px(980.))
+                    .h_full()
+                    .max_h(px(760.))
+                    .bg(rgb(theme::SURFACE))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER_STRONG))
+                    .rounded(px(14.))
+                    .shadow_xl()
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
+                            .px(px(20.))
+                            .py(px(14.))
+                            .bg(rgb(theme::SURFACE_2))
+                            .border_b_1()
+                            .border_color(rgb(theme::BORDER))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .text_size(px(16.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(theme::TEXT))
+                                            .child("Media Link"),
+                                    )
+                                    .child(theme::pill(
+                                        format!("{total_linked} Linked"),
+                                        PillTone::Green,
+                                    ))
+                                    .when(total_missing > 0, |row| {
+                                        row.child(theme::pill(
+                                            format!("{total_missing} Missing"),
+                                            PillTone::Amber,
+                                        ))
+                                    })
+                                    .when(self.media_verifying, |row| {
+                                        row.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(theme::MUTED))
+                                                .child("Verifying paths..."),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                Button::new("media-link-close")
+                                    .primary()
+                                    .small()
+                                    .label("Done")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_media_link_overlay = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .px(px(20.))
+                            .py(px(16.))
+                            .gap(px(14.))
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .bg(rgb(theme::BG))
+                                    .border_1()
+                                    .border_color(rgb(theme::BORDER))
+                                    .rounded(px(10.))
+                                    .px(px(14.))
+                                    .py(px(12.))
+                                    .gap(px(8.))
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .items_center()
+                                            .justify_between()
+                                            .flex_wrap()
+                                            .gap(px(8.))
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap(px(4.))
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(rgb(theme::TEXT))
+                                                            .child("Path Prefix Rules"),
+                                                    )
+                                                    .child(
+                                                        Button::new("info-relink")
+                                                            .xsmall()
+                                                            .ghost()
+                                                            .icon(IconName::Info)
+                                                            .selected(rules_info_open)
+                                                            .tooltip("How path relinking works")
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.toggle_info(
+                                                                        "media_link_rules_help",
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    ),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap(px(6.))
+                                                    .when_some(
+                                                        detected_prefix,
+                                                        |row, prefix| {
+                                                            let prefix_click = prefix.clone();
+                                                            row.child(
+                                                                Button::new("relink-use-detected")
+                                                                    .small()
+                                                                    .label("Use Detected Prefix")
+                                                                    .tooltip(format!(
+                                                                        "Fill From prefix with: {prefix}"
+                                                                    ))
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, window, cx| {
+                                                                            this.apply_detected_relink_prefix(
+                                                                                prefix_click.clone(),
+                                                                                window,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    )),
+                                                            )
+                                                        },
+                                                    )
+                                                    .child(
+                                                        Button::new("relink-add")
+                                                            .small()
+                                                            .label("+ Rule")
+                                                            .on_click(cx.listener(
+                                                                |this, _, window, cx| {
+                                                                    this.add_relink_row(
+                                                                        String::new(),
+                                                                        String::new(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                    .when(relink_has_input, |row| {
+                                                        row.child(
+                                                            Button::new("relink-clear")
+                                                                .small()
+                                                                .label("Clear")
+                                                                .on_click(cx.listener(
+                                                                    |this, _, window, cx| {
+                                                                        this.clear_relink_rows(
+                                                                            window, cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                        )
+                                                    }),
+                                            ),
+                                    )
+                                    .when(rules_info_open, |panel| {
+                                        panel.child(self.render_info_callout(
+                                            "Rewrite one or more drive or folder prefixes when moving between workstations (e.g. D:\\Media → /Volumes/RAID/Media). You can also click Locate... on any file below to automatically infer a folder prefix rule for sibling clips.",
+                                        ))
+                                    })
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .text_size(px(11.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(theme::MUTED))
+                                                    .child("From prefix"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .text_size(px(11.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(theme::MUTED))
+                                                    .child("To prefix"),
+                                            )
+                                            .child(div().w(px(28.))),
+                                    )
+                                    .child(v_flex().w_full().gap(px(6.)).children(relink_input_rows))
+                                    .when(!active_rules.is_empty(), |panel| {
+                                        let (color, label) = if relink_matched > 0 {
+                                            (
+                                                rgb(theme::GREEN_TEXT),
+                                                format!(
+                                                    "{relink_matched} of {relink_total} media paths match rules · {relinked_verified} verified on disk"
+                                                ),
+                                            )
+                                        } else {
+                                            (
+                                                rgb(theme::AMBER_TEXT),
+                                                format!(
+                                                    "0 of {relink_total} media paths match active rules"
+                                                ),
+                                            )
+                                        };
+                                        panel.child(div().text_xs().text_color(color).child(label))
+                                    }),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .flex_wrap()
+                                    .gap(px(10.))
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .id("media-filter-all")
+                                                    .cursor_pointer()
+                                                    .rounded(px(999.))
+                                                    .border_1()
+                                                    .border_color(
+                                                        if status_filter == MediaStatusFilter::All {
+                                                            theme::color_alpha(theme::ACCENT, 1.0)
+                                                        } else {
+                                                            theme::color_alpha(0xffffff, 0.0)
+                                                        },
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.media_status_filter =
+                                                            MediaStatusFilter::All;
+                                                        cx.notify();
+                                                    }))
+                                                    .child(theme::pill(
+                                                        format!("All ({scoped_total})"),
+                                                        PillTone::Neutral,
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("media-filter-linked")
+                                                    .cursor_pointer()
+                                                    .rounded(px(999.))
+                                                    .border_1()
+                                                    .border_color(
+                                                        if status_filter
+                                                            == MediaStatusFilter::Linked
+                                                        {
+                                                            theme::color_alpha(theme::GREEN, 1.0)
+                                                        } else {
+                                                            theme::color_alpha(0xffffff, 0.0)
+                                                        },
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.media_status_filter =
+                                                            if this.media_status_filter
+                                                                == MediaStatusFilter::Linked
+                                                            {
+                                                                MediaStatusFilter::All
+                                                            } else {
+                                                                MediaStatusFilter::Linked
+                                                            };
+                                                        cx.notify();
+                                                    }))
+                                                    .child(theme::pill(
+                                                        format!("Linked ({scoped_linked})"),
+                                                        PillTone::Green,
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("media-filter-missing")
+                                                    .cursor_pointer()
+                                                    .rounded(px(999.))
+                                                    .border_1()
+                                                    .border_color(
+                                                        if status_filter
+                                                            == MediaStatusFilter::Missing
+                                                        {
+                                                            theme::color_alpha(theme::AMBER, 1.0)
+                                                        } else {
+                                                            theme::color_alpha(0xffffff, 0.0)
+                                                        },
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.media_status_filter =
+                                                            if this.media_status_filter
+                                                                == MediaStatusFilter::Missing
+                                                            {
+                                                                MediaStatusFilter::All
+                                                            } else {
+                                                                MediaStatusFilter::Missing
+                                                            };
+                                                        cx.notify();
+                                                    }))
+                                                    .child(theme::pill(
+                                                        format!("Missing ({scoped_missing})"),
+                                                        PillTone::Amber,
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .gap(px(8.))
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap(px(6.))
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(rgb(theme::MUTED))
+                                                            .child("Timeline:"),
+                                                    )
+                                                    .child(
+                                                        div().w(px(230.)).child(
+                                                            Select::new(
+                                                                &self.media_timeline_select,
+                                                            )
+                                                            .small(),
+                                                        ),
+                                                    ),
+                                            )
+                                            .child(
+                                                div().w(px(200.)).child(
+                                                    Input::new(&self.media_search_input).small(),
+                                                ),
+                                            ),
+                                    ),
+                            )
+                            .child(list_body),
+                    ),
+            )
+    }
 }
 
 impl Render for ConverterApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let banners = self.render_banners(cx);
         let sticky_bar: Option<AnyElement> =
             if self.active_page == ActivePage::Converter {
@@ -3640,25 +5918,30 @@ impl Render for ConverterApp {
 
         let main_body: AnyElement = match self.active_page {
             ActivePage::Settings => self.settings_view.clone().into_any_element(),
-            ActivePage::Converter => match &self.loaded {
-                None => self.render_hero(cx).into_any_element(),
-                Some(loaded) => self.render_workspace(loaded, cx).into_any_element(),
+            ActivePage::Converter => match (&self.loaded, &self.loaded_production) {
+                (Some(loaded), _) => self.render_workspace(loaded, cx).into_any_element(),
+                (None, Some(prod)) => self.render_production_workspace(prod, cx).into_any_element(),
+                (None, None) => self.render_hero(cx).into_any_element(),
             },
+        };
+
+        let media_link_overlay: Option<AnyElement> = if self.show_media_link_overlay
+            && self.active_page == ActivePage::Converter
+        {
+            self.loaded
+                .as_ref()
+                .map(|loaded| self.render_media_link_overlay(loaded, cx).into_any_element())
+        } else {
+            None
         };
 
         v_flex()
             .id("app-shell")
+            .relative()
             .track_focus(&self.focus_handle)
             .size_full()
             .bg(rgb(theme::BG))
             .text_color(rgb(theme::TEXT))
-            .border_2()
-            .border_color(theme::color_alpha(0xffffff, 0.0))
-            .drag_over::<ExternalPaths>(|style, _, _, _| {
-                style
-                    .border_color(rgb(theme::ACCENT_HOVER))
-                    .bg(theme::color_alpha(theme::ACCENT, 0.06))
-            })
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
                 this.toggle_settings(cx);
                 if this.active_page == ActivePage::Converter {
@@ -3725,7 +6008,11 @@ impl Render for ConverterApp {
                 }
             }))
             .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
-                if this.active_page == ActivePage::Settings {
+                if this.show_media_link_overlay {
+                    this.show_media_link_overlay = false;
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                } else if this.active_page == ActivePage::Settings {
                     this.settings_view
                         .update(cx, |view, cx| view.flush_pending_settings(cx));
                     this.active_page = ActivePage::Converter;
@@ -3757,28 +6044,42 @@ impl Render for ConverterApp {
                     this.open_project_path_with_toast(first.clone(), post_toast, window, cx);
                 }
             }))
-            .child(self.render_topbar(cx))
-            .when_some(sticky_bar, |shell, bar| shell.child(bar))
+            .child(self.render_topbar(window, cx))
             .child(
-                div()
-                    .id("main-scroll")
+                v_flex()
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .overflow_y_scrollbar()
+                    .border_2()
+                    .border_color(theme::color_alpha(0xffffff, 0.0))
+                    .drag_over::<ExternalPaths>(|style, _, _, _| {
+                        style
+                            .border_color(rgb(theme::ACCENT_HOVER))
+                            .bg(theme::color_alpha(theme::ACCENT, 0.06))
+                    })
+                    .when_some(sticky_bar, |shell, bar| shell.child(bar))
                     .child(
-                        v_flex()
+                        div()
+                            .id("main-scroll")
+                            .flex_1()
+                            .min_h_0()
                             .w_full()
-                            .max_w(px(1320.))
-                            .mx_auto()
-                            .px(px(22.))
-                            .pt(px(20.))
-                            .pb(px(32.))
-                            .gap(px(16.))
-                            .children(banners)
-                            .child(main_body),
+                            .overflow_y_scrollbar()
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .max_w(px(1320.))
+                                    .mx_auto()
+                                    .px(px(22.))
+                                    .pt(px(20.))
+                                    .pb(px(32.))
+                                    .gap(px(16.))
+                                    .children(banners)
+                                    .child(main_body),
+                            ),
                     ),
             )
+            .when_some(media_link_overlay, |shell, overlay| shell.child(overlay))
     }
 }
 

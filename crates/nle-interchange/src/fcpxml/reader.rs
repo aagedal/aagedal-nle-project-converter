@@ -848,6 +848,11 @@ impl ParseContext {
             self.walk_spine_children(spine, tc_start, 0, &mut tb, &mut markers);
         }
 
+        let mut metadata = BTreeMap::new();
+        if let Some(cs) = fmt.color_space {
+            metadata.insert("color_space".to_string(), cs);
+        }
+
         let (video_tracks, audio_tracks, subtitle_tracks) = tb.finish();
         let mut seq = Sequence {
             id: id.to_string(),
@@ -865,7 +870,7 @@ impl ParseContext {
             subtitle_tracks,
             audio_buses: Vec::new(),
             markers,
-            metadata: BTreeMap::new(),
+            metadata,
         };
         seq.duration_frames = seq.computed_duration_frames();
         seq

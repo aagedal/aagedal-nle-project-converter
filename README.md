@@ -31,7 +31,7 @@ Traditional FCP7 XML and FCPXML round-trips drop critical editorial, color, audi
 
 | Format | Read | Write | Status / Target Version |
 |---|:---:|:---:|---|
-| **Adobe Premiere Pro** (`.prproj`) | Yes | Yes | Live-verified on **Premiere Pro 2026** (`Version="45"`). Use `.xml` fallback for older Premiere versions. |
+| **Adobe Premiere Pro** (`.prproj`, Productions `.prodset`) | Yes | Yes | Live-verified on **Premiere Pro 2026** (`Version="45"`), plus built-in lossless **Project & Production Downgrader** (`CS4` `v22` through `2026` `v45` / `2027` `v46`, including 2026 sparse-to-dense reconstruction) and `--premiere-version` output targeting. |
 | **DaVinci Resolve** (`.drp` / `.drt`) | Yes | Yes (`.drp`) | Live-verified on **DaVinci Resolve Studio 21.2** (`DbPrjVer="17"`). Use `.fcpxml`/`.otio` for older Resolve versions. |
 | **Final Cut Pro** (`.fcpbundle`, `.fcpxml`, `.fcpxmld`) | Yes | Yes (`.fcpxml`) | Pure-Rust reader & `.fcpxml` 1.11 writer live-verified on **Final Cut Pro 11**. |
 | **Avid Media Composer** (project folder, `.avp`, `.avb`) | Yes | Via `.aaf` | Pure-Rust `DomainDJBO` / `AObjDoc` reader verified on **Media Composer 26.8** (bins, multi-track video & individually trimmed mono audio, `PVOL` gain/pan & `CTRL` volume keyframes, `Avid Titler+`, tracked `BZFX` Paint/Blur masks, `EFF2_RGB_COLOR_CORRECTION` grades, and video/audio dissolves). |
@@ -76,10 +76,19 @@ cargo run -p nle-cli -- demo /tmp/demo.prproj
 # Inspect any supported project & save an editable effect-mapping preset
 cargo run -p nle-cli -- inspect /tmp/demo.prproj --target drp --save-preset /tmp/preset.json
 
-# Convert directly between formats (with optional preset, relinking, sequence filter, flattening, or .otioz extraction)
+# Convert directly between formats (with optional preset, relinking, sequence filter, flattening, Premiere target version, or .otioz extraction)
 cargo run -p nle-cli -- convert /tmp/demo.prproj -o /tmp/demo.drp \
   --preset /tmp/preset.json \
   --relink "D:\Media=/Volumes/RAID/Media"
+
+# Losslessly downgrade a Premiere Pro project (.prproj) or entire Production folder to an older Premiere Pro version (CS4–2026)
+cargo run -p nle-cli -- downgrade /tmp/demo.prproj --to 2025 --dry-run
+cargo run -p nle-cli -- downgrade /tmp/demo.prproj --to 2025
+cargo run -p nle-cli -- downgrade /Volumes/Show/MyProduction --to 2024
+cargo run -p nle-cli -- downgrade --list-versions
+
+# Convert any NLE project directly into an older Premiere Pro version
+cargo run -p nle-cli -- convert /tmp/edit.drp -o /tmp/edit_2024.prproj --premiere-version 2024
 
 # List locally installed cross-NLE third-party plugins (add --all for single-NLE plugins)
 cargo run -p nle-cli -- plugins

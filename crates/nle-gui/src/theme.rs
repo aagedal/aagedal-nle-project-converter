@@ -112,6 +112,9 @@ pub fn apply_app_theme(cx: &mut App) {
         c.input = rgb(BORDER_STRONG).into();
         c.ring = rgb(ACCENT).into();
 
+        c.title_bar = rgb(SURFACE).into();
+        c.title_bar_border = rgb(BORDER).into();
+
         c.popover = rgb(SURFACE).into();
         c.popover_foreground = rgb(TEXT).into();
 

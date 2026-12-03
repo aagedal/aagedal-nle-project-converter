@@ -46,6 +46,10 @@ pub struct ConversionOptions {
     #[serde(default)]
     pub flatten_nested_and_multicam: bool,
     pub relink_rules: Vec<PathRelinkRule>,
+    /// Optional Adobe Premiere Pro internal `<Project Version="N">` target schema version when writing `.prproj`
+    /// (e.g. `43` for Premiere Pro 2025, `42` for 2024; `None` defaults to Premiere Pro 2026 / `45`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub premiere_target_version: Option<u32>,
 }
 
 fn default_true() -> bool {
@@ -66,6 +70,7 @@ impl Default for ConversionOptions {
             inject_effect_review_markers: true,
             flatten_nested_and_multicam: false,
             relink_rules: Vec::new(),
+            premiere_target_version: None,
         }
     }
 }
@@ -121,6 +126,8 @@ pub struct SequenceSummary {
     pub title_clip_count: usize,
     #[serde(default)]
     pub adjustment_layer_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_space: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -137,6 +144,8 @@ pub struct MediaSummary {
 pub struct ProjectInspection {
     pub name: String,
     pub source_format: NleFormat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_version: Option<String>,
     pub source_path: Option<String>,
     pub working_color_space: Option<String>,
     pub output_color_space: Option<String>,
@@ -243,6 +252,11 @@ impl ProjectInspection {
                     subtitle_cue_count,
                     title_clip_count,
                     adjustment_layer_count,
+                    color_space: seq
+                        .metadata
+                        .get("color_space")
+                        .cloned()
+                        .or_else(|| project.color_config.working_space.clone()),
                 }
             })
             .collect();
@@ -274,6 +288,7 @@ impl ProjectInspection {
         Self {
             name: project.name.clone(),
             source_format: project.source_format,
+            source_version: project.metadata.get("source_version").cloned(),
             source_path: project.source_path.clone(),
             working_color_space: project.color_config.working_space.clone(),
             output_color_space: project.color_config.output_space.clone(),

@@ -229,6 +229,7 @@ impl<'a> CapCutParseContext<'a> {
         trimmed.to_string()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn register_media_asset(
         &mut self,
         raw_path: &str,
@@ -1316,7 +1317,7 @@ impl<'a> CapCutParseContext<'a> {
         }
 
         // Stack adjustment tracks and title tracks above normal video tracks.
-        for mut tr in adjust_tracks.into_iter().chain(title_tracks.into_iter()) {
+        for mut tr in adjust_tracks.into_iter().chain(title_tracks) {
             let v_idx = video_tracks.len() + 1;
             tr.index = v_idx;
             tr.name = format!("V{v_idx}");

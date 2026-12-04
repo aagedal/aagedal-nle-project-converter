@@ -182,8 +182,8 @@ pub fn parse_prproj_xml(xml_text: &str, project_name: &str) -> NleResult<Project
         }
     }
 
-    // Collect metadata & unplaced bin assets from all ClipProjectItems (project bin clips)
-    let (meta_by_id, meta_by_path) = extract_clip_project_item_metadata(
+    // Collect metadata, Premiere display names & unplaced bin assets from all ClipProjectItems
+    let cpi_info = extract_clip_project_item_metadata(
         root,
         &by_id,
         &by_uid,
@@ -255,9 +255,21 @@ pub fn parse_prproj_xml(xml_text: &str, project_name: &str) -> NleResult<Project
         }
     }
 
-    // Merge ClipProjectItem standard + custom metadata onto every matching MediaAsset
+    // Merge ClipProjectItem Premiere display names + standard/custom metadata onto every matching MediaAsset
     for asset in media_map.values_mut() {
-        if let Some((sm, cm)) = meta_by_id.get(&asset.id) {
+        if let Some(display_name) = cpi_info
+            .name_by_id
+            .get(&asset.id)
+            .or_else(|| {
+                (!asset.path.is_empty())
+                    .then(|| cpi_info.name_by_path.get(&asset.path))
+                    .flatten()
+            })
+            && !display_name.trim().is_empty()
+        {
+            asset.name = display_name.clone();
+        }
+        if let Some((sm, cm)) = cpi_info.meta_by_id.get(&asset.id) {
             for (k, v) in sm {
                 asset.metadata.entry(k.clone()).or_insert_with(|| v.clone());
             }
@@ -269,7 +281,7 @@ pub fn parse_prproj_xml(xml_text: &str, project_name: &str) -> NleResult<Project
             }
         }
         if !asset.path.is_empty()
-            && let Some((sm, cm)) = meta_by_path.get(&asset.path)
+            && let Some((sm, cm)) = cpi_info.meta_by_path.get(&asset.path)
         {
             for (k, v) in sm {
                 asset.metadata.entry(k.clone()).or_insert_with(|| v.clone());
@@ -462,28 +474,58 @@ fn extract_node_properties_metadata(
 }
 
 #[allow(clippy::type_complexity)]
+type MetadataMaps = (BTreeMap<String, String>, BTreeMap<String, String>);
+
+struct ClipProjectItemInfo {
+    meta_by_id: HashMap<String, MetadataMaps>,
+    meta_by_path: HashMap<String, MetadataMaps>,
+    name_by_id: HashMap<String, String>,
+    name_by_path: HashMap<String, String>,
+}
+
+fn insert_preferred_clip_name(
+    map: &mut HashMap<String, String>,
+    key: String,
+    candidate: &str,
+    file_name: &str,
+) {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    match map.get(&key) {
+        None => {
+            map.insert(key, trimmed.to_string());
+        }
+        Some(existing) if existing == file_name && trimmed != file_name => {
+            map.insert(key, trimmed.to_string());
+        }
+        _ => {}
+    }
+}
+
 fn extract_clip_project_item_metadata(
     root: Node<'_, '_>,
     by_id: &HashMap<&str, Node<'_, '_>>,
     by_uid: &HashMap<&str, Node<'_, '_>>,
     custom_schema: &BTreeMap<String, String>,
     media_map: &mut BTreeMap<String, MediaAsset>,
-) -> (
-    HashMap<String, (BTreeMap<String, String>, BTreeMap<String, String>)>,
-    HashMap<String, (BTreeMap<String, String>, BTreeMap<String, String>)>,
-) {
-    let mut by_media_id: HashMap<String, (BTreeMap<String, String>, BTreeMap<String, String>)> =
-        HashMap::new();
-    let mut by_media_path: HashMap<String, (BTreeMap<String, String>, BTreeMap<String, String>)> =
-        HashMap::new();
+) -> ClipProjectItemInfo {
+    let mut meta_by_id: HashMap<String, MetadataMaps> = HashMap::new();
+    let mut meta_by_path: HashMap<String, MetadataMaps> = HashMap::new();
+    let mut name_by_id: HashMap<String, String> = HashMap::new();
+    let mut name_by_path: HashMap<String, String> = HashMap::new();
 
     for cpi in root
         .children()
         .filter(|n| n.has_tag_name("ClipProjectItem"))
     {
-        let (mut std_meta, custom_meta) = cpi
-            .children()
-            .find(|n| n.has_tag_name("ProjectItem"))
+        let project_item = cpi.children().find(|n| n.has_tag_name("ProjectItem"));
+        let cpi_project_name = project_item
+            .and_then(|pi| child_text(pi, "Name"))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let (mut std_meta, custom_meta) = project_item
             .and_then(|pi| pi.children().find(|n| n.has_tag_name("Node")))
             .and_then(|node| node.children().find(|n| n.has_tag_name("Properties")))
             .map(|props| extract_node_properties_metadata(props, custom_schema))
@@ -496,16 +538,23 @@ fn extract_clip_project_item_metadata(
         else {
             continue;
         };
+        let master_name = child_text(master, "Name")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
-        // Read ClipLoggingInfo fields (TapeName, Description, LogNote, Comment, Scene, Shot, TC, duration)
+        // Read ClipLoggingInfo fields (ClipName, TapeName, Description, LogNote, Comment, Scene, Shot, TC, duration)
         let mut log_fps: Option<Rational> = None;
         let mut log_tc_frame: Option<i64> = None;
         let mut log_dur_frames: Option<i64> = None;
+        let mut log_clip_name: Option<String> = None;
         if let Some(cli) = master
             .children()
             .find(|n| n.has_tag_name("LoggingInfo"))
             .and_then(|r| resolve_node(r, by_id, by_uid))
         {
+            log_clip_name = child_text(cli, "ClipName")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
             for (xml_tag, canon) in [
                 ("Description", "Description"),
                 ("Comment", "Comments"),
@@ -574,8 +623,28 @@ fn extract_clip_project_item_metadata(
             continue;
         };
 
+        let file_name = Path::new(&path.replace('\\', "/"))
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        // Premiere's "Name" column lives on <ClipProjectItem><ProjectItem><Name> and <MasterClip><Name>.
+        // When a MAM/proxy plugin sets <MasterClip><Name> while leaving
+        // <ProjectItem><Name> equal to the raw filename, prefer the non-filename display name.
+        let premiere_display_name = [cpi_project_name, master_name, log_clip_name]
+            .into_iter()
+            .flatten()
+            .fold(None::<String>, |best, cand| match best {
+                None => Some(cand),
+                Some(cur) if cur == file_name && cand != file_name => Some(cand),
+                Some(cur) => Some(cur),
+            });
+
         // Ensure unplaced bin media items exist in media_map with accurate properties
         if let Some((mut asset, has_explicit_fps)) = extract_media_asset(media_node, by_id) {
+            if let Some(ref dn) = premiere_display_name {
+                asset.name = dn.clone();
+            }
             if let Some(f) = log_fps
                 && !has_explicit_fps
             {
@@ -591,21 +660,35 @@ fn extract_clip_project_item_metadata(
             media_map.entry(asset.id.clone()).or_insert(asset);
         }
 
+        if let Some(ref dn) = premiere_display_name {
+            if !media_id.is_empty() {
+                insert_preferred_clip_name(&mut name_by_id, media_id.clone(), dn, &file_name);
+            }
+            if !path.is_empty() {
+                insert_preferred_clip_name(&mut name_by_path, path.clone(), dn, &file_name);
+            }
+        }
+
         if !std_meta.is_empty() || !custom_meta.is_empty() {
             if !media_id.is_empty() {
-                let entry = by_media_id.entry(media_id).or_default();
+                let entry = meta_by_id.entry(media_id).or_default();
                 entry.0.extend(std_meta.clone());
                 entry.1.extend(custom_meta.clone());
             }
             if !path.is_empty() {
-                let entry = by_media_path.entry(path).or_default();
+                let entry = meta_by_path.entry(path).or_default();
                 entry.0.extend(std_meta);
                 entry.1.extend(custom_meta);
             }
         }
     }
 
-    (by_media_id, by_media_path)
+    ClipProjectItemInfo {
+        meta_by_id,
+        meta_by_path,
+        name_by_id,
+        name_by_path,
+    }
 }
 
 fn extract_bins(
@@ -826,63 +909,6 @@ fn is_audio_track_fader_muted(
         }
     }
     false
-}
-
-/// Infer Mono (`1`) vs Stereo (`2`) channel width for Premiere "Standard" `<AudioClipTrack>`s
-/// (which omit `<AudioTrack><ChannelType>`) by inspecting `<AudioClip><AudioChannelLayout>`
-/// across all clips placed on the track. If at least one clip declares an explicit channel
-/// layout and every declared clip on the track is 1-channel (`[{"channellabel":0}]`), return
-/// `Some(1)`; if any clip declares 6 channels return `Some(6)`; otherwise `Some(2)`.
-fn infer_standard_audio_track_channels(
-    track_el: Node<'_, '_>,
-    by_id: &HashMap<&str, Node<'_, '_>>,
-    by_uid: &HashMap<&str, Node<'_, '_>>,
-) -> Option<u32> {
-    let clip_items = track_el
-        .children()
-        .find(|n| n.has_tag_name("ClipTrack"))
-        .and_then(|ct| ct.children().find(|n| n.has_tag_name("ClipItems")))
-        .and_then(|ci| ci.children().find(|n| n.has_tag_name("TrackItems")))?;
-    let mut max_ch = 0u32;
-    let mut saw_any = false;
-    for ti_ref in clip_items.children().filter(|n| n.has_tag_name("TrackItem")) {
-        let Some(ti_node) = resolve_node(ti_ref, by_id, by_uid) else {
-            continue;
-        };
-        let Some(cti) = ti_node.children().find(|n| n.has_tag_name("ClipTrackItem")) else {
-            continue;
-        };
-        let Some(sc) = cti
-            .children()
-            .find(|n| n.has_tag_name("SubClip"))
-            .and_then(|r| resolve_node(r, by_id, by_uid))
-        else {
-            continue;
-        };
-        let Some(clip_el) = sc
-            .children()
-            .find(|n| n.has_tag_name("Clip"))
-            .and_then(|r| resolve_node(r, by_id, by_uid))
-        else {
-            continue;
-        };
-        if let Some(layout) = child_text(clip_el, "AudioChannelLayout") {
-            let count = layout.matches("channellabel").count() as u32;
-            if count > 0 {
-                saw_any = true;
-                max_ch = max_ch.max(count);
-            }
-        }
-    }
-    if !saw_any {
-        None
-    } else if max_ch == 1 {
-        Some(1)
-    } else if max_ch >= 6 {
-        Some(6)
-    } else {
-        Some(2)
-    }
 }
 
 fn find_media_for_clip<'a, 'input>(
@@ -1395,11 +1421,10 @@ fn parse_sequence(
                     .and_then(|s| s.trim().parse::<u32>().ok());
                 track.audio_channels = match explicit_channel_type {
                     Some(0) => 1,
-                    Some(1) => 2,
+                    Some(1) | None => 2, // Premiere Standard tracks (ChannelType omitted) are Stereo
                     Some(2) => 6,
                     Some(3) => default_adaptive_ch,
                     Some(_) => 2,
-                    None => infer_standard_audio_track_channels(track_el, by_id, by_uid).unwrap_or(2),
                 };
                 if !track.muted && is_audio_track_fader_muted(audio_track, by_id, by_uid) {
                     track.muted = true;
@@ -1468,6 +1493,22 @@ fn parse_sequence(
         });
     if let Some(cs) = seq_color {
         metadata.insert("color_space".to_string(), cs);
+    }
+    let is_interlaced = video_tg
+        .and_then(|tg| {
+            child_text(tg, "FieldType")
+                .or_else(|| child_text(tg, "VideoFieldType"))
+        })
+        .or_else(|| {
+            child_text(seq_node, "FieldType")
+                .or_else(|| child_text(seq_node, "VideoFieldType"))
+        })
+        .is_some_and(|raw| {
+            let v = raw.trim().to_ascii_lowercase();
+            matches!(v.as_str(), "1" | "2" | "upper" | "lower")
+        });
+    if is_interlaced {
+        metadata.insert("interlaced".to_string(), "true".to_string());
     }
 
     Sequence {
@@ -1876,21 +1917,27 @@ fn parse_clip(
     let mut clip_markers: Vec<Marker> = Vec::new();
     let mut is_adjustment_layer = false;
     let mut is_synthetic_graphic = false;
+    let mut master_clip_name: Option<String> = None;
 
     if let Some(sc_el) = cti
         .children()
         .find(|n| n.has_tag_name("SubClip"))
         .and_then(|r| resolve_node(r, by_id, by_uid))
     {
-        if let Some(n) = child_text(sc_el, "Name").filter(|s| !s.is_empty()) {
+        let mut subclip_name_found = false;
+        if let Some(n) = child_text(sc_el, "Name").filter(|s| !s.trim().is_empty()) {
             name = n;
+            subclip_name_found = true;
         }
-        // MasterClip -> LoggingInfo & IsAdjustmentLayer
+        // MasterClip -> Name, LoggingInfo & IsAdjustmentLayer
         if let Some(mc_el) = sc_el
             .children()
             .find(|n| n.has_tag_name("MasterClip"))
             .and_then(|r| resolve_node(r, by_id, by_uid))
         {
+            master_clip_name = child_text(mc_el, "Name")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
             if child_text(mc_el, "IsAdjustmentLayer")
                 .map(|v| v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false)
@@ -1902,6 +1949,11 @@ fn parse_clip(
                 .find(|n| n.has_tag_name("LoggingInfo"))
                 .and_then(|r| resolve_node(r, by_id, by_uid))
             {
+                if master_clip_name.is_none() {
+                    master_clip_name = child_text(cli, "ClipName")
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                }
                 if let Some(mfr_ticks) = child_text(cli, "MediaFrameRate")
                     .and_then(|s| s.trim().parse::<i64>().ok())
                     .filter(|&v| v > 0 && v < 9_000_000_000_000_000_000)
@@ -1925,6 +1977,11 @@ fn parse_clip(
                 {
                     source_full_duration = source_fps.adobe_ticks_to_frames(mop_t - mip_t);
                 }
+            }
+            if !subclip_name_found
+                && let Some(ref mname) = master_clip_name
+            {
+                name = mname.clone();
             }
         }
 
@@ -2243,13 +2300,27 @@ fn parse_clip(
                 if kind == TrackKind::Audio && audio_channel > existing.audio_channels {
                     existing.audio_channels = audio_channel;
                 }
+                if let Some(ref mname) = master_clip_name {
+                    let norm_path = media_path.replace('\\', "/");
+                    let fname = Path::new(&norm_path)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("");
+                    if existing.name == fname && mname != fname {
+                        existing.name = mname.clone();
+                    }
+                }
             })
             .or_insert_with(|| MediaAsset {
                 id: resolved_media_id.clone(),
-                name: Path::new(&media_path.replace('\\', "/"))
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .map(|s| s.to_string())
+                name: master_clip_name
+                    .clone()
+                    .or_else(|| {
+                        Path::new(&media_path.replace('\\', "/"))
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .map(|s| s.to_string())
+                    })
                     .unwrap_or_else(|| name.clone()),
                 path: media_path.clone(),
                 proxy_path: None,

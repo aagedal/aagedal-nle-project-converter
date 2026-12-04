@@ -2574,7 +2574,7 @@ mod tests {
   </VideoClipTrack>
   <AudioClipTrack ObjectID="21">
     <ClipTrack><ClipItems><TrackItems><TrackItem ObjectRef="31"/></TrackItems></ClipItems></ClipTrack>
-    <AudioTrack><ComponentOwner><Components ObjectRef="40"/></ComponentOwner></AudioTrack>
+    <AudioTrack><ChannelType>0</ChannelType><ComponentOwner><Components ObjectRef="40"/></ComponentOwner></AudioTrack>
   </AudioClipTrack>
   <AudioClipTrack ObjectID="22">
     <ClipTrack><ClipItems><TrackItems><TrackItem ObjectRef="32"/></TrackItems></ClipItems></ClipTrack>
@@ -3163,5 +3163,125 @@ mod tests {
         );
         // 4. Stereo audio clip on Ch 3-4 stayed stereo (not forced to Mono)
         assert_eq!(reread.sequences[0].audio_tracks[0].audio_channels, 2);
+    }
+
+    #[test]
+    fn preserves_premiere_custom_clip_names_and_interlaced_sequence_flag() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<PremiereData Version="3">
+  <Project ObjectRef="1"/>
+  <Project ObjectID="1" ClassID="62ad66dd-0dcd-42da-a660-6d8fbde94876" Version="45">
+    <Node Version="1"/>
+  </Project>
+  <ClipProjectItem ObjectID="cpi-vid">
+    <ProjectItem><Name>Host Interview Wide</Name></ProjectItem>
+    <MasterClip ObjectURef="mc-vid"/>
+  </ClipProjectItem>
+  <ClipProjectItem ObjectID="cpi-bin-only">
+    <ProjectItem><Name>B-Roll Establishing</Name></ProjectItem>
+    <MasterClip ObjectURef="mc-bin-only"/>
+  </ClipProjectItem>
+  <ClipProjectItem ObjectID="cpi-aud">
+    <ProjectItem><Name>Boom Dialogue Take 3</Name></ProjectItem>
+    <MasterClip ObjectURef="mc-aud"/>
+  </ClipProjectItem>
+
+  <VideoStream ObjectID="vs-1"><FrameRect>0,0,1920,1080</FrameRect></VideoStream>
+  <Media ObjectUID="media-vid">
+    <FilePath>/Media/Cards/C0001.MP4</FilePath>
+    <Title>C0001.MP4</Title>
+    <VideoStream ObjectRef="vs-1"/>
+  </Media>
+  <VideoClipSource ObjectID="src-vid">
+    <MediaSource><Media ObjectURef="media-vid"/></MediaSource>
+  </VideoClipSource>
+  <VideoClip ObjectID="vc-1">
+    <Clip><Source ObjectRef="src-vid"/><InPoint>0</InPoint><OutPoint>254016000000</OutPoint></Clip>
+  </VideoClip>
+  <MasterClip ObjectUID="mc-vid">
+    <Name>Host Interview Wide</Name>
+    <Clips><Clip ObjectRef="vc-1"/></Clips>
+  </MasterClip>
+
+  <VideoStream ObjectID="vs-2"><FrameRect>0,0,1920,1080</FrameRect></VideoStream>
+  <Media ObjectUID="media-bin-only">
+    <FilePath>/Media/Cards/C0002.MP4</FilePath>
+    <Title>C0002.MP4</Title>
+    <VideoStream ObjectRef="vs-2"/>
+  </Media>
+  <VideoClipSource ObjectID="src-bin-only">
+    <MediaSource><Media ObjectURef="media-bin-only"/></MediaSource>
+  </VideoClipSource>
+  <VideoClip ObjectID="vc-2">
+    <Clip><Source ObjectRef="src-bin-only"/></Clip>
+  </VideoClip>
+  <MasterClip ObjectUID="mc-bin-only">
+    <Name>C0002.MP4</Name>
+    <Clips><Clip ObjectRef="vc-2"/></Clips>
+  </MasterClip>
+
+  <Media ObjectUID="media-aud">
+    <FilePath>/Media/Audio/T003.WAV</FilePath>
+    <Title>T003.WAV</Title>
+  </Media>
+  <AudioClipSource ObjectID="src-aud">
+    <MediaSource><Media ObjectURef="media-aud"/></MediaSource>
+  </AudioClipSource>
+  <AudioClip ObjectID="ac-1">
+    <Clip><Source ObjectRef="src-aud"/><InPoint>0</InPoint><OutPoint>254016000000</OutPoint></Clip>
+  </AudioClip>
+  <MasterClip ObjectUID="mc-aud">
+    <Name>Boom Dialogue Take 3</Name>
+    <Clips><Clip ObjectRef="ac-1"/></Clips>
+  </MasterClip>
+
+  <SubClip ObjectID="sub-v1">
+    <Name>Host Interview Wide</Name>
+    <MasterClip ObjectURef="mc-vid"/>
+    <Clip ObjectRef="vc-1"/>
+  </SubClip>
+  <VideoClipTrackItem ObjectID="vti-1">
+    <TrackItem><Start>0</Start><End>254016000000</End></TrackItem>
+    <SubClip ObjectRef="sub-v1"/>
+  </VideoClipTrackItem>
+  <VideoClipTrack ObjectID="vt-1">
+    <ClipTrack><ClipItems><TrackItems><TrackItem ObjectRef="vti-1"/></TrackItems></ClipItems></ClipTrack>
+  </VideoClipTrack>
+  <VideoTrackGroup ObjectID="vtg-1">
+    <FrameRect>0,0,1920,1080</FrameRect>
+    <FieldType>1</FieldType>
+    <TrackGroup><FrameRate>10160640000</FrameRate><Tracks><Track ObjectRef="vt-1"/></Tracks></TrackGroup>
+  </VideoTrackGroup>
+  <Sequence ObjectID="seq-1" ObjectUID="seq-uid-1">
+    <Name>Broadcast 1080i</Name>
+    <TrackGroups><TrackGroup><Second ObjectRef="vtg-1"/></TrackGroup></TrackGroups>
+  </Sequence>
+</PremiereData>"#;
+
+        let proj = parse_prproj_xml(xml, "RenamedClips").expect("parse prproj");
+        let vid_asset = proj
+            .media_assets
+            .iter()
+            .find(|a| a.path.ends_with("C0001.MP4"))
+            .expect("video asset");
+        assert_eq!(vid_asset.name, "Host Interview Wide");
+
+        let bin_asset = proj
+            .media_assets
+            .iter()
+            .find(|a| a.path.ends_with("C0002.MP4"))
+            .expect("unplaced bin asset");
+        // ClipProjectItem/ProjectItem/Name takes precedence over MasterClip/Name & filename
+        assert_eq!(bin_asset.name, "B-Roll Establishing");
+
+        let aud_asset = proj
+            .media_assets
+            .iter()
+            .find(|a| a.path.ends_with("T003.WAV"))
+            .expect("audio asset");
+        assert_eq!(aud_asset.name, "Boom Dialogue Take 3");
+
+        let insp = nle_core::ProjectInspection::from_project(&proj);
+        assert!(insp.sequences[0].interlaced);
     }
 }

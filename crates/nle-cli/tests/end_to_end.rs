@@ -4356,3 +4356,125 @@ fn cli_downgrade_prproj_production_and_convert_premiere_version() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn premiere_renamed_clip_name_maps_to_resolve_clip_name_not_file_name() {
+    let dir = std::env::temp_dir().join(format!(
+        "aagedal_nle_pr_to_resolve_clip_name_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Build a Premiere project where the user renamed clips in the Project Panel ("Name")
+    // so they no longer match the disk File Name.
+    let pr_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<PremiereData Version="3">
+  <Project ObjectRef="1"/>
+  <Project ObjectID="1" ClassID="62ad66dd-0dcd-42da-a660-6d8fbde94876" Version="45">
+    <Node Version="1"/>
+  </Project>
+  <ClipProjectItem ObjectID="cpi-1">
+    <ProjectItem><Name>Interview Host Wide</Name></ProjectItem>
+    <MasterClip ObjectURef="mc-1"/>
+  </ClipProjectItem>
+  <ClipProjectItem ObjectID="cpi-2">
+    <ProjectItem><Name>Lav Mic Dialogue</Name></ProjectItem>
+    <MasterClip ObjectURef="mc-2"/>
+  </ClipProjectItem>
+  <VideoStream ObjectID="vs-1"><FrameRect>0,0,1920,1080</FrameRect></VideoStream>
+  <Media ObjectUID="media-1">
+    <FilePath>/Media/Cards/A001C004.MXF</FilePath>
+    <Title>A001C004.MXF</Title>
+    <VideoStream ObjectRef="vs-1"/>
+  </Media>
+  <VideoClipSource ObjectID="src-1">
+    <MediaSource><Media ObjectURef="media-1"/></MediaSource>
+  </VideoClipSource>
+  <VideoClip ObjectID="vc-1">
+    <Clip><Source ObjectRef="src-1"/><InPoint>0</InPoint><OutPoint>254016000000</OutPoint></Clip>
+  </VideoClip>
+  <MasterClip ObjectUID="mc-1">
+    <Name>Interview Host Wide</Name>
+    <Clips><Clip ObjectRef="vc-1"/></Clips>
+  </MasterClip>
+
+  <Media ObjectUID="media-2">
+    <FilePath>/Media/Sound/T008.WAV</FilePath>
+    <Title>T008.WAV</Title>
+  </Media>
+  <AudioClipSource ObjectID="src-2">
+    <MediaSource><Media ObjectURef="media-2"/></MediaSource>
+  </AudioClipSource>
+  <AudioClip ObjectID="ac-1">
+    <Clip><Source ObjectRef="src-2"/><InPoint>0</InPoint><OutPoint>254016000000</OutPoint></Clip>
+  </AudioClip>
+  <MasterClip ObjectUID="mc-2">
+    <Name>Lav Mic Dialogue</Name>
+    <Clips><Clip ObjectRef="ac-1"/></Clips>
+  </MasterClip>
+
+  <SubClip ObjectID="sub-1">
+    <Name>Interview Host Wide</Name>
+    <MasterClip ObjectURef="mc-1"/>
+    <Clip ObjectRef="vc-1"/>
+  </SubClip>
+  <SubClip ObjectID="sub-2">
+    <Name>Lav Mic Dialogue</Name>
+    <MasterClip ObjectURef="mc-2"/>
+    <Clip ObjectRef="ac-1"/>
+  </SubClip>
+  <VideoClipTrackItem ObjectID="vti-1">
+    <TrackItem><Start>0</Start><End>254016000000</End></TrackItem>
+    <SubClip ObjectRef="sub-1"/>
+  </VideoClipTrackItem>
+  <AudioClipTrackItem ObjectID="ati-1">
+    <TrackItem><Start>0</Start><End>254016000000</End></TrackItem>
+    <SubClip ObjectRef="sub-2"/>
+  </AudioClipTrackItem>
+  <VideoClipTrack ObjectID="vt-1">
+    <ClipTrack><ClipItems><TrackItems><TrackItem ObjectRef="vti-1"/></TrackItems></ClipItems></ClipTrack>
+  </VideoClipTrack>
+  <AudioClipTrack ObjectID="at-1">
+    <ClipTrack><ClipItems><TrackItems><TrackItem ObjectRef="ati-1"/></TrackItems></ClipItems></ClipTrack>
+  </AudioClipTrack>
+  <VideoTrackGroup ObjectID="vtg-1">
+    <FrameRect>0,0,1920,1080</FrameRect>
+    <TrackGroup><FrameRate>10160640000</FrameRate><Tracks><Track ObjectRef="vt-1"/></Tracks></TrackGroup>
+  </VideoTrackGroup>
+  <AudioTrackGroup ObjectID="atg-1">
+    <TrackGroup><Tracks><Track ObjectRef="at-1"/></Tracks></TrackGroup>
+  </AudioTrackGroup>
+  <Sequence ObjectID="seq-1" ObjectUID="seq-uid-1">
+    <Name>Renamed Clips Edit</Name>
+    <TrackGroups>
+      <TrackGroup><Second ObjectRef="vtg-1"/></TrackGroup>
+      <TrackGroup><Second ObjectRef="atg-1"/></TrackGroup>
+    </TrackGroups>
+  </Sequence>
+</PremiereData>"#;
+
+    let pr_proj = nle_premiere::parse_prproj_xml(pr_xml, "RenamedTest").expect("parse prproj");
+    let drp_path = dir.join("renamed.drp");
+    nle_resolve::write_drp_file(&pr_proj, &drp_path, &ConversionOptions::default())
+        .expect("write drp");
+
+    let drp_back = nle_resolve::read_drp_file(&drp_path).expect("read drp");
+    let vid_asset = drp_back
+        .media_assets
+        .iter()
+        .find(|a| a.path.ends_with("A001C004.MXF"))
+        .expect("video asset in resolve");
+    assert_eq!(vid_asset.name, "Interview Host Wide");
+    assert_eq!(vid_asset.path, "/Media/Cards/A001C004.MXF");
+
+    let aud_asset = drp_back
+        .media_assets
+        .iter()
+        .find(|a| a.path.ends_with("T008.WAV"))
+        .expect("audio asset in resolve");
+    assert_eq!(aud_asset.name, "Lav Mic Dialogue");
+    assert_eq!(aud_asset.path, "/Media/Sound/T008.WAV");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

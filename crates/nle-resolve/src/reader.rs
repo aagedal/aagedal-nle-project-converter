@@ -290,10 +290,11 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
                     }
                 }
                 "Sm2MpVideoClip" | "Sm2MpAudioClip" => {
+                    let is_audio = node.has_tag_name("Sm2MpAudioClip");
                     let db_id = node.attribute("DbId").unwrap_or("").to_string();
                     let raw_name = child_text(node, "Name").unwrap_or_default();
                     let (custom_display_name, proxy_path) = child_text(node, "FieldsBlob")
-                        .map(|h| decode_mp_clip_fields_blob(&h))
+                        .map(|h| decode_mp_clip_fields_blob(&h, is_audio))
                         .unwrap_or((None, None));
                     let name = custom_display_name
                         .filter(|s| !s.trim().is_empty())
@@ -1626,10 +1627,10 @@ fn decode_bt_clip_path(hex: &str) -> Option<String> {
     decode_bt_clip_path_bytes(&raw)
 }
 
-/// Decode MediaPool `Sm2MpVideoClip/FieldsBlob` (wrapper protobuf) for:
-/// - Custom Media Pool display clip name (`f1.f1.f1.f2`, UTF-8)
+/// Decode MediaPool `Sm2MpVideoClip/FieldsBlob` / `Sm2MpAudioClip/FieldsBlob` (wrapper protobuf) for:
+/// - Custom Media Pool display clip name (`f1.f1.f1.f2` on `Sm2MpVideoClip`, `f1.f1.f2` on `Sm2MpAudioClip`, UTF-8)
 /// - Linked proxy file path (`f2` keyed-dict `"VIDEO_INFO"` -> keyed-dict `"Clip"` wrapper protobuf)
-fn decode_mp_clip_fields_blob(hex: &str) -> (Option<String>, Option<String>) {
+fn decode_mp_clip_fields_blob(hex: &str, is_audio: bool) -> (Option<String>, Option<String>) {
     let Ok(raw) = decode_wrapper_hex(hex) else {
         return (None, None);
     };
@@ -1648,20 +1649,33 @@ fn decode_mp_clip_fields_blob(hex: &str) -> (Option<String>, Option<String>) {
                             && let ProtoValue::Bytes(f11_bytes) = sf.value
                             && let Ok(f11_fields) = decode_protobuf(&f11_bytes)
                         {
-                            for ssf in f11_fields {
-                                if ssf.number == 1
-                                    && let ProtoValue::Bytes(f111_bytes) = ssf.value
-                                    && let Ok(f111_fields) = decode_protobuf(&f111_bytes)
-                                {
-                                    for leaf in f111_fields {
-                                        if leaf.number == 2
-                                            && let ProtoValue::Bytes(name_bytes) = leaf.value
-                                        {
-                                            let s = String::from_utf8_lossy(&name_bytes)
-                                                .trim()
-                                                .to_string();
-                                            if !s.is_empty() {
-                                                display_name = Some(s);
+                            if is_audio {
+                                for leaf in f11_fields {
+                                    if leaf.number == 2
+                                        && let ProtoValue::Bytes(name_bytes) = leaf.value
+                                        && let Ok(s) = std::str::from_utf8(&name_bytes)
+                                    {
+                                        let trimmed = s.trim();
+                                        if !trimmed.is_empty() {
+                                            display_name = Some(trimmed.to_string());
+                                        }
+                                    }
+                                }
+                            } else {
+                                for ssf in f11_fields {
+                                    if ssf.number == 1
+                                        && let ProtoValue::Bytes(f111_bytes) = ssf.value
+                                        && let Ok(f111_fields) = decode_protobuf(&f111_bytes)
+                                    {
+                                        for leaf in f111_fields {
+                                            if leaf.number == 2
+                                                && let ProtoValue::Bytes(name_bytes) = leaf.value
+                                                && let Ok(s) = std::str::from_utf8(&name_bytes)
+                                            {
+                                                let trimmed = s.trim();
+                                                if !trimmed.is_empty() {
+                                                    display_name = Some(trimmed.to_string());
+                                                }
                                             }
                                         }
                                     }

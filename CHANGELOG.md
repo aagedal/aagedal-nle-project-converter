@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0-beta.1] - 2026-12-05
+
+### Added
+- **Adobe Premiere Pro Project & Production Downgrader (`CS4` `v22` – `2026` `v45`)** ([#38](https://github.com/aagedal/aagedal-nle-project-converter/pull/38)):
+  - Lossless XML-preserving downgrading for `.prproj`, `.prodset`, and full Premiere Pro Production folders (`nle-convert downgrade`, MCP `downgrade_premiere_project`, and desktop GUI), including Premiere Pro 2026 sparse-to-dense `<VideoComponentParam>` bound reconstruction when crossing `v45 -> v43` and UTF-16LE `.prodset` conversion.
+  - Pre-downgrade compatibility preview (`--dry-run` / GUI preview panel) detailing features that will be lost, degraded, or automatically reconstructed for the chosen target version.
+  - `--premiere-version` CLI/MCP/GUI output targeting when converting any NLE project directly into an older Premiere Pro version.
+- **CapCut / JianyingPro Project Reader & Local Auto-Discovery** ([#40](https://github.com/aagedal/aagedal-nle-project-converter/pull/40)):
+  - Pure-Rust CapCut desktop project reader (`draft_info.json` / `draft_content.json` + `draft_meta_info.json` / `draft_virtual_store.json`) supporting multi-track video/audio, nested compound clips, titles, subtitles, transitions, markers, speed ramps, freeze frames, transforms/keyframes, crop/flip, Lumetri color adjustments, audio fades/pan/pitch, and CapCut effect catalog rules.
+  - Automatic local CapCut draft discovery across standard macOS/Windows/Linux locations with an **Open CapCut Project** GUI overlay and encrypted-draft detection.
+- **Separate HiRes / Proxy Media Relinking & Final Cut Pro Proxy Support** ([#39](https://github.com/aagedal/aagedal-nle-project-converter/pull/39)):
+  - Scoped `RelinkTarget` (`All`, `HiRes`, `Proxy`) across `nle-core`, `nle-mcp`, and the desktop GUI's tabbed HiRes / Proxies Media Link overlay with folder search, per-tab rule verification, timeline filtering, and clip mapping inspection.
+  - Native proxy media reading & writing for Final Cut Pro `.fcpbundle` and `.fcpxml` (`<media-rep kind="proxy-media">`).
+
+### Fixed
+- **DaVinci Resolve Audio, Proxy & Playback Fidelity** ([#39](https://github.com/aagedal/aagedal-nle-project-converter/pull/39), [#40](https://github.com/aagedal/aagedal-nle-project-converter/pull/40)):
+  - Fixed Resolve 21.2 proxy playback demuxers (MP4/MOV/MPEG-TS `BtClip.f18`), WAV/MP3/FLAC demuxers, 4-channel multi-mono audio routing, mono-on-stereo track playback centering, `TracksBA` `ChannelLayout`/`CodecName` upserts, Fairlight track/bus channel-width alignment, multicam inner physical audio stream detection, `Sm2MpAudioClip` duration/start-TC decoding, and stale template `FieldsBlob`/`LinkedItemSync` sibling UUID leakage on unlinked clips.
+- **Adobe Premiere Pro Schema & Downgrade Edge Cases** ([#40](https://github.com/aagedal/aagedal-nle-project-converter/pull/40)):
+  - Fixed `OverriddenPAR` and `ScaleToFramePolicy` handling, normalized `media_by_path` audio lookups, guarded non-finite floats and tick arithmetic overflows, and fixed Premiere downgrader XML comment/CDATA/quoted-`>` scanning, nested `.prodset` copy-through, `target_version == 0` validation, and Lumetri Hue/Sat/Luma curve preview counts.
+- **CapCut, Interchange & Desktop GUI Fixes**:
+  - Fixed CapCut non-30fps `MediaAsset.frame_rate`/`duration_frames` corruption when `draft_meta_info.json` is present, compound clip inner dims/FPS propagation and deterministic ordering, freeze-frame linked audio suppression, and `KFTypePositionX`/`Y` linear keyframe interpolation.
+  - Fixed FCPXML Y-only `scale_y_keyframes` export, empty trimmed component clips, and non-finite float guards across FCPXML and `.fcpbundle`.
+  - Fixed GUI UTF-8 byte-slice panic in OS open-URL handling, tab-scoped HiRes/Proxy rule stats, non-destructive `Both` rule clearing, silent overwrite guards after auto-appending `.prodset`/`.json`, UI-thread I/O offloading in CapCut/Production overlays, project-close/Production-load state resets, modal shortcut gating, and macOS `Info.plist` `LSTypeIsPackage` bundle declarations.
+  - Fixed CLI `downgrade --in-place` / `--overwrite` flag handling and MCP numeric `premiere_version` / `target_version`, case-insensitive `relink.target`, and `patch_project` in-place overwrite protection (`in_place: false` by default).
+
+### Security & Hardening
+- Hardened CapCut discovery and placeholder path resolution against path traversal (`..` / external `draft_cover` / external `draft_fold_path`), symlink loops, and non-ASCII 6-byte hex color panics.
+- Enforced MCP `--allowed-root` containment on symlinks inside CapCut/bundle directories and Premiere Production symlink mirroring, prevented `downgrade_production_dir` from mutating `src_dir` when `dst_dir` is nested inside it, and bounded `PremiereWriter` `audio_channels` and integer/frame arithmetic across readers and writers.
+
 ## [0.5.0-beta.1] - 2026-12-03
 
 ### Added
@@ -101,7 +130,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Pure-Rust Final Cut Pro `.fcpbundle` & FCPXML reader and FCPXML 1.11 writer.
   - App icon, keyboard shortcuts, About window, Settings page, macOS `.app`/`.dmg`/`.zip` packaging, and GitHub Actions CI & release workflows.
 
-[Unreleased]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.5.0-beta.1...HEAD
+[Unreleased]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.6.0-beta.1...HEAD
+[0.6.0-beta.1]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.5.0-beta.1...v0.6.0-beta.1
 [0.5.0-beta.1]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.4.0-beta.1...v0.5.0-beta.1
 [0.4.0-beta.1]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.3.0-alpha.1...v0.4.0-beta.1
 [0.3.0-alpha.1]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.2.0-alpha.1...v0.3.0-alpha.1

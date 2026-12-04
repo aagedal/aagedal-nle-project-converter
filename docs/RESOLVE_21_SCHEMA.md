@@ -276,13 +276,13 @@ Verified directly against live **DaVinci Resolve Studio 21.2** exports (`Resolve
     - `DbType` (`qtype = 10`, UTF-16BE): `"BtVideoInfo"`
     - `UniqueId` (`qtype = 10`, UTF-16BE): UUID
     - `VideoMetadata` (`qtype = 12`): `BtVideoMetadata` keyed-dict
-    - `Time` (`qtype = 12`): `BtVideoTime` keyed-dict (`StartFrame`, `NumFrames`, `FrameRate` 16B `[f64le fps, 0u64]`)
+    - `Time` (`qtype = 12`): `BtVideoTime` keyed-dict (`StartFrame = 0`, `NumFrames`, `FrameRate` 16B `[f64le fps, 0u64]`, and optional `Timecode` QString when non-zero SMPTE TC)
     - `Radiometry` (`qtype = 12`): radiometry protobuf
     - `Proxy` (`qtype = 12`): `BtVideoProxy` keyed-dict (`DataManagerID = 50`)
-    - `Geometry` (`qtype = 12`): `BtGeometry` keyed-dict (`Resolution` 16B `[u64be w, u64be h]`, `FrameSize`)
-    - `Clip` (`qtype = 12`): `0x80`/`0x81`-wrapped `BtClip` protobuf (`f1` = proxy directory UTF-8, `f2` = proxy filename UTF-8, `f6` = proxy filename, `f7` = UUID, `f15 = 2`, `f16 = 100`)
-  - `AUDIO_TRACKS_EXTENTS` (`qtype = 9`, Qt `QVariantList` of `qtype = 12` 16-byte `[start_sec: f64le, dur_sec: f64le]` items)
-  - `AUDIO_INFO_VEC` (`qtype = 9`, Qt `QVariantList` of `qtype = 12` `BtAudioInfo` keyed-dicts with `UniqueId`, `TracksBA`, `DbType = "BtAudioInfo"`, and proxy `Clip`)
+    - `Geometry` (`qtype = 12`): `BtGeometry` keyed-dict (`Resolution` 16B `[u64be w, u64be h]`, `FrameSize`, optional `PixelAspectRatio` `qtype = 135` when non-square)
+    - `Clip` (`qtype = 12`): `0x80`/`0x81`-wrapped `BtClip` protobuf (`f1` = proxy directory UTF-8, `f2` = proxy filename UTF-8, `f3` = mtime ctime string, `f5` = video codec FourCC e.g. `avc1`/`apco`/`HDMV`, `f6` = proxy filename, `f7` = UUID, `f13` = file mtime µs, `f15 = 2`, `f16 = 100`, `f18` = container demuxer ID: `16384` MOV/MP4, `16396` MXF, `16398` MPEG-TS — **required**, omitting `f18` shows `Online Status: Proxy` but renders "Media Offline")
+  - `AUDIO_TRACKS_EXTENTS` (`qtype = 9`, Qt `QVariantList` of `qtype = 12` 16-byte `[start_sec: f64le, dur_sec: f64le]` items, one per physical audio track in `TracksBA`)
+  - `AUDIO_INFO_VEC` (`qtype = 9`, Qt `QVariantList` of `qtype = 12` `BtAudioInfo` keyed-dicts with `UniqueId`, `TracksBA`, `DbType = "BtAudioInfo"`, and proxy `Clip` carrying `f1`/`f2`/`f3`/`f5` audio codec e.g. `AAC`/`Linear PCM`, `f13`, `f15 = 2`, `f16 = 100`, `f18` demuxer ID, `f19 = 16`)
 - Note: `decode_keyed_fields` in `crates/nle-resolve/src/binary.rs` must support Qt `QVariantList` (`kind = 9`) and `QVariantMap` (`kind = 8`) in order to parse `FieldsBlob.f2` on real Resolve 21.2 projects.
 
 ---

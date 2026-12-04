@@ -398,6 +398,7 @@ pub fn write_drp_file(
                         tc_offset,
                         seq_fps,
                         (seq.width, seq.height),
+                        1.0,
                         (seq.width, seq.height),
                     );
                     node = set_child_text(
@@ -479,6 +480,7 @@ pub fn write_drp_file(
                             0,
                             seq_fps,
                             (seq.width, seq.height),
+                            1.0,
                             (seq.width, seq.height),
                         ) && let Ok(raw) = decode_wrapper_hex(&extra_hex)
                             && let Ok(extra_pf) = decode_protobuf(&raw)
@@ -564,6 +566,7 @@ pub fn write_drp_file(
                             0,
                             seq_fps,
                             (seq.width, seq.height),
+                            1.0,
                             (seq.width, seq.height),
                         );
                         node = set_child_text(
@@ -608,7 +611,7 @@ pub fn write_drp_file(
                     None
                 };
 
-                let (media_ref_id, effective_media_path, src_fps, asset_dur, media_start_sec) =
+                let (media_ref_id, effective_media_path, src_fps, asset_dur, media_start_sec, source_par) =
                     if let Some(target) = container_target {
                         (
                             target.mp_clip_id.clone(),
@@ -620,6 +623,7 @@ pub fn write_drp_file(
                                 .max(clip.duration_frames())
                                 .max(2),
                             0.0_f64,
+                            1.0_f64,
                         )
                     } else {
                         let pkey = path_key(&clip.media_path, &clip.name);
@@ -653,7 +657,11 @@ pub fn write_drp_file(
                             .filter(|a| a.source_tc_frame > 0)
                             .map(|a| a.source_tc_frame as f64 / afps)
                             .unwrap_or(0.0);
-                        (mref, clip.media_path.clone(), clip.source_fps.as_f64(), dur, mstart)
+                        let par = matched_asset
+                            .and_then(|a| a.pixel_aspect_ratio)
+                            .filter(|p| p.is_finite() && *p > 0.0)
+                            .unwrap_or(1.0);
+                        (mref, clip.media_path.clone(), clip.source_fps.as_f64(), dur, mstart, par)
                     };
 
                 let chosen_tpl =
@@ -759,6 +767,7 @@ pub fn write_drp_file(
                     resolve_in_frame,
                     seq_fps,
                     (clip.source_width, clip.source_height),
+                    source_par,
                     (seq.width, seq.height),
                 );
                 let has_explicit_motion_kfs = clip.motion.position_keyframes.len() > 1
@@ -1858,6 +1867,7 @@ fn infer_resolve_codecs(
             "ari" | "arx" => Some("ARRI".to_string()),
             "crm" => Some("CRM".to_string()),
             "mxf" => sniff_mxf_video_codec(full_path).map(str::to_string),
+            "ts" | "m2ts" | "mts" => Some("HDMV".to_string()),
             // MKV, AVI, WebM, etc.: avoid stamping misleading "avc1"
             _ => None,
         }
@@ -1876,7 +1886,7 @@ fn infer_resolve_codecs(
             | "arx" | "crm" => Some("Linear PCM".to_string()),
             "mp3" => Some("MP3".to_string()),
             "flac" => Some("FLAC".to_string()),
-            "mp4" | "m4v" | "m4a" | "aac" => Some("AAC".to_string()),
+            "mp4" | "m4v" | "m4a" | "aac" | "ts" | "m2ts" | "mts" => Some("AAC".to_string()),
             "opus" | "webm" => Some("Opus".to_string()),
             "ogg" => Some("Vorbis".to_string()),
             _ => None,
@@ -1884,6 +1894,26 @@ fn infer_resolve_codecs(
     };
 
     (video_codec, audio_codec)
+}
+
+/// Resolve 21.2 `BtClip` protobuf field 18 selects Resolve's container demuxer:
+/// - `16384` (`0x4000`): QuickTime / MP4 / MOV
+/// - `16396` (`0x400C`): MXF
+/// - `16398` (`0x400E`): MPEG-TS (`.ts` / `.m2ts` / `.mts`, e.g. MAM proxies)
+///
+/// Omitting field 18 on proxy `FieldsBlob.f2` clips leaves Resolve with no demuxer so the clip
+/// reports `Online Status = Proxy` yet renders "Media Offline" in the viewer.
+fn resolve_container_demuxer_id(file_name: &str) -> u64 {
+    let ext = Path::new(file_name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "mxf" => 16396,
+        "ts" | "m2ts" | "mts" => 16398,
+        _ => 16384,
+    }
 }
 
 /// Read up to 64 KiB from a regular local file (skipping FIFOs, device nodes, and UNC shares)
@@ -2341,13 +2371,32 @@ fn build_resolve21_proxy_fields_blob_f2(
         .map(|a| a.frame_rate.as_f64())
         .filter(|&f| f.is_finite() && f > 0.0)
         .unwrap_or(25.0);
-    let start_frame = asset
-        .map(|a| a.source_tc_frame.clamp(0, i32::MAX as i64) as i32)
+    let source_tc_frame = asset
+        .map(|a| a.source_tc_frame.max(0))
         .unwrap_or(0);
     let num_frames = asset
         .map(|a| a.duration_frames.clamp(1, i32::MAX as i64) as i32)
         .unwrap_or(100);
     let dur_sec = (num_frames as f64) / fps;
+
+    // Infer container demuxer (`f18`) and codec FourCC (`f5`) from the *proxy* file path/extension
+    // (NOT the HiRes asset, e.g. an MXF/ProRes HiRes often has an H.264 `.mp4` or MPEG-TS `.ts` proxy).
+    let (proxy_vcodec, proxy_acodec) =
+        infer_resolve_codecs(&norm, &p_file, false, false, None, None);
+    let proxy_container_id = resolve_container_demuxer_id(&p_file);
+    let proxy_mtime_us: u64 = if !norm.starts_with("\\\\")
+        && !norm.starts_with("//")
+        && nle_core::local_media_probe_allowed(Path::new(&norm))
+    {
+        std::fs::metadata(&norm)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_micros() as u64)
+            .unwrap_or(1_789_374_204_649_844)
+    } else {
+        1_789_374_204_649_844
+    };
 
     let qstr = |s: &str| encode_utf16be(s);
     let uuid_str = || Uuid::new_v4().to_string();
@@ -2357,15 +2406,25 @@ fn build_resolve21_proxy_fields_blob_f2(
         ("DbType".into(), 10, qstr("BtVideoMetadata")),
     ]);
 
+    // Resolve 21.2 keeps `StartFrame = 0` for single video files and stores non-zero SMPTE TC
+    // in the `Timecode` QString key (matching `rewrite_media_pool_av_blobs`).
     let mut fps_bytes = [0u8; 16];
     fps_bytes[..8].copy_from_slice(&fps.to_le_bytes());
-    let time_kd = encode_keyed_fields(&[
-        ("UniqueId".into(), 10, qstr(&uuid_str())),
-        ("StartFrame".into(), 2, start_frame.to_be_bytes().to_vec()),
+    let mut time_entries = vec![
+        ("UniqueId".into(), 10u32, qstr(&uuid_str())),
+        ("StartFrame".into(), 2, 0i32.to_be_bytes().to_vec()),
         ("NumFrames".into(), 2, num_frames.to_be_bytes().to_vec()),
         ("FrameRate".into(), 12, fps_bytes.to_vec()),
         ("DbType".into(), 10, qstr("BtVideoTime")),
-    ]);
+    ];
+    if source_tc_frame > 0 {
+        let tc = nle_core::frames_to_timecode(
+            source_tc_frame,
+            nle_core::Rational::from_fps_approx(fps),
+        );
+        time_entries.push(("Timecode".into(), 10, qstr(&tc)));
+    }
+    let time_kd = encode_keyed_fields(&time_entries);
 
     let radiometry_bytes = extract_first_tag_hex(node_xml, "Radiometry").unwrap_or_else(|| {
         vec![
@@ -2385,21 +2444,39 @@ fn build_resolve21_proxy_fields_blob_f2(
     res_bytes[8..].copy_from_slice(&(height as u64).to_be_bytes());
     let frame_size = ((width as u64).saturating_mul(height as u64) * 3 / 2)
         .min(i32::MAX as u64) as i32;
-    let geometry_kd = encode_keyed_fields(&[
-        ("UniqueId".into(), 10, qstr(&uuid_str())),
+    let mut geom_entries = vec![
+        ("UniqueId".into(), 10u32, qstr(&uuid_str())),
         ("Resolution".into(), 12, res_bytes.to_vec()),
         ("FrameSize".into(), 2, frame_size.to_be_bytes().to_vec()),
         ("DbType".into(), 10, qstr("BtGeometry")),
-    ]);
+    ];
+    if let Some(par) = asset
+        .and_then(|a| a.pixel_aspect_ratio)
+        .filter(|p| p.is_finite() && *p > 0.0 && (*p - 1.0).abs() > 1e-3)
+    {
+        geom_entries.push((
+            "PixelAspectRatio".into(),
+            135,
+            (par as f32 as f64).to_be_bytes().to_vec(),
+        ));
+    }
+    let geometry_kd = encode_keyed_fields(&geom_entries);
 
-    let clip_proto = encode_protobuf(&[
+    let mut clip_fields = vec![
         ProtoField::bytes(1, p_dir.as_bytes().to_vec()),
         ProtoField::bytes(2, p_file.as_bytes().to_vec()),
-        ProtoField::bytes(6, p_file.as_bytes().to_vec()),
-        ProtoField::bytes(7, uuid_str().into_bytes()),
-        ProtoField::varint(15, 2),
-        ProtoField::varint(16, 100),
-    ]);
+        ProtoField::bytes(3, b"Mon Sep 14 16:23:24 2026".to_vec()),
+    ];
+    if let Some(ref vc) = proxy_vcodec {
+        clip_fields.push(ProtoField::bytes(5, vc.as_bytes().to_vec()));
+    }
+    clip_fields.push(ProtoField::bytes(6, p_file.as_bytes().to_vec()));
+    clip_fields.push(ProtoField::bytes(7, uuid_str().into_bytes()));
+    clip_fields.push(ProtoField::varint(13, proxy_mtime_us));
+    clip_fields.push(ProtoField::varint(15, 2));
+    clip_fields.push(ProtoField::varint(16, 100));
+    clip_fields.push(ProtoField::varint(18, proxy_container_id));
+    let clip_proto = encode_protobuf(&clip_fields);
     let clip_wrapped = encode_wrapper_bytes(&clip_proto);
 
     let vi_kd = encode_keyed_fields(&[
@@ -2415,18 +2492,53 @@ fn build_resolve21_proxy_fields_blob_f2(
 
     let mut outer_entries = vec![("VIDEO_INFO".to_string(), 12u32, vi_kd)];
 
-    if let Some(tracks_ba) = extract_first_tag_hex(node_xml, "TracksBA") {
+    if let Some(raw_tracks_ba) = extract_first_tag_hex(node_xml, "TracksBA") {
+        // Rewrite `UniqueId` and `CodecName` inside the proxy's `TracksBA` to match the proxy audio codec,
+        // and count the exact number of audio tracks so `AUDIO_TRACKS_EXTENTS` matches 1:1.
+        let (tracks_ba, track_count) = if let Ok(mut phys) = decode_keyed_fields(&raw_tracks_ba) {
+            for (_, _, track_raw) in &mut phys {
+                if let Ok(mut tfields) = decode_keyed_fields(track_raw) {
+                    for (k, _, v) in &mut tfields {
+                        if k == "UniqueId" {
+                            *v = qstr(&uuid_str());
+                        } else if k == "CodecName"
+                            && let Some(ref ac) = proxy_acodec
+                        {
+                            *v = qstr(ac);
+                        }
+                    }
+                    if proxy_acodec.is_none() {
+                        tfields.retain(|(k, _, _)| k != "CodecName");
+                    }
+                    *track_raw = encode_keyed_fields(&tfields);
+                }
+            }
+            let cnt = phys.len().clamp(1, 64);
+            (encode_keyed_fields(&phys), cnt)
+        } else {
+            (raw_tracks_ba, 1)
+        };
+
         let mut ext_bytes = [0u8; 16];
         ext_bytes[..8].copy_from_slice(&0.0f64.to_le_bytes());
         ext_bytes[8..].copy_from_slice(&dur_sec.to_le_bytes());
-        let extents_list = encode_qvariant_bytearray_list(&[ext_bytes.to_vec()]);
+        let extents_vec = vec![ext_bytes.to_vec(); track_count];
+        let extents_list = encode_qvariant_bytearray_list(&extents_vec);
 
-        let audio_clip_proto = encode_protobuf(&[
+        let mut audio_clip_fields = vec![
             ProtoField::bytes(1, p_dir.as_bytes().to_vec()),
             ProtoField::bytes(2, p_file.as_bytes().to_vec()),
-            ProtoField::varint(15, 2),
-            ProtoField::varint(16, 100),
-        ]);
+            ProtoField::bytes(3, b"Mon Sep 14 16:23:24 2026".to_vec()),
+        ];
+        if let Some(ref ac) = proxy_acodec {
+            audio_clip_fields.push(ProtoField::bytes(5, ac.as_bytes().to_vec()));
+        }
+        audio_clip_fields.push(ProtoField::varint(13, proxy_mtime_us));
+        audio_clip_fields.push(ProtoField::varint(15, 2));
+        audio_clip_fields.push(ProtoField::varint(16, 100));
+        audio_clip_fields.push(ProtoField::varint(18, proxy_container_id));
+        audio_clip_fields.push(ProtoField::varint(19, 16));
+        let audio_clip_proto = encode_protobuf(&audio_clip_fields);
         let audio_clip_wrapped = encode_wrapper_bytes(&audio_clip_proto);
         let audio_info_kd = encode_keyed_fields(&[
             ("UniqueId".into(), 10, qstr(&uuid_str())),
@@ -2526,7 +2638,7 @@ fn rewrite_media_pool_av_blobs(
                 && let Ok(raw) = decode_wrapper_hex(&clip_hex)
                 && let Ok(mut fields) = decode_protobuf(&raw)
             {
-                let is_mxf = file_name.to_ascii_lowercase().ends_with(".mxf");
+                let desired_container_id = resolve_container_demuxer_id(file_name);
                 let desired_codec = if info_tag == "BtVideoInfo" {
                     video_codec
                 } else {
@@ -2554,19 +2666,17 @@ fn rewrite_media_pool_av_blobs(
                             _ => {}
                         },
                         // Field 18 selects Resolve's container demuxer: 16384 (0x4000) = QuickTime/MP4,
-                        // 16396 (0x400C) = MXF. Leaving 16384 on an .mxf clip causes Resolve to show
-                        // "Media Offline" even after manual relinking.
+                        // 16396 (0x400C) = MXF, 16398 (0x400E) = MPEG-TS. Leaving a mismatched demuxer
+                        // ID causes Resolve to show "Media Offline" even when the file exists on disk.
                         ProtoValue::Varint(v) if f.number == 18 => {
                             saw_container_field = true;
-                            if is_mxf {
-                                *v = 16396;
-                            }
+                            *v = desired_container_id;
                         }
                         _ => {}
                     }
                 }
-                if is_mxf && !saw_container_field {
-                    fields.push(ProtoField::varint(18, 16396));
+                if !saw_container_field {
+                    fields.push(ProtoField::varint(18, desired_container_id));
                 }
                 if desired_codec.is_none() {
                     // Strip placeholder codec (e.g. template "avc1" / "AAC") so Resolve probes accurately
@@ -3139,6 +3249,7 @@ fn build_video_effects_payload(
     in_frame: i64,
     seq_fps: f64,
     source_geom: (u32, u32),
+    source_par: f64,
     timeline_geom: (u32, u32),
 ) -> Option<String> {
     let motion = &clip.motion;
@@ -3157,8 +3268,14 @@ fn build_video_effects_payload(
 
     let (sw, sh) = source_geom;
     let (tw, th) = timeline_geom;
+    let par = if source_par.is_finite() && source_par > 0.0 {
+        source_par
+    } else {
+        1.0
+    };
     let fit = if sw > 0 && sh > 0 && tw > 0 && th > 0 {
-        (tw as f64 / sw as f64).min(th as f64 / sh as f64)
+        let eff_w = (sw as f64) * par;
+        (tw as f64 / eff_w).min(th as f64 / sh as f64)
     } else {
         1.0
     }

@@ -1,7 +1,8 @@
 use crate::audio::{
     FairlightBusSpec, FairlightTrackSpec, adaptive_channel_mapping,
-    encode_virtual_audio_tracks_map, mono_channel_mapping, mono_stream_channel_mapping,
-    rebuild_fairlight_track_model, stereo_channel_mapping, surround_51_channel_mapping,
+    encode_virtual_audio_tracks_map, explicit_channel_mapping, mono_channel_mapping,
+    mono_stream_channel_mapping, rebuild_fairlight_track_model, stereo_channel_mapping,
+    surround_51_channel_mapping,
 };
 use crate::binary::{
     ProtoField, ProtoValue, decode_flag_prefixed_hex, decode_keyed_fields, decode_protobuf,
@@ -998,13 +999,37 @@ pub fn write_drp_file(
                             .unwrap_or(0)
                             > 1
                     });
+                let pkey_audio = path_key(&clip.media_path, &clip.name);
+                let matched_audio_asset = asset_by_id
+                    .get(clip.media_id.as_str())
+                    .copied()
+                    .or_else(|| asset_by_path.get(&pkey_audio).copied());
+                let audio_full_path = matched_audio_asset
+                    .map(|a| a.path.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(clip.media_path.as_str());
+                let audio_full_path_norm = audio_full_path.replace('\\', "/");
+                let audio_file_name = Path::new(&audio_full_path_norm)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&clip.name);
+                let probed_audio = nle_core::probe_local_audio_layout(audio_full_path);
+                let physical_streams = resolve_physical_audio_streams(
+                    audio_file_name,
+                    matched_audio_asset.map(|a| a.audio_channels).unwrap_or(2),
+                    matched_audio_asset
+                        .map(|a| a.audio_stream_channels.as_slice())
+                        .unwrap_or(&[]),
+                    probed_audio
+                        .as_ref()
+                        .map(|p| p.stream_channels.as_slice())
+                        .unwrap_or(&[]),
+                );
                 let is_51_track = !is_multicam_inner && track.audio_channels == 6;
                 let is_stereo_track =
                     !is_multicam_inner && track.audio_channels != 1 && !is_51_track;
-                let is_mxf_discrete_mono = !is_stereo_track
-                    && !is_51_track
-                    && !is_multicam_ref
-                    && clip.media_path.to_ascii_lowercase().ends_with(".mxf");
+                let is_discrete_multi_mono =
+                    physical_streams.len() > 1 && physical_streams.iter().all(|&c| c == 1);
                 let vat_hex = if is_multicam_inner {
                     let ch = track.audio_channels.max(1);
                     let discrete_mxf =
@@ -1014,13 +1039,14 @@ pub fn write_drp_file(
                     && (track.audio_channels == 1 || clip.audio_channel > 1 || mc_has_split_channels)
                 {
                     mono_channel_mapping(clip.audio_channel.max(1))
+                } else if !is_multicam_ref && !clip.audio_source_channels.is_empty() {
+                    let norm_ch = normalize_clip_source_channels(
+                        &clip.audio_source_channels,
+                        &physical_streams,
+                    );
+                    explicit_channel_mapping(&norm_ch)
                 } else if is_51_track {
-                    let pkey = path_key(&clip.media_path, &clip.name);
-                    let matched_asset = asset_by_id
-                        .get(clip.media_id.as_str())
-                        .copied()
-                        .or_else(|| asset_by_path.get(&pkey).copied());
-                    let stream_1based = matched_asset
+                    let stream_1based = matched_audio_asset
                         .and_then(|a| {
                             a.audio_track_mappings
                                 .iter()
@@ -1030,9 +1056,29 @@ pub fn write_drp_file(
                         .unwrap_or(1);
                     surround_51_channel_mapping(stream_1based)
                 } else if is_stereo_track {
-                    stereo_channel_mapping(clip.audio_channel.max(1))
-                } else if is_mxf_discrete_mono {
+                    let total_src_ch: u32 = physical_streams.iter().sum();
+                    if total_src_ch == 1 {
+                        // A mono source asset placed on a Stereo track must use Mono VirtualAudioTrackBA
+                        // so Resolve plays it centered in both L+R instead of Left-only.
+                        mono_channel_mapping(1)
+                    } else if physical_streams.len() > 1 {
+                        let ch_l = clip.audio_channel.max(1);
+                        let norm_ch = normalize_clip_source_channels(
+                            &[(1, ch_l), (1, ch_l + 1)],
+                            &physical_streams,
+                        );
+                        explicit_channel_mapping(&norm_ch)
+                    } else {
+                        stereo_channel_mapping(clip.audio_channel.max(1))
+                    }
+                } else if is_discrete_multi_mono {
                     mono_stream_channel_mapping(clip.audio_channel.max(1))
+                } else if physical_streams.len() > 1 {
+                    let norm_ch = normalize_clip_source_channels(
+                        &[(1, clip.audio_channel.max(1))],
+                        &physical_streams,
+                    );
+                    explicit_channel_mapping(&norm_ch)
                 } else {
                     mono_channel_mapping(clip.audio_channel.max(1))
                 };
@@ -1897,23 +1943,114 @@ fn infer_resolve_codecs(
 }
 
 /// Resolve 21.2 `BtClip` protobuf field 18 selects Resolve's container demuxer:
-/// - `16384` (`0x4000`): QuickTime / MP4 / MOV
+/// - `16384` (`0x4000`): QuickTime / MP4 / MOV / M4A
 /// - `16396` (`0x400C`): MXF
 /// - `16398` (`0x400E`): MPEG-TS (`.ts` / `.m2ts` / `.mts`, e.g. MAM proxies)
+/// - `32768` (`0x8000`): WAV / BWF / RF64
+/// - `32776` (`0x8008`): MP3
+/// - `32778` (`0x800A`): FLAC
 ///
+/// Returns `None` for other extensions (such as `.png`/`.jpg` stills where the template holds
+/// `8230` (`0x2026`)) so the template's native demuxer ID is preserved.
 /// Omitting field 18 on proxy `FieldsBlob.f2` clips leaves Resolve with no demuxer so the clip
 /// reports `Online Status = Proxy` yet renders "Media Offline" in the viewer.
-fn resolve_container_demuxer_id(file_name: &str) -> u64 {
+fn resolve_container_demuxer_id(file_name: &str) -> Option<u64> {
     let ext = Path::new(file_name)
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
     match ext.as_str() {
-        "mxf" => 16396,
-        "ts" | "m2ts" | "mts" => 16398,
-        _ => 16384,
+        "wav" | "bwf" | "rf64" => Some(32768),
+        "mp3" => Some(32776),
+        "flac" => Some(32778),
+        "mxf" => Some(16396),
+        "ts" | "m2ts" | "mts" => Some(16398),
+        "mp4" | "mov" | "m4v" | "m4a" | "aac" | "3gp" | "3g2" | "qt" => Some(16384),
+        _ => None,
     }
+}
+
+/// Resolve the physical audio stream channel layout of a media item (e.g. `[1, 1, 1, 1]` for 4×
+/// mono PCM `.mov`/`.mxf`, `[2]` for stereo `.mp4`, `[1]` for mono `.wav`).
+///
+/// Priority:
+/// 1. Probed directly from the local container file on disk (`probe_local_audio_layout`)
+/// 2. Explicit `MediaAsset.audio_stream_channels` parsed from the source NLE project (works offline)
+/// 3. Legacy fallback (`N × 1` for `.mxf` when `ch > 1`, else `[ch]`)
+fn resolve_physical_audio_streams(
+    file_name: &str,
+    audio_channels: u32,
+    asset_stream_channels: &[u32],
+    probed_stream_channels: &[u32],
+) -> Vec<u32> {
+    if !probed_stream_channels.is_empty() {
+        return probed_stream_channels
+            .iter()
+            .map(|&c| c.clamp(1, 32))
+            .collect();
+    }
+    if !asset_stream_channels.is_empty() {
+        return asset_stream_channels
+            .iter()
+            .map(|&c| c.clamp(1, 32))
+            .collect();
+    }
+    let ch = if audio_channels > 0 {
+        audio_channels.clamp(1, 32)
+    } else {
+        2
+    };
+    if ch > 1 && file_name.to_ascii_lowercase().ends_with(".mxf") {
+        vec![1; ch as usize]
+    } else {
+        vec![ch]
+    }
+}
+
+/// Normalize `(stream_1based, chan_in_stream_1based)` pairs against a clip's actual physical stream
+/// layout. If a flat channel reference `(1, ch)` exceeds stream 1's width (e.g. `(1, 3)` on a
+/// `[1, 1, 1, 1]` 4× mono file), remaps it to the corresponding `(stream, ch_in_stream)` pair.
+fn normalize_clip_source_channels(
+    raw_channels: &[(u32, u32)],
+    physical_streams: &[u32],
+) -> Vec<(u32, u32)> {
+    if physical_streams.is_empty() {
+        return raw_channels.to_vec();
+    }
+    let flat_to_stream = |flat_1based: u32| -> (u32, u32) {
+        let mut rem = flat_1based.max(1);
+        for (idx, &w) in physical_streams.iter().enumerate() {
+            let width = w.max(1);
+            if rem <= width {
+                return ((idx as u32) + 1, rem);
+            }
+            rem -= width;
+        }
+        let last_st = physical_streams.len() as u32;
+        let last_ch = physical_streams.last().copied().unwrap_or(1).max(1);
+        (last_st, last_ch)
+    };
+
+    raw_channels
+        .iter()
+        .map(|&(st, ch)| {
+            let st1 = st.max(1);
+            let ch1 = ch.max(1);
+            if let Some(&stream_w) = physical_streams.get((st1 - 1) as usize) {
+                if ch1 <= stream_w.max(1) {
+                    (st1, ch1)
+                } else if st1 == 1 {
+                    flat_to_stream(ch1)
+                } else {
+                    (st1, stream_w.max(1))
+                }
+            } else {
+                // Out-of-range stream index (e.g. proxy has fewer streams than HiRes): map via flat index
+                flat_to_stream(st1.saturating_sub(1) + ch1)
+            }
+        })
+        .collect()
 }
 
 /// Read up to 64 KiB from a regular local file (skipping FIFOs, device nodes, and UNC shares)
@@ -2073,6 +2210,7 @@ fn ensure_media_pool_item(
         source_start,
         sample_rate,
         audio_channels,
+        asset.map(|a| a.audio_stream_channels.as_slice()).unwrap_or(&[]),
         !is_video,
         asset.and_then(|a| a.color_space.as_deref()),
         vcodec.as_deref(),
@@ -2167,6 +2305,7 @@ fn ensure_media_pool_asset(
         source_start,
         sample_rate,
         audio_channels,
+        &asset.audio_stream_channels,
         !is_video,
         asset.color_space.as_deref(),
         vcodec.as_deref(),
@@ -2381,9 +2520,15 @@ fn build_resolve21_proxy_fields_blob_f2(
 
     // Infer container demuxer (`f18`) and codec FourCC (`f5`) from the *proxy* file path/extension
     // (NOT the HiRes asset, e.g. an MXF/ProRes HiRes often has an H.264 `.mp4` or MPEG-TS `.ts` proxy).
-    let (proxy_vcodec, proxy_acodec) =
+    let proxy_audio_probe = nle_core::probe_local_audio_layout(&norm);
+    let (proxy_vcodec, mut proxy_acodec) =
         infer_resolve_codecs(&norm, &p_file, false, false, None, None);
-    let proxy_container_id = resolve_container_demuxer_id(&p_file);
+    if let Some(ref probe) = proxy_audio_probe
+        && let Some(ref pc) = probe.codec_name
+    {
+        proxy_acodec = Some(pc.clone());
+    }
+    let proxy_container_id = resolve_container_demuxer_id(&p_file).unwrap_or(16384);
     let proxy_mtime_us: u64 = if !norm.starts_with("\\\\")
         && !norm.starts_with("//")
         && nle_core::local_media_probe_allowed(Path::new(&norm))
@@ -2493,28 +2638,78 @@ fn build_resolve21_proxy_fields_blob_f2(
     let mut outer_entries = vec![("VIDEO_INFO".to_string(), 12u32, vi_kd)];
 
     if let Some(raw_tracks_ba) = extract_first_tag_hex(node_xml, "TracksBA") {
-        // Rewrite `UniqueId` and `CodecName` inside the proxy's `TracksBA` to match the proxy audio codec,
-        // and count the exact number of audio tracks so `AUDIO_TRACKS_EXTENTS` matches 1:1.
+        // Rewrite `TracksBA` for the *proxy* file: if the local proxy was probed, emit its exact
+        // physical stream count/channels/sample rate (e.g. a 4× mono PCM HiRes often has a 1× stereo
+        // AAC `.mp4` proxy); otherwise preserve the HiRes track layout with updated `UniqueId` & `CodecName`.
         let (tracks_ba, track_count) = if let Ok(mut phys) = decode_keyed_fields(&raw_tracks_ba) {
-            for (_, _, track_raw) in &mut phys {
-                if let Ok(mut tfields) = decode_keyed_fields(track_raw) {
+            if let Some(ref probe) = proxy_audio_probe
+                && !probe.stream_channels.is_empty()
+                && let Some((_, ttype, template_track_raw)) = phys.first().cloned()
+                && let Ok(base_fields) = decode_keyed_fields(&template_track_raw)
+            {
+                let rate = probe
+                    .sample_rate
+                    .or_else(|| asset.map(|a| a.audio_sample_rate).filter(|&r| r > 0))
+                    .unwrap_or(48_000);
+                let sample_dur = (dur_sec * rate as f64).round().max(1.0) as i64;
+                let mut new_phys = Vec::with_capacity(probe.stream_channels.len());
+                for (idx, &stream_ch) in probe.stream_channels.iter().enumerate() {
+                    let sch = stream_ch.clamp(1, 32);
+                    let mut tfields = base_fields.clone();
                     for (k, _, v) in &mut tfields {
                         if k == "UniqueId" {
                             *v = qstr(&uuid_str());
+                        } else if k == "IdxTrack" {
+                            *v = (idx as u32).to_be_bytes().to_vec();
+                        } else if k == "SampleRate" {
+                            *v = rate.to_be_bytes().to_vec();
+                        } else if k == "Duration" {
+                            *v = sample_dur.to_be_bytes().to_vec();
+                        } else if k == "NumChannels" {
+                            *v = sch.to_be_bytes().to_vec();
+                        } else if k == "ChannelLayout" {
+                            if sch == 1 || sch == 2 {
+                                *v = sch.to_be_bytes().to_vec();
+                            } else if sch == 6 {
+                                *v = 9u32.to_be_bytes().to_vec();
+                            }
                         } else if k == "CodecName"
                             && let Some(ref ac) = proxy_acodec
                         {
                             *v = qstr(ac);
                         }
                     }
+                    if sch != 1 && sch != 2 && sch != 6 {
+                        tfields.retain(|(k, _, _)| k != "ChannelLayout");
+                    }
                     if proxy_acodec.is_none() {
                         tfields.retain(|(k, _, _)| k != "CodecName");
                     }
-                    *track_raw = encode_keyed_fields(&tfields);
+                    new_phys.push((idx.to_string(), ttype, encode_keyed_fields(&tfields)));
                 }
+                let cnt = new_phys.len().clamp(1, 64);
+                (encode_keyed_fields(&new_phys), cnt)
+            } else {
+                for (_, _, track_raw) in &mut phys {
+                    if let Ok(mut tfields) = decode_keyed_fields(track_raw) {
+                        for (k, _, v) in &mut tfields {
+                            if k == "UniqueId" {
+                                *v = qstr(&uuid_str());
+                            } else if k == "CodecName"
+                                && let Some(ref ac) = proxy_acodec
+                            {
+                                *v = qstr(ac);
+                            }
+                        }
+                        if proxy_acodec.is_none() {
+                            tfields.retain(|(k, _, _)| k != "CodecName");
+                        }
+                        *track_raw = encode_keyed_fields(&tfields);
+                    }
+                }
+                let cnt = phys.len().clamp(1, 64);
+                (encode_keyed_fields(&phys), cnt)
             }
-            let cnt = phys.len().clamp(1, 64);
-            (encode_keyed_fields(&phys), cnt)
         } else {
             (raw_tracks_ba, 1)
         };
@@ -2567,6 +2762,7 @@ fn rewrite_media_pool_av_blobs(
     source_start: i64,
     sample_rate: u32,
     audio_channels: u32,
+    audio_stream_channels: &[u32],
     is_standalone_audio: bool,
     color_space: Option<&str>,
     video_codec: Option<&str>,
@@ -2579,6 +2775,25 @@ fn rewrite_media_pool_av_blobs(
     let mut out = xml.to_string();
     let mut primary_info_id: Option<String> = None;
     let effective_rotation = rotation_deg.or_else(|| nle_core::probe_mov_mp4_rotation(full_path));
+    let probed_audio = nle_core::probe_local_audio_layout(full_path);
+    let physical_streams = resolve_physical_audio_streams(
+        file_name,
+        audio_channels,
+        audio_stream_channels,
+        probed_audio
+            .as_ref()
+            .map(|p| p.stream_channels.as_slice())
+            .unwrap_or(&[]),
+    );
+    let effective_sample_rate = probed_audio
+        .as_ref()
+        .and_then(|p| p.sample_rate)
+        .unwrap_or(if sample_rate > 0 { sample_rate } else { 48_000 });
+    let effective_audio_codec = audio_codec.or_else(|| {
+        probed_audio
+            .as_ref()
+            .and_then(|p| p.codec_name.as_deref())
+    });
     let norm = full_path.replace('\\', "/");
     let parent_dir = Path::new(&norm)
         .parent()
@@ -2642,7 +2857,7 @@ fn rewrite_media_pool_av_blobs(
                 let desired_codec = if info_tag == "BtVideoInfo" {
                     video_codec
                 } else {
-                    audio_codec
+                    effective_audio_codec
                 };
                 let mut saw_codec_field = false;
                 let mut saw_container_field = false;
@@ -2665,18 +2880,22 @@ fn rewrite_media_pool_av_blobs(
                             }
                             _ => {}
                         },
-                        // Field 18 selects Resolve's container demuxer: 16384 (0x4000) = QuickTime/MP4,
-                        // 16396 (0x400C) = MXF, 16398 (0x400E) = MPEG-TS. Leaving a mismatched demuxer
-                        // ID causes Resolve to show "Media Offline" even when the file exists on disk.
+                        // Field 18 selects Resolve's container demuxer (16384 MOV/MP4, 16396 MXF,
+                        // 16398 MPEG-TS, 32768 WAV, 32776 MP3, 32778 FLAC, 8230 PNG still).
+                        // Only overwrite when we have an exact known demuxer ID for this extension.
                         ProtoValue::Varint(v) if f.number == 18 => {
                             saw_container_field = true;
-                            *v = desired_container_id;
+                            if let Some(cid) = desired_container_id {
+                                *v = cid;
+                            }
                         }
                         _ => {}
                     }
                 }
-                if !saw_container_field {
-                    fields.push(ProtoField::varint(18, desired_container_id));
+                if !saw_container_field
+                    && let Some(cid) = desired_container_id
+                {
+                    fields.push(ProtoField::varint(18, cid));
                 }
                 if desired_codec.is_none() {
                     // Strip placeholder codec (e.g. template "avc1" / "AAC") so Resolve probes accurately
@@ -2825,22 +3044,19 @@ fn rewrite_media_pool_av_blobs(
                 && let Ok(raw) = hex_decode(&tracks_hex)
                 && let Ok(mut phys) = decode_keyed_fields(&raw)
             {
-                let rate = if sample_rate > 0 { sample_rate } else { 48_000 };
+                let rate = effective_sample_rate;
                 let sample_dur = ((duration as f64 / fps) * rate as f64).round() as i64;
                 let start_sec = if source_start > 0 && fps > 0.0 {
                     (source_start as f64) / fps
                 } else {
                     0.0
                 };
-                let ch = if audio_channels > 0 { audio_channels } else { 2 };
-                let is_mxf_multi_mono =
-                    ch > 1 && file_name.to_ascii_lowercase().ends_with(".mxf");
-                if is_mxf_multi_mono
-                    && let Some((_, ttype, template_track_raw)) = phys.first().cloned()
+                if let Some((_, ttype, template_track_raw)) = phys.first().cloned()
                     && let Ok(base_fields) = decode_keyed_fields(&template_track_raw)
                 {
-                    let mut new_phys = Vec::with_capacity(ch as usize);
-                    for idx in 0..ch {
+                    let mut new_phys = Vec::with_capacity(physical_streams.len());
+                    for (idx, &stream_ch) in physical_streams.iter().enumerate() {
+                        let sch = stream_ch.clamp(1, 32);
                         let mut tfields = base_fields.clone();
                         for (k, kind, v) in &mut tfields {
                             if k == "UniqueId" {
@@ -2852,56 +3068,31 @@ fn rewrite_media_pool_av_blobs(
                                 *v = rate.to_be_bytes().to_vec();
                             } else if k == "Duration" {
                                 *v = sample_dur.to_be_bytes().to_vec();
-                            } else if k == "NumChannels" || k == "ChannelLayout" {
-                                *v = 1u32.to_be_bytes().to_vec();
+                            } else if k == "NumChannels" {
+                                *v = sch.to_be_bytes().to_vec();
+                            } else if k == "ChannelLayout" {
+                                if sch == 1 || sch == 2 {
+                                    *v = sch.to_be_bytes().to_vec();
+                                } else if sch == 6 {
+                                    *v = 9u32.to_be_bytes().to_vec();
+                                }
                             } else if k == "IdxTrack" {
-                                *v = idx.to_be_bytes().to_vec();
+                                *v = (idx as u32).to_be_bytes().to_vec();
                             } else if k == "CodecName"
-                                && let Some(ac) = audio_codec
+                                && let Some(ac) = effective_audio_codec
                             {
                                 *v = encode_utf16be(ac);
                             }
                         }
-                        if audio_codec.is_none() {
+                        if sch != 1 && sch != 2 && sch != 6 {
+                            tfields.retain(|(k, _, _)| k != "ChannelLayout");
+                        }
+                        if effective_audio_codec.is_none() {
                             tfields.retain(|(k, _, _)| k != "CodecName");
                         }
                         new_phys.push((idx.to_string(), ttype, encode_keyed_fields(&tfields)));
                     }
                     phys = new_phys;
-                } else {
-                    let update_ch = is_standalone_audio || audio_channels > 0;
-                    for (_, _, track_raw) in &mut phys {
-                        if let Ok(mut tfields) = decode_keyed_fields(track_raw) {
-                            for (k, kind, v) in &mut tfields {
-                                if k == "UniqueId" {
-                                    *v = encode_utf16be(&Uuid::new_v4().to_string());
-                                } else if k == "StartTime" {
-                                    *kind = 6;
-                                    *v = start_sec.to_be_bytes().to_vec();
-                                } else if k == "SampleRate" {
-                                    *v = rate.to_be_bytes().to_vec();
-                                } else if k == "Duration" {
-                                    *v = sample_dur.to_be_bytes().to_vec();
-                                } else if update_ch
-                                    && (k == "NumChannels"
-                                        || (k == "ChannelLayout" && (ch == 1 || ch == 2)))
-                                {
-                                    *v = ch.to_be_bytes().to_vec();
-                                } else if k == "CodecName"
-                                    && let Some(ac) = audio_codec
-                                {
-                                    *v = encode_utf16be(ac);
-                                }
-                            }
-                            if update_ch && ch > 2 {
-                                tfields.retain(|(k, _, _)| k != "ChannelLayout");
-                            }
-                            if audio_codec.is_none() {
-                                tfields.retain(|(k, _, _)| k != "CodecName");
-                            }
-                            *track_raw = encode_keyed_fields(&tfields);
-                        }
-                    }
                 }
                 block =
                     set_child_text(&block, "TracksBA", &hex_encode(&encode_keyed_fields(&phys)));
@@ -2912,12 +3103,12 @@ fn rewrite_media_pool_av_blobs(
             // Update root clip's <FieldsBlob> audio track summary (f1.f1.f5 for Sm2MpVideoClip,
             // f1.f5 for Sm2MpAudioClip): MediaRef (UTF-16BE BtAudioInfo DbId), MediaExtents
             // ([start_sec, dur_sec]), Type (0 = Stereo, 4 = 5.1, 3 = Adaptive, omitted = Mono),
-            // CodecName, and ChannelVecBA ("0".."ch-1" with ChannelIdx).
+            // CodecName, and ChannelVecBA ("0".."ch-1" with TrackIdx/ChannelIdx per physical stream).
             if let Some((blob_start, blob_end)) = find_immediate_mp_clip_fields_blob(&out)
                 && let Ok(raw) = decode_wrapper_hex(&out[blob_start..blob_end])
             {
                 let updated_raw = if info_tag == "BtAudioInfo" {
-                    let rate = if sample_rate > 0 { sample_rate } else { 48_000 };
+                    let rate = effective_sample_rate;
                     let start_sec = if source_start > 0 && fps > 0.0 {
                         (source_start as f64) / fps
                     } else {
@@ -2929,19 +3120,14 @@ fn rewrite_media_pool_av_blobs(
                     } else {
                         2.0
                     };
-                    let effective_ch = if is_standalone_audio || audio_channels > 0 {
-                        if audio_channels > 0 { audio_channels } else { 2 }
-                    } else {
-                        1
-                    };
                     rebuild_mp_audio_fields_blob(
                         &raw,
                         is_standalone_audio,
                         &new_info_id,
-                        effective_ch,
+                        &physical_streams,
                         start_sec,
                         dur_sec,
-                        audio_codec,
+                        effective_audio_codec,
                     )
                     .unwrap_or_else(|| {
                         let mut fb = raw.clone();
@@ -2990,18 +3176,27 @@ fn rewrite_media_pool_av_blobs(
 /// Rebuild Resolve 21's Media Pool audio track descriptor inside `<Sm2MpVideoClip>` (`f1.f1.f5`)
 /// or `<Sm2MpAudioClip>` (`f1.f5`) `<FieldsBlob>` so `ChannelVecBA.MediaRef` points to the clip's
 /// actual `<BtAudioInfo DbId>`, `MediaExtents` covers the full source duration instead of the
-/// 2.0-second template clip, and `Type`/`ChannelVecBA` advertise all source channels (e.g. Stereo).
+/// 2.0-second template clip, and every physical stream in `physical_streams` (e.g. `[1, 1, 1, 1]`
+/// for 4× mono PCM `.mov`/`.mxf`) gets its own `"0".."S-1"` entry with `TrackIdx` / `ChannelIdx`.
 fn rebuild_mp_audio_fields_blob(
     raw: &[u8],
     is_audio_clip: bool,
     audio_info_id: &str,
-    channels: u32,
+    physical_streams: &[u32],
     start_sec: f64,
     dur_sec: f64,
     audio_codec: Option<&str>,
 ) -> Option<Vec<u8>> {
     let mut top_fields = decode_protobuf(raw).ok()?;
-    let ch_count = channels.clamp(1, 32);
+    let streams: Vec<u32> = if physical_streams.is_empty() {
+        vec![2]
+    } else {
+        physical_streams
+            .iter()
+            .take(32)
+            .map(|&c| c.clamp(1, 32))
+            .collect()
+    };
 
     let build_f5_bytes = |existing_f5: &[u8]| -> Vec<u8> {
         let mut preserved_bit_depth: Option<(u32, Vec<u8>)> = None;
@@ -3017,37 +3212,45 @@ fn rebuild_mp_audio_fields_blob(
         extents.extend_from_slice(&start_sec.to_le_bytes());
         extents.extend_from_slice(&dur_sec.max(0.0).to_le_bytes());
 
-        let mut chan_vec_entries: Vec<(String, u32, Vec<u8>)> =
-            Vec::with_capacity(ch_count as usize);
-        for c in 0..ch_count {
-            let mut ch_fields: Vec<(String, u32, Vec<u8>)> =
-                vec![("MediaRef".into(), 10, encode_utf16be(audio_info_id))];
-            if c > 0 {
-                ch_fields.push(("ChannelIdx".into(), 2, (c as i32).to_be_bytes().to_vec()));
+        let mut outer_tracks: Vec<(String, u32, Vec<u8>)> = Vec::with_capacity(streams.len());
+        for (s_idx, &ch_count) in streams.iter().enumerate() {
+            let mut chan_vec_entries: Vec<(String, u32, Vec<u8>)> =
+                Vec::with_capacity(ch_count as usize);
+            for c in 0..ch_count {
+                let mut ch_fields: Vec<(String, u32, Vec<u8>)> =
+                    vec![("MediaRef".into(), 10, encode_utf16be(audio_info_id))];
+                if s_idx > 0 {
+                    ch_fields.push(("TrackIdx".into(), 2, (s_idx as i32).to_be_bytes().to_vec()));
+                }
+                if c > 0 {
+                    ch_fields.push(("ChannelIdx".into(), 2, (c as i32).to_be_bytes().to_vec()));
+                }
+                chan_vec_entries.push((c.to_string(), 12, encode_keyed_fields(&ch_fields)));
             }
-            chan_vec_entries.push((c.to_string(), 12, encode_keyed_fields(&ch_fields)));
+
+            let mut track_entries: Vec<(String, u32, Vec<u8>)> = Vec::new();
+            let track_type: Option<u32> = match ch_count {
+                1 => None,    // Mono omits Type (matches neutral-source.mp4 & neutral-audio.wav)
+                2 => Some(0), // Stereo (matches neutral-audio.mp3 & neutral-audio.flac)
+                6 => Some(4), // 5.1 Surround
+                _ => Some(3), // Adaptive
+            };
+            if let Some(tt) = track_type {
+                track_entries.push(("Type".into(), 3, tt.to_be_bytes().to_vec()));
+            }
+            track_entries.push(("MediaExtents".into(), 12, extents.clone()));
+            if let Some(ac) = audio_codec {
+                track_entries.push(("CodecName".into(), 10, encode_utf16be(ac)));
+            }
+            track_entries.push(("ChannelVecBA".into(), 12, encode_keyed_fields(&chan_vec_entries)));
+            if let Some((bd_kind, ref bd_val)) = preserved_bit_depth {
+                track_entries.push(("BitDepth".into(), bd_kind, bd_val.clone()));
+            }
+
+            outer_tracks.push((s_idx.to_string(), 12, encode_keyed_fields(&track_entries)));
         }
 
-        let mut track_entries: Vec<(String, u32, Vec<u8>)> = Vec::new();
-        let track_type: Option<u32> = match ch_count {
-            1 => None, // Mono omits Type (matches neutral-source.mp4 & neutral-audio.wav)
-            2 => Some(0), // Stereo (matches neutral-audio.mp3 & neutral-audio.flac)
-            6 => Some(4), // 5.1 Surround
-            _ => Some(3), // Adaptive
-        };
-        if let Some(tt) = track_type {
-            track_entries.push(("Type".into(), 3, tt.to_be_bytes().to_vec()));
-        }
-        track_entries.push(("MediaExtents".into(), 12, extents));
-        if let Some(ac) = audio_codec {
-            track_entries.push(("CodecName".into(), 10, encode_utf16be(ac)));
-        }
-        track_entries.push(("ChannelVecBA".into(), 12, encode_keyed_fields(&chan_vec_entries)));
-        if let Some((bd_kind, bd_val)) = preserved_bit_depth {
-            track_entries.push(("BitDepth".into(), bd_kind, bd_val));
-        }
-
-        encode_keyed_fields(&[("0".into(), 12, encode_keyed_fields(&track_entries))])
+        encode_keyed_fields(&outer_tracks)
     };
 
     let mut updated = false;

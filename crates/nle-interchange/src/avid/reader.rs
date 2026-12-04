@@ -749,6 +749,7 @@ fn resolve_master_clip_asset(
         name,
         path,
         proxy_path: None,
+        audio_stream_channels: Vec::new(),
         audio_track_mappings: Vec::new(),
         media_kind,
         width,
@@ -1362,6 +1363,7 @@ fn parse_track_sequence(
                     } else {
                         0
                     },
+                    audio_source_channels: Vec::new(),
                     volume_db: seg.volume_db,
                     volume_keyframes: vol_kfs,
                     pan: seg.pan,

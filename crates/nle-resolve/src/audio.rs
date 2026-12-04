@@ -82,9 +82,15 @@ pub fn decode_virtual_audio_track(hex: &str) -> Option<(u32, u32)> {
                 // - Multi-stream 5.1 MKV (stream 6): 0x18001..0x18006 -> 6ch
                 let ch0 = if ch0_raw >= 0x4000 {
                     let (stream_idx, chan_in_stream) = unpack_resolve_channel_word(ch0_raw);
+                    let same_stream_pair = count > 1
+                        && v.len() >= 16
+                        && unpack_resolve_channel_word(u32::from_be_bytes(
+                            v[12..16].try_into().ok()?,
+                        ))
+                        .0 == stream_idx;
                     if count >= 6 {
                         chan_in_stream
-                    } else if count > 1 && stream_idx > 1 && chan_in_stream == 1 {
+                    } else if same_stream_pair && stream_idx > 1 && chan_in_stream == 1 {
                         // Multiple multi-channel streams (e.g. stereo pairs): stream N starts at (N-1)*count + 1
                         ((stream_idx.saturating_sub(1)).saturating_mul(count) + chan_in_stream)
                             .max(1)
@@ -112,6 +118,64 @@ pub fn decode_virtual_audio_track(hex: &str) -> Option<(u32, u32)> {
         _ => None,
     })?;
     Some((ch_count, first_channel.unwrap_or(1)))
+}
+
+/// Decode all ordered 1-based `(stream_1based, chan_in_stream_1based)` source channels from
+/// Resolve 21's `Sm2TiAudioClip/VirtualAudioTrackBA`.
+pub fn decode_virtual_audio_track_channels(hex: &str) -> Vec<(u32, u32)> {
+    let Ok(raw) = hex_decode(hex) else {
+        return Vec::new();
+    };
+    let Ok(fields) = decode_keyed_fields(&raw) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (k, _, v) in fields {
+        if k == "ChannelsBA" && v.len() >= 8 {
+            let count = u32::from_be_bytes([v[4], v[5], v[6], v[7]]) as usize;
+            for i in 0..count.min(32) {
+                let off = 8 + i * 4;
+                if off + 4 > v.len() {
+                    break;
+                }
+                let word = u32::from_be_bytes([v[off], v[off + 1], v[off + 2], v[off + 3]]);
+                if word >= 0x4000 {
+                    out.push(unpack_resolve_channel_word(word));
+                } else if word > 0 {
+                    out.push((1, word));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Encode explicit ordered 1-based `(stream_1based, chan_in_stream_1based)` source audio channels
+/// in Resolve 21's `Sm2TiAudioClip/VirtualAudioTrackBA`.
+///
+/// - 1 channel -> `AudioType = 1` (Mono — plays centered in both L+R even on Stereo tracks)
+/// - 2 channels -> `AudioType = 0` (Stereo — e.g. `[(3, 1), (4, 1)]` maps Embedded Ch 3->L, Ch 4->R)
+/// - 6 channels -> `AudioType = 4` (5.1 Surround)
+/// - Other counts -> `AudioType = 3` (Adaptive)
+pub fn explicit_channel_mapping(source_channels: &[(u32, u32)]) -> String {
+    let count = source_channels.len().clamp(1, 32) as u32;
+    let audio_type: u32 = match count {
+        1 => 1,
+        2 => 0,
+        6 => 4,
+        _ => 3,
+    };
+    let mut channels_ba = Vec::with_capacity(8 + (count as usize) * 4);
+    channels_ba.extend_from_slice(&2u32.to_be_bytes());
+    channels_ba.extend_from_slice(&count.to_be_bytes());
+    for &(st, ch) in source_channels.iter().take(32) {
+        channels_ba.extend_from_slice(&pack_resolve_channel_word(st, ch).to_be_bytes());
+    }
+    let entries = vec![
+        ("ChannelsBA".to_string(), 12u32, channels_ba),
+        ("AudioType".to_string(), 2u32, audio_type.to_be_bytes().to_vec()),
+    ];
+    hex_encode(&encode_keyed_fields(&entries))
 }
 
 /// Decode MediaPool `Sm2MpVideoClip/VirtualAudioTracksBA` (Clip Attributes → Audio channel mapping).

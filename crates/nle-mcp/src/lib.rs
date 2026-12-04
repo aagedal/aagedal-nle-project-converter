@@ -1934,6 +1934,7 @@ mod tests {
                 name: "outside_probe.mov".into(),
                 path: outside_secret_srt.to_string_lossy().into_owned(),
                 proxy_path: None,
+                audio_stream_channels: Vec::new(),
                 audio_track_mappings: Vec::new(),
                 media_kind: nle_core::MediaKind::Video,
                 width: 1920,

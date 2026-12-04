@@ -1,6 +1,6 @@
 use crate::audio::{
     FairlightMixerData, decode_fairlight_mixer, decode_virtual_audio_track,
-    decode_virtual_audio_tracks_map,
+    decode_virtual_audio_track_channels, decode_virtual_audio_tracks_map,
 };
 use crate::binary::{
     ProtoValue, decode_flag_prefixed_hex, decode_keyed_fields, decode_protobuf, decode_utf16be,
@@ -358,12 +358,14 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
                         }
                     }
 
+                    let mut audio_stream_channels: Vec<u32> = Vec::new();
                     if let Some(bai) = node.descendants().find(|n| n.has_tag_name("BtAudioInfo")) {
                         if let Some(clip_hex) = child_text(bai, "Clip") {
                             audio_codec = decode_bt_clip_codec(&clip_hex);
                         }
                         if let Some(tracks_hex) = child_text(bai, "TracksBA") {
-                            let (ch, sr, t_codec) = decode_bt_audio_tracks(&tracks_hex);
+                            let (streams, ch, sr, t_codec) = decode_bt_audio_tracks(&tracks_hex);
+                            audio_stream_channels = streams;
                             if let Some(c) = ch {
                                 audio_channels = c;
                             }
@@ -436,6 +438,7 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
                                 source_tc_string: frames_to_timecode(source_tc_frame, asset_fps),
                                 audio_channels,
                                 audio_sample_rate,
+                                audio_stream_channels,
                                 color_space: None,
                                 video_codec,
                                 audio_codec,
@@ -853,8 +856,18 @@ fn parse_resolve_tracks(
                 let media_path = child_text(cnode, "MediaFilePath").unwrap_or_default();
                 let media_id = child_text(cnode, "MediaRef").unwrap_or_else(|| media_path.clone());
                 let cname = child_text(cnode, "Name").unwrap_or_else(|| "Clip".into());
-                let audio_channel = child_text(cnode, "VirtualAudioTrackBA")
-                    .and_then(|h| decode_virtual_audio_track(&h))
+                let vat_hex = child_text(cnode, "VirtualAudioTrackBA");
+                let audio_source_channels = if kind == TrackKind::Audio {
+                    vat_hex
+                        .as_deref()
+                        .map(decode_virtual_audio_track_channels)
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let audio_channel = vat_hex
+                    .as_deref()
+                    .and_then(decode_virtual_audio_track)
                     .map(|(_, ch)| ch)
                     .or_else(|| {
                         child_text(cnode, "MediaTrackIdx")
@@ -1172,6 +1185,7 @@ fn parse_resolve_tracks(
                     maintain_audio_pitch: None,
                     enabled: clip_enabled,
                     audio_channel,
+                    audio_source_channels,
                     link_group_id,
                     label_name,
                     label_preset_index,
@@ -1561,23 +1575,30 @@ fn decode_bt_radiometry(hex: &str) -> (AlphaMode, DataLevels, Option<u16>) {
     (alpha_mode, data_levels, rotation_deg)
 }
 
-fn decode_bt_audio_tracks(hex: &str) -> (Option<u32>, Option<u32>, Option<String>) {
+fn decode_bt_audio_tracks(hex: &str) -> (Vec<u32>, Option<u32>, Option<u32>, Option<String>) {
     let Ok(raw) = hex_decode(hex) else {
-        return (None, None, None);
+        return (Vec::new(), None, None, None);
     };
     let Ok(phys) = decode_keyed_fields(&raw) else {
-        return (None, None, None);
+        return (Vec::new(), None, None, None);
     };
+    let mut indexed_streams: Vec<(u32, u32)> = Vec::new();
     let mut total_channels: u32 = 0;
     let mut sample_rate = None;
     let mut codec_name = None;
-    for (_, _, track_raw) in phys {
+    for (track_key, _, track_raw) in phys {
         if let Ok(tfields) = decode_keyed_fields(&track_raw) {
+            let mut idx_track = track_key.trim().parse::<u32>().unwrap_or(u32::MAX);
+            let mut stream_ch: u32 = 0;
             for (k, kind, v) in tfields {
                 match k.as_str() {
+                    "IdxTrack" if v.len() >= 4 => {
+                        idx_track = u32::from_be_bytes(v[0..4].try_into().unwrap());
+                    }
                     "NumChannels" if v.len() >= 4 => {
                         let c = u32::from_be_bytes(v[0..4].try_into().unwrap());
                         if c > 0 {
+                            stream_ch = c;
                             total_channels = total_channels.saturating_add(c);
                         }
                     }
@@ -1600,10 +1621,15 @@ fn decode_bt_audio_tracks(hex: &str) -> (Option<u32>, Option<u32>, Option<String
                     _ => {}
                 }
             }
+            if stream_ch > 0 {
+                indexed_streams.push((idx_track, stream_ch));
+            }
         }
     }
+    indexed_streams.sort_by_key(|(idx, _)| *idx);
+    let stream_channels: Vec<u32> = indexed_streams.into_iter().map(|(_, c)| c).collect();
     let channels = (total_channels > 0).then_some(total_channels);
-    (channels, sample_rate, codec_name)
+    (stream_channels, channels, sample_rate, codec_name)
 }
 
 fn decode_bt_clip_path_bytes(raw: &[u8]) -> Option<String> {

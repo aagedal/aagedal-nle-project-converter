@@ -134,6 +134,7 @@ pub fn parse_prproj_xml(xml_text: &str, project_name: &str) -> NleResult<Project
     let bins = extract_bins(root, &by_id, &by_uid, &custom_metadata_schema);
     let link_map = extract_link_groups(root, &by_id);
     let arb_hash_index = crate::masks::build_arb_binary_hash_index(root);
+    let audio_layout_index = build_premiere_audio_layout_index(root, &by_id, &by_uid);
 
     let mut media_map: BTreeMap<String, MediaAsset> = BTreeMap::new();
     let mut sequences = Vec::new();
@@ -145,6 +146,7 @@ pub fn parse_prproj_xml(xml_text: &str, project_name: &str) -> NleResult<Project
             &by_uid,
             &link_map,
             &arb_hash_index,
+            &audio_layout_index,
             &mut media_map,
         );
         sequences.push(seq);
@@ -255,8 +257,19 @@ pub fn parse_prproj_xml(xml_text: &str, project_name: &str) -> NleResult<Project
         }
     }
 
-    // Merge ClipProjectItem Premiere display names + standard/custom metadata onto every matching MediaAsset
+    // Merge MasterClip multi-stream audio layouts & ClipProjectItem display names + metadata onto MediaAssets
     for asset in media_map.values_mut() {
+        if let Some(streams) = audio_layout_index
+            .primary_uid_to_stream_channels
+            .get(&asset.id)
+            && !streams.is_empty()
+        {
+            let total: u32 = streams.iter().sum();
+            asset.audio_stream_channels = streams.clone();
+            if total > 0 {
+                asset.audio_channels = total;
+            }
+        }
         if let Some(display_name) = cpi_info
             .name_by_id
             .get(&asset.id)
@@ -1011,6 +1024,15 @@ fn extract_media_asset(
         .unwrap_or(AlphaMode::Default);
     let pixel_aspect_ratio = video_stream_node.and_then(extract_video_stream_par);
 
+    let audio_stream_node = media
+        .children()
+        .find(|n| n.has_tag_name("AudioStream"))
+        .and_then(|as_ref| as_ref.attribute("ObjectRef"))
+        .and_then(|oref| by_id.get(oref).copied());
+    let stream_audio_ch = audio_stream_node.and_then(extract_audio_stream_channels);
+    let audio_stream_channels = stream_audio_ch.map(|c| vec![c]).unwrap_or_default();
+    let audio_channels = stream_audio_ch.unwrap_or(2);
+
     let ext = Path::new(&name)
         .extension()
         .and_then(|s| s.to_str())
@@ -1035,6 +1057,7 @@ fn extract_media_asset(
             name,
             path,
             proxy_path: None,
+            audio_stream_channels,
             audio_track_mappings: Vec::new(),
             media_kind,
             width,
@@ -1043,7 +1066,7 @@ fn extract_media_asset(
             duration_frames: 0,
             source_tc_frame: 0,
             source_tc_string: "00:00:00:00".to_string(),
-            audio_channels: 2,
+            audio_channels,
             audio_sample_rate: 48_000,
             color_space,
             video_codec: None,
@@ -1147,12 +1170,153 @@ fn parse_frame_rect(rect: Option<&str>) -> Option<(u32, u32)> {
     if w > 0 && h > 0 { Some((w, h)) } else { None }
 }
 
+fn extract_audio_stream_channels(node: Node<'_, '_>) -> Option<u32> {
+    if let Some(acl) = child_text(node, "AudioChannelLayout") {
+        let count = acl.matches("channellabel").count() as u32;
+        if count > 0 {
+            return Some(count.clamp(1, 32));
+        }
+    }
+    match child_text(node, "ChannelType").and_then(|s| s.trim().parse::<u32>().ok()) {
+        Some(0) => Some(1),
+        Some(1) => Some(2),
+        Some(2) => Some(6),
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct PremiereAudioLayoutIndex {
+    /// Maps secondary audio-stream `Media` UIDs (e.g. Streams 2..4 of a 4× mono `.mov`) to the
+    /// `MasterClip`'s primary `Media` UID so all streams unify onto one `MediaAsset`.
+    secondary_media_uid_to_primary: HashMap<String, String>,
+    /// Maps an `AudioMediaSource` `ObjectID` to its 1-based physical audio stream index.
+    source_id_to_stream_idx: HashMap<String, u32>,
+    /// Maps a `Media` `ObjectUID` to its 1-based physical audio stream index.
+    media_uid_to_stream_idx: HashMap<String, u32>,
+    /// Maps a primary `Media` `ObjectUID` to its ordered physical audio stream channel widths
+    /// (e.g. `[1, 1, 1, 1]` for 4× mono PCM, `[2]` for stereo, `[1]` for mono WAV).
+    primary_uid_to_stream_channels: HashMap<String, Vec<u32>>,
+}
+
+fn build_premiere_audio_layout_index(
+    root: Node<'_, '_>,
+    by_id: &HashMap<&str, Node<'_, '_>>,
+    by_uid: &HashMap<&str, Node<'_, '_>>,
+) -> PremiereAudioLayoutIndex {
+    let mut index = PremiereAudioLayoutIndex::default();
+
+    for mc in root.children().filter(|n| n.has_tag_name("MasterClip")) {
+        let Some(clips_node) = mc.children().find(|n| n.has_tag_name("Clips")) else {
+            continue;
+        };
+        let mut video_media_uid: Option<(String, String)> = None;
+        let mut audio_streams: Vec<(String, String, String, u32)> = Vec::new(); // (src_id, media_uid, norm_path, ch)
+
+        for clip_ref in clips_node.children().filter(|n| n.has_tag_name("Clip")) {
+            let Some(clip_el) = resolve_node(clip_ref, by_id, by_uid) else {
+                continue;
+            };
+            let Some(inner) = clip_el.children().find(|n| n.has_tag_name("Clip")) else {
+                continue;
+            };
+            let Some(src_ref) = inner.children().find(|n| n.has_tag_name("Source")) else {
+                continue;
+            };
+            let Some(src_el) = resolve_node(src_ref, by_id, by_uid) else {
+                continue;
+            };
+            let src_id = src_el
+                .attribute("ObjectID")
+                .or_else(|| src_ref.attribute("ObjectRef"))
+                .unwrap_or("")
+                .to_string();
+            let Some(ms) = src_el.children().find(|n| n.has_tag_name("MediaSource")) else {
+                continue;
+            };
+            let Some(media_ref) = ms.children().find(|n| n.has_tag_name("Media")) else {
+                continue;
+            };
+            let Some(media_el) = resolve_node(media_ref, by_id, by_uid) else {
+                continue;
+            };
+            let m_uid = media_el
+                .attribute("ObjectUID")
+                .or_else(|| media_el.attribute("ObjectID"))
+                .unwrap_or("")
+                .to_string();
+            if m_uid.is_empty() {
+                continue;
+            }
+            let norm_path = child_text(media_el, "FilePath")
+                .filter(|s| !s.is_empty())
+                .or_else(|| child_text(media_el, "ActualMediaFilePath").filter(|s| !s.is_empty()))
+                .unwrap_or_default()
+                .replace('\\', "/");
+
+            if clip_el.has_tag_name("VideoClip") {
+                if video_media_uid.is_none() {
+                    video_media_uid = Some((m_uid, norm_path));
+                }
+            } else if clip_el.has_tag_name("AudioClip") {
+                let ch = media_el
+                    .children()
+                    .find(|n| n.has_tag_name("AudioStream"))
+                    .and_then(|r| resolve_node(r, by_id, by_uid))
+                    .and_then(extract_audio_stream_channels)
+                    .or_else(|| extract_audio_stream_channels(clip_el))
+                    .unwrap_or(1);
+                audio_streams.push((src_id, m_uid, norm_path, ch));
+            }
+        }
+
+        if audio_streams.is_empty() {
+            continue;
+        }
+        let (primary_uid, primary_path) = video_media_uid
+            .unwrap_or_else(|| (audio_streams[0].1.clone(), audio_streams[0].2.clone()));
+
+        let mut stream_channels = Vec::with_capacity(audio_streams.len());
+        for (i, (src_id, m_uid, norm_path, ch)) in audio_streams.into_iter().enumerate() {
+            let stream_1based = (i as u32) + 1;
+            if !src_id.is_empty() {
+                index.source_id_to_stream_idx.insert(src_id, stream_1based);
+            }
+            index
+                .media_uid_to_stream_idx
+                .entry(m_uid.clone())
+                .or_insert(stream_1based);
+            if m_uid != primary_uid && !primary_path.is_empty() && norm_path == primary_path {
+                index
+                    .secondary_media_uid_to_primary
+                    .insert(m_uid, primary_uid.clone());
+            }
+            stream_channels.push(ch);
+        }
+        let existing_total: u32 = index
+            .primary_uid_to_stream_channels
+            .get(&primary_uid)
+            .map(|v| v.iter().sum())
+            .unwrap_or(0);
+        let new_total: u32 = stream_channels.iter().sum();
+        if new_total > existing_total || !index.primary_uid_to_stream_channels.contains_key(&primary_uid)
+        {
+            index
+                .primary_uid_to_stream_channels
+                .insert(primary_uid, stream_channels);
+        }
+    }
+
+    index
+}
+
 fn parse_sequence(
     seq_node: Node<'_, '_>,
     by_id: &HashMap<&str, Node<'_, '_>>,
     by_uid: &HashMap<&str, Node<'_, '_>>,
     link_map: &HashMap<String, String>,
     arb_hash_index: &HashMap<String, Vec<u8>>,
+    audio_layout_index: &PremiereAudioLayoutIndex,
     media_map: &mut BTreeMap<String, MediaAsset>,
 ) -> Sequence {
     let id = seq_node
@@ -1260,6 +1424,7 @@ fn parse_sequence(
                 by_uid,
                 link_map,
                 arb_hash_index,
+                audio_layout_index,
                 media_map,
             );
             for c in &track.clips {
@@ -1419,6 +1584,7 @@ fn parse_sequence(
                     by_uid,
                     link_map,
                     arb_hash_index,
+                    audio_layout_index,
                     media_map,
                 );
                 let audio_track = track_el.children().find(|n| n.has_tag_name("AudioTrack"));
@@ -1707,6 +1873,7 @@ fn parse_track(
     by_uid: &HashMap<&str, Node<'_, '_>>,
     link_map: &HashMap<String, String>,
     arb_hash_index: &HashMap<String, Vec<u8>>,
+    audio_layout_index: &PremiereAudioLayoutIndex,
     media_map: &mut BTreeMap<String, MediaAsset>,
 ) -> Track {
     let ct = track_el.children().find(|n| n.has_tag_name("ClipTrack"));
@@ -1778,6 +1945,7 @@ fn parse_track(
                     by_uid,
                     link_map,
                     arb_hash_index,
+                    audio_layout_index,
                     media_map,
                 );
                 clips.push(clip);
@@ -1867,6 +2035,7 @@ fn parse_clip(
     by_uid: &HashMap<&str, Node<'_, '_>>,
     link_map: &HashMap<String, String>,
     arb_hash_index: &HashMap<String, Vec<u8>>,
+    audio_layout_index: &PremiereAudioLayoutIndex,
     media_map: &mut BTreeMap<String, MediaAsset>,
 ) -> Clip {
     let ti_inner = cti.children().find(|n| n.has_tag_name("TrackItem"));
@@ -1918,6 +2087,8 @@ fn parse_clip(
     let mut retime_interpolation = RetimeInterpolation::Default;
     let mut maintain_audio_pitch: Option<bool> = None;
     let mut audio_channel = 1u32;
+    let mut audio_source_channels: Vec<(u32, u32)> = Vec::new();
+    let mut clip_audio_channels_hint: Option<u32> = None;
     let mut label_name: Option<String> = None;
     let mut label_preset_index: Option<u8> = None;
     let mut clip_markers: Vec<Marker> = Vec::new();
@@ -2237,19 +2408,83 @@ fn parse_clip(
                 }
             }
 
-            // Extract 1-based source audio channel from SecondaryContents/SecondaryContentItem -> ChannelIndex
-            if kind == TrackKind::Audio
-                && let Some(sec_contents) = clip_el
+            // Extract ordered 1-based `(stream_1based, chan_in_stream_1based)` source audio channel
+            // routing from ALL `SecondaryContents/SecondaryContentItem` elements on the `AudioClip`.
+            if kind == TrackKind::Audio {
+                clip_audio_channels_hint = extract_audio_stream_channels(clip_el);
+                if let Some(sec_contents) = clip_el
                     .children()
                     .find(|n| n.has_tag_name("SecondaryContents"))
-                && let Some(first_item) = sec_contents
-                    .children()
-                    .find(|n| n.has_tag_name("SecondaryContentItem"))
-                && let Some(sec_node) = resolve_node(first_item, by_id, by_uid)
-                && let Some(ch_idx) =
-                    child_text(sec_node, "ChannelIndex").and_then(|s| s.trim().parse::<u32>().ok())
-            {
-                audio_channel = ch_idx + 1;
+                {
+                    for sec_item in sec_contents
+                        .children()
+                        .filter(|n| n.has_tag_name("SecondaryContentItem"))
+                    {
+                        let Some(sec_node) = resolve_node(sec_item, by_id, by_uid) else {
+                            continue;
+                        };
+                        let ch_idx = child_text(sec_node, "ChannelIndex")
+                            .and_then(|s| s.trim().parse::<u32>().ok())
+                            .unwrap_or(0);
+                        let mut stream_1based: Option<u32> = None;
+                        if let Some(content_ref) = sec_node
+                            .children()
+                            .find(|n| n.has_tag_name("Content"))
+                        {
+                            if let Some(oref) = content_ref.attribute("ObjectRef")
+                                && let Some(&st) =
+                                    audio_layout_index.source_id_to_stream_idx.get(oref)
+                            {
+                                stream_1based = Some(st);
+                            }
+                            if stream_1based.is_none()
+                                && let Some(src_el) = resolve_node(content_ref, by_id, by_uid)
+                                && let Some(ms) =
+                                    src_el.children().find(|n| n.has_tag_name("MediaSource"))
+                                && let Some(mref) = ms.children().find(|n| n.has_tag_name("Media"))
+                                && let Some(muid) = mref
+                                    .attribute("ObjectURef")
+                                    .or_else(|| mref.attribute("ObjectRef"))
+                                && let Some(&st) =
+                                    audio_layout_index.media_uid_to_stream_idx.get(muid)
+                            {
+                                stream_1based = Some(st);
+                            }
+                        }
+                        let st = stream_1based.unwrap_or_else(|| {
+                            audio_layout_index
+                                .media_uid_to_stream_idx
+                                .get(&media_id)
+                                .copied()
+                                .unwrap_or(1)
+                        });
+                        audio_source_channels.push((st, ch_idx + 1));
+                    }
+                }
+                // Unify secondary audio-stream Media UIDs (e.g. Stream 3/4 of a 4× mono `.mov`)
+                // onto the MasterClip's primary Media UID so all streams share one MediaAsset.
+                if let Some(primary_uid) = audio_layout_index
+                    .secondary_media_uid_to_primary
+                    .get(&media_id)
+                {
+                    media_id = primary_uid.clone();
+                }
+                if let Some(&(first_st, first_ch)) = audio_source_channels.first() {
+                    if let Some(streams) = audio_layout_index
+                        .primary_uid_to_stream_channels
+                        .get(&media_id)
+                    {
+                        let prior: u32 = streams
+                            .iter()
+                            .take(first_st.saturating_sub(1) as usize)
+                            .sum();
+                        audio_channel = (prior + first_ch).max(1);
+                    } else if first_st > 1 && first_ch == 1 {
+                        audio_channel = first_st;
+                    } else {
+                        audio_channel = first_ch.max(1);
+                    }
+                }
             }
         }
     }
@@ -2336,6 +2571,16 @@ fn parse_clip(
                     .unwrap_or_else(|| name.clone()),
                 path: media_path.clone(),
                 proxy_path: None,
+                audio_stream_channels: audio_layout_index
+                    .primary_uid_to_stream_channels
+                    .get(&resolved_media_id)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        clip_audio_channels_hint
+                            .filter(|_| kind == TrackKind::Audio)
+                            .map(|c| vec![c])
+                            .unwrap_or_default()
+                    }),
                 audio_track_mappings: Vec::new(),
                 media_kind,
                 width: if kind == TrackKind::Video {
@@ -2352,11 +2597,20 @@ fn parse_clip(
                 duration_frames: dur_est,
                 source_tc_frame,
                 source_tc_string: frames_to_timecode(source_tc_frame, source_fps),
-                audio_channels: if kind == TrackKind::Audio {
-                    audio_channel.max(2)
-                } else {
-                    2
-                },
+                audio_channels: audio_layout_index
+                    .primary_uid_to_stream_channels
+                    .get(&resolved_media_id)
+                    .map(|v| v.iter().sum::<u32>())
+                    .filter(|&sum| sum > 0)
+                    .unwrap_or_else(|| {
+                        if kind == TrackKind::Audio {
+                            clip_audio_channels_hint
+                                .unwrap_or(2)
+                                .max(audio_channel)
+                        } else {
+                            2
+                        }
+                    }),
                 audio_sample_rate: sample_rate,
                 color_space: media_color_space.clone(),
                 video_codec: None,
@@ -2898,6 +3152,7 @@ fn parse_clip(
         maintain_audio_pitch,
         enabled,
         audio_channel,
+        audio_source_channels,
         link_group_id: link_map.get(ti_obj_id).cloned(),
         label_name,
         label_preset_index,

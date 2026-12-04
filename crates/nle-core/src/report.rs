@@ -24,10 +24,77 @@ pub struct ConversionMessage {
     pub message: String,
 }
 
+/// Which media paths a [`PathRelinkRule`] applies to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum RelinkTarget {
+    /// Rewrite both primary/HiRes media paths and attached proxy paths (default).
+    #[default]
+    All,
+    /// Rewrite only primary/HiRes media paths (`asset.path`, `clip.media_path`, `bin.media_paths`).
+    HiRes,
+    /// Rewrite only attached proxy media paths (`asset.proxy_path`).
+    Proxy,
+}
+
+impl RelinkTarget {
+    pub const fn applies_to_hires(self) -> bool {
+        matches!(self, Self::All | Self::HiRes)
+    }
+
+    pub const fn applies_to_proxy(self) -> bool {
+        matches!(self, Self::All | Self::Proxy)
+    }
+
+    pub const fn applies_to(self, is_proxy: bool) -> bool {
+        if is_proxy {
+            self.applies_to_proxy()
+        } else {
+            self.applies_to_hires()
+        }
+    }
+
+    pub const fn overlaps(self, other: Self) -> bool {
+        (self.applies_to_hires() && other.applies_to_hires())
+            || (self.applies_to_proxy() && other.applies_to_proxy())
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "Both",
+            Self::HiRes => "HiRes",
+            Self::Proxy => "Proxy",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PathRelinkRule {
     pub from_prefix: String,
     pub to_prefix: String,
+    #[serde(default)]
+    pub target: RelinkTarget,
+}
+
+impl PathRelinkRule {
+    pub fn new(from_prefix: impl Into<String>, to_prefix: impl Into<String>) -> Self {
+        Self {
+            from_prefix: from_prefix.into(),
+            to_prefix: to_prefix.into(),
+            target: RelinkTarget::All,
+        }
+    }
+
+    pub fn with_target(
+        from_prefix: impl Into<String>,
+        to_prefix: impl Into<String>,
+        target: RelinkTarget,
+    ) -> Self {
+        Self {
+            from_prefix: from_prefix.into(),
+            to_prefix: to_prefix.into(),
+            target,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -100,6 +167,8 @@ pub struct SequenceSummary {
     pub width: u32,
     pub height: u32,
     pub fps_label: String,
+    #[serde(default)]
+    pub interlaced: bool,
     pub duration_tc: String,
     pub duration_frames: i64,
     pub video_track_count: usize,
@@ -135,9 +204,13 @@ pub struct MediaSummary {
     pub id: String,
     pub name: String,
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_path: Option<String>,
     pub resolution: String,
     pub fps_label: String,
     pub exists_on_disk: bool,
+    #[serde(default)]
+    pub proxy_exists_on_disk: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -152,6 +225,10 @@ pub struct ProjectInspection {
     pub bin_count: usize,
     pub media_count: usize,
     pub missing_media_count: usize,
+    #[serde(default)]
+    pub proxy_count: usize,
+    #[serde(default)]
+    pub missing_proxy_count: usize,
     pub sequences: Vec<SequenceSummary>,
     pub media_preview: Vec<MediaSummary>,
 }
@@ -228,6 +305,10 @@ impl ProjectInspection {
                 let subtitle_cue_count: usize =
                     seq.subtitle_tracks.iter().map(|t| t.cues.len()).sum();
                 let audio_bus_count = seq.audio_buses.len();
+                let interlaced = seq
+                    .metadata
+                    .get("interlaced")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
                 SequenceSummary {
                     id: seq.id.clone(),
                     name: seq.name.clone(),
@@ -235,6 +316,7 @@ impl ProjectInspection {
                     width: seq.width,
                     height: seq.height,
                     fps_label: seq.frame_rate.label(),
+                    interlaced,
                     duration_tc: frames_to_timecode(dur, seq.frame_rate),
                     duration_frames: dur,
                     video_track_count: seq.video_tracks.len(),
@@ -262,6 +344,8 @@ impl ProjectInspection {
             .collect();
 
         let mut missing_media_count = 0usize;
+        let mut proxy_count = 0usize;
+        let mut missing_proxy_count = 0usize;
         let media_preview: Vec<MediaSummary> = project
             .media_assets
             .iter()
@@ -270,10 +354,27 @@ impl ProjectInspection {
                 if !exists {
                     missing_media_count += 1;
                 }
+                let proxy_path = asset
+                    .proxy_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(ToString::to_string);
+                let proxy_exists_on_disk = if let Some(ref ppath) = proxy_path {
+                    proxy_count += 1;
+                    let ok = check_exists(Path::new(ppath));
+                    if !ok {
+                        missing_proxy_count += 1;
+                    }
+                    ok
+                } else {
+                    false
+                };
                 MediaSummary {
                     id: asset.id.clone(),
                     name: asset.name.clone(),
                     path: asset.path.clone(),
+                    proxy_path,
                     resolution: if asset.width > 0 && asset.height > 0 {
                         format!("{}×{}", asset.width, asset.height)
                     } else {
@@ -281,6 +382,7 @@ impl ProjectInspection {
                     },
                     fps_label: asset.frame_rate.label(),
                     exists_on_disk: exists,
+                    proxy_exists_on_disk,
                 }
             })
             .collect();
@@ -295,6 +397,8 @@ impl ProjectInspection {
             bin_count: project.bins.len(),
             media_count: project.media_assets.len(),
             missing_media_count,
+            proxy_count,
+            missing_proxy_count,
             sequences,
             media_preview,
         }
@@ -877,7 +981,7 @@ impl<'a> NormalizedRelinkRule<'a> {
     }
 }
 
-/// Preview how `path` would be rewritten by the first matching rule in `rules`.
+/// Preview how `path` would be rewritten by the first matching rule in `rules`, ignoring rule target.
 /// Returns `Some(rewritten_path)` if any rule matches, or `None` otherwise.
 pub fn preview_relink_path(path: &str, rules: &[PathRelinkRule]) -> Option<String> {
     if path.is_empty() || rules.is_empty() {
@@ -896,24 +1000,57 @@ pub fn preview_relink_path(path: &str, rules: &[PathRelinkRule]) -> Option<Strin
     None
 }
 
+/// Preview how a primary/HiRes (`is_proxy = false`) or proxy (`is_proxy = true`) path would be
+/// rewritten by the first matching rule in `rules` whose [`RelinkTarget`] applies to that path kind.
+pub fn preview_relink_path_for_target(
+    path: &str,
+    rules: &[PathRelinkRule],
+    is_proxy: bool,
+) -> Option<String> {
+    if path.is_empty() || rules.is_empty() {
+        return None;
+    }
+    let norm_path = path.replace('\\', "/");
+    let norm_path_lower = norm_path.to_ascii_lowercase();
+    for rule in rules {
+        if !rule.target.applies_to(is_proxy) {
+            continue;
+        }
+        let Some(nr) = NormalizedRelinkRule::from_rule(rule) else {
+            continue;
+        };
+        if let Some(tail) = nr.match_tail(&norm_path, &norm_path_lower) {
+            return Some(nr.format_rewritten(tail));
+        }
+    }
+    None
+}
+
 /// Apply path prefix relinking rules to all media references in a project clone.
 /// Matches prefixes case-insensitively on directory boundaries with normalized `/` / `\`
-/// separators so Windows and POSIX paths relink reliably across platforms.
+/// separators so Windows and POSIX paths relink reliably across platforms, respecting each
+/// rule's [`RelinkTarget`] (`All`, `HiRes`, or `Proxy`).
 pub fn apply_relink_rules(project: &mut Project, rules: &[PathRelinkRule]) {
-    let normalized: Vec<NormalizedRelinkRule<'_>> = rules
+    let hires_rules: Vec<NormalizedRelinkRule<'_>> = rules
         .iter()
+        .filter(|r| r.target.applies_to_hires())
         .filter_map(NormalizedRelinkRule::from_rule)
         .collect();
-    if normalized.is_empty() {
+    let proxy_rules: Vec<NormalizedRelinkRule<'_>> = rules
+        .iter()
+        .filter(|r| r.target.applies_to_proxy())
+        .filter_map(NormalizedRelinkRule::from_rule)
+        .collect();
+    if hires_rules.is_empty() && proxy_rules.is_empty() {
         return;
     }
-    let rewrite = |path: &mut String| {
-        if path.is_empty() {
+    let rewrite_with = |path: &mut String, active: &[NormalizedRelinkRule<'_>]| {
+        if path.is_empty() || active.is_empty() {
             return;
         }
         let norm_path = path.replace('\\', "/");
         let norm_path_lower = norm_path.to_ascii_lowercase();
-        for nr in &normalized {
+        for nr in active {
             if let Some(tail) = nr.match_tail(&norm_path, &norm_path_lower) {
                 *path = nr.format_rewritten(tail);
                 break;
@@ -921,53 +1058,72 @@ pub fn apply_relink_rules(project: &mut Project, rules: &[PathRelinkRule]) {
         }
     };
     for asset in &mut project.media_assets {
-        rewrite(&mut asset.path);
+        rewrite_with(&mut asset.path, &hires_rules);
         if let Some(ref mut proxy) = asset.proxy_path {
-            rewrite(proxy);
+            rewrite_with(proxy, &proxy_rules);
         }
     }
-    for bin in &mut project.bins {
-        for p in &mut bin.media_paths {
-            rewrite(p);
+    if !hires_rules.is_empty() {
+        for bin in &mut project.bins {
+            for p in &mut bin.media_paths {
+                rewrite_with(p, &hires_rules);
+            }
         }
-    }
-    for seq in &mut project.sequences {
-        for track in seq
-            .video_tracks
-            .iter_mut()
-            .chain(seq.audio_tracks.iter_mut())
-        {
-            for clip in &mut track.clips {
-                rewrite(&mut clip.media_path);
+        for seq in &mut project.sequences {
+            for track in seq
+                .video_tracks
+                .iter_mut()
+                .chain(seq.audio_tracks.iter_mut())
+            {
+                for clip in &mut track.clips {
+                    rewrite_with(&mut clip.media_path, &hires_rules);
+                }
             }
         }
     }
 }
 
-/// Count how many non-empty media asset paths in `project` match at least one active relink rule
-/// using the same directory-boundary, separator-, and case-normalized prefix matching as `apply_relink_rules`.
-/// Returns `(matched_count, total_non_empty_paths)`.
+/// Count how many non-empty primary/HiRes media asset paths in `project` match at least one active
+/// relink rule targeting HiRes media. Returns `(matched_count, total_non_empty_paths)`.
 pub fn count_matching_relink_rules(project: &Project, rules: &[PathRelinkRule]) -> (usize, usize) {
-    let total = project
-        .media_assets
-        .iter()
-        .filter(|a| !a.path.is_empty())
-        .count();
+    count_matching_relink_rules_for_target(project, rules, false)
+}
+
+/// Count how many non-empty HiRes (`is_proxy = false`) or Proxy (`is_proxy = true`) paths in
+/// `project` match at least one active relink rule targeting that kind.
+pub fn count_matching_relink_rules_for_target(
+    project: &Project,
+    rules: &[PathRelinkRule],
+    is_proxy: bool,
+) -> (usize, usize) {
+    let paths: Vec<&str> = if is_proxy {
+        project
+            .media_assets
+            .iter()
+            .filter_map(|a| a.proxy_path.as_deref())
+            .filter(|p| !p.trim().is_empty())
+            .collect()
+    } else {
+        project
+            .media_assets
+            .iter()
+            .map(|a| a.path.as_str())
+            .filter(|p| !p.is_empty())
+            .collect()
+    };
+    let total = paths.len();
     let normalized: Vec<NormalizedRelinkRule<'_>> = rules
         .iter()
+        .filter(|r| r.target.applies_to(is_proxy))
         .filter_map(NormalizedRelinkRule::from_rule)
         .collect();
     if normalized.is_empty() {
         return (0, total);
     }
-    let matched = project
-        .media_assets
+    let matched = paths
         .iter()
-        .filter(|a| {
-            if a.path.is_empty() {
-                return false;
-            }
-            let norm = a.path.replace('\\', "/");
+        .filter(|p| {
+            let norm = p.replace('\\', "/");
             let norm_lower = norm.to_ascii_lowercase();
             normalized
                 .iter()
@@ -975,6 +1131,33 @@ pub fn count_matching_relink_rules(project: &Project, rules: &[PathRelinkRule]) 
         })
         .count();
     (matched, total)
+}
+
+/// Suggest the most useful common directory prefix across attached proxy paths from an
+/// already-computed `ProjectInspection` without performing any filesystem `stat()` calls.
+pub fn detect_common_proxy_prefix_from_inspection(inspection: &ProjectInspection) -> Option<String> {
+    let non_empty: Vec<&str> = inspection
+        .media_preview
+        .iter()
+        .filter_map(|m| m.proxy_path.as_deref())
+        .filter(|p| !p.trim().is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return None;
+    }
+    let missing: Vec<&str> = inspection
+        .media_preview
+        .iter()
+        .filter(|m| !m.proxy_exists_on_disk)
+        .filter_map(|m| m.proxy_path.as_deref())
+        .filter(|p| !p.trim().is_empty())
+        .collect();
+    let candidates = if missing.is_empty() {
+        &non_empty
+    } else {
+        &missing
+    };
+    detect_common_prefix_from_paths(candidates)
 }
 
 /// Suggest the most useful common directory prefix from an already-computed `ProjectInspection`
@@ -1162,10 +1345,7 @@ mod tests {
 
         apply_relink_rules(
             &mut project,
-            &[PathRelinkRule {
-                from_prefix: r"d:\Media".into(),
-                to_prefix: "/Volumes/RAID/Media".into(),
-            }],
+            &[PathRelinkRule::new(r"d:\Media", "/Volumes/RAID/Media")],
         );
         assert_eq!(
             project.media_assets[0].path,
@@ -1174,10 +1354,7 @@ mod tests {
 
         apply_relink_rules(
             &mut project,
-            &[PathRelinkRule {
-                from_prefix: "/Volumes/RAID/Media".into(),
-                to_prefix: r"E:\Edit\Media".into(),
-            }],
+            &[PathRelinkRule::new("/Volumes/RAID/Media", r"E:\Edit\Media")],
         );
         assert_eq!(
             project.media_assets[0].path,
@@ -1194,10 +1371,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let rules = [PathRelinkRule {
-            from_prefix: "/Volumes/Media/".into(),
-            to_prefix: "/Volumes/RAID".into(),
-        }];
+        let rules = [PathRelinkRule::new("/Volumes/Media/", "/Volumes/RAID")];
         assert_eq!(count_matching_relink_rules(&sibling, &rules), (0, 1));
         apply_relink_rules(&mut sibling, &rules);
         assert_eq!(
@@ -1209,6 +1383,66 @@ mod tests {
         sibling.media_assets[0].path = "/Volumes/Media/Clip.mov".into();
         apply_relink_rules(&mut sibling, &rules);
         assert_eq!(sibling.media_assets[0].path, "/Volumes/RAID/Clip.mov");
+    }
+
+    #[test]
+    fn relink_rules_respect_hires_proxy_and_all_targets() {
+        let mut project = Project {
+            media_assets: vec![MediaAsset {
+                id: "m1".into(),
+                name: "Shot01".into(),
+                path: "/Volumes/NAS/Media/Clip01.mov".into(),
+                proxy_path: Some("/Volumes/NAS/Media/Clip01.mov".into()),
+                audio_track_mappings: Vec::new(),
+                media_kind: MediaKind::Video,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 100,
+                source_tc_frame: 0,
+                source_tc_string: "00:00:00:00".into(),
+                audio_channels: 2,
+                audio_sample_rate: 48_000,
+                color_space: None,
+                video_codec: None,
+                audio_codec: None,
+                alpha_mode: AlphaMode::Default,
+                data_levels: DataLevels::Auto,
+                pixel_aspect_ratio: None,
+                rotation_deg: None,
+                metadata: BTreeMap::new(),
+                custom_metadata: BTreeMap::new(),
+            }],
+            ..Default::default()
+        };
+
+        // Proxy-only rule must rewrite ONLY proxy_path and leave HiRes path untouched
+        let proxy_only = [PathRelinkRule::with_target(
+            "/Volumes/NAS/Media",
+            "/Users/editor/LocalProxies",
+            RelinkTarget::Proxy,
+        )];
+        assert_eq!(count_matching_relink_rules_for_target(&project, &proxy_only, false), (0, 1));
+        assert_eq!(count_matching_relink_rules_for_target(&project, &proxy_only, true), (1, 1));
+        apply_relink_rules(&mut project, &proxy_only);
+        assert_eq!(project.media_assets[0].path, "/Volumes/NAS/Media/Clip01.mov");
+        assert_eq!(
+            project.media_assets[0].proxy_path.as_deref(),
+            Some("/Users/editor/LocalProxies/Clip01.mov")
+        );
+
+        // HiRes-only rule must rewrite ONLY asset.path and leave proxy_path untouched
+        let hires_only = [PathRelinkRule::with_target(
+            "/Volumes/NAS/Media",
+            "/Volumes/RAID/HiRes",
+            RelinkTarget::HiRes,
+        )];
+        apply_relink_rules(&mut project, &hires_only);
+        assert_eq!(project.media_assets[0].path, "/Volumes/RAID/HiRes/Clip01.mov");
+        assert_eq!(
+            project.media_assets[0].proxy_path.as_deref(),
+            Some("/Users/editor/LocalProxies/Clip01.mov")
+        );
     }
 
     #[test]
@@ -1265,10 +1499,7 @@ mod tests {
 
         let (matched, total) = count_matching_relink_rules(
             &posix_proj,
-            &[PathRelinkRule {
-                from_prefix: "/volumes/nonexistentraid".into(),
-                to_prefix: "/Volumes/Local".into(),
-            }],
+            &[PathRelinkRule::new("/volumes/nonexistentraid", "/Volumes/Local")],
         );
         assert_eq!((matched, total), (2, 2));
     }

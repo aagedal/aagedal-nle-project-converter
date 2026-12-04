@@ -1462,10 +1462,12 @@ fn tool_convert_project(args: &Value, config: &McpServerConfig) -> Result<Value,
                 .get("to")
                 .and_then(|v| v.as_str())
                 .ok_or("Each relink entry requires 'to' string")?;
-            relink_rules.push(PathRelinkRule {
-                from_prefix: from.to_string(),
-                to_prefix: to.to_string(),
-            });
+            let target = match item.get("target").and_then(|v| v.as_str()) {
+                Some("hires") => nle_core::RelinkTarget::HiRes,
+                Some("proxy") => nle_core::RelinkTarget::Proxy,
+                _ => nle_core::RelinkTarget::All,
+            };
+            relink_rules.push(PathRelinkRule::with_target(from, to, target));
         }
     }
 

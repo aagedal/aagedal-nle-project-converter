@@ -828,13 +828,14 @@ pub fn build_sequence_setup_blob(width: u32, height: u32, fps_int: u32) -> Vec<u
     buf
 }
 
-/// Patch Resolve 21 `SM_Config` `SetupBA` protobuf fields for default resolution, frame rate,
-/// Input Scaling (Fit), and DaVinci YRGB Color Managed mode when using the default Rec.709 workflow.
+/// Patch Resolve 21 `SM_Config` `SetupBA` protobuf fields for default resolution, timeline & playback
+/// frame rates, Input Scaling (Fit), and DaVinci YRGB Color Managed mode when using the default Rec.709 workflow.
 pub fn patch_project_setup_defaults(
     project_xml: &str,
     width: u32,
     height: u32,
     fps_int: u32,
+    playback_fps: f64,
     color_config: &ColorConfig,
 ) -> NleResult<String> {
     let Some((blob_start, blob_end)) = find_sm_config_fields_blob_range(project_xml) else {
@@ -867,6 +868,7 @@ pub fn patch_project_setup_defaults(
     };
     let raw_payload = raw_payload_vec.as_slice();
     let mut updates = BTreeMap::new();
+    let mut f32_updates = BTreeMap::new();
     if width > 0 {
         updates.insert(2u32, (width as u64) * 2);
     }
@@ -875,6 +877,18 @@ pub fn patch_project_setup_defaults(
     }
     if fps_int > 0 {
         updates.insert(15u32, (fps_int as u64) * 2);
+    }
+    let pb_fps = if playback_fps.is_finite() && playback_fps > 0.0 {
+        ((playback_fps * 1000.0).round() / 1000.0) as f32
+    } else if fps_int > 0 {
+        fps_int as f32
+    } else {
+        0.0
+    };
+    if pb_fps > 0.0 {
+        // Verified DaVinci Resolve 21.2 SetupBA field 248 (wire type 5 / f32le):
+        // Project Settings -> Master Settings -> Playback frame rate.
+        f32_updates.insert(248u32, pb_fps);
     }
 
     // Enable DaVinci YRGB Color Managed (Automatic Color Management -> SDR Rec.709) by default
@@ -915,7 +929,7 @@ pub fn patch_project_setup_defaults(
         updates.insert(307, 2);
     }
 
-    let patched_payload = patch_proto_varints(raw_payload, &updates)?;
+    let patched_payload = patch_proto_fields(raw_payload, &updates, &f32_updates)?;
     let mut wrapped = Vec::with_capacity(9 + patched_payload.len());
     wrapped.extend_from_slice(&1u32.to_be_bytes());
     wrapped.extend_from_slice(&((patched_payload.len() + 1) as u32).to_be_bytes());
@@ -936,10 +950,15 @@ pub fn patch_project_setup_defaults(
     Ok(out)
 }
 
-fn patch_proto_varints(data: &[u8], updates: &BTreeMap<u32, u64>) -> NleResult<Vec<u8>> {
+fn patch_proto_fields(
+    data: &[u8],
+    varint_updates: &BTreeMap<u32, u64>,
+    f32_updates: &BTreeMap<u32, f32>,
+) -> NleResult<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
     let mut pos = 0usize;
-    let mut seen = std::collections::HashSet::new();
+    let mut seen_varint = std::collections::HashSet::new();
+    let mut seen_f32 = std::collections::HashSet::new();
     while pos < data.len() {
         let start = pos;
         let key = read_varint(data, &mut pos)?;
@@ -990,20 +1009,34 @@ fn patch_proto_varints(data: &[u8], updates: &BTreeMap<u32, u64>) -> NleResult<V
         if pos > data.len() {
             return Err(NleError::InvalidFormat("Truncated SetupBA field".into()));
         }
-        if let Some(&new_val) = updates.get(&number)
+        if let Some(&new_val) = varint_updates.get(&number)
             && wire == 0
-            && seen.insert(number)
+            && seen_varint.insert(number)
         {
             out.extend_from_slice(&data[start..val_start]);
             write_varint(new_val, &mut out);
             continue;
         }
+        if let Some(&new_val) = f32_updates.get(&number)
+            && wire == 5
+            && seen_f32.insert(number)
+        {
+            out.extend_from_slice(&data[start..val_start]);
+            out.extend_from_slice(&new_val.to_le_bytes());
+            continue;
+        }
         out.extend_from_slice(&data[start..pos]);
     }
-    for (&number, &new_val) in updates {
-        if !seen.contains(&number) {
+    for (&number, &new_val) in varint_updates {
+        if !seen_varint.contains(&number) {
             write_varint((number as u64) << 3, &mut out);
             write_varint(new_val, &mut out);
+        }
+    }
+    for (&number, &new_val) in f32_updates {
+        if !seen_f32.contains(&number) {
+            write_varint(((number as u64) << 3) | 5, &mut out);
+            out.extend_from_slice(&new_val.to_le_bytes());
         }
     }
     Ok(out)

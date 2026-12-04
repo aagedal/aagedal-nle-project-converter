@@ -1819,4 +1819,65 @@ mod tests {
             back_c0.motion.scale
         );
     }
+
+    #[test]
+    fn roundtrips_original_and_proxy_media_reps_in_fcpxml() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE fcpxml>
+<fcpxml version="1.15">
+  <resources>
+    <format id="r1" name="FFVideoFormat1080p25" frameDuration="100/2500s" width="1920" height="1080"/>
+    <asset id="r2" name="C2PA_20251212_TRA_MOV_0224" uid="6B9273D01B8F46B2D252FB15873F641B" start="0s" duration="240000/50000s" hasVideo="1" format="r1" hasAudio="1" audioSources="1" audioChannels="2" audioRate="48000">
+      <media-rep kind="original-media" sig="6B9273D01B8F46B2D252FB15873F641B" src="file:///Media/Original%20Media/C2PA_20251212_TRA_MOV_0224.mp4"/>
+      <media-rep kind="proxy-media" sig="33C972223DA2CA0F05649B8A0A8B3D6B" src="file:///Media/Transcoded%20Media/Proxy%20Media/C2PA_20251212_TRA_MOV_0224.mov"/>
+    </asset>
+  </resources>
+  <library>
+    <event name="2026-11-27">
+      <project name="ProxyEdit">
+        <sequence format="r1" duration="24000/5000s" tcStart="0s" tcFormat="NDF">
+          <spine>
+            <asset-clip ref="r2" offset="0s" name="C2PA_20251212_TRA_MOV_0224" duration="24000/5000s" format="r1"/>
+          </spine>
+        </sequence>
+      </project>
+    </event>
+  </library>
+</fcpxml>"#;
+
+        let proj = parse_fcpxml_str(xml, "ProxySample").expect("parse fcpxml with proxy-media");
+        assert_eq!(proj.media_assets.len(), 1);
+        assert_eq!(
+            proj.media_assets[0].path,
+            "/Media/Original Media/C2PA_20251212_TRA_MOV_0224.mp4"
+        );
+        assert_eq!(
+            proj.media_assets[0].proxy_path.as_deref(),
+            Some("/Media/Transcoded Media/Proxy Media/C2PA_20251212_TRA_MOV_0224.mov")
+        );
+
+        let out_path = std::env::temp_dir().join("nle_test_fcpxml_proxy_roundtrip.fcpxml");
+        write_fcpxml_file(&proj, &out_path, &ConversionOptions::default()).expect("write fcpxml");
+        let written = std::fs::read_to_string(&out_path).expect("read written fcpxml");
+        let _ = std::fs::remove_file(&out_path);
+
+        assert!(
+            written.contains(r#"<media-rep kind="original-media" src="file:///Media/Original%20Media/C2PA_20251212_TRA_MOV_0224.mp4"/>"#),
+            "written FCPXML must emit original-media rep:\n{written}"
+        );
+        assert!(
+            written.contains(r#"<media-rep kind="proxy-media" src="file:///Media/Transcoded%20Media/Proxy%20Media/C2PA_20251212_TRA_MOV_0224.mov"/>"#),
+            "written FCPXML must emit proxy-media rep:\n{written}"
+        );
+
+        let back = parse_fcpxml_str(&written, "ProxyRoundtrip").expect("reparse fcpxml");
+        assert_eq!(
+            back.media_assets[0].path,
+            "/Media/Original Media/C2PA_20251212_TRA_MOV_0224.mp4"
+        );
+        assert_eq!(
+            back.media_assets[0].proxy_path.as_deref(),
+            Some("/Media/Transcoded Media/Proxy Media/C2PA_20251212_TRA_MOV_0224.mov")
+        );
+    }
 }

@@ -1,6 +1,8 @@
 use nle_core::{
     ConversionMessage, ConversionOptions, ConversionReport, NleFormat, Project, ProjectInspection,
-    Severity, detect_common_media_prefix_from_inspection, preview_relink_path,
+    RelinkTarget, Severity, detect_common_media_prefix_from_inspection,
+    detect_common_proxy_prefix_from_inspection, preview_relink_path,
+    preview_relink_path_for_target,
 };
 use nle_effects::{
     EffectMappingPlan, EffectMappingPreset, UserEffectDecisions, analyze_project_effects,
@@ -32,8 +34,10 @@ pub struct LoadedProject {
     pub project: Project,
     pub inspection: ProjectInspection,
     pub effect_plan: EffectMappingPlan,
-    /// Cached common media prefix computed off-thread from `inspection` (avoids UI-thread `stat()` calls).
+    /// Cached common HiRes media prefix computed off-thread from `inspection` (avoids UI-thread `stat()` calls).
     pub detected_prefix: Option<String>,
+    /// Cached common proxy media prefix computed off-thread from `inspection`.
+    pub detected_proxy_prefix: Option<String>,
     /// Original disk path (when loaded from disk rather than built-in demo), used for `.otioz` media extraction and direct Premiere downgrades.
     pub source_path_buf: Option<PathBuf>,
     /// Number of embedded media files inside a `.otioz` bundle, if applicable.
@@ -148,6 +152,7 @@ pub fn load_and_inspect_project(
     let target = effective_target_for(project.source_format, requested_target);
     let inspection = ProjectInspection::from_project(&project);
     let detected_prefix = detect_common_media_prefix_from_inspection(&inspection);
+    let detected_proxy_prefix = detect_common_proxy_prefix_from_inspection(&inspection);
     let otioz_embedded_media_count = project
         .metadata
         .get("otioz_embedded_media_count")
@@ -164,6 +169,7 @@ pub fn load_and_inspect_project(
         inspection,
         effect_plan,
         detected_prefix,
+        detected_proxy_prefix,
         source_path_buf: Some(path.to_path_buf()),
         otioz_embedded_media_count,
         premiere_source_version,
@@ -177,6 +183,7 @@ pub fn load_demo_project(requested_target: NleFormat) -> Result<LoadedProject, S
     let target = effective_target_for(project.source_format, requested_target);
     let inspection = ProjectInspection::from_project(&project);
     let detected_prefix = detect_common_media_prefix_from_inspection(&inspection);
+    let detected_proxy_prefix = detect_common_proxy_prefix_from_inspection(&inspection);
     let premiere_source_version = project
         .metadata
         .get("premiere_project_version")
@@ -188,6 +195,7 @@ pub fn load_demo_project(requested_target: NleFormat) -> Result<LoadedProject, S
         inspection,
         effect_plan,
         detected_prefix,
+        detected_proxy_prefix,
         source_path_buf: None,
         otioz_embedded_media_count: 0,
         premiere_source_version,
@@ -398,12 +406,22 @@ pub fn load_effect_preset(path: &Path) -> Result<EffectMappingPreset, String> {
     nle_pipeline::load_effect_preset(path)
 }
 
-/// Count how many media assets in `project` match at least one active relink rule.
+/// Count how many primary/HiRes media assets in `project` match at least one active relink rule.
+#[allow(dead_code)]
 pub fn count_matching_relink_rules(
     project: &Project,
     rules: &[nle_core::PathRelinkRule],
 ) -> (usize, usize) {
     nle_core::count_matching_relink_rules(project, rules)
+}
+
+/// Count how many HiRes (`is_proxy = false`) or Proxy (`is_proxy = true`) paths match active rules.
+pub fn count_matching_relink_rules_for_target(
+    project: &Project,
+    rules: &[nle_core::PathRelinkRule],
+    is_proxy: bool,
+) -> (usize, usize) {
+    nle_core::count_matching_relink_rules_for_target(project, rules, is_proxy)
 }
 
 /// Suggest the longest common media directory prefix for relinking missing paths.
@@ -491,22 +509,448 @@ pub fn build_sequence_media_index(
     (sequence_media_ids, media_sequence_names)
 }
 
+/// Per-row evaluation counts against the project's media assets.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RelinkRuleStats {
+    /// Number of project media paths rewritten by this rule (first-match-wins).
+    pub matched_paths: usize,
+    /// Number of those rewritten paths that exist on disk.
+    pub verified_on_disk: usize,
+}
+
+/// Full off-thread verification result for all relink rule rows, HiRes media, and attached proxies.
+#[derive(Debug, Clone, Default)]
+pub struct RelinkVerificationResult {
+    /// Maps `media_id -> (rewritten_hires_path_if_matched, effective_hires_exists_on_disk)`.
+    pub media_status: HashMap<String, (Option<String>, bool)>,
+    /// Maps `media_id -> (rewritten_proxy_path_if_matched, effective_proxy_exists_on_disk)`.
+    pub proxy_status: HashMap<String, (Option<String>, bool)>,
+    /// Per-row stats aligned 1:1 with the caller's `row_rules` slice.
+    pub row_stats: Vec<RelinkRuleStats>,
+}
+
+/// Outcome of recursively searching a folder on disk for missing media files.
+#[derive(Debug, Clone)]
+pub struct FolderRelinkSearchResult {
+    /// Number of missing media items searched for.
+    pub searched_missing_count: usize,
+    /// Number of missing media items for which a matching file was found on disk.
+    pub matched_count: usize,
+    /// Number of missing media items still not found.
+    pub unmatched_count: usize,
+    /// Number of files inspected under `search_root`.
+    pub scanned_files: usize,
+    /// True if the recursive walk hit the safety entry limit.
+    pub hit_scan_limit: bool,
+    /// Minimal compacted rules inferred from the matched files (ordered specific-before-broad
+    /// so first-match-wins resolves every matched file accurately).
+    pub inferred_rules: Vec<nle_core::PathRelinkRule>,
+}
+
+/// Evaluate active relink rules against both HiRes and Proxy `(media_id, original_path, orig_exists)`
+/// entries off the UI thread, respecting each rule's [`RelinkTarget`] (`All`, `HiRes`, `Proxy`).
+pub fn verify_relinked_media_paths_with_proxies(
+    hires_items: &[(String, String, bool)],
+    proxy_items: &[(String, String, bool)],
+    row_rules: &[Option<nle_core::PathRelinkRule>],
+) -> RelinkVerificationResult {
+    let mut media_status = HashMap::with_capacity(hires_items.len());
+    let mut proxy_status = HashMap::with_capacity(proxy_items.len());
+    let mut row_stats = vec![RelinkRuleStats::default(); row_rules.len()];
+
+    for (id, orig_path, orig_exists) in hires_items {
+        let mut matched = false;
+        for (idx, maybe_rule) in row_rules.iter().enumerate() {
+            let Some(rule) = maybe_rule else {
+                continue;
+            };
+            if let Some(rewritten) =
+                preview_relink_path_for_target(orig_path, std::slice::from_ref(rule), false)
+            {
+                let exists = !rewritten.is_empty() && Path::new(&rewritten).exists();
+                row_stats[idx].matched_paths += 1;
+                if exists {
+                    row_stats[idx].verified_on_disk += 1;
+                }
+                media_status.insert(id.clone(), (Some(rewritten), exists));
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            media_status.insert(id.clone(), (None, *orig_exists));
+        }
+    }
+
+    for (id, orig_proxy, orig_exists) in proxy_items {
+        let mut matched = false;
+        for (idx, maybe_rule) in row_rules.iter().enumerate() {
+            let Some(rule) = maybe_rule else {
+                continue;
+            };
+            if let Some(rewritten) =
+                preview_relink_path_for_target(orig_proxy, std::slice::from_ref(rule), true)
+            {
+                let exists = !rewritten.is_empty() && Path::new(&rewritten).exists();
+                row_stats[idx].matched_paths += 1;
+                if exists {
+                    row_stats[idx].verified_on_disk += 1;
+                }
+                proxy_status.insert(id.clone(), (Some(rewritten), exists));
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            proxy_status.insert(id.clone(), (None, *orig_exists));
+        }
+    }
+
+    RelinkVerificationResult {
+        media_status,
+        proxy_status,
+        row_stats,
+    }
+}
+
+/// Evaluate active relink rules against each `(media_id, original_path, orig_exists)` entry off the
+/// UI thread, checking on disk whether any rewritten path exists and collecting per-row match stats.
+#[allow(dead_code)]
+pub fn verify_relinked_media_paths_detailed(
+    items: &[(String, String, bool)],
+    row_rules: &[Option<nle_core::PathRelinkRule>],
+) -> RelinkVerificationResult {
+    verify_relinked_media_paths_with_proxies(items, &[], row_rules)
+}
+
 /// Evaluate active relink rules against each `(media_id, original_path, orig_exists)` entry off the
 /// UI thread, checking on disk whether any rewritten path exists.
+#[allow(dead_code)]
 pub fn verify_relinked_media_paths(
     items: &[(String, String, bool)],
     rules: &[nle_core::PathRelinkRule],
 ) -> HashMap<String, (Option<String>, bool)> {
-    let mut out = HashMap::with_capacity(items.len());
-    for (id, orig_path, orig_exists) in items {
-        if let Some(rewritten) = preview_relink_path(orig_path, rules) {
-            let exists = !rewritten.is_empty() && Path::new(&rewritten).exists();
-            out.insert(id.clone(), (Some(rewritten), exists));
-        } else {
-            out.insert(id.clone(), (None, *orig_exists));
+    let row_rules: Vec<Option<nle_core::PathRelinkRule>> =
+        rules.iter().cloned().map(Some).collect();
+    verify_relinked_media_paths_detailed(items, &row_rules).media_status
+}
+
+fn normalized_filename_lower(path: &str) -> Option<String> {
+    let norm = path.trim().replace('\\', "/");
+    let fname = norm.rsplit('/').next()?.trim();
+    if fname.is_empty() {
+        None
+    } else {
+        Some(fname.to_ascii_lowercase())
+    }
+}
+
+fn path_segment_depth(path: &str) -> usize {
+    path.trim()
+        .replace('\\', "/")
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .count()
+}
+
+fn matching_trailing_segments(old_path: &str, candidate_path: &str) -> usize {
+    let old_norm = old_path.trim().replace('\\', "/");
+    let cand_norm = candidate_path.trim().replace('\\', "/");
+    let old_parts: Vec<&str> = old_norm.split('/').filter(|s| !s.is_empty()).collect();
+    let cand_parts: Vec<&str> = cand_norm.split('/').filter(|s| !s.is_empty()).collect();
+    let mut matched = 0usize;
+    let max_len = old_parts.len().min(cand_parts.len());
+    while matched < max_len {
+        let a = old_parts[old_parts.len() - 1 - matched];
+        let b = cand_parts[cand_parts.len() - 1 - matched];
+        if !a.eq_ignore_ascii_case(b) {
+            break;
+        }
+        matched += 1;
+    }
+    matched
+}
+
+fn is_skipped_search_dir(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | ".Trash"
+            | ".Trashes"
+            | ".Spotlight-V100"
+            | ".fseventsd"
+            | ".TemporaryItems"
+            | "$RECYCLE.BIN"
+            | "System Volume Information"
+            | "node_modules"
+    )
+}
+
+/// Recursively scan `search_root` on disk to locate missing media files by filename (using each
+/// asset's original file path rather than custom display name), disambiguating duplicates by
+/// matching trailing folder hierarchy, and compacting the matches into a minimal, safely ordered
+/// set of [`nle_core::PathRelinkRule`]s scoped to `target`.
+pub fn search_folder_for_missing_media(
+    search_root: &Path,
+    missing_items: &[(String, String)],
+    already_linked_paths: &[String],
+    target: RelinkTarget,
+) -> FolderRelinkSearchResult {
+    const MAX_SCANNED_ENTRIES: usize = 250_000;
+    const MAX_DEPTH: usize = 32;
+
+    let mut target_filenames: HashSet<String> = HashSet::new();
+    for (_, orig_path) in missing_items {
+        if let Some(fname) = normalized_filename_lower(orig_path) {
+            target_filenames.insert(fname);
         }
     }
-    out
+
+    if target_filenames.is_empty() || !search_root.is_dir() {
+        return FolderRelinkSearchResult {
+            searched_missing_count: missing_items.len(),
+            matched_count: 0,
+            unmatched_count: missing_items.len(),
+            scanned_files: 0,
+            hit_scan_limit: false,
+            inferred_rules: Vec::new(),
+        };
+    }
+
+    let mut candidates_by_name: HashMap<String, Vec<String>> = HashMap::new();
+    let mut stack: Vec<(PathBuf, usize)> = vec![(search_root.to_path_buf(), 0)];
+    let mut scanned_entries = 0usize;
+    let mut scanned_files = 0usize;
+    let mut hit_scan_limit = false;
+
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            scanned_entries += 1;
+            if scanned_entries > MAX_SCANNED_ENTRIES {
+                hit_scan_limit = true;
+                break;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let os_name = entry.file_name();
+            let Some(name_str) = os_name.to_str() else {
+                continue;
+            };
+            if ft.is_dir() {
+                if depth < MAX_DEPTH && !is_skipped_search_dir(name_str) {
+                    stack.push((entry.path(), depth + 1));
+                }
+            } else if ft.is_file() {
+                if name_str == ".DS_Store" || name_str.starts_with("._") {
+                    continue;
+                }
+                scanned_files += 1;
+                let lower = name_str.to_ascii_lowercase();
+                if target_filenames.contains(&lower) {
+                    candidates_by_name
+                        .entry(lower)
+                        .or_default()
+                        .push(entry.path().to_string_lossy().into_owned());
+                }
+            }
+        }
+        if hit_scan_limit {
+            break;
+        }
+    }
+
+    // Match each missing item to the best candidate path on disk (longest shared folder suffix).
+    let mut matched_count = 0usize;
+    let mut unique_pairs: Vec<(String, String)> = Vec::new();
+    let mut seen_old_lower: HashSet<String> = HashSet::new();
+
+    for (_, orig_path) in missing_items {
+        let Some(fname) = normalized_filename_lower(orig_path) else {
+            continue;
+        };
+        let Some(cands) = candidates_by_name.get(&fname) else {
+            continue;
+        };
+        let best = cands.iter().max_by(|a, b| {
+            let sa = matching_trailing_segments(orig_path, a);
+            let sb = matching_trailing_segments(orig_path, b);
+            sa.cmp(&sb)
+                .then_with(|| path_segment_depth(b).cmp(&path_segment_depth(a)))
+                .then_with(|| b.cmp(a))
+        });
+        if let Some(found_path) = best {
+            matched_count += 1;
+            let key = orig_path.trim().replace('\\', "/").to_ascii_lowercase();
+            if seen_old_lower.insert(key) {
+                unique_pairs.push((orig_path.clone(), found_path.clone()));
+            }
+        }
+    }
+
+    let mut inferred_rules = compact_inferred_rules(&unique_pairs, already_linked_paths);
+    for r in &mut inferred_rules {
+        r.target = target;
+    }
+    let searched_missing_count = missing_items.len();
+    let unmatched_count = searched_missing_count.saturating_sub(matched_count);
+
+    FolderRelinkSearchResult {
+        searched_missing_count,
+        matched_count,
+        unmatched_count,
+        scanned_files,
+        hit_scan_limit,
+        inferred_rules,
+    }
+}
+
+fn compact_inferred_rules(
+    matched_pairs: &[(String, String)],
+    already_linked_paths: &[String],
+) -> Vec<nle_core::PathRelinkRule> {
+    if matched_pairs.is_empty() {
+        return Vec::new();
+    }
+
+    let same_norm = |a: &str, b: &str| {
+        a.trim()
+            .replace('\\', "/")
+            .eq_ignore_ascii_case(&b.trim().replace('\\', "/"))
+    };
+
+    // Collect candidate directory-prefix rules inferred from matched pairs, deduplicated.
+    let mut candidate_rules: Vec<nle_core::PathRelinkRule> = Vec::new();
+    let mut seen_rule_keys: HashSet<(String, String)> = HashSet::new();
+
+    for (old_path, found_path) in matched_pairs {
+        let rule = infer_relink_rule(old_path, found_path);
+        // Only consider non-exact directory prefix rules in the broad pool.
+        if same_norm(&rule.from_prefix, old_path) {
+            continue;
+        }
+        let key = (
+            rule.from_prefix.trim().replace('\\', "/").to_ascii_lowercase(),
+            rule.to_prefix.trim().replace('\\', "/").to_ascii_lowercase(),
+        );
+        if !seen_rule_keys.insert(key) {
+            continue;
+        }
+        // Reject broad rules that would redirect an already-linked file to a nonexistent path.
+        let safe_for_linked = already_linked_paths.iter().all(|linked| {
+            match preview_relink_path(linked, std::slice::from_ref(&rule)) {
+                None => true,
+                Some(rewritten) => !rewritten.is_empty() && Path::new(&rewritten).exists(),
+            }
+        });
+        if safe_for_linked {
+            candidate_rules.push(rule);
+        }
+    }
+
+    // Greedily pick broad directory rules that cover the most uncovered pairs accurately.
+    let mut covered = vec![false; matched_pairs.len()];
+    let mut selected: Vec<nle_core::PathRelinkRule> = Vec::new();
+
+    loop {
+        let mut best_idx: Option<usize> = None;
+        let mut best_cover: Vec<usize> = Vec::new();
+
+        for (r_idx, rule) in candidate_rules.iter().enumerate() {
+            let mut covers = Vec::new();
+            for (p_idx, (old_path, found_path)) in matched_pairs.iter().enumerate() {
+                if covered[p_idx] {
+                    continue;
+                }
+                if let Some(rewritten) = preview_relink_path(old_path, std::slice::from_ref(rule))
+                    && same_norm(&rewritten, found_path)
+                {
+                    covers.push(p_idx);
+                }
+            }
+            if covers.is_empty() {
+                continue;
+            }
+            let better = match best_idx {
+                None => true,
+                Some(prev_idx) => {
+                    covers.len() > best_cover.len()
+                        || (covers.len() == best_cover.len()
+                            && path_segment_depth(&rule.from_prefix)
+                                < path_segment_depth(&candidate_rules[prev_idx].from_prefix))
+                }
+            };
+            if better {
+                best_idx = Some(r_idx);
+                best_cover = covers;
+            }
+        }
+
+        let Some(chosen_idx) = best_idx else {
+            break;
+        };
+        for p_idx in best_cover {
+            covered[p_idx] = true;
+        }
+        selected.push(candidate_rules.swap_remove(chosen_idx));
+    }
+
+    // Emit exact-file rules for any matched pair not covered by a safe directory rule.
+    for (p_idx, (old_path, found_path)) in matched_pairs.iter().enumerate() {
+        if !covered[p_idx] {
+            selected.push(nle_core::PathRelinkRule::new(
+                old_path.trim(),
+                found_path.trim(),
+            ));
+        }
+    }
+
+    // Order more-specific rules (deeper `from_prefix`) before broader rules so first-match-wins
+    // handles per-file or subfolder exceptions cleanly without shadowing.
+    selected.sort_by(|a, b| {
+        path_segment_depth(&b.from_prefix)
+            .cmp(&path_segment_depth(&a.from_prefix))
+            .then_with(|| b.from_prefix.len().cmp(&a.from_prefix.len()))
+            .then_with(|| a.from_prefix.cmp(&b.from_prefix))
+    });
+
+    // Final guarantee: if any matched pair is shadowed by a broader rule into a wrong/missing path,
+    // prepend an exact-file rule for that pair.
+    let mut exceptions: Vec<nle_core::PathRelinkRule> = Vec::new();
+    for (old_path, found_path) in matched_pairs {
+        let resolves_ok = preview_relink_path(old_path, &selected)
+            .is_some_and(|rewritten| !rewritten.is_empty() && Path::new(&rewritten).exists());
+        if !resolves_ok {
+            exceptions.push(nle_core::PathRelinkRule::new(
+                old_path.trim(),
+                found_path.trim(),
+            ));
+        }
+    }
+    if !exceptions.is_empty() {
+        exceptions.extend(selected);
+        selected = exceptions;
+    }
+
+    selected
+}
+
+/// Infer the broadest useful [`nle_core::PathRelinkRule`] when a user manually locates a single
+/// missing media file on disk, scoped to `target` (`HiRes`, `Proxy`, or `All`).
+pub fn infer_relink_rule_for_target(
+    old_path: &str,
+    new_path: &str,
+    target: RelinkTarget,
+) -> nle_core::PathRelinkRule {
+    let mut rule = infer_relink_rule(old_path, new_path);
+    rule.target = target;
+    rule
 }
 
 /// Infer the broadest useful [`nle_core::PathRelinkRule`] when a user manually locates a single
@@ -544,18 +988,12 @@ pub fn infer_relink_rule(old_path: &str, new_path: &str) -> nle_core::PathRelink
             let old_nonempty = !old_prefix.trim_matches('/').is_empty();
             let new_nonempty = !new_prefix.trim_matches('/').is_empty();
             if old_nonempty && new_nonempty && !old_prefix.eq_ignore_ascii_case(&new_prefix) {
-                return nle_core::PathRelinkRule {
-                    from_prefix: old_prefix,
-                    to_prefix: new_prefix,
-                };
+                return nle_core::PathRelinkRule::new(old_prefix, new_prefix);
             }
         }
     }
 
-    nle_core::PathRelinkRule {
-        from_prefix: old_path.trim().to_string(),
-        to_prefix: new_path.trim().to_string(),
-    }
+    nle_core::PathRelinkRule::new(old_path.trim(), new_path.trim())
 }
 
 #[cfg(test)]
@@ -658,31 +1096,22 @@ mod tests {
 
         let (matched, total) = count_matching_relink_rules(
             &loaded.project,
-            &[nle_core::PathRelinkRule {
-                from_prefix: "/Media".into(),
-                to_prefix: "/Volumes/RAID".into(),
-            }],
+            &[nle_core::PathRelinkRule::new("/Media", "/Volumes/RAID")],
         );
         assert!(total > 0);
         assert!(matched > 0);
         let (zero_matched, _) = count_matching_relink_rules(
             &loaded.project,
-            &[nle_core::PathRelinkRule {
-                from_prefix: "/NonExistentDrive".into(),
-                to_prefix: "/Volumes/RAID".into(),
-            }],
+            &[nle_core::PathRelinkRule::new(
+                "/NonExistentDrive",
+                "/Volumes/RAID",
+            )],
         );
         assert_eq!(zero_matched, 0);
 
         let multi_rules = vec![
-            nle_core::PathRelinkRule {
-                from_prefix: "/NonExistentDrive".into(),
-                to_prefix: "/Volumes/A".into(),
-            },
-            nle_core::PathRelinkRule {
-                from_prefix: "/Media".into(),
-                to_prefix: "/Volumes/B".into(),
-            },
+            nle_core::PathRelinkRule::new("/NonExistentDrive", "/Volumes/A"),
+            nle_core::PathRelinkRule::new("/Media", "/Volumes/B"),
         ];
         let (multi_matched, multi_total) =
             count_matching_relink_rules(&loaded.project, &multi_rules);
@@ -869,5 +1298,184 @@ mod tests {
                 .expect("reverse mapping exists");
             assert!(names.contains(&first_seq.name));
         }
+    }
+
+    #[test]
+    fn folder_search_finds_moved_reorganized_and_disambiguated_media() {
+        let root = std::env::temp_dir().join(format!(
+            "aagedal_nle_folder_search_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let cam_a = root.join("CamA");
+        let cam_b = root.join("CamB");
+        let scattered = root.join("Extras");
+        std::fs::create_dir_all(&cam_a).unwrap();
+        std::fs::create_dir_all(&cam_b).unwrap();
+        std::fs::create_dir_all(&scattered).unwrap();
+
+        let file_a1 = cam_a.join("A001.mov");
+        let file_a2 = cam_a.join("A002.mov");
+        let file_b1 = cam_b.join("A001.mov"); // duplicate filename in different parent folder
+        let file_extra = scattered.join("Audio01.wav");
+        let apple_double = cam_a.join("._A001.mov");
+        for p in [&file_a1, &file_a2, &file_b1, &file_extra, &apple_double] {
+            std::fs::write(p, b"test").unwrap();
+        }
+
+        let missing = vec![
+            ("m1".to_string(), r"D:\OldProject\CamA\A001.mov".to_string()),
+            ("m2".to_string(), r"D:\OldProject\CamA\A002.mov".to_string()),
+            ("m3".to_string(), r"D:\OldProject\CamB\A001.mov".to_string()),
+            (
+                "m4".to_string(),
+                "/Volumes/OldDrive/Sound/Audio01.wav".to_string(),
+            ),
+            (
+                "m5".to_string(),
+                "/Volumes/OldDrive/Missing/NeverFound.mov".to_string(),
+            ),
+        ];
+
+        let res = search_folder_for_missing_media(&root, &missing, &[], RelinkTarget::HiRes);
+        assert_eq!(res.searched_missing_count, 5);
+        assert_eq!(res.matched_count, 4);
+        assert_eq!(res.unmatched_count, 1);
+        assert!(
+            res.inferred_rules
+                .iter()
+                .all(|r| r.target == RelinkTarget::HiRes)
+        );
+        // CamA/A001, CamA/A002, CamB/A001 all collapse into a single root prefix rule + 1 rule for Audio01.wav
+        assert!(
+            res.inferred_rules.len() <= 2,
+            "expected compacted rules (<=2), got {:?}",
+            res.inferred_rules
+        );
+
+        let items: Vec<(String, String, bool)> = missing
+            .iter()
+            .map(|(id, p)| (id.clone(), p.clone(), false))
+            .collect();
+        let row_rules: Vec<Option<nle_core::PathRelinkRule>> =
+            res.inferred_rules.iter().cloned().map(Some).collect();
+        let verified = verify_relinked_media_paths_detailed(&items, &row_rules);
+
+        // Verify duplicate filename A001.mov disambiguated to CamA vs CamB accurately
+        let (p1, ok1) = verified.media_status.get("m1").unwrap();
+        assert!(*ok1);
+        assert_eq!(
+            p1.as_deref(),
+            Some(file_a1.to_string_lossy().as_ref())
+        );
+        let (p3, ok3) = verified.media_status.get("m3").unwrap();
+        assert!(*ok3);
+        assert_eq!(
+            p3.as_deref(),
+            Some(file_b1.to_string_lossy().as_ref())
+        );
+        let (p4, ok4) = verified.media_status.get("m4").unwrap();
+        assert!(*ok4);
+        assert_eq!(
+            p4.as_deref(),
+            Some(file_extra.to_string_lossy().as_ref())
+        );
+        let (p5, ok5) = verified.media_status.get("m5").unwrap();
+        assert!(!*ok5);
+        assert!(p5.is_none());
+
+        // Per-row stats sum to the 4 verified matches
+        let total_verified: usize = verified.row_stats.iter().map(|s| s.verified_on_disk).sum();
+        assert_eq!(total_verified, 4);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detailed_relink_verification_distinguishes_matched_vs_not_found_on_disk() {
+        let items = vec![
+            ("m1".to_string(), "/Old/Shoot/A.mov".to_string(), false),
+            ("m2".to_string(), "/Other/B.mov".to_string(), false),
+        ];
+        let row_rules = vec![
+            Some(nle_core::PathRelinkRule::new(
+                "/Old/Shoot",
+                "/DefinitelyDoesNotExist_XYZ",
+            )),
+            Some(nle_core::PathRelinkRule::new("/NoPrefixMatch", "/Target")),
+        ];
+        let res = verify_relinked_media_paths_detailed(&items, &row_rules);
+        assert_eq!(
+            res.row_stats[0],
+            RelinkRuleStats {
+                matched_paths: 1,
+                verified_on_disk: 0,
+            }
+        );
+        assert_eq!(
+            res.row_stats[1],
+            RelinkRuleStats {
+                matched_paths: 0,
+                verified_on_disk: 0,
+            }
+        );
+        assert_eq!(
+            res.media_status.get("m1"),
+            Some(&(Some("/DefinitelyDoesNotExist_XYZ/A.mov".to_string()), false))
+        );
+    }
+
+    #[test]
+    fn proxy_only_relink_verification_does_not_touch_hires_media() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "aagedal_nle_gui_proxy_relink_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let proxy_dir = root.join("LocalProxies");
+        std::fs::create_dir_all(&proxy_dir).unwrap();
+        let proxy_file = proxy_dir.join("Clip01.mp4");
+        std::fs::write(&proxy_file, b"proxy").unwrap();
+
+        let hires_items = vec![(
+            "m1".to_string(),
+            "/Volumes/NAS/Media/Clip01.mp4".to_string(),
+            false,
+        )];
+        let proxy_items = vec![(
+            "m1".to_string(),
+            "/Volumes/NAS/Media/Clip01.mp4".to_string(),
+            false,
+        )];
+        let proxy_rule = nle_core::PathRelinkRule::with_target(
+            "/Volumes/NAS/Media",
+            proxy_dir.to_string_lossy().as_ref(),
+            RelinkTarget::Proxy,
+        );
+        let res = verify_relinked_media_paths_with_proxies(
+            &hires_items,
+            &proxy_items,
+            &[Some(proxy_rule)],
+        );
+
+        // HiRes remains untouched & missing; Proxy is relinked & verified on disk
+        assert_eq!(res.media_status.get("m1"), Some(&(None, false)));
+        assert_eq!(
+            res.proxy_status.get("m1"),
+            Some(&(Some(proxy_file.to_string_lossy().into_owned()), true))
+        );
+        assert_eq!(
+            res.row_stats[0],
+            RelinkRuleStats {
+                matched_paths: 1,
+                verified_on_disk: 1,
+            }
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

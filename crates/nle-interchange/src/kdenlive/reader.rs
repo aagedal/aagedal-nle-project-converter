@@ -349,6 +349,7 @@ struct MltProfile {
     width: u32,
     height: u32,
     frame_rate: Rational,
+    interlaced: bool,
     pixel_aspect_ratio: Option<f64>,
     color_space: Option<String>,
     description: String,
@@ -359,6 +360,7 @@ fn parse_profile(root: Node<'_, '_>) -> MltProfile {
         width: 1920,
         height: 1080,
         frame_rate: Rational::FPS_25,
+        interlaced: false,
         pixel_aspect_ratio: None,
         color_space: None,
         description: String::new(),
@@ -409,6 +411,11 @@ fn parse_profile(root: Node<'_, '_>) -> MltProfile {
         }
         if let Some(cs) = pnode.attribute("colorspace") {
             profile.color_space = map_mlt_colorspace(cs);
+        }
+        if let Some(prog) = pnode.attribute("progressive")
+            && prog.trim() == "0"
+        {
+            profile.interlaced = true;
         }
         if let Some(desc) = pnode.attribute("description") {
             profile.description = desc.to_string();
@@ -1525,6 +1532,9 @@ fn parse_sequence_tractor(
     if let Some(par) = profile.pixel_aspect_ratio {
         seq.metadata
             .insert("pixel_aspect_ratio".into(), format!("{par:.6}"));
+    }
+    if profile.interlaced {
+        seq.metadata.insert("interlaced".into(), "true".into());
     }
     if seq.duration_frames == 0 {
         seq.duration_frames = seq.computed_duration_frames();

@@ -806,6 +806,16 @@ fn build_sequence(
         .and_then(AttrValue::as_str)
     {
         seq_metadata.insert("avid_sequence_format".into(), fmt_str.to_string());
+        let lower_fmt = fmt_str.to_ascii_lowercase();
+        if lower_fmt.contains("1080i")
+            || lower_fmt.contains("50i")
+            || lower_fmt.contains("59.94i")
+            || lower_fmt.contains("60i")
+            || lower_fmt.contains("25i")
+            || lower_fmt.contains("30i")
+        {
+            seq_metadata.insert("interlaced".into(), "true".into());
+        }
         if let Some((w, h, f)) = parse_avid_format_string(fmt_str) {
             width = w;
             height = h;

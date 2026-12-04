@@ -861,6 +861,7 @@ impl<'a> OtioParseCtx<'a> {
                                 .and_then(Value::as_bool)
                                 .unwrap_or(true),
                             audio_channel: if kind == TrackKind::Audio { 1 } else { 0 },
+                            audio_source_channels: Vec::new(),
                             link_group_id: None,
                             label_name: None,
                             label_preset_index: None,
@@ -1186,6 +1187,7 @@ impl<'a> OtioParseCtx<'a> {
             maintain_audio_pitch: None,
             enabled: node.get("enabled").and_then(Value::as_bool).unwrap_or(true),
             audio_channel,
+            audio_source_channels: Vec::new(),
             link_group_id: clip_meta.link_group_id,
             label_name: clip_meta.label_name,
             label_preset_index: None,
@@ -1268,6 +1270,7 @@ impl<'a> OtioParseCtx<'a> {
             name: asset_name,
             path: path.to_string(),
             proxy_path: None,
+            audio_stream_channels: Vec::new(),
             audio_track_mappings: Vec::new(),
             media_kind,
             width,

@@ -1102,6 +1102,7 @@ fn register_media_asset(
         name: pinfo.display_name(),
         path: pinfo.resolved_path.clone(),
         proxy_path: None,
+        audio_stream_channels: Vec::new(),
         audio_track_mappings: Vec::new(),
         media_kind: pinfo.media_kind(),
         width: pinfo.width,
@@ -2004,6 +2005,7 @@ fn parse_playlist_clips(
                     } else {
                         0
                     },
+                    audio_source_channels: Vec::new(),
                     markers: clip_markers,
                     title_data,
                     ..Default::default()

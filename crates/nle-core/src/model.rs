@@ -1039,6 +1039,11 @@ pub struct MediaAsset {
     pub source_tc_string: String,
     pub audio_channels: u32,
     pub audio_sample_rate: u32,
+    /// Optional physical audio stream channel layout of the container (e.g. `[1, 1, 1, 1]` for
+    /// 4 discrete mono PCM streams in `.mov`/`.mxf`, `[2]` for a single stereo stream, `[1]` for
+    /// a mono `.wav`). Empty when unspecified.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio_stream_channels: Vec<u32>,
     /// Optional explicit Clip Attributes audio channel mapping (Resolve `VirtualAudioTracksBA`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub audio_track_mappings: Vec<AudioTrackMapping>,
@@ -1215,6 +1220,12 @@ pub struct Clip {
     pub maintain_audio_pitch: Option<bool>,
     pub enabled: bool,
     pub audio_channel: u32,
+    /// Optional explicit per-clip 1-based `(stream_1based, chan_in_stream_1based)` source audio
+    /// channel routing (e.g. `[(1, 2)]` for a mono clip sourced from Ch 2 of a stereo file, or
+    /// `[(3, 1), (4, 1)]` for a stereo clip sourced from discrete mono Streams 3 & 4).
+    /// Empty when using legacy `audio_channel` + track-width defaults.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio_source_channels: Vec<(u32, u32)>,
     pub link_group_id: Option<String>,
     pub label_name: Option<String>,
     pub label_preset_index: Option<u8>,
@@ -1282,6 +1293,7 @@ impl Default for Clip {
             maintain_audio_pitch: None,
             enabled: true,
             audio_channel: 0,
+            audio_source_channels: Vec::new(),
             link_group_id: None,
             label_name: None,
             label_preset_index: None,

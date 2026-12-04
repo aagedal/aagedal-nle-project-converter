@@ -823,6 +823,7 @@ impl<'a> AafBuildCtx<'a> {
                         retime_interpolation: RetimeInterpolation::Default,
                         enabled: true,
                         audio_channel: if track_kind == TrackKind::Audio { 1 } else { 0 },
+                        audio_source_channels: Vec::new(),
                         link_group_id: None,
                         label_name: None,
                         label_preset_index: None,
@@ -921,6 +922,7 @@ impl<'a> AafBuildCtx<'a> {
                     } else {
                         0
                     },
+                    audio_source_channels: Vec::new(),
                     link_group_id: None,
                     label_name: None,
                     label_preset_index: None,
@@ -1348,6 +1350,7 @@ impl<'a> AafBuildCtx<'a> {
             name: src.name.clone(),
             path: src.path.clone(),
             proxy_path: None,
+            audio_stream_channels: Vec::new(),
             audio_track_mappings: Vec::new(),
             media_kind: src.media_kind,
             width: src.width,

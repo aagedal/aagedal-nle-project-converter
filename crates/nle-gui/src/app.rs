@@ -2,9 +2,9 @@ use crate::about::open_about_window;
 use crate::actions::{
     ApplyRecommendedEffects, CONVERT_KEYSTROKE, CloseProject, CloseWindow, ConvertProject,
     CopyConversionLog, DeselectAllSequences, DismissOverlay, LoadDemoProject, LoadEffectPreset,
-    MinimizeWindow, OPEN_PROJECT_KEYSTROKE, OpenProject, OpenProjectFolder, OpenSettings,
-    OpenShortcuts, RevealOutput, SETTINGS_KEYSTROKE, SaveEffectPreset, SelectAllSequences,
-    ZoomWindow,
+    MinimizeWindow, OPEN_CAPCUT_KEYSTROKE, OPEN_PROJECT_KEYSTROKE, OpenCapCutProjects, OpenProject,
+    OpenProjectFolder, OpenSettings, OpenShortcuts, RevealOutput, SETTINGS_KEYSTROKE,
+    SaveEffectPreset, SelectAllSequences, ZoomWindow,
 };
 use crate::assets;
 use crate::backend::{self, LoadedInput, LoadedPremiereProduction, LoadedProject, SUPPORTED_TARGETS};
@@ -489,6 +489,13 @@ pub struct ConverterApp {
     report_severity_filter: Option<Severity>,
     show_report_log: bool,
     show_media_link_overlay: bool,
+    show_capcut_overlay: bool,
+    capcut_scanning: bool,
+    capcut_scan_epoch: u64,
+    capcut_projects: Vec<backend::CapCutProjectEntry>,
+    capcut_searched_roots: Vec<PathBuf>,
+    capcut_custom_root: Option<PathBuf>,
+    capcut_search_input: Entity<InputState>,
     media_link_tab: MediaLinkTab,
     media_list_scroll_handle: VirtualListScrollHandle,
     media_link_cache: Option<MediaLinkCache>,
@@ -620,6 +627,9 @@ impl ConverterApp {
         let media_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Search filename or path...")
         });
+        let capcut_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Filter CapCut projects...")
+        });
         let media_timeline_items = vec![MediaTimelineItem {
             filter: MediaTimelineFilter::All,
             label: "All Project Media".into(),
@@ -648,6 +658,9 @@ impl ConverterApp {
             cx.notify();
         });
         let media_search_obs = cx.observe(&media_search_input, |_, _, cx| {
+            cx.notify();
+        });
+        let capcut_search_obs = cx.observe(&capcut_search_input, |_, _, cx| {
             cx.notify();
         });
         let media_timeline_sub = cx.subscribe_in(
@@ -794,6 +807,13 @@ impl ConverterApp {
             report_severity_filter: None,
             show_report_log: false,
             show_media_link_overlay: false,
+            show_capcut_overlay: false,
+            capcut_scanning: false,
+            capcut_scan_epoch: 0,
+            capcut_projects: Vec::new(),
+            capcut_searched_roots: Vec::new(),
+            capcut_custom_root: None,
+            capcut_search_input,
             media_link_tab: MediaLinkTab::HiRes,
             media_list_scroll_handle: VirtualListScrollHandle::new(),
             media_link_cache: None,
@@ -814,6 +834,7 @@ impl ConverterApp {
                 seq_search_obs,
                 effect_search_obs,
                 media_search_obs,
+                capcut_search_obs,
             ],
             _premiere_ver_subscription: premiere_ver_sub,
             _production_ver_subscription: production_ver_sub,
@@ -1795,6 +1816,7 @@ impl ConverterApp {
                 .update(cx, |view, cx| view.flush_pending_settings(cx));
         } else {
             self.show_media_link_overlay = false;
+            self.show_capcut_overlay = false;
         }
         self.active_page = match self.active_page {
             ActivePage::Converter => ActivePage::Settings,
@@ -1805,6 +1827,7 @@ impl ConverterApp {
 
     pub fn open_settings_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
         self.show_media_link_overlay = false;
+        self.show_capcut_overlay = false;
         self.active_page = ActivePage::Settings;
         self.settings_view.update(cx, |view, cx| {
             view.set_section(section, cx);
@@ -1822,6 +1845,117 @@ impl ConverterApp {
 
     pub fn trigger_open_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.on_open_folder(window, cx);
+    }
+
+    pub fn trigger_open_capcut_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.active_page = ActivePage::Converter;
+        self.show_media_link_overlay = false;
+        self.show_capcut_overlay = true;
+        self.error_msg = None;
+        self.capcut_search_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.scan_capcut_projects(window, cx);
+    }
+
+    fn scan_capcut_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.capcut_scan_epoch = self.capcut_scan_epoch.wrapping_add(1);
+        let epoch = self.capcut_scan_epoch;
+        self.capcut_scanning = true;
+        let custom_root = self.capcut_custom_root.clone();
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let (searched_roots, projects) = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Some(root) = custom_root {
+                        let projects = backend::discover_capcut_projects_in_root(&root);
+                        (vec![root], projects)
+                    } else {
+                        let res = backend::discover_local_capcut_projects();
+                        (res.searched_roots, res.projects)
+                    }
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                if this.capcut_scan_epoch == epoch {
+                    this.capcut_scanning = false;
+                    this.capcut_searched_roots = searched_roots;
+                    this.capcut_projects = projects;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn on_browse_capcut_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let start_dir = self
+            .capcut_custom_root
+            .clone()
+            .or_else(|| self.capcut_searched_roots.first().cloned());
+
+        cx.spawn_in(window, async move |this, cx| {
+            let valid_dir = cx
+                .background_executor()
+                .spawn(async move { start_dir.filter(|p| p.is_dir()) })
+                .await;
+            let mut dialog = rfd::AsyncFileDialog::new().set_title(
+                "Select CapCut Projects Folder (com.lveditor.draft) or Single Project Folder",
+            );
+            if let Some(dir) = valid_dir {
+                dialog = dialog.set_directory(dir);
+            }
+            let Some(handle) = dialog.pick_folder().await else {
+                return;
+            };
+            let picked = handle.path().to_path_buf();
+            let check_path = picked.clone();
+            let is_single_project = cx
+                .background_executor()
+                .spawn(async move { backend::is_capcut_project_dir(&check_path) })
+                .await;
+
+            let _ = this.update_in(cx, |this, window, cx| {
+                if is_single_project {
+                    this.show_capcut_overlay = false;
+                    this.open_project_path(picked, window, cx);
+                } else {
+                    this.capcut_custom_root = Some(picked);
+                    this.scan_capcut_projects(window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn on_select_capcut_project(
+        &mut self,
+        entry: backend::CapCutProjectEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            return;
+        }
+        if entry.is_encrypted {
+            self.error_msg = Some(format!(
+                "CapCut project '{}' appears to be encrypted and cannot be read directly.",
+                entry.name
+            ));
+            self.show_capcut_overlay = false;
+            cx.notify();
+            return;
+        }
+        self.show_capcut_overlay = false;
+        self.open_project_path(entry.draft_dir, window, cx);
     }
 
     pub fn trigger_load_demo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1853,6 +1987,7 @@ impl ConverterApp {
         self.report_severity_filter = None;
         self.show_report_log = false;
         self.show_media_link_overlay = false;
+        self.show_capcut_overlay = false;
         self.media_link_tab = MediaLinkTab::HiRes;
         self.media_status_filter = MediaStatusFilter::All;
         self.media_relink_status.clear();
@@ -2010,6 +2145,7 @@ impl ConverterApp {
         self.report_severity_filter = None;
         self.show_report_log = false;
         self.show_media_link_overlay = false;
+        self.show_capcut_overlay = false;
         self.media_link_tab = MediaLinkTab::HiRes;
         self.media_status_filter = MediaStatusFilter::All;
         self.media_relink_status.clear();
@@ -2087,6 +2223,7 @@ impl ConverterApp {
         self.report_severity_filter = None;
         self.show_report_log = false;
         self.show_media_link_overlay = false;
+        self.show_capcut_overlay = false;
         self.media_link_tab = MediaLinkTab::HiRes;
         self.media_relink_status.clear();
         self.media_proxy_relink_status.clear();
@@ -2663,7 +2800,7 @@ impl ConverterApp {
                 .spawn(async move { last_dir.filter(|p| p.is_dir()) })
                 .await;
             let mut dialog = rfd::AsyncFileDialog::new()
-                .set_title("Open Project Folder / Bundle (Premiere Production, Avid Project, .fcpbundle, .fcpxmld, .otiod)");
+                .set_title("Open Project Folder / Bundle (Premiere Production, Avid Project, CapCut Draft, .fcpbundle, .fcpxmld, .otiod)");
             if let Some(dir) = valid_dir {
                 dialog = dialog.set_directory(dir);
             }
@@ -3483,6 +3620,17 @@ impl ConverterApp {
                                         this.on_open_file(window, cx);
                                     })),
                             )
+                            .child(
+                                Button::new("topbar-open-capcut")
+                                    .small()
+                                    .label("CapCut...")
+                                    .tooltip("Auto-detect and open a local CapCut desktop project")
+                                    .disabled(self.busy)
+                                    .selected(self.show_capcut_overlay)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.trigger_open_capcut_overlay(window, cx);
+                                    })),
+                            )
                         },
                     )
                     .when(in_settings, |row| {
@@ -3673,7 +3821,16 @@ impl ConverterApp {
                     .and_then(|s| s.to_str())
                     .and_then(NleFormat::from_extension)
                     .map(|f| f.short_name())
-                    .unwrap_or("Project");
+                    .unwrap_or_else(|| {
+                        if raw_path.contains("com.lveditor.draft")
+                            || file_name.eq_ignore_ascii_case("draft_info.json")
+                            || file_name.eq_ignore_ascii_case("draft_content.json")
+                        {
+                            "CapCut"
+                        } else {
+                            "Project"
+                        }
+                    });
                 let click_path = path_buf.clone();
 
                 h_flex()
@@ -3772,52 +3929,61 @@ impl ConverterApp {
                     .py(px(52.))
                     .items_center()
                     .gap(px(14.))
-                    .cursor_pointer()
                     .hover(|s| s.border_color(theme::color_alpha(theme::ACCENT, 0.7)))
                     .drag_over::<ExternalPaths>(|style, _, _, _| {
                         style
                             .border_color(rgb(theme::ACCENT_HOVER))
                             .bg(theme::color_alpha(theme::ACCENT, 0.10))
                     })
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.on_open_file(window, cx);
-                    }))
                     .child(
-                        div()
-                            .w(px(48.))
-                            .h(px(48.))
-                            .rounded(px(12.))
-                            .bg(rgb(theme::SURFACE_2))
-                            .border_1()
-                            .border_color(rgb(theme::BORDER))
-                            .flex()
+                        v_flex()
+                            .id("hero-dropzone-trigger")
+                            .w_full()
                             .items_center()
-                            .justify_center()
-                            .text_color(rgb(theme::MUTED))
-                            .child(Icon::new(IconName::FolderOpen)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(20.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::TEXT))
-                            .text_center()
-                            .child("Drop a project file or bundle here"),
-                    )
-                    .child(
-                        div()
-                            .max_w(px(460.))
-                            .text_xs()
-                            .text_color(rgb(theme::MUTED))
-                            .text_center()
+                            .gap(px(14.))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.on_open_file(window, cx);
+                            }))
                             .child(
-                                "Premiere Pro (+ Productions) · DaVinci Resolve · Final Cut Pro · Avid · Kdenlive · OTIO · XML · EDL · AAF",
+                                div()
+                                    .w(px(48.))
+                                    .h(px(48.))
+                                    .rounded(px(12.))
+                                    .bg(rgb(theme::SURFACE_2))
+                                    .border_1()
+                                    .border_color(rgb(theme::BORDER))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(rgb(theme::MUTED))
+                                    .child(Icon::new(IconName::FolderOpen)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(20.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::TEXT))
+                                    .text_center()
+                                    .child("Drop a project file or bundle here"),
+                            )
+                            .child(
+                                div()
+                                    .max_w(px(500.))
+                                    .text_xs()
+                                    .text_color(rgb(theme::MUTED))
+                                    .text_center()
+                                    .child(
+                                        "Premiere Pro (+ Productions) · DaVinci Resolve · Final Cut Pro · Avid · CapCut · Kdenlive · OTIO · XML · EDL · AAF",
+                                    ),
                             ),
                     )
                     .child(
                         h_flex()
                             .items_center()
                             .justify_center()
+                            .flex_wrap()
+                            .gap(px(10.))
                             .pt(px(10.))
                             .child(
                                 Button::new("hero-open")
@@ -3833,6 +3999,21 @@ impl ConverterApp {
                                     })
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.on_open_file(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("hero-open-capcut")
+                                    .icon(IconName::LayoutDashboard)
+                                    .label("Open CapCut Project...")
+                                    .disabled(self.busy)
+                                    .when(show_hints, |btn| {
+                                        btn.when_some(
+                                            shortcut_hint_badge(OPEN_CAPCUT_KEYSTROKE, false),
+                                            |btn, kbd| btn.child(kbd),
+                                        )
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.trigger_open_capcut_overlay(window, cx);
                                     })),
                             ),
                     ),
@@ -7262,6 +7443,481 @@ impl ConverterApp {
                     ),
             )
     }
+
+    fn render_capcut_overlay(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mono = cx.theme().mono_font_family.clone();
+        let query = self
+            .capcut_search_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        let total_count = self.capcut_projects.len();
+        let filtered: Vec<backend::CapCutProjectEntry> = self
+            .capcut_projects
+            .iter()
+            .filter(|entry| {
+                if query.is_empty() {
+                    return true;
+                }
+                entry.name.to_ascii_lowercase().contains(&query)
+                    || entry
+                        .draft_dir
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains(&query)
+            })
+            .cloned()
+            .collect();
+        let has_custom_root = self.capcut_custom_root.is_some();
+
+        let status_pill: AnyElement = if self.capcut_scanning {
+            theme::pill("Scanning...", PillTone::Cyan).into_any_element()
+        } else if total_count == 0 {
+            theme::pill("None Found", PillTone::Amber).into_any_element()
+        } else {
+            theme::pill(
+                format!(
+                    "{total_count} Local Project{}",
+                    if total_count == 1 { "" } else { "s" }
+                ),
+                PillTone::Green,
+            )
+            .into_any_element()
+        };
+
+        let root_summary: String = if let Some(custom) = &self.capcut_custom_root {
+            format!("Custom folder: {}", custom.display())
+        } else if let Some(first_existing) = self.capcut_searched_roots.iter().find(|p| p.is_dir())
+        {
+            format!("Detected in: {}", first_existing.display())
+        } else if let Some(first) = self.capcut_searched_roots.first() {
+            format!("Default location: {}", first.display())
+        } else {
+            "Scanning local CapCut draft locations".to_string()
+        };
+
+        let body: AnyElement = if self.capcut_scanning {
+            v_flex()
+                .flex_1()
+                .w_full()
+                .items_center()
+                .justify_center()
+                .gap(px(10.))
+                .py(px(48.))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(theme::TEXT))
+                        .child("Scanning local CapCut projects..."),
+                )
+                .child(
+                    div()
+                        .font_family(mono.clone())
+                        .text_xs()
+                        .text_color(rgb(theme::MUTED))
+                        .child(root_summary.clone()),
+                )
+                .into_any_element()
+        } else if total_count == 0 {
+            let searched_list = self.capcut_searched_roots.iter().map(|p| {
+                div()
+                    .font_family(mono.clone())
+                    .text_xs()
+                    .text_color(rgb(theme::MUTED))
+                    .child(p.to_string_lossy().into_owned())
+            });
+            v_flex()
+                .flex_1()
+                .w_full()
+                .items_center()
+                .justify_center()
+                .gap(px(12.))
+                .px(px(28.))
+                .py(px(40.))
+                .child(
+                    div()
+                        .w(px(44.))
+                        .h(px(44.))
+                        .rounded(px(12.))
+                        .bg(rgb(theme::SURFACE_2))
+                        .border_1()
+                        .border_color(rgb(theme::BORDER))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(rgb(theme::MUTED))
+                        .child(Icon::new(IconName::FolderOpen)),
+                )
+                .child(
+                    div()
+                        .text_size(px(15.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::TEXT))
+                        .child("No local CapCut projects found"),
+                )
+                .child(
+                    div()
+                        .max_w(px(520.))
+                        .text_xs()
+                        .text_color(rgb(theme::MUTED))
+                        .text_center()
+                        .child(
+                            "CapCut desktop automatically saves local drafts even on the Free plan. \
+                             Browse to your CapCut drafts directory (com.lveditor.draft) or pick an individual project folder directly.",
+                        ),
+                )
+                .when(!self.capcut_searched_roots.is_empty(), |col| {
+                    col.child(
+                        v_flex()
+                            .w_full()
+                            .max_w(px(580.))
+                            .bg(rgb(theme::BG))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER))
+                            .rounded(px(8.))
+                            .px(px(12.))
+                            .py(px(10.))
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::MUTED))
+                                    .child("CHECKED LOCATIONS"),
+                            )
+                            .children(searched_list),
+                    )
+                })
+                .child(
+                    h_flex()
+                        .gap(px(8.))
+                        .pt(px(6.))
+                        .child(
+                            Button::new("capcut-empty-browse")
+                                .primary()
+                                .icon(IconName::FolderOpen)
+                                .label("Browse CapCut Folder...")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.on_browse_capcut_folder(window, cx);
+                                })),
+                        )
+                        .when(has_custom_root, |row| {
+                            row.child(
+                                Button::new("capcut-empty-reset")
+                                    .label("Reset to Default")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.capcut_custom_root = None;
+                                        this.scan_capcut_projects(window, cx);
+                                    })),
+                            )
+                        }),
+                )
+                .into_any_element()
+        } else if filtered.is_empty() {
+            v_flex()
+                .flex_1()
+                .w_full()
+                .items_center()
+                .justify_center()
+                .py(px(40.))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(theme::MUTED))
+                        .child("No CapCut projects match your filter."),
+                )
+                .into_any_element()
+        } else {
+            let rows = filtered.into_iter().enumerate().map(|(idx, entry)| {
+                let is_encrypted = entry.is_encrypted;
+                let duration_str = format_capcut_duration_us(entry.duration_us);
+                let modified_str = format_capcut_modified_us(entry.modified_us);
+                let res_str = match (entry.width, entry.height) {
+                    (Some(w), Some(h)) if w > 0 && h > 0 => Some(format!("{w}×{h}")),
+                    _ => None,
+                };
+                let path_display = entry.draft_dir.to_string_lossy().into_owned();
+                let cover_el: AnyElement = if let Some(cover) = &entry.cover_path {
+                    div()
+                        .w(px(88.))
+                        .h(px(50.))
+                        .flex_shrink_0()
+                        .rounded(px(6.))
+                        .overflow_hidden()
+                        .bg(rgb(theme::BG))
+                        .border_1()
+                        .border_color(rgb(theme::BORDER))
+                        .child(img(cover.clone()).w_full().h_full().object_fit(ObjectFit::Cover))
+                        .into_any_element()
+                } else {
+                    div()
+                        .w(px(88.))
+                        .h(px(50.))
+                        .flex_shrink_0()
+                        .rounded(px(6.))
+                        .bg(rgb(theme::BG))
+                        .border_1()
+                        .border_color(rgb(theme::BORDER))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(rgb(theme::MUTED))
+                        .child(Icon::new(IconName::LayoutDashboard))
+                        .into_any_element()
+                };
+
+                let entry_for_row = entry.clone();
+                let entry_for_btn = entry.clone();
+
+                h_flex()
+                    .id(("capcut-proj-row", idx))
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(14.))
+                    .px(px(14.))
+                    .py(px(11.))
+                    .rounded(px(10.))
+                    .bg(rgb(theme::SURFACE_2))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER))
+                    .when(!is_encrypted, |row| {
+                        row.cursor_pointer()
+                            .hover(|s| {
+                                s.bg(rgb(theme::SURFACE_HOVER))
+                                    .border_color(rgb(theme::BORDER_STRONG))
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.on_select_capcut_project(entry_for_row.clone(), window, cx);
+                            }))
+                    })
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap(px(12.))
+                            .child(cover_el)
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(4.))
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(theme::TEXT))
+                                                    .child(entry.name.clone()),
+                                            )
+                                            .when_some(res_str, |r, res| {
+                                                r.child(theme::pill(res, PillTone::Neutral))
+                                            })
+                                            .when(!duration_str.is_empty(), |r| {
+                                                r.child(theme::pill(duration_str, PillTone::Cyan))
+                                            })
+                                            .child(if is_encrypted {
+                                                theme::pill("Encrypted", PillTone::Amber)
+                                            } else {
+                                                theme::pill("Ready", PillTone::Green)
+                                            }),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap(px(10.))
+                                            .when(!modified_str.is_empty(), |r| {
+                                                r.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(rgb(theme::MUTED))
+                                                        .child(format!("Modified {modified_str}")),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .font_family(mono.clone())
+                                                    .text_xs()
+                                                    .text_color(rgb(theme::MUTED))
+                                                    .child(path_display),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        Button::new(("capcut-import-btn", idx))
+                            .small()
+                            .when(!is_encrypted, |btn| btn.primary())
+                            .disabled(is_encrypted || self.busy)
+                            .label(if is_encrypted { "Encrypted" } else { "Import" })
+                            .when(is_encrypted, |btn| {
+                                btn.tooltip(
+                                    "This CapCut draft is encrypted and cannot be imported directly.",
+                                )
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.on_select_capcut_project(entry_for_btn.clone(), window, cx);
+                            })),
+                    )
+            });
+
+            div()
+                .id("capcut-project-list")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_y_scrollbar()
+                .child(
+                    v_flex()
+                        .w_full()
+                        .p(px(14.))
+                        .gap(px(8.))
+                        .children(rows),
+                )
+                .into_any_element()
+        };
+
+        div()
+            .id("capcut-overlay-view")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .bg(rgb(theme::BG))
+            .flex()
+            .justify_center()
+            .p(px(18.))
+            .child(
+                v_flex()
+                    .id("capcut-overlay-modal")
+                    .w_full()
+                    .max_w(px(920.))
+                    .h_full()
+                    .bg(rgb(theme::SURFACE))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER_STRONG))
+                    .rounded(px(14.))
+                    .overflow_hidden()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
+                            .px(px(20.))
+                            .py(px(14.))
+                            .bg(rgb(theme::SURFACE_2))
+                            .border_b_1()
+                            .border_color(rgb(theme::BORDER))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .text_size(px(16.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(theme::TEXT))
+                                            .child("Open CapCut Project"),
+                                    )
+                                    .child(status_pill),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        Button::new("capcut-refresh")
+                                            .small()
+                                            .icon(IconName::RotateCw)
+                                            .label("Refresh")
+                                            .disabled(self.capcut_scanning)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.scan_capcut_projects(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("capcut-browse")
+                                            .small()
+                                            .icon(IconName::FolderOpen)
+                                            .label("Browse Folder...")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.on_browse_capcut_folder(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("capcut-close")
+                                            .small()
+                                            .label("Close")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.show_capcut_overlay = false;
+                                                window.focus(&this.focus_handle, cx);
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .flex_wrap()
+                            .gap(px(10.))
+                            .px(px(20.))
+                            .py(px(10.))
+                            .border_b_1()
+                            .border_color(rgb(theme::BORDER))
+                            .bg(rgb(theme::BG))
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_family(mono)
+                                            .text_xs()
+                                            .text_color(rgb(theme::MUTED))
+                                            .child(root_summary),
+                                    )
+                                    .when(has_custom_root, |row| {
+                                        row.child(
+                                            Button::new("capcut-reset-root")
+                                                .small()
+                                                .label("Default Folder")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.capcut_custom_root = None;
+                                                    this.scan_capcut_projects(window, cx);
+                                                })),
+                                        )
+                                    }),
+                            )
+                            .when(total_count > 0, |row| {
+                                row.child(
+                                    div()
+                                        .w(px(220.))
+                                        .child(Input::new(&self.capcut_search_input).small()),
+                                )
+                            }),
+                    )
+                    .child(body),
+            )
+    }
 }
 
 impl Render for ConverterApp {
@@ -7269,8 +7925,12 @@ impl Render for ConverterApp {
         let media_link_active = self.show_media_link_overlay
             && self.active_page == ActivePage::Converter
             && self.loaded.is_some();
+        let capcut_overlay_active =
+            self.show_capcut_overlay && self.active_page == ActivePage::Converter;
 
-        let body_content: AnyElement = if media_link_active {
+        let body_content: AnyElement = if capcut_overlay_active {
+            self.render_capcut_overlay(cx).into_any_element()
+        } else if media_link_active {
             self.render_media_link_overlay(cx).into_any_element()
         } else {
             let banners = self.render_banners(cx);
@@ -7351,6 +8011,9 @@ impl Render for ConverterApp {
             .on_action(cx.listener(|this, _: &OpenProjectFolder, window, cx| {
                 this.on_open_folder(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &OpenCapCutProjects, window, cx| {
+                this.trigger_open_capcut_overlay(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &LoadDemoProject, window, cx| {
                 this.on_load_demo(window, cx);
             }))
@@ -7402,7 +8065,11 @@ impl Render for ConverterApp {
                 }
             }))
             .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
-                if this.show_media_link_overlay {
+                if this.show_capcut_overlay {
+                    this.show_capcut_overlay = false;
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                } else if this.show_media_link_overlay {
                     this.show_media_link_overlay = false;
                     window.focus(&this.focus_handle, cx);
                     cx.notify();
@@ -7443,6 +8110,60 @@ impl Render for ConverterApp {
     }
 }
 
+fn format_capcut_duration_us(duration_us: u64) -> String {
+    if duration_us == 0 {
+        return String::new();
+    }
+    let total_secs = (duration_us + 500_000) / 1_000_000;
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    if hours > 0 {
+        format!("{hours:02}:{mins:02}:{secs:02}")
+    } else {
+        format!("{mins:02}:{secs:02}")
+    }
+}
+
+fn format_capcut_modified_us(modified_us: u64) -> String {
+    if modified_us == 0 {
+        return String::new();
+    }
+    let modified_secs = modified_us / 1_000_000;
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if now_secs >= modified_secs {
+        let diff = now_secs - modified_secs;
+        if diff < 60 {
+            return "just now".to_string();
+        }
+        if diff < 3600 {
+            return format!("{}m ago", diff / 60);
+        }
+        if diff < 86_400 {
+            return format!("{}h ago", diff / 3600);
+        }
+        if diff < 7 * 86_400 {
+            return format!("{}d ago", diff / 86_400);
+        }
+    }
+    // Fallback to UTC YYYY-MM-DD (Howard Hinnant civil-from-days algorithm).
+    let days = (modified_secs / 86_400) as i64;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
 fn ensure_file_extension(path: PathBuf, expected_exts: &[&str], default_ext: &str) -> PathBuf {
     let matches_expected = path
         .extension()
@@ -7459,9 +8180,21 @@ fn ensure_file_extension(path: PathBuf, expected_exts: &[&str], default_ext: &st
 
 #[cfg(test)]
 mod tests {
-    use super::{compact_color_space_label, ensure_file_extension, format_timeline_spec};
+    use super::{
+        compact_color_space_label, ensure_file_extension, format_capcut_duration_us,
+        format_capcut_modified_us, format_timeline_spec,
+    };
     use nle_core::{SequenceKind, SequenceSummary};
     use std::path::PathBuf;
+
+    #[test]
+    fn capcut_duration_and_date_formatters() {
+        assert_eq!(format_capcut_duration_us(0), "");
+        assert_eq!(format_capcut_duration_us(423_433_333), "07:03");
+        assert_eq!(format_capcut_duration_us(3_661_000_000), "01:01:01");
+        assert_eq!(format_capcut_modified_us(0), "");
+        assert_eq!(format_capcut_modified_us(1_700_000_000_000_000), "2023-11-14");
+    }
 
     #[test]
     fn ensure_file_extension_appends_to_dotted_filenames() {

@@ -4478,3 +4478,231 @@ fn premiere_renamed_clip_name_maps_to_resolve_clip_name_not_file_name() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn capcut_project_folder_discovers_and_converts_to_resolve_premiere_and_fcpxml() {
+    use nle_core::{ClipSourceKind, ConversionOptions, NleFormat, SequenceKind};
+    use nle_effects::analyze_project_effects;
+
+    let dir = std::env::temp_dir().join("aagedal_nle_capcut_e2e_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    let draft_root = dir.join("com.lveditor.draft");
+    let proj_dir = draft_root.join("CapCutSample");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+
+    let draft_info = r##"{
+      "canvas_config": { "width": 1920, "height": 1080, "ratio": "original" },
+      "color_space": 0,
+      "duration": 8000000,
+      "fps": 30.0,
+      "id": "CC-MAIN-SEQ",
+      "name": "CapCut E2E",
+      "new_version": "195.0.0",
+      "platform": { "app_version": "9.9.0", "os": "mac" },
+      "time_marks": {
+        "id": "TM-1",
+        "mark_items": [
+          { "color": "#00c1cd", "id": "M1", "time_range": { "start": 1000000, "duration": 0 }, "title": "Intro Cue" }
+        ]
+      },
+      "materials": {
+        "videos": [
+          {
+            "id": "MV1",
+            "material_name": "Interview.mov",
+            "path": "/Media/Interview.mov",
+            "type": "video",
+            "width": 1920,
+            "height": 1080,
+            "duration": 15000000,
+            "has_audio": true,
+            "has_sound_separated": false
+          },
+          {
+            "id": "MV2",
+            "material_name": "Broll.mov",
+            "path": "/Media/Broll.mov",
+            "type": "video",
+            "width": 3840,
+            "height": 2160,
+            "duration": 10000000,
+            "has_audio": true,
+            "has_sound_separated": false
+          }
+        ],
+        "speeds": [
+          { "id": "SP1", "mode": 0, "speed": 0.5, "curve_speed": null }
+        ],
+        "transitions": [
+          { "id": "TR1", "name": "Mix", "duration": 1000000, "is_overlap": true }
+        ],
+        "audio_fades": [
+          { "id": "AF1", "fade_in_duration": 500000, "fade_out_duration": 0 }
+        ],
+        "vocal_separations": [
+          { "id": "VS1", "choice": 1 }
+        ],
+        "texts": [
+          {
+            "id": "TX-SUB",
+            "type": "subtitle",
+            "language": "en-US",
+            "alignment": 1,
+            "font_size": 6.0,
+            "text_color": "#FFFFFF",
+            "content": "{\"text\":\"Welcome to the show\",\"styles\":[{\"size\":6.0}]}"
+          },
+          {
+            "id": "TX-TITLE",
+            "type": "text",
+            "alignment": 1,
+            "font_size": 14.0,
+            "text_color": "#FFFFFF",
+            "content": "{\"text\":\"Episode 01\",\"styles\":[]}"
+          }
+        ]
+      },
+      "tracks": [
+        {
+          "type": "video",
+          "flag": 0,
+          "segments": [
+            {
+              "id": "S1",
+              "material_id": "MV1",
+              "target_timerange": { "start": 0, "duration": 4000000 },
+              "source_timerange": { "start": 1000000, "duration": 4000000 },
+              "visible": true,
+              "volume": 1.0,
+              "clip": { "alpha": 1.0, "rotation": -5.0, "scale": { "x": 1.1, "y": 1.1 }, "transform": { "x": 0.0, "y": 0.0 }, "flip": { "horizontal": false, "vertical": false } },
+              "extra_material_refs": ["TR1", "AF1", "VS1"]
+            },
+            {
+              "id": "S2",
+              "material_id": "MV2",
+              "target_timerange": { "start": 4000000, "duration": 4000000 },
+              "source_timerange": { "start": 0, "duration": 2000000 },
+              "speed": 0.5,
+              "visible": true,
+              "volume": 0.8,
+              "extra_material_refs": ["SP1"]
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "flag": 1,
+          "segments": [
+            {
+              "id": "SUB1",
+              "material_id": "TX-SUB",
+              "target_timerange": { "start": 500000, "duration": 2500000 },
+              "visible": true,
+              "clip": { "transform": { "x": 0.0, "y": -0.78 } }
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "flag": 0,
+          "segments": [
+            {
+              "id": "TIT1",
+              "material_id": "TX-TITLE",
+              "target_timerange": { "start": 0, "duration": 2000000 },
+              "visible": true,
+              "clip": { "transform": { "x": 0.0, "y": 0.0 } }
+            }
+          ]
+        }
+      ]
+    }"##;
+
+    std::fs::write(proj_dir.join("draft_info.json"), draft_info).unwrap();
+    std::fs::write(
+        proj_dir.join("draft_meta_info.json"),
+        r#"{"draft_name":"CapCut E2E","draft_id":"CC-META-1","tm_duration":8000000,"tm_draft_modified":1796388728000000,"draft_materials":[{"type":0,"value":[{"id":"L1","file_Path":"/Media/Interview.mov","extra_info":"Interview.mov","width":1920,"height":1080,"duration":15000000,"metetype":"video"},{"id":"L2","file_Path":"/Media/Unused.mov","extra_info":"Unused.mov","width":1920,"height":1080,"duration":5000000,"metetype":"video"}]}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        proj_dir.join("draft_virtual_store.json"),
+        r#"{"draft_virtual_store":[{"type":0,"value":[{"id":"BIN1","display_name":"Selects"}]},{"type":1,"value":[{"child_id":"L1","parent_id":"BIN1"}]}]}"#,
+    )
+    .unwrap();
+
+    // 1. Discover local project inside draft root
+    let discovered = nle_pipeline::discover_capcut_projects_in_root(&draft_root);
+    assert_eq!(discovered.len(), 1);
+    assert_eq!(discovered[0].name, "CapCut E2E");
+    assert!(!discovered[0].is_encrypted);
+
+    // 2. Load via unified pipeline (both folder and draft_info.json file)
+    let loaded = nle_pipeline::load_project(&proj_dir).expect("load CapCut project dir");
+    assert_eq!(loaded.source_format, NleFormat::CapCut);
+    assert_eq!(loaded.name, "CapCut E2E");
+    assert_eq!(loaded.bins.len(), 1);
+    assert_eq!(loaded.bins[0].name, "Selects");
+    assert_eq!(loaded.media_assets.len(), 3); // Interview, Unused, Broll
+    assert_eq!(loaded.sequences[0].kind, SequenceKind::Timeline);
+    assert_eq!(loaded.sequences[0].subtitle_tracks.len(), 1);
+    assert_eq!(loaded.sequences[0].markers.len(), 1);
+
+    let loaded_via_file =
+        nle_pipeline::load_project(&proj_dir.join("draft_info.json")).expect("load draft_info.json");
+    assert_eq!(loaded_via_file.name, "CapCut E2E");
+
+    // 3. Effect catalog recommends Resolve Voice Isolation for CapCut.VocalSeparation
+    let plan = analyze_project_effects(&loaded, &[], NleFormat::DaVinciResolve);
+    assert!(
+        plan.effects.iter().any(|e| {
+            e.match_name == "CapCut.VocalSeparation"
+                && e.available_targets
+                    .iter()
+                    .any(|t| t.id == "resolve.fairlight.voice_isolation")
+        }),
+        "expected CapCut.VocalSeparation to suggest Resolve Voice Isolation"
+    );
+
+    // 4. Convert CapCut -> DaVinci Resolve (.drp) & verify read-back
+    let drp_out = dir.join("capcut_to_resolve.drp");
+    nle_resolve::write_drp_file(&loaded, &drp_out, &ConversionOptions::default())
+        .expect("write .drp from CapCut");
+    let drp_back = nle_resolve::read_drp_file(&drp_out).expect("read .drp back");
+    assert_eq!(drp_back.sequences[0].video_tracks[0].clips.len(), 2);
+    assert_eq!(drp_back.sequences[0].subtitle_tracks.len(), 1);
+    assert_eq!(drp_back.sequences[0].subtitle_tracks[0].cues.len(), 1);
+
+    // 5. Convert CapCut -> Premiere Pro (.prproj) & verify read-back
+    let pr_out = dir.join("capcut_to_premiere.prproj");
+    nle_premiere::write_prproj_file(
+        &loaded,
+        &pr_out,
+        &ConversionOptions {
+            target_format: NleFormat::PremierePro,
+            ..Default::default()
+        },
+    )
+    .expect("write .prproj from CapCut");
+    let pr_back = nle_premiere::read_prproj_file(&pr_out).expect("read .prproj back");
+    assert_eq!(pr_back.sequences[0].video_tracks[0].clips.len(), 2);
+    assert_eq!(
+        pr_back.sequences[0].video_tracks[1].clips[0].source_kind,
+        ClipSourceKind::Title
+    );
+    assert_eq!(pr_back.sequences[0].subtitle_tracks[0].cues.len(), 1);
+
+    // 6. Convert CapCut -> Final Cut Pro (.fcpxml)
+    let fcp_out = dir.join("capcut_to_fcp.fcpxml");
+    nle_interchange::write_fcpxml_file(
+        &loaded,
+        &fcp_out,
+        &ConversionOptions {
+            target_format: NleFormat::FinalCutPro,
+            ..Default::default()
+        },
+    )
+    .expect("write .fcpxml from CapCut");
+    assert!(fcp_out.is_file());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -11,6 +11,7 @@ use nle_pipeline::{
     ConversionPipelineParams, EffectPolicy, PremiereDowngradeOutcome, PremiereDowngradePreview,
     PremiereVersionInfo,
 };
+pub use nle_pipeline::{CapCutDiscoveryResult, CapCutProjectEntry};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -69,6 +70,18 @@ pub enum LoadedInput {
 
 pub fn load_project_from_disk(path: &Path) -> Result<Project, String> {
     nle_pipeline::load_project(path)
+}
+
+pub fn discover_local_capcut_projects() -> CapCutDiscoveryResult {
+    nle_pipeline::discover_local_capcut_projects()
+}
+
+pub fn discover_capcut_projects_in_root(root: &Path) -> Vec<CapCutProjectEntry> {
+    nle_pipeline::discover_capcut_projects_in_root(root)
+}
+
+pub fn is_capcut_project_dir(path: &Path) -> bool {
+    nle_pipeline::is_capcut_project_dir(path)
 }
 
 pub fn effective_target_for(source_format: NleFormat, requested_target: NleFormat) -> NleFormat {

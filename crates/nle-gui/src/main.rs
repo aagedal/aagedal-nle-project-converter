@@ -11,9 +11,9 @@ mod theme;
 
 use actions::{
     ApplyRecommendedEffects, CloseProject, ConvertProject, CopyConversionLog, DeselectAllSequences,
-    HideApp, HideOtherApps, LoadDemoProject, LoadEffectPreset, OpenAbout, OpenProject,
-    OpenProjectFolder, OpenSettings, OpenShortcuts, Quit, RevealOutput, SaveEffectPreset,
-    SelectAllSequences,
+    HideApp, HideOtherApps, LoadDemoProject, LoadEffectPreset, OpenAbout, OpenCapCutProjects,
+    OpenProject, OpenProjectFolder, OpenSettings, OpenShortcuts, Quit, RevealOutput,
+    SaveEffectPreset, SelectAllSequences,
 };
 use app::ConverterApp;
 use gpui_kit::{component::TitleBar, *};
@@ -210,6 +210,11 @@ fn main() {
             });
             cx.on_action(|_: &OpenProjectFolder, cx| {
                 dispatch_to_main_window(cx, |app, window, cx| app.trigger_open_folder(window, cx));
+            });
+            cx.on_action(|_: &OpenCapCutProjects, cx| {
+                dispatch_to_main_window(cx, |app, window, cx| {
+                    app.trigger_open_capcut_overlay(window, cx)
+                });
             });
             cx.on_action(|_: &LoadDemoProject, cx| {
                 dispatch_to_main_window(cx, |app, window, cx| app.trigger_load_demo(window, cx));

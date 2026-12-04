@@ -7087,16 +7087,17 @@ mod tests {
         let a = &project.media_assets[0];
         assert!(
             a.path
+                .replace('\\', "/")
                 .ends_with("2026-11-27/Original Media/C2PA_20251212_TRA_MOV_0224.mp4"),
             "unexpected original path: {}",
             a.path
         );
         assert!(
-            a.proxy_path
-                .as_deref()
-                .is_some_and(|p| p.ends_with(
-                    "2026-11-27/Transcoded Media/Proxy Media/C2PA_20251212_TRA_MOV_0224.mov"
-                )),
+            a.proxy_path.as_deref().is_some_and(|p| {
+                p.replace('\\', "/").ends_with(
+                    "2026-11-27/Transcoded Media/Proxy Media/C2PA_20251212_TRA_MOV_0224.mov",
+                )
+            }),
             "expected proxy_path to resolve via proxyMediaRep graph edge, got {:?}",
             a.proxy_path
         );

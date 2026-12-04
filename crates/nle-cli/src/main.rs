@@ -83,7 +83,7 @@ impl From<ProberModeArg> for ProberMode {
 #[command(
     name = "nle-convert",
     version,
-    about = "Direct open-source NLE project converter (Premiere Pro ↔ DaVinci Resolve, Final Cut Pro, Avid Media Composer, Kdenlive, OTIO, FCP7 XML, EDL, AAF)"
+    about = "Direct open-source NLE project converter (Premiere Pro ↔ DaVinci Resolve, Final Cut Pro, Avid Media Composer, CapCut, Kdenlive, OTIO, FCP7 XML, EDL, AAF)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -92,7 +92,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Inspect a .prproj, .drp/.drt, .fcpxml/.fcpxmld, .fcpbundle, Avid project/.avp/.avb, .kdenlive, .otio/.otiod/.otioz, .xml, .edl, .aaf, or .nleproject/.nleprojz project
+    /// Inspect a .prproj, .drp/.drt, .fcpxml/.fcpxmld, .fcpbundle, Avid project/.avp/.avb, CapCut draft folder/draft_info.json, .kdenlive, .otio/.otiod/.otioz, .xml, .edl, .aaf, or .nleproject/.nleprojz project
     Inspect {
         input: PathBuf,
         /// Target format for effect mapping analysis (drp, prproj, fcpxml, kdenlive, otio, xml, edl, aaf, nleproject; defaults automatically to the opposite NLE)
@@ -114,7 +114,7 @@ enum Commands {
         #[arg(long)]
         save_preset: Option<PathBuf>,
     },
-    /// Convert a .prproj, .drp/.drt, .fcpxml/.fcpxmld, .fcpbundle, Avid project/.avp/.avb, .kdenlive, .otio/.otiod/.otioz, .xml, .edl, or .aaf directly to .prproj, .drp, .fcpxml, .kdenlive, .otio, .xml, .edl, or .aaf
+    /// Convert a .prproj, .drp/.drt, .fcpxml/.fcpxmld, .fcpbundle, Avid project/.avp/.avb, CapCut draft folder/draft_info.json, .kdenlive, .otio/.otiod/.otioz, .xml, .edl, or .aaf directly to .prproj, .drp, .fcpxml, .kdenlive, .otio, .xml, .edl, or .aaf
     Convert {
         input: PathBuf,
         #[arg(short, long)]

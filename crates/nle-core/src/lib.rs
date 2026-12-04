@@ -469,13 +469,21 @@ fn percent_decode_path(raw: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
 }
 
-/// Best-effort probe of a QuickTime / MP4 / ISOBMFF file's video track `tkhd` display matrix
-/// rotation in clockwise degrees (`0`, `90`, `180`, `270`).
-///
-/// Uses `Seek` to skip `mdat` payloads so multi-gigabyte media files are inspected in microseconds.
-/// Returns `None` if the path is not a QuickTime/MP4 container, does not exist on disk, cannot be
-/// opened, or contains no video `tkhd` matrix.
-pub fn probe_mov_mp4_rotation(path: &str) -> Option<u16> {
+/// Physical audio stream layout probed directly from a local media container header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerAudioProbe {
+    /// Channel count of each physical audio stream in container order (e.g. `[1, 1, 1, 1]` for
+    /// 4 discrete mono tracks in a QuickTime `.mov`, `[2]` for stereo `.mp4`, `[1]` for mono `.wav`).
+    pub stream_channels: Vec<u32>,
+    /// Sample rate in Hz (e.g. `48000`), if detected.
+    pub sample_rate: Option<u32>,
+    /// Canonical audio codec label (`"Linear PCM"`, `"AAC"`, `"AC3"`, `"MP3"`, `"FLAC"`), if detected.
+    pub codec_name: Option<String>,
+    /// Bits per sample (e.g. `16`, `24`, `32`), if detected.
+    pub bit_depth: Option<u32>,
+}
+
+fn normalize_local_probe_path(path: &str) -> Option<String> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return None;
@@ -495,13 +503,6 @@ pub fn probe_mov_mp4_rotation(path: &str) -> Option<u16> {
     {
         fs_path.remove(0);
     }
-    let ext = Path::new(&fs_path)
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_ascii_lowercase())?;
-    if !matches!(ext.as_str(), "mov" | "mp4" | "m4v" | "qt" | "3gp" | "3g2") {
-        return None;
-    }
     // Avoid opening FIFOs, device nodes, or UNC shares (`\\server\share`) from untrusted project metadata.
     if fs_path.starts_with("\\\\") || fs_path.starts_with("//") {
         return None;
@@ -513,26 +514,40 @@ pub fn probe_mov_mp4_rotation(path: &str) -> Option<u16> {
     if !meta.is_file() {
         return None;
     }
-    let mut file = std::fs::File::open(&fs_path).ok()?;
-    parse_mov_mp4_rotation_from_reader(&mut file)
+    Some(fs_path)
 }
 
-/// Parse the primary video track's `tkhd` display rotation (`0`, `90`, `180`, `270` degrees CW)
-/// from any seekable QuickTime / MP4 stream.
-pub fn parse_mov_mp4_rotation_from_reader<R: std::io::Read + std::io::Seek>(
-    reader: &mut R,
-) -> Option<u16> {
-    use std::io::SeekFrom;
+/// Best-effort pure-Rust probe of a local media file's physical audio stream layout, sample rate,
+/// and codec (`MOV`/`MP4`/`M4A`, `WAV`/`RF64`, `AIFF`/`AIFC`, `FLAC`).
+///
+/// Uses `Seek` to skip `mdat` payloads so multi-gigabyte media files are inspected in microseconds
+/// without spawning external binaries.
+pub fn probe_local_audio_layout(path: &str) -> Option<ContainerAudioProbe> {
+    let fs_path = normalize_local_probe_path(path)?;
+    let ext = Path::new(&fs_path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())?;
+    let mut file = std::fs::File::open(&fs_path).ok()?;
+    match ext.as_str() {
+        "mov" | "mp4" | "m4v" | "m4a" | "qt" | "3gp" | "3g2" => {
+            parse_mov_mp4_audio_from_reader(&mut file)
+        }
+        "wav" | "bwf" | "rf64" => parse_wav_audio_from_reader(&mut file),
+        "aif" | "aiff" | "aifc" => parse_aiff_audio_from_reader(&mut file),
+        "flac" => parse_flac_audio_from_reader(&mut file),
+        _ => None,
+    }
+}
 
+fn read_isobmff_moov<R: std::io::Read + std::io::Seek>(reader: &mut R) -> Option<Vec<u8>> {
+    use std::io::SeekFrom;
     let file_len = reader.seek(SeekFrom::End(0)).ok()?;
     reader.seek(SeekFrom::Start(0)).ok()?;
 
     let mut pos = 0u64;
     let mut hdr = [0u8; 8];
     let mut ext_buf = [0u8; 8];
-
-    // Scan top-level atoms for `moov`, seeking past `mdat` without reading it.
-    let mut moov_bytes: Option<Vec<u8>> = None;
     let mut safety = 0u32;
     while pos + 8 <= file_len && safety < 4096 {
         safety += 1;
@@ -562,13 +577,258 @@ pub fn parse_mov_mp4_rotation_from_reader<R: std::io::Read + std::io::Seek>(
             let payload_len = usize::try_from(payload_len_u64).ok()?;
             let mut buf = vec![0u8; payload_len];
             reader.read_exact(&mut buf).ok()?;
-            moov_bytes = Some(buf);
-            break;
+            return Some(buf);
         }
         pos += box_size;
     }
+    None
+}
 
-    let moov = moov_bytes?;
+/// Parse physical audio stream channel counts, sample rate, and codec from any seekable
+/// QuickTime / MP4 stream.
+pub fn parse_mov_mp4_audio_from_reader<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+) -> Option<ContainerAudioProbe> {
+    let moov = read_isobmff_moov(reader)?;
+    let mut stream_channels = Vec::new();
+    let mut sample_rate: Option<u32> = None;
+    let mut codec_name: Option<String> = None;
+    let mut bit_depth: Option<u32> = None;
+
+    for (kind, trak) in iter_isobmff_children(&moov) {
+        if &kind != b"trak" {
+            continue;
+        }
+        let Some((_, mdia)) = iter_isobmff_children(trak).find(|(k, _)| k == b"mdia") else {
+            continue;
+        };
+        let is_sound = iter_isobmff_children(mdia)
+            .any(|(k, d)| &k == b"hdlr" && d.len() >= 12 && &d[8..12] == b"soun");
+        if !is_sound {
+            continue;
+        }
+        let Some((_, minf)) = iter_isobmff_children(mdia).find(|(k, _)| k == b"minf") else {
+            continue;
+        };
+        let Some((_, stbl)) = iter_isobmff_children(minf).find(|(k, _)| k == b"stbl") else {
+            continue;
+        };
+        let Some((_, stsd)) = iter_isobmff_children(stbl).find(|(k, _)| k == b"stsd") else {
+            continue;
+        };
+        // stsd FullBox: [ver+flags: 4][entry_count: 4][entries...]
+        if stsd.len() < 16 {
+            continue;
+        }
+        if let Some((fourcc, entry)) = iter_isobmff_children(&stsd[8..]).next() {
+            // AudioSampleEntry body (after 8-byte box header):
+            // [reserved: 6][data_ref_idx: 2][version: 2][rev: 2][vendor: 4] = 16 bytes
+            // v0/v1: [channelcount: u16 @16][samplesize: u16 @18][comp: 2][pkt: 2][samplerate 16.16: u32 @24]
+            // v2:    [always3: 2 @16][always16: 2 @18][...-2: 2][0: 2][0x10000: 4][sizeOfStruct: 4 @28]
+            //        [audioSampleRate: f64be @32][numAudioChannels: u32be @40][7f000000: 4 @44][bitsPerChannel: u32be @48]
+            if entry.len() < 28 {
+                continue;
+            }
+            let version = u16::from_be_bytes([entry[8], entry[9]]);
+            let (ch, sr, bd) = if version == 2 && entry.len() >= 52 {
+                let sr_f = f64::from_be_bytes(entry[32..40].try_into().ok()?);
+                let sr_u = if sr_f.is_finite() && (8000.0..=384_000.0).contains(&sr_f) {
+                    Some(sr_f.round() as u32)
+                } else {
+                    None
+                };
+                let ch_u = u32::from_be_bytes(entry[40..44].try_into().ok()?).clamp(1, 32);
+                let bd_u = u32::from_be_bytes(entry[48..52].try_into().ok()?);
+                (ch_u, sr_u, (bd_u > 0 && bd_u <= 64).then_some(bd_u))
+            } else {
+                let ch_u = u16::from_be_bytes([entry[16], entry[17]]) as u32;
+                let bd_u = u16::from_be_bytes([entry[18], entry[19]]) as u32;
+                let sr_fixed = u32::from_be_bytes([entry[24], entry[25], entry[26], entry[27]]);
+                let sr_u = sr_fixed >> 16;
+                (
+                    ch_u.clamp(1, 32),
+                    (8000..=384_000).contains(&sr_u).then_some(sr_u),
+                    (bd_u > 0 && bd_u <= 64).then_some(bd_u),
+                )
+            };
+            stream_channels.push(ch);
+            if sample_rate.is_none() {
+                sample_rate = sr;
+            }
+            if bit_depth.is_none() {
+                bit_depth = bd;
+            }
+            if codec_name.is_none() {
+                codec_name = match &fourcc {
+                    b"lpcm" | b"sowt" | b"twos" | b"in24" | b"in32" | b"fl32" | b"fl64"
+                    | b"raw " => Some("Linear PCM".to_string()),
+                    b"mp4a" => Some("AAC".to_string()),
+                    b"ac-3" | b"ec-3" => Some("AC3".to_string()),
+                    b".mp3" => Some("MP3".to_string()),
+                    b"fLaC" => Some("FLAC".to_string()),
+                    _ => None,
+                };
+            }
+        }
+    }
+
+    if stream_channels.is_empty() {
+        return None;
+    }
+    Some(ContainerAudioProbe {
+        stream_channels,
+        sample_rate,
+        codec_name,
+        bit_depth,
+    })
+}
+
+/// Parse channel count, sample rate, and bit depth from any seekable WAV / BWF / RF64 stream.
+pub fn parse_wav_audio_from_reader<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+) -> Option<ContainerAudioProbe> {
+    use std::io::SeekFrom;
+    let file_len = reader.seek(SeekFrom::End(0)).ok()?;
+    reader.seek(SeekFrom::Start(0)).ok()?;
+    let mut riff = [0u8; 12];
+    reader.read_exact(&mut riff).ok()?;
+    if (&riff[0..4] != b"RIFF" && &riff[0..4] != b"RF64") || &riff[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut pos = 12u64;
+    let mut hdr = [0u8; 8];
+    let mut safety = 0u32;
+    while pos + 8 <= file_len && safety < 256 {
+        safety += 1;
+        reader.seek(SeekFrom::Start(pos)).ok()?;
+        reader.read_exact(&mut hdr).ok()?;
+        let cid = &hdr[0..4];
+        let csize = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64;
+        if cid == b"fmt " && csize >= 16 {
+            let mut fmt = [0u8; 16];
+            reader.read_exact(&mut fmt).ok()?;
+            let fmt_tag = u16::from_le_bytes([fmt[0], fmt[1]]);
+            let ch = u16::from_le_bytes([fmt[2], fmt[3]]) as u32;
+            let sr = u32::from_le_bytes([fmt[4], fmt[5], fmt[6], fmt[7]]);
+            let bps = u16::from_le_bytes([fmt[14], fmt[15]]) as u32;
+            if ch == 0 || ch > 32 {
+                return None;
+            }
+            let codec = match fmt_tag {
+                1 | 3 | 0xFFFE => Some("Linear PCM".to_string()),
+                _ => None,
+            };
+            return Some(ContainerAudioProbe {
+                stream_channels: vec![ch],
+                sample_rate: (8000..=384_000).contains(&sr).then_some(sr),
+                codec_name: codec,
+                bit_depth: (bps > 0 && bps <= 64).then_some(bps),
+            });
+        }
+        // RIFF chunks are word-aligned (padded to even byte boundary).
+        pos = pos.checked_add(8)?.checked_add(csize + (csize & 1))?;
+    }
+    None
+}
+
+fn parse_aiff_audio_from_reader<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+) -> Option<ContainerAudioProbe> {
+    use std::io::SeekFrom;
+    let file_len = reader.seek(SeekFrom::End(0)).ok()?;
+    reader.seek(SeekFrom::Start(0)).ok()?;
+    let mut form = [0u8; 12];
+    reader.read_exact(&mut form).ok()?;
+    if &form[0..4] != b"FORM" || (&form[8..12] != b"AIFF" && &form[8..12] != b"AIFC") {
+        return None;
+    }
+    let mut pos = 12u64;
+    let mut hdr = [0u8; 8];
+    let mut safety = 0u32;
+    while pos + 8 <= file_len && safety < 256 {
+        safety += 1;
+        reader.seek(SeekFrom::Start(pos)).ok()?;
+        reader.read_exact(&mut hdr).ok()?;
+        let cid = &hdr[0..4];
+        let csize = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64;
+        if cid == b"COMM" && csize >= 18 {
+            let mut comm = [0u8; 18];
+            reader.read_exact(&mut comm).ok()?;
+            let ch = u16::from_be_bytes([comm[0], comm[1]]) as u32;
+            let bps = u16::from_be_bytes([comm[6], comm[7]]) as u32;
+            // Decode 80-bit IEEE 754 extended sample rate (bytes 8..18).
+            let exp = (u16::from_be_bytes([comm[8], comm[9]]) & 0x7FFF) as i32 - 16383;
+            let mant = u64::from_be_bytes(comm[10..18].try_into().ok()?);
+            let sr = if (0..=30).contains(&exp) && mant != 0 {
+                let val = (mant >> (63 - exp)) as u32;
+                (8000..=384_000).contains(&val).then_some(val)
+            } else {
+                None
+            };
+            if ch == 0 || ch > 32 {
+                return None;
+            }
+            return Some(ContainerAudioProbe {
+                stream_channels: vec![ch],
+                sample_rate: sr,
+                codec_name: Some("Linear PCM".to_string()),
+                bit_depth: (bps > 0 && bps <= 64).then_some(bps),
+            });
+        }
+        pos = pos.checked_add(8)?.checked_add(csize + (csize & 1))?;
+    }
+    None
+}
+
+fn parse_flac_audio_from_reader<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+) -> Option<ContainerAudioProbe> {
+    use std::io::SeekFrom;
+    reader.seek(SeekFrom::Start(0)).ok()?;
+    let mut buf = [0u8; 42];
+    reader.read_exact(&mut buf).ok()?;
+    if &buf[0..4] != b"fLaC" || (buf[4] & 0x7F) != 0 {
+        return None;
+    }
+    // STREAMINFO bytes 18..22 (offset +8 -> buf[18..22]):
+    // 20-bit sample rate | 3-bit (channels - 1) | 5-bit (bps - 1) | 4-bit total_samples_hi
+    let packed = u32::from_be_bytes([buf[18], buf[19], buf[20], buf[21]]);
+    let sr = packed >> 12;
+    let ch = ((packed >> 9) & 0x7) + 1;
+    let bps = ((packed >> 4) & 0x1F) + 1;
+    Some(ContainerAudioProbe {
+        stream_channels: vec![ch],
+        sample_rate: (8000..=384_000).contains(&sr).then_some(sr),
+        codec_name: Some("FLAC".to_string()),
+        bit_depth: Some(bps),
+    })
+}
+
+/// Best-effort probe of a QuickTime / MP4 / ISOBMFF file's video track `tkhd` display matrix
+/// rotation in clockwise degrees (`0`, `90`, `180`, `270`).
+///
+/// Uses `Seek` to skip `mdat` payloads so multi-gigabyte media files are inspected in microseconds.
+/// Returns `None` if the path is not a QuickTime/MP4 container, does not exist on disk, cannot be
+/// opened, or contains no video `tkhd` matrix.
+pub fn probe_mov_mp4_rotation(path: &str) -> Option<u16> {
+    let fs_path = normalize_local_probe_path(path)?;
+    let ext = Path::new(&fs_path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())?;
+    if !matches!(ext.as_str(), "mov" | "mp4" | "m4v" | "qt" | "3gp" | "3g2") {
+        return None;
+    }
+    let mut file = std::fs::File::open(&fs_path).ok()?;
+    parse_mov_mp4_rotation_from_reader(&mut file)
+}
+
+/// Parse the primary video track's `tkhd` display rotation (`0`, `90`, `180`, `270` degrees CW)
+/// from any seekable QuickTime / MP4 stream.
+pub fn parse_mov_mp4_rotation_from_reader<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+) -> Option<u16> {
+    let moov = read_isobmff_moov(reader)?;
     parse_moov_video_rotation(&moov)
 }
 
@@ -806,5 +1066,69 @@ mod tests {
         assert!(res.is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"original content");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn probes_multi_mono_mov_and_mono_wav_audio_layouts() {
+        fn box_bytes(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(8 + payload.len());
+            out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(payload);
+            out
+        }
+
+        // Build a synthetic 4x mono PCM .mov (4 `soun` tracks with `sowt` 1ch 48kHz 16-bit)
+        let mut moov_payload = Vec::new();
+        for _ in 0..4 {
+            let mut hdlr = vec![0u8; 16];
+            hdlr[8..12].copy_from_slice(b"soun");
+            let mut entry = vec![0u8; 28];
+            entry[16..18].copy_from_slice(&1u16.to_be_bytes()); // 1 channel
+            entry[18..20].copy_from_slice(&16u16.to_be_bytes()); // 16-bit
+            entry[24..28].copy_from_slice(&(48_000u32 << 16).to_be_bytes()); // 48000 Hz 16.16
+            let mut stsd = vec![0u8; 8];
+            stsd[4..8].copy_from_slice(&1u32.to_be_bytes()); // 1 entry
+            stsd.extend_from_slice(&box_bytes(b"sowt", &entry));
+            let stbl = box_bytes(b"stbl", &box_bytes(b"stsd", &stsd));
+            let minf = box_bytes(b"minf", &stbl);
+            let mut mdia_payload = box_bytes(b"hdlr", &hdlr);
+            mdia_payload.extend_from_slice(&minf);
+            let trak = box_bytes(b"trak", &box_bytes(b"mdia", &mdia_payload));
+            moov_payload.extend_from_slice(&trak);
+        }
+        let mut mov = box_bytes(b"ftyp", b"qt  \x00\x00\x00\x00");
+        mov.extend_from_slice(&box_bytes(b"mdat", &[0u8; 64]));
+        mov.extend_from_slice(&box_bytes(b"moov", &moov_payload));
+
+        let mov_probe =
+            parse_mov_mp4_audio_from_reader(&mut std::io::Cursor::new(mov)).expect("probe mov");
+        assert_eq!(mov_probe.stream_channels, vec![1, 1, 1, 1]);
+        assert_eq!(mov_probe.sample_rate, Some(48_000));
+        assert_eq!(mov_probe.codec_name.as_deref(), Some("Linear PCM"));
+        assert_eq!(mov_probe.bit_depth, Some(16));
+
+        // Build a synthetic mono 32-bit float 48kHz WAV
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&36u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&3u16.to_le_bytes()); // IEEE float
+        wav.extend_from_slice(&1u16.to_le_bytes()); // 1 channel (mono)
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&(48_000u32 * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&32u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&0u32.to_le_bytes());
+
+        let wav_probe =
+            parse_wav_audio_from_reader(&mut std::io::Cursor::new(wav)).expect("probe wav");
+        assert_eq!(wav_probe.stream_channels, vec![1]);
+        assert_eq!(wav_probe.sample_rate, Some(48_000));
+        assert_eq!(wav_probe.codec_name.as_deref(), Some("Linear PCM"));
+        assert_eq!(wav_probe.bit_depth, Some(32));
     }
 }

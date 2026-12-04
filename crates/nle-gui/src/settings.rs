@@ -94,7 +94,10 @@ impl AppSettings {
         let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
         let mut settings = serde_json::from_str::<Self>(&raw).map_err(|e| e.to_string())?;
         // Clamp default_target_format to supported writable output formats
-        if settings.default_target_format == NleFormat::AvidMediaComposer {
+        if matches!(
+            settings.default_target_format,
+            NleFormat::AvidMediaComposer | NleFormat::CapCut
+        ) {
             settings.default_target_format = NleFormat::DaVinciResolve;
         }
         Ok(settings)

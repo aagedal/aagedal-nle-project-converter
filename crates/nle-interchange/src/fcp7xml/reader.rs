@@ -1048,6 +1048,7 @@ impl Fcp7ParseCtx {
             maintain_audio_pitch: None,
             enabled,
             audio_channel,
+            audio_source_channels: Vec::new(),
             link_group_id: None,
             label_name,
             label_preset_index: None,
@@ -1282,6 +1283,7 @@ impl Fcp7ParseCtx {
             maintain_audio_pitch: None,
             enabled,
             audio_channel: 0,
+            audio_source_channels: Vec::new(),
             link_group_id: None,
             label_name: None,
             label_preset_index: None,
@@ -1377,6 +1379,7 @@ impl Fcp7ParseCtx {
             name: asset_name,
             path: finfo.path.clone(),
             proxy_path: None,
+            audio_stream_channels: Vec::new(),
             audio_track_mappings: Vec::new(),
             media_kind: mkind,
             width: if mkind == MediaKind::Audio {

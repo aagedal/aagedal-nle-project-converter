@@ -384,6 +384,7 @@ mod tests {
                 name: "ClipA.mov".into(),
                 path: "/Media/ClipA.mov".into(),
                 proxy_path: None,
+                audio_stream_channels: Vec::new(),
                 audio_track_mappings: Vec::new(),
                 media_kind: MediaKind::Video,
                 width: 1920,
@@ -556,6 +557,7 @@ mod tests {
                         source_out_frame: 125,
                         source_fps: Rational::FPS_25,
                         audio_channel: 1,
+                        audio_source_channels: Vec::new(),
                         link_group_id: Some("grp-1".into()),
                         volume_db: -3.0,
                         volume_keyframes: vec![

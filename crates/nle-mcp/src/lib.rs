@@ -872,7 +872,7 @@ pub fn list_tools() -> Vec<Value> {
         }),
         json!({
             "name": "inspect_project",
-            "description": "Inspect any NLE project (.drp, .prproj, .fcpxml, .fcpbundle, Avid .avp/.avb, .kdenlive, .otio/.otioz, .xml, .edl, .aaf, .nleproject/.nleprojz). Pass timeline=true to include full clip-by-clip timeline structure (tracks, clips, multicam angles, transitions, titles, subtitles, markers).",
+            "description": "Inspect any NLE project (.drp, .prproj, .fcpxml, .fcpbundle, Avid .avp/.avb, CapCut draft folder/draft_info.json, .kdenlive, .otio/.otioz, .xml, .edl, .aaf, .nleproject/.nleprojz). Pass timeline=true to include full clip-by-clip timeline structure (tracks, clips, multicam angles, transitions, titles, subtitles, markers).",
             "inputSchema": {
                 "type": "object",
                 "required": ["path"],
@@ -1934,6 +1934,7 @@ mod tests {
                 name: "outside_probe.mov".into(),
                 path: outside_secret_srt.to_string_lossy().into_owned(),
                 proxy_path: None,
+                audio_stream_channels: Vec::new(),
                 audio_track_mappings: Vec::new(),
                 media_kind: nle_core::MediaKind::Video,
                 width: 1920,

@@ -41,6 +41,7 @@ mod tests {
                 name: "A001.mov".into(),
                 path: "/Media/A001.mov".into(),
                 proxy_path: None,
+                audio_stream_channels: Vec::new(),
                 audio_track_mappings: Vec::new(),
                 media_kind: MediaKind::Video,
                 width: 3840,
@@ -530,6 +531,7 @@ mod tests {
                 name: "CamA.mov".into(),
                 path: "/Media/CamA.mov".into(),
                 proxy_path: None,
+                audio_stream_channels: Vec::new(),
                 audio_track_mappings: Vec::new(),
                 media_kind: MediaKind::Video,
                 width: 1920,
@@ -819,6 +821,7 @@ mod tests {
                 name: "Clip.mov".into(),
                 path: "/Media/Clip.mov".into(),
                 proxy_path: None,
+                audio_stream_channels: Vec::new(),
                 audio_track_mappings: Vec::new(),
                 media_kind: MediaKind::Video,
                 width: 1920,
@@ -1030,6 +1033,7 @@ mod tests {
                     name: "Interview_ProRes422HQ.mov".into(),
                     path: "/Media/Interview_ProRes422HQ.mov".into(),
                     proxy_path: None,
+                    audio_stream_channels: Vec::new(),
                     audio_track_mappings: Vec::new(),
                     media_kind: MediaKind::Video,
                     width: 3840,
@@ -1055,6 +1059,7 @@ mod tests {
                     name: "A001C002.mxf".into(),
                     path: "/Media/A001C002.mxf".into(),
                     proxy_path: None,
+                    audio_stream_channels: Vec::new(),
                     audio_track_mappings: Vec::new(),
                     media_kind: MediaKind::Video,
                     width: 1920,
@@ -1080,6 +1085,7 @@ mod tests {
                     name: "Music_Bed.mp3".into(),
                     path: "/Media/Music_Bed.mp3".into(),
                     proxy_path: None,
+                    audio_stream_channels: Vec::new(),
                     audio_track_mappings: Vec::new(),
                     media_kind: MediaKind::Audio,
                     width: 0,
@@ -1105,6 +1111,7 @@ mod tests {
                     name: "Score_Master.flac".into(),
                     path: "/Media/Score_Master.flac".into(),
                     proxy_path: None,
+                    audio_stream_channels: Vec::new(),
                     audio_track_mappings: Vec::new(),
                     media_kind: MediaKind::Audio,
                     width: 0,
@@ -1313,6 +1320,7 @@ mod tests {
                 name: "ShotA.mov".into(),
                 path: "/Media/ShotA.mov".into(),
                 proxy_path: None,
+                audio_stream_channels: Vec::new(),
                 audio_track_mappings: Vec::new(),
                 media_kind: MediaKind::Video,
                 width: 1920,
@@ -1493,6 +1501,7 @@ mod tests {
             name: name.into(),
             path: path.into(),
             proxy_path: None,
+            audio_stream_channels: Vec::new(),
             audio_track_mappings: Vec::new(),
             media_kind: MediaKind::Video,
             width: 1920,
@@ -1656,6 +1665,7 @@ mod tests {
                     name: "Shot.mov".into(),
                     path: "/Media/Shot.mov".into(),
                     proxy_path: None,
+                    audio_stream_channels: Vec::new(),
                     audio_track_mappings: Vec::new(),
                     media_kind: MediaKind::Video,
                     width: 1920,
@@ -1681,6 +1691,7 @@ mod tests {
                     name: "Voice.wav".into(),
                     path: "/Media/Voice.wav".into(),
                     proxy_path: None,
+                    audio_stream_channels: Vec::new(),
                     audio_track_mappings: Vec::new(),
                     media_kind: MediaKind::Audio,
                     width: 0,
@@ -1940,6 +1951,7 @@ mod tests {
                 name: "Shot_$100.mov".into(),
                 path: "/Volumes/Share$/Shot_$100.mov".into(),
                 proxy_path: None,
+                audio_stream_channels: Vec::new(),
                 audio_track_mappings: Vec::new(),
                 media_kind: MediaKind::Video,
                 width: 3840,
@@ -2078,6 +2090,7 @@ mod tests {
                 name: "Action.mov".into(),
                 path: "/Media/Action.mov".into(),
                 proxy_path: None,
+                audio_stream_channels: Vec::new(),
                 audio_track_mappings: Vec::new(),
                 media_kind: MediaKind::Video,
                 width: 1920,
@@ -2342,6 +2355,7 @@ mod tests {
             name: "Custom Display Clip".into(),
             path: "/Media/Interstellar_2014_copy.mkv".into(),
             proxy_path: Some("/Media/Proxies/Interstellar_proxy.ts".into()),
+            audio_stream_channels: Vec::new(),
             audio_track_mappings: vec![
                 nle_core::AudioTrackMapping {
                     channels: 6,
@@ -2856,6 +2870,7 @@ mod tests {
                     name: "Cam1.MXF".into(),
                     path: "/Media/Cam1.MXF".into(),
                     proxy_path: None,
+                    audio_stream_channels: Vec::new(),
                     audio_track_mappings: Vec::new(),
                     media_kind: MediaKind::Video,
                     width: 3840,
@@ -2881,6 +2896,7 @@ mod tests {
                     name: "Cam2.MP4".into(),
                     path: "/Media/Cam2.MP4".into(),
                     proxy_path: None,
+                    audio_stream_channels: Vec::new(),
                     audio_track_mappings: Vec::new(),
                     media_kind: MediaKind::Video,
                     width: 3840,
@@ -2989,6 +3005,7 @@ mod tests {
                     source_tc_string: "00:00:00:00".into(),
                     audio_channels: 2,
                     audio_sample_rate: 48_000,
+                    audio_stream_channels: Vec::new(),
                     audio_track_mappings: Vec::new(),
                     color_space: Some("BT.2100 HLG,10-bit,Display-Referred".into()),
                     video_codec: None,
@@ -3014,6 +3031,7 @@ mod tests {
                     source_tc_string: "00:00:00:00".into(),
                     audio_channels: 2,
                     audio_sample_rate: 48_000,
+                    audio_stream_channels: Vec::new(),
                     audio_track_mappings: Vec::new(),
                     color_space: Some("BT.2100 HLG,10-bit,Display-Referred".into()),
                     video_codec: None,
@@ -3188,6 +3206,7 @@ mod tests {
                 name: "Clip.mov".into(),
                 path: "/Media/Clip.mov".into(),
                 proxy_path: None,
+                audio_stream_channels: Vec::new(),
                 audio_track_mappings: Vec::new(),
                 media_kind: MediaKind::Video,
                 width: 1920,
@@ -3319,6 +3338,7 @@ mod tests {
                     name: "Host Interview Wide".into(),
                     path: "/Media/Cards/C0001.MP4".into(),
                     proxy_path: None,
+                    audio_stream_channels: Vec::new(),
                     audio_track_mappings: Vec::new(),
                     media_kind: MediaKind::Video,
                     width: 1920,
@@ -3344,6 +3364,7 @@ mod tests {
                     name: "Boom Dialogue Take 3".into(),
                     path: "/Media/Audio/T003.WAV".into(),
                     proxy_path: None,
+                    audio_stream_channels: Vec::new(),
                     audio_track_mappings: Vec::new(),
                     media_kind: MediaKind::Audio,
                     width: 0,
@@ -3478,6 +3499,7 @@ mod tests {
                 name: "Interview Stereo".into(),
                 path: "/Media/Interview.mp4".into(),
                 proxy_path: None,
+                audio_stream_channels: Vec::new(),
                 audio_track_mappings: Vec::new(),
                 media_kind: MediaKind::Video,
                 width: 1920,
@@ -3792,6 +3814,7 @@ mod tests {
                 source_tc_string: "00:00:00:00".into(),
                 audio_channels: 2,
                 audio_sample_rate: 48_000,
+                audio_stream_channels: Vec::new(),
                 audio_track_mappings: Vec::new(),
                 color_space: None,
                 video_codec: None,
@@ -3910,6 +3933,24 @@ mod tests {
             .map(|(_, _, v)| binary::decode_utf16be(v).unwrap());
         assert_eq!(db_type.as_deref(), Some("BtVideoInfo"));
 
+        // Verify proxy VIDEO_INFO.Clip carries container demuxer (f18=16384 for MOV/MP4) and Time.StartFrame == 0
+        let proxy_clip_bytes = &vi_kd.iter().find(|(k, _, _)| k == "Clip").unwrap().2;
+        let proxy_clip_raw = binary::decode_wrapper_bytes(proxy_clip_bytes).unwrap();
+        let proxy_clip_pb = binary::decode_protobuf(&proxy_clip_raw).unwrap();
+        let f18 = proxy_clip_pb.iter().find_map(|f| match (f.number, &f.value) {
+            (18, binary::ProtoValue::Varint(v)) => Some(*v),
+            _ => None,
+        });
+        assert_eq!(f18, Some(16384), "MOV/MP4 proxy must set demuxer f18=16384");
+        let time_bytes = &vi_kd.iter().find(|(k, _, _)| k == "Time").unwrap().2;
+        let time_kd = binary::decode_keyed_fields(time_bytes).unwrap();
+        let start_frame_bytes = &time_kd.iter().find(|(k, _, _)| k == "StartFrame").unwrap().2;
+        assert_eq!(
+            i32::from_be_bytes(start_frame_bytes.as_slice().try_into().unwrap()),
+            0,
+            "proxy BtVideoTime.StartFrame must be 0"
+        );
+
         // Verify reader roundtrips proxy_path even with qtype=9 QVariantList entries present
         let back = read_drp_file(&out).expect("read back drp");
         let _ = std::fs::remove_file(&out);
@@ -3922,5 +3963,545 @@ mod tests {
             a_back.proxy_path.as_deref(),
             Some("/Users/test/Movies/ProxyMedia/Users/test/Movies/TestVideo/IMG_0151.mov")
         );
+    }
+
+    #[test]
+    fn resolves_mp4_and_ts_proxy_demuxers_and_anamorphic_sd_scale_roundtrip() {
+        let orig_path = "/Volumes/Offline/Media/clip.mxf".to_string();
+        let ts_proxy = "/Users/test/Movies/Mimir Media/clip-proxy-tsr0,7.ts".to_string();
+        let sd_path = "/Users/test/Movies/Mimir Media/sd_pal_wide.mov".to_string();
+        let par_16_9: f64 = 1024.0 / 702.0; // PAL 16:9 widescreen PAR
+        let fit_sd = (1920.0_f64 / (720.0 * par_16_9)).min(1080.0 / 576.0);
+
+        let proj = Project {
+            name: "ProxyAndAnamorphicSD".into(),
+            source_format: NleFormat::PremierePro,
+            source_path: None,
+            color_config: ColorConfig::default(),
+            scale_to_frame_size: false,
+            bins: Vec::new(),
+            media_assets: vec![
+                MediaAsset {
+                    id: "a-ts".into(),
+                    name: "B005.MXF".into(),
+                    path: orig_path.clone(),
+                    proxy_path: Some(ts_proxy.clone()),
+                    media_kind: MediaKind::Video,
+                    width: 1920,
+                    height: 1080,
+                    frame_rate: Rational::FPS_25,
+                    duration_frames: 200,
+                    source_tc_frame: 90_000, // 01:00:00:00 — StartFrame must still be 0!
+                    source_tc_string: "01:00:00:00".into(),
+                    audio_channels: 2,
+                    audio_sample_rate: 48_000,
+                    audio_stream_channels: Vec::new(),
+                    audio_track_mappings: Vec::new(),
+                    color_space: None,
+                    video_codec: None,
+                    audio_codec: None,
+                    alpha_mode: AlphaMode::Default,
+                    data_levels: DataLevels::Auto,
+                    pixel_aspect_ratio: None,
+                    rotation_deg: None,
+                    metadata: BTreeMap::new(),
+                    custom_metadata: BTreeMap::new(),
+                },
+                MediaAsset {
+                    id: "a-sd".into(),
+                    name: "sd_pal_wide.mov".into(),
+                    path: sd_path.clone(),
+                    proxy_path: None,
+                    media_kind: MediaKind::Video,
+                    width: 720,
+                    height: 576,
+                    frame_rate: Rational::FPS_25,
+                    duration_frames: 150,
+                    source_tc_frame: 0,
+                    source_tc_string: "00:00:00:00".into(),
+                    audio_channels: 2,
+                    audio_sample_rate: 48_000,
+                    audio_stream_channels: Vec::new(),
+                    audio_track_mappings: Vec::new(),
+                    color_space: None,
+                    video_codec: None,
+                    audio_codec: None,
+                    alpha_mode: AlphaMode::Default,
+                    data_levels: DataLevels::Auto,
+                    pixel_aspect_ratio: Some(par_16_9),
+                    rotation_deg: None,
+                    metadata: BTreeMap::new(),
+                    custom_metadata: BTreeMap::new(),
+                },
+            ],
+            sequences: vec![Sequence {
+                id: "s1".into(),
+                name: "Main".into(),
+                kind: SequenceKind::Timeline,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 200,
+                start_tc_frame: 0,
+                mark_in: None,
+                mark_out: None,
+                video_tracks: vec![Track {
+                    index: 1,
+                    kind: TrackKind::Video,
+                    name: "V1".into(),
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 0,
+                    output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
+                    clips: vec![
+                        Clip {
+                            id: "c-ts".into(),
+                            name: "B005.MXF".into(),
+                            media_id: "a-ts".into(),
+                            media_path: orig_path.clone(),
+                            media_kind: MediaKind::Video,
+                            start_frame: 0,
+                            end_frame: 100,
+                            source_in_frame: 0,
+                            source_out_frame: 100,
+                            source_fps: Rational::FPS_25,
+                            source_width: 1920,
+                            source_height: 1080,
+                            ..Default::default()
+                        },
+                        Clip {
+                            id: "c-sd".into(),
+                            name: "sd_pal_wide.mov".into(),
+                            media_id: "a-sd".into(),
+                            media_path: sd_path.clone(),
+                            media_kind: MediaKind::Video,
+                            start_frame: 100,
+                            end_frame: 200,
+                            source_in_frame: 0,
+                            source_out_frame: 100,
+                            source_fps: Rational::FPS_25,
+                            source_width: 720,
+                            source_height: 576,
+                            motion: MotionTransform {
+                                // Equivalent to Premiere ScaleToFramePolicy=1 + Motion Scale 104%
+                                scale: 104.0 * fit_sd,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                    ],
+                    transitions: Vec::new(),
+                    markers: Vec::new(),
+                }],
+                audio_tracks: Vec::new(),
+                subtitle_tracks: Vec::new(),
+                audio_buses: Vec::new(),
+                markers: Vec::new(),
+                metadata: BTreeMap::new(),
+            }],
+            metadata: BTreeMap::new(),
+            custom_metadata_schema: BTreeMap::new(),
+        };
+
+        let out = std::env::temp_dir().join(format!(
+            "nle_resolve_proxy_ts_sd_{}.drp",
+            uuid::Uuid::new_v4()
+        ));
+        write_drp_file(&proj, &out, &ConversionOptions::default()).expect("write drp");
+
+        // Inspect TS proxy FieldsBlob.f2 for f5="HDMV", f18=16398, StartFrame=0, Timecode="01:00:00:00"
+        let zip_file = std::fs::File::open(&out).expect("open drp");
+        let mut archive = zip::ZipArchive::new(zip_file).expect("zip");
+        let mut mp_xml = String::new();
+        std::io::Read::read_to_string(
+            &mut archive.by_name("MediaPool/Master/MpFolder.xml").unwrap(),
+            &mut mp_xml,
+        )
+        .unwrap();
+        let mut checked_ts = false;
+        let mut search_from = 0usize;
+        while let Some(rel) = mp_xml[search_from..].find("<Sm2MpVideoClip") {
+            let start = search_from + rel;
+            let end = mp_xml[start..].find("</Sm2MpVideoClip>").unwrap() + start;
+            let chunk = &mp_xml[start..end];
+            if chunk.contains("clip.mxf") {
+                let fb_s = chunk.find("<FieldsBlob>").unwrap() + "<FieldsBlob>".len();
+                let fb_e = chunk[fb_s..].find("</FieldsBlob>").unwrap() + fb_s;
+                let fb_raw = binary::decode_wrapper_hex(chunk[fb_s..fb_e].trim()).unwrap();
+                let fb_pb = binary::decode_protobuf(&fb_raw).unwrap();
+                let f2 = fb_pb
+                    .iter()
+                    .find_map(|f| match (f.number, &f.value) {
+                        (2, binary::ProtoValue::Bytes(b)) => Some(b.as_slice()),
+                        _ => None,
+                    })
+                    .unwrap();
+                let outer_kd = binary::decode_keyed_fields(f2).unwrap();
+                let vi_bytes = &outer_kd.iter().find(|(k, _, _)| k == "VIDEO_INFO").unwrap().2;
+                let vi_kd = binary::decode_keyed_fields(vi_bytes).unwrap();
+                let clip_bytes = &vi_kd.iter().find(|(k, _, _)| k == "Clip").unwrap().2;
+                let clip_pb =
+                    binary::decode_protobuf(&binary::decode_wrapper_bytes(clip_bytes).unwrap())
+                        .unwrap();
+                let f5 = clip_pb.iter().find_map(|f| match (f.number, &f.value) {
+                    (5, binary::ProtoValue::Bytes(b)) => Some(String::from_utf8_lossy(b).into_owned()),
+                    _ => None,
+                });
+                let f18 = clip_pb.iter().find_map(|f| match (f.number, &f.value) {
+                    (18, binary::ProtoValue::Varint(v)) => Some(*v),
+                    _ => None,
+                });
+                assert_eq!(f5.as_deref(), Some("HDMV"));
+                assert_eq!(f18, Some(16398));
+
+                let time_bytes = &vi_kd.iter().find(|(k, _, _)| k == "Time").unwrap().2;
+                let time_kd = binary::decode_keyed_fields(time_bytes).unwrap();
+                let sf = &time_kd.iter().find(|(k, _, _)| k == "StartFrame").unwrap().2;
+                assert_eq!(i32::from_be_bytes(sf.as_slice().try_into().unwrap()), 0);
+                let tc = time_kd
+                    .iter()
+                    .find(|(k, _, _)| k == "Timecode")
+                    .map(|(_, _, v)| binary::decode_utf16be(v).unwrap());
+                assert_eq!(tc.as_deref(), Some("01:00:00:00"));
+                checked_ts = true;
+            }
+            search_from = end;
+        }
+        assert!(checked_ts, "expected to verify TS proxy clip");
+
+        // Verify SD PAL 16:9 clip roundtrips PAR and fitted scale accurately (not shrunk to 0.55x!)
+        let back = read_drp_file(&out).expect("read back drp");
+        let _ = std::fs::remove_file(&out);
+        let sd_asset = back
+            .media_assets
+            .iter()
+            .find(|a| a.path == sd_path)
+            .expect("sd asset");
+        assert!(
+            (sd_asset.pixel_aspect_ratio.unwrap() - par_16_9).abs() < 1e-3,
+            "expected PAR ~1.4587, got {:?}",
+            sd_asset.pixel_aspect_ratio
+        );
+        let sd_clip = &back.sequences[0].video_tracks[0].clips[1];
+        assert!(
+            (sd_clip.motion.scale - 104.0 * fit_sd).abs() < 0.2,
+            "expected canonical scale ~{}, got {}",
+            104.0 * fit_sd,
+            sd_clip.motion.scale
+        );
+    }
+
+    #[test]
+    fn preserves_wav_mp3_demuxers_4ch_multimono_tracks_and_mono_on_stereo_track() {
+        use std::io::Read;
+        let mov_path = "/Media/Archive4Ch.mov".to_string();
+        let mp4_path = "/Media/Interview.mp4".to_string();
+        let wav_path = "/Media/Speak.wav".to_string();
+        let mp3_path = "/Media/Sfx.mp3".to_string();
+
+        let proj = Project {
+            name: "AudioRoutingResolve".into(),
+            source_format: NleFormat::PremierePro,
+            source_path: None,
+            color_config: ColorConfig::default(),
+            scale_to_frame_size: false,
+            bins: Vec::new(),
+            media_assets: vec![
+                MediaAsset {
+                    id: "a-4ch".into(),
+                    name: "Archive4Ch.mov".into(),
+                    path: mov_path.clone(),
+                    proxy_path: None,
+                    audio_stream_channels: vec![1, 1, 1, 1],
+                    audio_track_mappings: Vec::new(),
+                    media_kind: MediaKind::Video,
+                    width: 720,
+                    height: 576,
+                    frame_rate: Rational::FPS_25,
+                    duration_frames: 250,
+                    source_tc_frame: 0,
+                    source_tc_string: "00:00:00:00".into(),
+                    audio_channels: 4,
+                    audio_sample_rate: 48_000,
+                    color_space: None,
+                    video_codec: None,
+                    audio_codec: Some("Linear PCM".into()),
+                    alpha_mode: AlphaMode::Default,
+                    data_levels: DataLevels::Auto,
+                    pixel_aspect_ratio: None,
+                    rotation_deg: None,
+                    metadata: BTreeMap::new(),
+                    custom_metadata: BTreeMap::new(),
+                },
+                MediaAsset {
+                    id: "a-mp4".into(),
+                    name: "Interview.mp4".into(),
+                    path: mp4_path.clone(),
+                    proxy_path: None,
+                    audio_stream_channels: vec![2],
+                    audio_track_mappings: Vec::new(),
+                    media_kind: MediaKind::Video,
+                    width: 1920,
+                    height: 1080,
+                    frame_rate: Rational::FPS_25,
+                    duration_frames: 250,
+                    source_tc_frame: 0,
+                    source_tc_string: "00:00:00:00".into(),
+                    audio_channels: 2,
+                    audio_sample_rate: 48_000,
+                    color_space: None,
+                    video_codec: Some("avc1".into()),
+                    audio_codec: Some("AAC".into()),
+                    alpha_mode: AlphaMode::Default,
+                    data_levels: DataLevels::Auto,
+                    pixel_aspect_ratio: None,
+                    rotation_deg: None,
+                    metadata: BTreeMap::new(),
+                    custom_metadata: BTreeMap::new(),
+                },
+                MediaAsset {
+                    id: "a-wav".into(),
+                    name: "Speak.wav".into(),
+                    path: wav_path.clone(),
+                    proxy_path: None,
+                    audio_stream_channels: vec![1],
+                    audio_track_mappings: Vec::new(),
+                    media_kind: MediaKind::Audio,
+                    width: 0,
+                    height: 0,
+                    frame_rate: Rational::FPS_25,
+                    duration_frames: 250,
+                    source_tc_frame: 0,
+                    source_tc_string: "00:00:00:00".into(),
+                    audio_channels: 1,
+                    audio_sample_rate: 48_000,
+                    color_space: None,
+                    video_codec: None,
+                    audio_codec: Some("Linear PCM".into()),
+                    alpha_mode: AlphaMode::Default,
+                    data_levels: DataLevels::Auto,
+                    pixel_aspect_ratio: None,
+                    rotation_deg: None,
+                    metadata: BTreeMap::new(),
+                    custom_metadata: BTreeMap::new(),
+                },
+                MediaAsset {
+                    id: "a-mp3".into(),
+                    name: "Sfx.mp3".into(),
+                    path: mp3_path.clone(),
+                    proxy_path: None,
+                    audio_stream_channels: vec![2],
+                    audio_track_mappings: Vec::new(),
+                    media_kind: MediaKind::Audio,
+                    width: 0,
+                    height: 0,
+                    frame_rate: Rational::FPS_25,
+                    duration_frames: 100,
+                    source_tc_frame: 0,
+                    source_tc_string: "00:00:00:00".into(),
+                    audio_channels: 2,
+                    audio_sample_rate: 48_000,
+                    color_space: None,
+                    video_codec: None,
+                    audio_codec: Some("MP3".into()),
+                    alpha_mode: AlphaMode::Default,
+                    data_levels: DataLevels::Auto,
+                    pixel_aspect_ratio: None,
+                    rotation_deg: None,
+                    metadata: BTreeMap::new(),
+                    custom_metadata: BTreeMap::new(),
+                },
+            ],
+            sequences: vec![Sequence {
+                id: "s1".into(),
+                name: "Main".into(),
+                kind: SequenceKind::Timeline,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 400,
+                start_tc_frame: 0,
+                mark_in: None,
+                mark_out: None,
+                video_tracks: Vec::new(),
+                audio_tracks: vec![
+                    Track {
+                        index: 1,
+                        kind: TrackKind::Audio,
+                        name: "StereoMix".into(),
+                        enabled: true,
+                        locked: false,
+                        muted: false,
+                        solo: false,
+                        audio_channels: 2,
+                        output_bus_id: None,
+                        extra_output_bus_ids: Vec::new(),
+                        send_bus_ids: Vec::new(),
+                        clips: vec![
+                            Clip {
+                                id: "c-4ch".into(),
+                                name: "Archive4Ch.mov".into(),
+                                media_id: "a-4ch".into(),
+                                media_path: mov_path.clone(),
+                                media_kind: MediaKind::Audio,
+                                start_frame: 0,
+                                end_frame: 100,
+                                source_in_frame: 0,
+                                source_out_frame: 100,
+                                source_fps: Rational::FPS_25,
+                                audio_channel: 3,
+                                audio_source_channels: vec![(3, 1), (4, 1)],
+                                ..Clip::default()
+                            },
+                            Clip {
+                                id: "c-mono".into(),
+                                name: "Interview.mp4".into(),
+                                media_id: "a-mp4".into(),
+                                media_path: mp4_path.clone(),
+                                media_kind: MediaKind::Audio,
+                                start_frame: 100,
+                                end_frame: 200,
+                                source_in_frame: 0,
+                                source_out_frame: 100,
+                                source_fps: Rational::FPS_25,
+                                audio_channel: 2,
+                                audio_source_channels: vec![(1, 2)],
+                                ..Clip::default()
+                            },
+                            Clip {
+                                id: "c-mp3".into(),
+                                name: "Sfx.mp3".into(),
+                                media_id: "a-mp3".into(),
+                                media_path: mp3_path.clone(),
+                                media_kind: MediaKind::Audio,
+                                start_frame: 200,
+                                end_frame: 250,
+                                source_in_frame: 0,
+                                source_out_frame: 50,
+                                source_fps: Rational::FPS_25,
+                                audio_channel: 1,
+                                audio_source_channels: vec![(1, 1), (1, 2)],
+                                ..Clip::default()
+                            },
+                        ],
+                        transitions: Vec::new(),
+                        markers: Vec::new(),
+                    },
+                    Track {
+                        index: 2,
+                        kind: TrackKind::Audio,
+                        name: "Speak".into(),
+                        enabled: true,
+                        locked: false,
+                        muted: false,
+                        solo: false,
+                        audio_channels: 1,
+                        output_bus_id: None,
+                        extra_output_bus_ids: Vec::new(),
+                        send_bus_ids: Vec::new(),
+                        clips: vec![Clip {
+                            id: "c-wav".into(),
+                            name: "Speak.wav".into(),
+                            media_id: "a-wav".into(),
+                            media_path: wav_path.clone(),
+                            media_kind: MediaKind::Audio,
+                            start_frame: 0,
+                            end_frame: 100,
+                            source_in_frame: 0,
+                            source_out_frame: 100,
+                            source_fps: Rational::FPS_25,
+                            audio_channel: 1,
+                            audio_source_channels: vec![(1, 1)],
+                            ..Clip::default()
+                        }],
+                        transitions: Vec::new(),
+                        markers: Vec::new(),
+                    },
+                ],
+                subtitle_tracks: Vec::new(),
+                audio_buses: Vec::new(),
+                markers: Vec::new(),
+                metadata: BTreeMap::new(),
+            }],
+            metadata: BTreeMap::new(),
+            custom_metadata_schema: BTreeMap::new(),
+        };
+
+        let out = std::env::temp_dir().join(format!(
+            "nle_resolve_audio_routing_{}.drp",
+            std::process::id()
+        ));
+        write_drp_file(&proj, &out, &ConversionOptions::default()).expect("write drp");
+
+        // Verify raw container demuxer IDs (`f18`: WAV=32768, MP3=32776) and 4-track `TracksBA`
+        let file = std::fs::File::open(&out).unwrap();
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        let mut mp_xml = String::new();
+        archive
+            .by_name("MediaPool/Master/MpFolder.xml")
+            .unwrap()
+            .read_to_string(&mut mp_xml)
+            .unwrap();
+        let mut saw_wav_f18 = false;
+        let mut saw_mp3_f18 = false;
+        for tag in ["Sm2MpAudioClip", "Sm2MpVideoClip"] {
+            let open = format!("<{tag}");
+            let close = format!("</{tag}>");
+            let mut pos = 0;
+            while let Some(rel) = mp_xml[pos..].find(&open) {
+                let s = pos + rel;
+                let e = mp_xml[s..].find(&close).unwrap() + s + close.len();
+                let block = &mp_xml[s..e];
+                if block.contains("<Name>Speak.wav</Name>") || block.contains("<Name>Sfx.mp3</Name>")
+                {
+                    let cs = block.find("<Clip>").unwrap() + 6;
+                    let ce = block[cs..].find("</Clip>").unwrap() + cs;
+                    let pb = binary::decode_protobuf(
+                        &binary::decode_wrapper_hex(&block[cs..ce]).unwrap(),
+                    )
+                    .unwrap();
+                    let f18 = pb.iter().find_map(|f| match (f.number, &f.value) {
+                        (18, binary::ProtoValue::Varint(v)) => Some(*v),
+                        _ => None,
+                    });
+                    if block.contains("<Name>Speak.wav</Name>") {
+                        assert_eq!(f18, Some(32768), "WAV must preserve demuxer ID 32768");
+                        saw_wav_f18 = true;
+                    } else {
+                        assert_eq!(f18, Some(32776), "MP3 must preserve demuxer ID 32776");
+                        saw_mp3_f18 = true;
+                    }
+                }
+                pos = e;
+            }
+        }
+        assert!(saw_wav_f18 && saw_mp3_f18);
+
+        // Verify roundtrip preserves 4x mono streams and exact VirtualAudioTrackBA routing
+        let back = read_drp_file(&out).expect("read back drp");
+        let _ = std::fs::remove_file(&out);
+        let a4 = back
+            .media_assets
+            .iter()
+            .find(|a| a.path == mov_path)
+            .expect("4ch asset");
+        assert_eq!(a4.audio_stream_channels, vec![1, 1, 1, 1]);
+        assert_eq!(a4.audio_channels, 4);
+        let aw = back
+            .media_assets
+            .iter()
+            .find(|a| a.path == wav_path)
+            .expect("wav asset");
+        assert_eq!(aw.audio_stream_channels, vec![1]);
+        assert_eq!(aw.audio_channels, 1);
+
+        let st_clips = &back.sequences[0].audio_tracks[0].clips;
+        assert_eq!(st_clips[0].audio_source_channels, vec![(3, 1), (4, 1)]);
+        assert_eq!(st_clips[1].audio_source_channels, vec![(1, 2)]);
+        assert_eq!(st_clips[2].audio_source_channels, vec![(1, 1), (1, 2)]);
     }
 }

@@ -525,10 +525,29 @@ pub fn build_sequence_media_index(
 /// Per-row evaluation counts against the project's media assets.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RelinkRuleStats {
-    /// Number of project media paths rewritten by this rule (first-match-wins).
+    /// Total number of project media paths (HiRes + Proxy) rewritten by this rule (first-match-wins).
     pub matched_paths: usize,
-    /// Number of those rewritten paths that exist on disk.
+    /// Total number of those rewritten paths that exist on disk.
     pub verified_on_disk: usize,
+    /// Number of HiRes media paths rewritten by this rule.
+    pub hires_matched: usize,
+    /// Number of rewritten HiRes media paths verified on disk.
+    pub hires_verified: usize,
+    /// Number of proxy media paths rewritten by this rule.
+    pub proxy_matched: usize,
+    /// Number of rewritten proxy media paths verified on disk.
+    pub proxy_verified: usize,
+}
+
+impl RelinkRuleStats {
+    /// Return `(matched, verified)` scoped to either the Proxy or HiRes tab.
+    pub fn for_tab(&self, is_proxy: bool) -> (usize, usize) {
+        if is_proxy {
+            (self.proxy_matched, self.proxy_verified)
+        } else {
+            (self.hires_matched, self.hires_verified)
+        }
+    }
 }
 
 /// Full off-thread verification result for all relink rule rows, HiRes media, and attached proxies.
@@ -582,8 +601,10 @@ pub fn verify_relinked_media_paths_with_proxies(
             {
                 let exists = !rewritten.is_empty() && Path::new(&rewritten).exists();
                 row_stats[idx].matched_paths += 1;
+                row_stats[idx].hires_matched += 1;
                 if exists {
                     row_stats[idx].verified_on_disk += 1;
+                    row_stats[idx].hires_verified += 1;
                 }
                 media_status.insert(id.clone(), (Some(rewritten), exists));
                 matched = true;
@@ -606,8 +627,10 @@ pub fn verify_relinked_media_paths_with_proxies(
             {
                 let exists = !rewritten.is_empty() && Path::new(&rewritten).exists();
                 row_stats[idx].matched_paths += 1;
+                row_stats[idx].proxy_matched += 1;
                 if exists {
                     row_stats[idx].verified_on_disk += 1;
+                    row_stats[idx].proxy_verified += 1;
                 }
                 proxy_status.insert(id.clone(), (Some(rewritten), exists));
                 matched = true;
@@ -938,7 +961,7 @@ fn compact_inferred_rules(
     let mut exceptions: Vec<nle_core::PathRelinkRule> = Vec::new();
     for (old_path, found_path) in matched_pairs {
         let resolves_ok = preview_relink_path(old_path, &selected)
-            .is_some_and(|rewritten| !rewritten.is_empty() && Path::new(&rewritten).exists());
+            .is_some_and(|rewritten| !rewritten.is_empty() && same_norm(&rewritten, found_path));
         if !resolves_ok {
             exceptions.push(nle_core::PathRelinkRule::new(
                 old_path.trim(),
@@ -1423,15 +1446,13 @@ mod tests {
             RelinkRuleStats {
                 matched_paths: 1,
                 verified_on_disk: 0,
+                hires_matched: 1,
+                hires_verified: 0,
+                proxy_matched: 0,
+                proxy_verified: 0,
             }
         );
-        assert_eq!(
-            res.row_stats[1],
-            RelinkRuleStats {
-                matched_paths: 0,
-                verified_on_disk: 0,
-            }
-        );
+        assert_eq!(res.row_stats[1], RelinkRuleStats::default());
         assert_eq!(
             res.media_status.get("m1"),
             Some(&(Some("/DefinitelyDoesNotExist_XYZ/A.mov".to_string()), false))
@@ -1486,6 +1507,10 @@ mod tests {
             RelinkRuleStats {
                 matched_paths: 1,
                 verified_on_disk: 1,
+                hires_matched: 0,
+                hires_verified: 0,
+                proxy_matched: 1,
+                proxy_verified: 1,
             }
         );
 

@@ -155,11 +155,21 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
     </dict>
     <dict>
       <key>CFBundleTypeName</key>
-      <string>Final Cut Pro Project / Library</string>
+      <string>Final Cut Pro XML</string>
       <key>CFBundleTypeRole</key>
       <string>Viewer</string>
       <key>CFBundleTypeExtensions</key>
-      <array><string>fcpxml</string><string>fcpxmld</string><string>fcpbundle</string></array>
+      <array><string>fcpxml</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>Final Cut Pro Library / Bundle</string>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>LSTypeIsPackage</key>
+      <true/>
+      <key>CFBundleTypeExtensions</key>
+      <array><string>fcpxmld</string><string>fcpbundle</string></array>
     </dict>
     <dict>
       <key>CFBundleTypeName</key>
@@ -183,7 +193,17 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
       <key>CFBundleTypeRole</key>
       <string>Viewer</string>
       <key>CFBundleTypeExtensions</key>
-      <array><string>otio</string><string>otiod</string><string>otioz</string></array>
+      <array><string>otio</string><string>otioz</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>OpenTimelineIO Directory Bundle</string>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>LSTypeIsPackage</key>
+      <true/>
+      <key>CFBundleTypeExtensions</key>
+      <array><string>otiod</string></array>
     </dict>
     <dict>
       <key>CFBundleTypeName</key>

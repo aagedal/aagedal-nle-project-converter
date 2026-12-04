@@ -359,4 +359,101 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn capcut_handles_non_ascii_color_and_non_30fps_meta_info_and_blocks_traversal() {
+        let dir = std::env::temp_dir().join("aagedal_capcut_hardening_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let draft = r###"{
+            "id": "SEQ-24",
+            "name": "24fps Draft",
+            "fps": 24.0,
+            "duration": 10000000,
+            "canvas_config": { "width": 1920, "height": 1080 },
+            "time_marks": {
+                "mark_items": [
+                    { "time_range": { "start": 1000000, "duration": 0 }, "title": "CJK Color", "color": "红色" }
+                ]
+            },
+            "materials": {
+                "videos": [
+                    {
+                        "id": "V1",
+                        "material_name": "Clip24.mov",
+                        "path": "/Media/Clip24.mov",
+                        "type": "video",
+                        "width": 1920,
+                        "height": 1080,
+                        "duration": 10000000,
+                        "has_audio": true
+                    },
+                    {
+                        "id": "V2",
+                        "material_name": "Evil.mov",
+                        "path": "##_draftpath_placeholder_1234_##/../../etc/passwd",
+                        "type": "video",
+                        "width": 1920,
+                        "height": 1080,
+                        "duration": 2000000,
+                        "has_audio": false
+                    }
+                ]
+            },
+            "tracks": [
+                {
+                    "type": "video",
+                    "segments": [
+                        {
+                            "id": "S1",
+                            "material_id": "V1",
+                            "target_timerange": { "start": 0, "duration": 10000000 },
+                            "source_timerange": { "start": 0, "duration": 10000000 }
+                        },
+                        {
+                            "id": "S2",
+                            "material_id": "V2",
+                            "target_timerange": { "start": 10000000, "duration": 2000000 },
+                            "source_timerange": { "start": 0, "duration": 2000000 }
+                        }
+                    ]
+                }
+            ]
+        }"###;
+        let meta = r##"{
+            "draft_name": "24fps Draft",
+            "draft_materials": [
+                {
+                    "type": 0,
+                    "value": [
+                        {
+                            "id": "L1",
+                            "file_Path": "/Media/Clip24.mov",
+                            "metetype": "video",
+                            "width": 1920,
+                            "height": 1080,
+                            "duration": 10000000,
+                            "extra_info": "Clip24.mov"
+                        }
+                    ]
+                }
+            ]
+        }"##;
+        std::fs::write(dir.join("draft_info.json"), draft).unwrap();
+        std::fs::write(dir.join("draft_meta_info.json"), meta).unwrap();
+
+        let proj = read_capcut_project(&dir).unwrap();
+        let asset = proj
+            .media_assets
+            .iter()
+            .find(|a| a.path == "/Media/Clip24.mov")
+            .unwrap();
+        assert_eq!(asset.frame_rate, nle_core::Rational::new(24, 1));
+        assert_eq!(asset.duration_frames, 240);
+        // Placeholder traversal must not resolve to any path containing `..` or `passwd`
+        assert!(proj.media_assets.iter().all(|a| !a.path.contains("passwd")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

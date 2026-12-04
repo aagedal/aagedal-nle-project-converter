@@ -23,6 +23,16 @@ pub(crate) fn read_file_bytes_bounded(
     path: &std::path::Path,
     context: &str,
 ) -> nle_core::NleResult<Vec<u8>> {
+    if std::fs::symlink_metadata(path).is_ok() && !nle_core::local_media_probe_allowed(path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "{context}: path '{}' is outside allowed root directories",
+                path.display()
+            ),
+        )
+        .into());
+    }
     let mut f = std::fs::File::open(path)?;
     nle_core::read_to_end_bounded(&mut f, MAX_INTERCHANGE_FILE_BYTES, context)
 }
@@ -31,6 +41,16 @@ pub(crate) fn read_file_string_bounded(
     path: &std::path::Path,
     context: &str,
 ) -> nle_core::NleResult<String> {
+    if std::fs::symlink_metadata(path).is_ok() && !nle_core::local_media_probe_allowed(path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "{context}: path '{}' is outside allowed root directories",
+                path.display()
+            ),
+        )
+        .into());
+    }
     let mut f = std::fs::File::open(path)?;
     nle_core::read_to_string_bounded(&mut f, MAX_INTERCHANGE_FILE_BYTES, context)
 }

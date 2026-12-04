@@ -223,10 +223,14 @@ fn sanitize_nleprojz_sidecar_name(raw: &str) -> Option<String> {
 
 fn finalize_loaded_project(doc: &mut NleProjectDocument, source_file: Option<&Path>) {
     if let Some(origin) = doc.origin_format {
+        let origin_tag = match origin {
+            NleFormat::CapCut => "capcut",
+            other => other.default_extension(),
+        };
         doc.project
             .metadata
             .entry("nleproject_origin_format".into())
-            .or_insert_with(|| origin.default_extension().to_string());
+            .or_insert_with(|| origin_tag.to_string());
     }
     doc.project.source_format = NleFormat::NleProject;
     if let Some(path) = source_file {
@@ -476,10 +480,13 @@ pub fn write_nleproject_with_extensions(
     }
 
     let origin_format = if project.source_format == NleFormat::NleProject {
-        project
-            .metadata
-            .get("nleproject_origin_format")
-            .and_then(|ext| NleFormat::from_extension(ext))
+        project.metadata.get("nleproject_origin_format").and_then(|ext| {
+            if ext.eq_ignore_ascii_case("capcut") {
+                Some(NleFormat::CapCut)
+            } else {
+                NleFormat::from_extension(ext)
+            }
+        })
     } else {
         Some(project.source_format)
     };

@@ -841,10 +841,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
 
-            if let Some(out) = output.as_deref()
-                && !in_place
-                && paths_refer_to_same_file(&input, out)
-            {
+            if in_place && input.is_dir() {
+                return Err(
+                    "--in-place is not supported for Premiere Production folders; specify a new -o/--output folder or omit -o for a sibling folder"
+                        .into(),
+                );
+            }
+            let effective_output = match output.as_deref() {
+                Some(out) => Some(out),
+                None if in_place => Some(input.as_path()),
+                None => None,
+            };
+            let is_same_as_input =
+                effective_output.is_some_and(|out| paths_refer_to_same_file(&input, out));
+            if is_same_as_input && !in_place {
                 return Err(format!(
                     "Refusing to overwrite input '{}' in place; specify a different -o/--output path (or pass --in-place to overwrite explicitly)",
                     input.display()
@@ -856,10 +866,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 None
             };
-            let allow_overwrite = overwrite || in_place;
+            let allow_overwrite = overwrite || (in_place && is_same_as_input);
             let outcome = nle_pipeline::downgrade_premiere_path(
                 &input,
-                output.as_deref(),
+                effective_output,
                 target_version,
                 allow_overwrite,
             )?;

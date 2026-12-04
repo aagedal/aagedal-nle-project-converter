@@ -35,7 +35,11 @@ fn open_url_to_path(url: &str) -> Option<PathBuf> {
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+    if trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"file://"))
+    {
         let rest = &trimmed[7..];
         let authority = rest.split('/').next().unwrap_or("");
         if !authority.is_empty()
@@ -317,6 +321,11 @@ mod tests {
         assert_eq!(
             open_url_to_path("/Volumes/RAID/Show.drp"),
             Some(PathBuf::from("/Volumes/RAID/Show.drp"))
+        );
+        // Non-ASCII UTF-8 spanning byte index 7 must not panic.
+        assert_eq!(
+            open_url_to_path("/aøæå.prproj"),
+            Some(PathBuf::from("/aøæå.prproj"))
         );
         assert_eq!(open_url_to_path("   "), None);
     }

@@ -601,7 +601,7 @@ fn extract_clip_project_item_metadata(
             if let (Some(mip_t), Some(mop_t)) = (mip, mop)
                 && mop_t > mip_t
             {
-                log_dur_frames = Some(fps_for_log.adobe_ticks_to_frames(mop_t - mip_t));
+                log_dur_frames = Some(fps_for_log.adobe_ticks_to_frames(mop_t.saturating_sub(mip_t)));
             }
         }
 
@@ -1123,9 +1123,9 @@ fn extract_video_stream_par(vs: Node<'_, '_>) -> Option<f64> {
     let (n_str, d_str) = raw.split_once(',')?;
     let num = n_str.trim().parse::<f64>().ok()?;
     let den = d_str.trim().parse::<f64>().ok()?;
-    if num > 0.0 && den > 0.0 {
+    if num.is_finite() && den.is_finite() && num > 0.0 && den > 0.0 {
         let ratio = num / den;
-        if overridden || (ratio - 1.0).abs() > 1e-4 {
+        if ratio.is_finite() && (overridden || (ratio - 1.0).abs() > 1e-4) {
             return Some(ratio);
         }
     }
@@ -2153,7 +2153,8 @@ fn parse_clip(
                 if let (Some(mip_t), Some(mop_t)) = (mip, mop)
                     && mop_t > mip_t
                 {
-                    source_full_duration = source_fps.adobe_ticks_to_frames(mop_t - mip_t);
+                    source_full_duration =
+                        source_fps.adobe_ticks_to_frames(mop_t.saturating_sub(mip_t));
                 }
             }
             if !subclip_name_found
@@ -2391,12 +2392,12 @@ fn parse_clip(
                         let s_out_ticks = (composed.source_max_sec * ADOBE_TICKS_PER_SECOND as f64)
                             .round() as i64;
                         source_in_ticks = Some(s_in_ticks.max(0));
-                        source_out_ticks = Some(s_out_ticks.max(s_in_ticks.max(0) + 1));
+                        source_out_ticks = Some(s_out_ticks.max(s_in_ticks.max(0).saturating_add(1)));
                         source_in_frame =
                             (composed.source_min_sec * source_fps.as_f64()).round() as i64;
                         source_out_frame = ((composed.source_max_sec * source_fps.as_f64()).round()
                             as i64)
-                            .max(source_in_frame + 1);
+                            .max(source_in_frame.saturating_add(1));
                         if composed.media_dur_sec > 0.0 {
                             let ub_frames =
                                 (composed.media_dur_sec * source_fps.as_f64()).round() as i64;
@@ -2805,7 +2806,9 @@ fn parse_clip(
                     for p in &params {
                         match p.id.as_str() {
                             "1" => {
-                                if let Ok(val) = p.value.parse::<f64>() {
+                                if let Ok(val) = p.value.parse::<f64>()
+                                    && val.is_finite()
+                                {
                                     opacity = val.clamp(0.0, 100.0);
                                 }
                             }
@@ -3273,13 +3276,13 @@ impl PremiereKeyframeCtx {
         };
         let tol = ADOBE_TICKS_PER_SECOND / 2;
         if self.out_ticks > self.in_ticks
-            && first >= self.in_ticks - tol
-            && last <= self.out_ticks + tol
+            && first >= self.in_ticks.saturating_sub(tol)
+            && last <= self.out_ticks.saturating_add(tol)
         {
             (self.in_ticks, false)
         } else if self.start_ticks > 0
-            && first >= self.start_ticks - tol
-            && last <= self.end_ticks + tol
+            && first >= self.start_ticks.saturating_sub(tol)
+            && last <= self.end_ticks.saturating_add(tol)
         {
             (self.start_ticks, true)
         } else if (first as f64 / ADOBE_TICKS_PER_SECOND as f64) > self.clip_dur_sec * 1.05 {
@@ -3290,7 +3293,7 @@ impl PremiereKeyframeCtx {
     }
 
     fn ticks_to_local_sec(&self, t: i64, origin: i64, is_timeline_domain: bool) -> f64 {
-        let dt_ticks = (t - origin) as f64;
+        let dt_ticks = t.saturating_sub(origin) as f64;
         let denom = if is_timeline_domain {
             ADOBE_TICKS_PER_SECOND as f64
         } else {
@@ -3828,7 +3831,7 @@ fn parse_motion_component(
                 if motion.position_keyframes.is_empty() {
                     let coords: Vec<f64> = val_part
                         .split(':')
-                        .filter_map(|s| s.parse::<f64>().ok())
+                        .filter_map(|s| s.parse::<f64>().ok().filter(|v| v.is_finite()))
                         .collect();
                     if coords.len() >= 2 {
                         motion.position_x = coords[0] - 0.5;
@@ -3866,7 +3869,7 @@ fn parse_motion_component(
                 if motion.anchor_keyframes.is_empty() {
                     let coords: Vec<f64> = val_part
                         .split(':')
-                        .filter_map(|s| s.parse::<f64>().ok())
+                        .filter_map(|s| s.parse::<f64>().ok().filter(|v| v.is_finite()))
                         .collect();
                     if coords.len() >= 2 {
                         motion.anchor_x = coords[0] - 0.5;
@@ -4063,7 +4066,7 @@ fn parse_geometry2_component(
                 if motion.anchor_keyframes.is_empty() {
                     let coords: Vec<f64> = val_part
                         .split(':')
-                        .filter_map(|s| s.parse::<f64>().ok())
+                        .filter_map(|s| s.parse::<f64>().ok().filter(|v| v.is_finite()))
                         .collect();
                     if coords.len() >= 2 {
                         motion.anchor_x = coords[0] - 0.5;
@@ -4075,7 +4078,7 @@ fn parse_geometry2_component(
                 if motion.position_keyframes.is_empty() {
                     let coords: Vec<f64> = val_part
                         .split(':')
-                        .filter_map(|s| s.parse::<f64>().ok())
+                        .filter_map(|s| s.parse::<f64>().ok().filter(|v| v.is_finite()))
                         .collect();
                     if coords.len() >= 2 {
                         motion.position_x = coords[0] - 0.5;
@@ -4266,7 +4269,7 @@ fn parse_native_clip_time_remapping(
         .unwrap_or_else(|| (source_in_frame.max(0) as f64) / source_fps.as_f64().max(1.0));
     let u_span_from_clip = raw_out_ticks
         .zip(raw_in_ticks)
-        .map(|(o, i_t)| ((o - i_t) as f64) / (ADOBE_TICKS_PER_SECOND as f64))
+        .map(|(o, i_t)| (o.saturating_sub(i_t) as f64) / (ADOBE_TICKS_PER_SECOND as f64))
         .filter(|d| d.is_finite() && *d > 1e-4);
     let effective_u_dur = u_span_from_clip.unwrap_or(clip_dur_sec * ps);
     if effective_u_dur <= 1e-6 {
@@ -4401,11 +4404,16 @@ fn parse_time_remapping_component(
         let first_t = raw_points[0].0;
         let last_t = raw_points.last().unwrap().0;
         let tol = ADOBE_TICKS_PER_SECOND / 2;
-        let shift_ticks = if first_t >= 0 && last_t <= dur_ticks + tol {
+        let shift_ticks = if first_t >= 0 && last_t <= dur_ticks.saturating_add(tol) {
             0
-        } else if start_ticks > 0 && first_t >= start_ticks - tol && last_t <= end_ticks + tol {
+        } else if start_ticks > 0
+            && first_t >= start_ticks.saturating_sub(tol)
+            && last_t <= end_ticks.saturating_add(tol)
+        {
             start_ticks
-        } else if in_ticks > 0 && first_t >= in_ticks - tol && last_t <= in_ticks + dur_ticks + tol
+        } else if in_ticks > 0
+            && first_t >= in_ticks.saturating_sub(tol)
+            && last_t <= in_ticks.saturating_add(dur_ticks).saturating_add(tol)
         {
             in_ticks
         } else if (first_t as f64 / ADOBE_TICKS_PER_SECOND as f64) > clip_dur_sec * 0.99 {
@@ -4417,7 +4425,7 @@ fn parse_time_remapping_component(
         let mut speed_pts: Vec<(f64, f64)> = raw_points
             .into_iter()
             .map(|(t, v)| {
-                let t_sec = ((t - shift_ticks) as f64 / ADOBE_TICKS_PER_SECOND as f64)
+                let t_sec = (t.saturating_sub(shift_ticks) as f64 / ADOBE_TICKS_PER_SECOND as f64)
                     .clamp(0.0, clip_dur_sec);
                 let spd_pct = if values_are_percent { v } else { v * 100.0 };
                 (t_sec, spd_pct)

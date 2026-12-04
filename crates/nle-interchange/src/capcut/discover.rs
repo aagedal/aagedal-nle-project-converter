@@ -56,18 +56,26 @@ pub fn is_capcut_draft_file(path: &Path) -> bool {
         })
 }
 
+fn cross_os_basename(raw: &str) -> Option<&str> {
+    raw.trim()
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+}
+
 /// Resolve the primary CapCut timeline JSON file inside a project folder (or return `path` itself
 /// if it already points at a CapCut draft JSON file).
 pub fn resolve_capcut_draft_json(path: &Path) -> Option<PathBuf> {
     if is_capcut_draft_file(path) {
-        return Some(path.to_path_buf());
+        return nle_core::local_media_probe_allowed(path).then(|| path.to_path_buf());
     }
     if !path.is_dir() {
         return None;
     }
     for name in CAPCUT_DRAFT_JSON_FILENAMES {
         let candidate = path.join(name);
-        if candidate.is_file() {
+        if candidate.is_file() && nle_core::local_media_probe_allowed(&candidate) {
             return Some(candidate);
         }
     }
@@ -180,23 +188,35 @@ pub fn discover_capcut_projects_in_root(root: &Path) -> Vec<CapCutProjectEntry> 
         return Vec::new();
     }
 
-    // If the user pointed at `User Data` or `Projects`, descend automatically to `com.lveditor.draft`.
-    let nested_draft_root = root.join("Projects").join("com.lveditor.draft");
-    if nested_draft_root.is_dir() {
-        return discover_capcut_projects_in_root(&nested_draft_root);
-    }
-    let direct_draft_root = root.join("com.lveditor.draft");
-    if direct_draft_root.is_dir() {
-        return discover_capcut_projects_in_root(&direct_draft_root);
-    }
+    // If the user pointed at `User Data` or `Projects`, descend at most one step to `com.lveditor.draft`
+    // without unbounded recursion (guards against symlink cycles like `com.lveditor.draft -> .`).
+    let effective_root_owned: PathBuf;
+    let root = {
+        let nested_draft_root = root.join("Projects").join("com.lveditor.draft");
+        let direct_draft_root = root.join("com.lveditor.draft");
+        if nested_draft_root.is_dir() {
+            effective_root_owned = nested_draft_root;
+            effective_root_owned.as_path()
+        } else if direct_draft_root.is_dir() {
+            effective_root_owned = direct_draft_root;
+            effective_root_owned.as_path()
+        } else {
+            root
+        }
+    };
 
     // If the user picked a single CapCut project folder directly, return just that project.
     if is_capcut_project_dir(root) {
-        let parent = root.parent().unwrap_or(root);
+        let parent = root
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(root);
         return inspect_capcut_project_dir(root, Some(parent), None)
             .into_iter()
             .collect();
     }
+
+    let canon_root = std::fs::canonicalize(root).ok();
 
     let mut projects = Vec::new();
     let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
@@ -224,19 +244,28 @@ pub fn discover_capcut_projects_in_root(root: &Path) -> Vec<CapCutProjectEntry> 
             {
                 continue;
             }
-            let fold_path = item
+            let fold_path_raw = item
                 .get("draft_fold_path")
                 .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from);
-            // Resolve either the recorded path (if it exists) or `<root>/<folder_name>` (for relocated copies).
-            let candidate_dir = fold_path.as_ref().and_then(|p| {
-                if p.is_dir() {
-                    Some(p.clone())
+                .filter(|s| !s.is_empty());
+            // Resolve either the recorded path (if it stays inside `root`) or `<root>/<folder_name>` (for relocated copies).
+            let candidate_dir = fold_path_raw.and_then(|raw| {
+                let is_inside_root = |p: &Path| -> bool {
+                    if !p.is_dir() {
+                        return false;
+                    }
+                    match (&canon_root, std::fs::canonicalize(p).ok()) {
+                        (Some(cr), Some(cp)) => cp.starts_with(cr),
+                        _ => false,
+                    }
+                };
+                let direct = PathBuf::from(raw);
+                if is_inside_root(&direct) {
+                    Some(direct)
                 } else {
-                    p.file_name()
+                    cross_os_basename(raw)
                         .map(|n| root.join(n))
-                        .filter(|local| local.is_dir())
+                        .filter(|local| is_inside_root(local))
                 }
             });
             let Some(draft_dir) = candidate_dir else {
@@ -350,21 +379,31 @@ pub fn inspect_capcut_project_dir(
         modified_us = dur.as_micros() as u64;
     }
 
-    // Resolve cover thumbnail if present inside the draft folder.
+    // Resolve cover thumbnail if present inside the draft folder (contained within `draft_dir`).
+    let canon_draft_dir = std::fs::canonicalize(draft_dir).ok();
+    let is_cover_inside_draft = |p: &Path| -> bool {
+        if !p.is_file() {
+            return false;
+        }
+        match (&canon_draft_dir, std::fs::canonicalize(p).ok()) {
+            (Some(cd), Some(cp)) => cp.starts_with(cd),
+            _ => false,
+        }
+    };
     let cover_path = pick_str("draft_cover")
         .and_then(|raw| {
             let p = PathBuf::from(&raw);
-            if p.is_file() {
+            if is_cover_inside_draft(&p) {
                 Some(p)
             } else {
-                p.file_name()
+                cross_os_basename(&raw)
                     .map(|n| draft_dir.join(n))
-                    .filter(|local| local.is_file())
+                    .filter(|local| is_cover_inside_draft(local))
             }
         })
         .or_else(|| {
             let default_cover = draft_dir.join("draft_cover.jpg");
-            default_cover.is_file().then_some(default_cover)
+            is_cover_inside_draft(&default_cover).then_some(default_cover)
         });
 
     let (is_encrypted, width, height) = sniff_draft_json_header(&draft_json_path);
@@ -383,22 +422,34 @@ pub fn inspect_capcut_project_dir(
         is_encrypted,
         source_root: source_root
             .map(Path::to_path_buf)
-            .unwrap_or_else(|| draft_dir.parent().unwrap_or(draft_dir).to_path_buf()),
+            .unwrap_or_else(|| {
+                draft_dir
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(draft_dir)
+                    .to_path_buf()
+            }),
     })
 }
 
-/// Sniff the first few hundred bytes of `draft_info.json` / `draft_content.json` to detect
+/// Sniff the first few KB of `draft_info.json` / `draft_content.json` to detect
 /// whether it is plain JSON (starts with `{`) or encrypted, and opportunistically extract
 /// `canvas_config.width` / `canvas_config.height` without parsing the full multi-MB JSON.
 fn sniff_draft_json_header(path: &Path) -> (bool, Option<u32>, Option<u32>) {
     let Ok(mut f) = std::fs::File::open(path) else {
         return (true, None, None);
     };
-    let mut buf = [0u8; 512];
-    let Ok(n) = f.read(&mut buf) else {
-        return (true, None, None);
-    };
-    let slice = &buf[..n];
+    let mut buf = [0u8; 4096];
+    let mut total = 0usize;
+    while total < buf.len() {
+        match f.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return (true, None, None),
+        }
+    }
+    let slice = &buf[..total];
     // Strip optional UTF-8 BOM and leading ASCII whitespace.
     let stripped = slice.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(slice);
     let first_non_ws = stripped.iter().copied().find(|b| !b.is_ascii_whitespace());
@@ -414,8 +465,14 @@ fn sniff_draft_json_header(path: &Path) -> (bool, Option<u32>, Option<u32>) {
             && let Ok(obj) = serde_json::from_str::<Value>(&sub[l..=r])
         {
             (
-                obj.get("width").and_then(Value::as_u64).map(|v| v as u32),
-                obj.get("height").and_then(Value::as_u64).map(|v| v as u32),
+                obj.get("width")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|&v| v > 0),
+                obj.get("height")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|&v| v > 0),
             )
         } else {
             (None, None)

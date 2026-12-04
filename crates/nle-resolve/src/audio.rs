@@ -74,7 +74,8 @@ pub fn decode_virtual_audio_track(hex: &str) -> Option<(u32, u32)> {
                 audio_type = Some(u32::from_be_bytes(v[0..4].try_into().ok()?));
             }
             "ChannelsBA" if v.len() >= 12 => {
-                let count = u32::from_be_bytes(v[4..8].try_into().ok()?);
+                let max_entries = ((v.len() - 8) / 4) as u32;
+                let count = u32::from_be_bytes(v[4..8].try_into().ok()?).min(max_entries);
                 let ch0_raw = u32::from_be_bytes(v[8..12].try_into().ok()?);
                 // Resolve 21 packs `(stream_idx << 14) | chan_in_stream` (both 1-based):
                 // - Single 4-ch interleaved stream: 0x4001, 0x4002, 0x4003, 0x4004 -> 1..4
@@ -92,10 +93,16 @@ pub fn decode_virtual_audio_track(hex: &str) -> Option<(u32, u32)> {
                         chan_in_stream
                     } else if same_stream_pair && stream_idx > 1 && chan_in_stream == 1 {
                         // Multiple multi-channel streams (e.g. stereo pairs): stream N starts at (N-1)*count + 1
-                        ((stream_idx.saturating_sub(1)).saturating_mul(count) + chan_in_stream)
-                            .max(1)
+                        (stream_idx
+                            .saturating_sub(1)
+                            .saturating_mul(count)
+                            .saturating_add(chan_in_stream))
+                        .max(1)
                     } else {
-                        (stream_idx.saturating_sub(1) + chan_in_stream).max(1)
+                        stream_idx
+                            .saturating_sub(1)
+                            .saturating_add(chan_in_stream)
+                            .max(1)
                     }
                 } else {
                     ch0_raw.max(1)
@@ -168,8 +175,12 @@ pub fn explicit_channel_mapping(source_channels: &[(u32, u32)]) -> String {
     let mut channels_ba = Vec::with_capacity(8 + (count as usize) * 4);
     channels_ba.extend_from_slice(&2u32.to_be_bytes());
     channels_ba.extend_from_slice(&count.to_be_bytes());
-    for &(st, ch) in source_channels.iter().take(32) {
-        channels_ba.extend_from_slice(&pack_resolve_channel_word(st, ch).to_be_bytes());
+    if source_channels.is_empty() {
+        channels_ba.extend_from_slice(&pack_resolve_channel_word(1, 1).to_be_bytes());
+    } else {
+        for &(st, ch) in source_channels.iter().take(32) {
+            channels_ba.extend_from_slice(&pack_resolve_channel_word(st, ch).to_be_bytes());
+        }
     }
     let entries = vec![
         ("ChannelsBA".to_string(), 12u32, channels_ba),
@@ -248,22 +259,22 @@ pub fn decode_virtual_audio_tracks_map(hex: &str) -> Vec<AudioTrackMapping> {
 pub fn encode_virtual_audio_tracks_map(mappings: &[AudioTrackMapping]) -> String {
     let mut outer_entries: Vec<(String, u32, Vec<u8>)> = Vec::with_capacity(mappings.len());
     for (idx, m) in mappings.iter().enumerate() {
-        let audio_type: u32 = match m.channels {
+        let count = if !m.source_channels.is_empty() {
+            m.source_channels.len().clamp(1, 32) as u32
+        } else {
+            m.channels.clamp(1, 32)
+        };
+        let audio_type: u32 = match count {
             1 => 1,
             2 => 0,
             6 => 4,
             _ => 3, // Adaptive
         };
-        let count = if !m.source_channels.is_empty() {
-            m.source_channels.len() as u32
-        } else {
-            m.channels.max(1)
-        };
         let mut channels_ba = Vec::with_capacity(8 + (count as usize) * 4);
         channels_ba.extend_from_slice(&2u32.to_be_bytes());
         channels_ba.extend_from_slice(&count.to_be_bytes());
         if !m.source_channels.is_empty() {
-            for &(st, ch) in &m.source_channels {
+            for &(st, ch) in m.source_channels.iter().take(32) {
                 channels_ba.extend_from_slice(&pack_resolve_channel_word(st, ch).to_be_bytes());
             }
         } else {
@@ -840,7 +851,10 @@ fn rebuild_model_payload(
 
     let mut track_parts: Vec<u8> = Vec::new();
     if !tracks.is_empty() {
-        let total_channels: u32 = tracks.iter().map(|t| t.channels.clamp(1, 8)).sum();
+        let fairlight_width = |ch: u32| -> u32 {
+            fairlight_format_to_channels(channels_to_fairlight_format(ch))
+        };
+        let total_channels: u32 = tracks.iter().map(|t| fairlight_width(t.channels)).sum();
         let mut occurrences: HashMap<u32, usize> = HashMap::new();
 
         for (field, count, values) in &track_rows {
@@ -864,7 +878,7 @@ fn rebuild_model_payload(
             track_parts.extend_from_slice(&total_channels.to_le_bytes());
 
             for (track_idx, spec) in tracks.iter().enumerate() {
-                let width = spec.channels.clamp(1, 8) as usize;
+                let width = fairlight_width(spec.channels) as usize;
                 let is_mono = width == 1;
                 if *field == 0xBC {
                     let nb = spec.name.as_bytes();

@@ -10,7 +10,7 @@ use nle_core::{
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const MAX_COMPOUND_DEPTH: usize = 8;
 
@@ -37,7 +37,9 @@ pub fn read_capcut_project(path: &Path) -> NleResult<Project> {
         ))
     })?;
     let draft_dir = if is_capcut_draft_file(path) {
-        path.parent().unwrap_or_else(|| Path::new("."))
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
     } else {
         path
     };
@@ -54,7 +56,7 @@ pub fn read_capcut_project(path: &Path) -> NleResult<Project> {
             draft_json_path.display()
         )));
     }
-    let raw = String::from_utf8(stripped.to_vec()).map_err(|e| {
+    let raw = std::str::from_utf8(stripped).map_err(|e| {
         NleError::InvalidFormat(format!("CapCut draft JSON is not valid UTF-8: {e}"))
     })?;
 
@@ -68,7 +70,7 @@ pub fn read_capcut_project(path: &Path) -> NleResult<Project> {
         .unwrap_or("CapCut Project");
 
     let mut project = parse_capcut_draft_with_sidecars(
-        &raw,
+        raw,
         fallback_name,
         Some(draft_dir),
         meta_val.as_ref(),
@@ -84,7 +86,7 @@ pub fn parse_capcut_draft_str(raw: &str, default_name: &str) -> NleResult<Projec
 }
 
 fn read_optional_json(path: &Path) -> Option<Value> {
-    if !path.is_file() {
+    if !path.is_file() || !nle_core::local_media_probe_allowed(path) {
         return None;
     }
     let raw = crate::read_file_string_bounded(path, "CapCut sidecar JSON").ok()?;
@@ -113,12 +115,19 @@ fn parse_capcut_draft_with_sidecars(
         .unwrap_or(default_name)
         .to_string();
 
+    let main_fps = Rational::from_fps_approx(
+        root.get("fps")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(30.0),
+    );
+
     let mut ctx = CapCutParseContext::new(draft_dir);
 
     // 1. Ingest imported media bin entries from `draft_meta_info.json` (preserves unused media & bin structure).
     let mut local_id_to_path: HashMap<String, String> = HashMap::new();
     if let Some(meta) = meta_val {
-        ctx.ingest_draft_meta_materials(meta, &mut local_id_to_path);
+        ctx.ingest_draft_meta_materials(meta, main_fps, &mut local_id_to_path);
     }
 
     // 2. Build bin hierarchy from `draft_virtual_store.json`.
@@ -191,6 +200,7 @@ struct CapCutParseContext<'a> {
     media_assets: Vec<MediaAsset>,
     path_to_asset_idx: HashMap<String, usize>,
     nested_sequences: Vec<Sequence>,
+    seen_seq_ids: std::collections::HashSet<String>,
     next_id: usize,
 }
 
@@ -201,6 +211,7 @@ impl<'a> CapCutParseContext<'a> {
             media_assets: Vec::new(),
             path_to_asset_idx: HashMap::new(),
             nested_sequences: Vec::new(),
+            seen_seq_ids: std::collections::HashSet::new(),
             next_id: 1,
         }
     }
@@ -220,11 +231,25 @@ impl<'a> CapCutParseContext<'a> {
         if let Some(rest) = trimmed.strip_prefix("##_draftpath_placeholder_")
             && let Some(idx) = rest.find("_##")
         {
-            let suffix = rest[idx + 3..].trim_start_matches(['/', '\\']);
-            if let Some(dir) = self.draft_dir {
-                return dir.join(suffix).to_string_lossy().into_owned();
+            let suffix_raw = rest[idx + 3..].trim_start_matches(['/', '\\']);
+            let mut safe_rel = PathBuf::new();
+            for part in suffix_raw.split(['/', '\\']) {
+                if part.is_empty() || part == "." {
+                    continue;
+                }
+                if part == ".." || part.contains(':') {
+                    // Reject traversal or drive-prefix injection in placeholder suffixes.
+                    return String::new();
+                }
+                safe_rel.push(part);
             }
-            return suffix.to_string();
+            if safe_rel.as_os_str().is_empty() {
+                return String::new();
+            }
+            if let Some(dir) = self.draft_dir {
+                return dir.join(&safe_rel).to_string_lossy().into_owned();
+            }
+            return safe_rel.to_string_lossy().into_owned();
         }
         trimmed.to_string()
     }
@@ -268,9 +293,10 @@ impl<'a> CapCutParseContext<'a> {
         }
 
         let name = if !resolved_path.is_empty() {
-            Path::new(&resolved_path)
-                .file_name()
-                .and_then(|s| s.to_str())
+            resolved_path
+                .trim_end_matches(['/', '\\'])
+                .rsplit(['/', '\\'])
+                .next()
                 .filter(|s| !s.is_empty())
                 .unwrap_or(fallback_name)
                 .to_string()
@@ -322,6 +348,7 @@ impl<'a> CapCutParseContext<'a> {
     fn ingest_draft_meta_materials(
         &mut self,
         meta: &Value,
+        default_fps: Rational,
         local_id_to_path: &mut HashMap<String, String>,
     ) {
         let Some(groups) = meta.get("draft_materials").and_then(Value::as_array) else {
@@ -353,8 +380,16 @@ impl<'a> CapCutParseContext<'a> {
                     .and_then(Value::as_str)
                     .unwrap_or("video");
                 let kind = capcut_media_kind(metetype);
-                let width = item.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
-                let height = item.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
+                let width = item
+                    .get("width")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0);
+                let height = item
+                    .get("height")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0);
                 let duration_us = item.get("duration").and_then(Value::as_i64).unwrap_or(0);
                 let extra_info = item
                     .get("extra_info")
@@ -367,7 +402,7 @@ impl<'a> CapCutParseContext<'a> {
                     kind,
                     width,
                     height,
-                    Rational::FPS_30,
+                    default_fps,
                     duration_us,
                     has_audio,
                 );
@@ -382,27 +417,40 @@ impl<'a> CapCutParseContext<'a> {
         kind: SequenceKind,
         depth: usize,
     ) -> NleResult<Sequence> {
-        let fps_f = draft.get("fps").and_then(Value::as_f64).unwrap_or(30.0);
+        let fps_f = draft
+            .get("fps")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(30.0);
         let fps = Rational::from_fps_approx(fps_f);
         let width = draft
             .pointer("/canvas_config/width")
             .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
             .filter(|&v| v > 0)
-            .unwrap_or(1920) as u32;
+            .unwrap_or(1920);
         let height = draft
             .pointer("/canvas_config/height")
             .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
             .filter(|&v| v > 0)
-            .unwrap_or(1080) as u32;
+            .unwrap_or(1080);
         let duration_us = draft.get("duration").and_then(Value::as_i64).unwrap_or(0);
         let duration_frames = us_to_frames(duration_us.max(0), fps);
 
-        let seq_id = draft
+        let raw_seq_id = draft
             .get("id")
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| self.alloc_id("cc-seq"));
+            .map(ToString::to_string);
+        let seq_id = match raw_seq_id {
+            Some(id) if self.seen_seq_ids.insert(id.clone()) => id,
+            _ => {
+                let id = self.alloc_id("cc-seq");
+                self.seen_seq_ids.insert(id.clone());
+                id
+            }
+        };
 
         // Index all materials by ID for O(1) segment lookup.
         let mats = draft.get("materials");
@@ -423,20 +471,33 @@ impl<'a> CapCutParseContext<'a> {
         let chromas_by_id = index_material_array(mats, "chromas");
         let green_screens_by_id = index_material_array(mats, "green_screens");
         let common_masks_by_id = index_material_array(mats, "common_mask");
-        let drafts_by_id = index_material_array(mats, "drafts");
-
-        // Pre-parse nested compound clips referenced in `materials.drafts`.
-        let mut compound_info_by_draft_mat_id: HashMap<String, (String, String, bool)> =
-            HashMap::new();
-        if depth < MAX_COMPOUND_DEPTH {
-            for (mat_id, draft_mat) in &drafts_by_id {
+        // Pre-parse nested compound clips referenced in `materials.drafts` in deterministic array order.
+        let mut compound_info_by_draft_mat_id: HashMap<
+            String,
+            (String, String, bool, u32, u32, Rational),
+        > = HashMap::new();
+        if depth < MAX_COMPOUND_DEPTH
+            && let Some(draft_mats) = mats
+                .and_then(|m| m.get("drafts"))
+                .and_then(Value::as_array)
+        {
+            for draft_mat in draft_mats {
+                let Some(mat_id) = draft_mat
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
                 if let Some(inner_draft) = draft_mat.get("draft").filter(|v| v.is_object()) {
                     let comp_name = draft_mat
                         .get("name")
                         .and_then(Value::as_str)
                         .filter(|s| !s.trim().is_empty())
                         .map(ToString::to_string)
-                        .unwrap_or_else(|| format!("Compound Clip {}", self.nested_sequences.len() + 1));
+                        .unwrap_or_else(|| {
+                            format!("Compound Clip {}", self.nested_sequences.len() + 1)
+                        });
                     if let Ok(inner_seq) = self.parse_draft_sequence(
                         inner_draft,
                         &comp_name,
@@ -446,9 +507,14 @@ impl<'a> CapCutParseContext<'a> {
                         let has_audio = !inner_seq.audio_tracks.is_empty();
                         let inner_id = inner_seq.id.clone();
                         let inner_name = inner_seq.name.clone();
+                        let inner_w = inner_seq.width;
+                        let inner_h = inner_seq.height;
+                        let inner_fps = inner_seq.frame_rate;
                         self.nested_sequences.push(inner_seq);
-                        compound_info_by_draft_mat_id
-                            .insert(mat_id.clone(), (inner_id, inner_name, has_audio));
+                        compound_info_by_draft_mat_id.insert(
+                            mat_id.to_string(),
+                            (inner_id, inner_name, has_audio, inner_w, inner_h, inner_fps),
+                        );
                     }
                 }
             }
@@ -503,12 +569,14 @@ impl<'a> CapCutParseContext<'a> {
                             continue;
                         }
                         let start_frame = us_to_frames(start_us, fps);
-                        let end_frame = us_to_frames(start_us + dur_us, fps).max(start_frame + 1);
+                        let end_frame = us_to_frames(start_us.saturating_add(dur_us), fps)
+                            .max(start_frame.saturating_add(1));
                         let (src_start_us, src_dur_us) =
                             read_timerange(seg.get("source_timerange")).unwrap_or((0, dur_us));
                         let source_in_frame = us_to_frames(src_start_us, fps);
-                        let source_out_frame =
-                            us_to_frames(src_start_us + src_dur_us, fps).max(source_in_frame);
+                        let mut source_out_frame =
+                            us_to_frames(src_start_us.saturating_add(src_dur_us), fps)
+                                .max(source_in_frame);
 
                         let mat_id = seg
                             .get("material_id")
@@ -525,130 +593,169 @@ impl<'a> CapCutParseContext<'a> {
 
                         let video_mat = videos_by_id.get(mat_id).copied();
                         let image_mat = images_by_id.get(mat_id).copied();
+                        let is_freeze = video_mat
+                            .and_then(|v| v.get("freeze"))
+                            .is_some_and(|f| !f.is_null());
+                        if is_freeze {
+                            source_out_frame = source_in_frame;
+                        }
 
-                        let (clip_name, media_id, media_path, media_kind, source_kind, src_w, src_h, has_audio) =
-                            if let Some((comp_seq_id, comp_default_name, comp_has_audio)) =
-                                compound_ref
+                        let (
+                            clip_name,
+                            media_id,
+                            media_path,
+                            media_kind,
+                            source_kind,
+                            src_w,
+                            src_h,
+                            src_fps,
+                            has_audio,
+                        ) = if let Some((
+                            comp_seq_id,
+                            comp_default_name,
+                            comp_has_audio,
+                            comp_w,
+                            comp_h,
+                            comp_fps,
+                        )) = compound_ref
+                        {
+                            let name = video_mat
+                                .and_then(|v| v.get("material_name"))
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                                .map(ToString::to_string)
+                                .unwrap_or(comp_default_name);
+                            // Sync compound sequence's display name with the outer material name if generic.
+                            if let Some(seq) = self
+                                .nested_sequences
+                                .iter_mut()
+                                .find(|s| s.id == comp_seq_id)
+                                && seq.name.starts_with("Compound Clip ")
+                                && !name.trim().is_empty()
                             {
-                                let name = video_mat
-                                    .and_then(|v| v.get("material_name"))
-                                    .and_then(Value::as_str)
-                                    .filter(|s| !s.trim().is_empty())
-                                    .map(ToString::to_string)
-                                    .unwrap_or(comp_default_name);
-                                // Sync compound sequence's display name with the outer material name if generic.
-                                if let Some(seq) = self
-                                    .nested_sequences
-                                    .iter_mut()
-                                    .find(|s| s.id == comp_seq_id)
-                                    && seq.name.starts_with("Compound Clip ")
-                                    && !name.trim().is_empty()
-                                {
-                                    seq.name = name.clone();
-                                }
-                                let seg_has_audio = comp_has_audio
-                                    && video_mat
-                                        .and_then(|v| v.get("has_audio"))
-                                        .and_then(Value::as_bool)
-                                        .unwrap_or(true)
-                                    && !video_mat
-                                        .and_then(|v| v.get("has_sound_separated"))
-                                        .and_then(Value::as_bool)
-                                        .unwrap_or(false);
-                                (
-                                    name,
-                                    comp_seq_id,
-                                    String::new(),
-                                    MediaKind::Video,
-                                    ClipSourceKind::CompoundClip,
-                                    width,
-                                    height,
-                                    seg_has_audio,
-                                )
-                            } else if let Some(vm) = video_mat {
-                                let raw_path = vm
-                                    .get("path")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("");
-                                let mat_name = vm
-                                    .get("material_name")
-                                    .and_then(Value::as_str)
-                                    .filter(|s| !s.trim().is_empty())
-                                    .unwrap_or("Video Clip");
-                                let v_type = vm.get("type").and_then(Value::as_str).unwrap_or("video");
-                                let mk = capcut_media_kind(v_type);
-                                let vw = vm.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
-                                let vh = vm.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
-                                let v_dur_us =
-                                    vm.get("duration").and_then(Value::as_i64).unwrap_or(src_dur_us);
-                                let v_has_audio = mk == MediaKind::Video
-                                    && vm.get("has_audio").and_then(Value::as_bool).unwrap_or(true)
-                                    && !vm
-                                        .get("has_sound_separated")
-                                        .and_then(Value::as_bool)
-                                        .unwrap_or(false);
-                                let (aid, resolved) = self.register_media_asset(
-                                    raw_path,
-                                    mat_name,
-                                    mk,
-                                    vw,
-                                    vh,
-                                    fps,
-                                    v_dur_us,
-                                    v_has_audio,
-                                );
-                                (
-                                    mat_name.to_string(),
-                                    aid,
-                                    resolved,
-                                    mk,
-                                    ClipSourceKind::Media,
-                                    vw,
-                                    vh,
-                                    v_has_audio,
-                                )
-                            } else if let Some(im) = image_mat {
-                                let raw_path = im
-                                    .get("path")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("");
-                                let mat_name = im
-                                    .get("material_name")
-                                    .and_then(Value::as_str)
-                                    .filter(|s| !s.trim().is_empty())
-                                    .unwrap_or("Image");
-                                let iw = im.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
-                                let ih = im.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
-                                let (aid, resolved) = self.register_media_asset(
-                                    raw_path,
-                                    mat_name,
-                                    MediaKind::Image,
-                                    iw,
-                                    ih,
-                                    fps,
-                                    dur_us,
-                                    false,
-                                );
-                                (
-                                    mat_name.to_string(),
-                                    aid,
-                                    resolved,
-                                    MediaKind::Image,
-                                    ClipSourceKind::Media,
-                                    iw,
-                                    ih,
-                                    false,
-                                )
-                            } else {
-                                continue;
-                            };
+                                seq.name = name.clone();
+                            }
+                            let seg_has_audio = !is_freeze
+                                && comp_has_audio
+                                && video_mat
+                                    .and_then(|v| v.get("has_audio"))
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(true)
+                                && !video_mat
+                                    .and_then(|v| v.get("has_sound_separated"))
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false);
+                            (
+                                name,
+                                comp_seq_id,
+                                String::new(),
+                                MediaKind::Video,
+                                ClipSourceKind::CompoundClip,
+                                comp_w,
+                                comp_h,
+                                comp_fps,
+                                seg_has_audio,
+                            )
+                        } else if let Some(vm) = video_mat {
+                            let raw_path = vm
+                                .get("path")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let mat_name = vm
+                                .get("material_name")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or("Video Clip");
+                            let v_type = vm.get("type").and_then(Value::as_str).unwrap_or("video");
+                            let mk = capcut_media_kind(v_type);
+                            let vw = vm
+                                .get("width")
+                                .and_then(Value::as_u64)
+                                .and_then(|v| u32::try_from(v).ok())
+                                .unwrap_or(0);
+                            let vh = vm
+                                .get("height")
+                                .and_then(Value::as_u64)
+                                .and_then(|v| u32::try_from(v).ok())
+                                .unwrap_or(0);
+                            let v_dur_us =
+                                vm.get("duration").and_then(Value::as_i64).unwrap_or(src_dur_us);
+                            let v_has_audio = !is_freeze
+                                && mk == MediaKind::Video
+                                && vm.get("has_audio").and_then(Value::as_bool).unwrap_or(true)
+                                && !vm
+                                    .get("has_sound_separated")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false);
+                            let (aid, resolved) = self.register_media_asset(
+                                raw_path,
+                                mat_name,
+                                mk,
+                                vw,
+                                vh,
+                                fps,
+                                v_dur_us,
+                                v_has_audio,
+                            );
+                            (
+                                mat_name.to_string(),
+                                aid,
+                                resolved,
+                                mk,
+                                ClipSourceKind::Media,
+                                vw,
+                                vh,
+                                fps,
+                                v_has_audio,
+                            )
+                        } else if let Some(im) = image_mat {
+                            let raw_path = im
+                                .get("path")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let mat_name = im
+                                .get("material_name")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or("Image");
+                            let iw = im
+                                .get("width")
+                                .and_then(Value::as_u64)
+                                .and_then(|v| u32::try_from(v).ok())
+                                .unwrap_or(0);
+                            let ih = im
+                                .get("height")
+                                .and_then(Value::as_u64)
+                                .and_then(|v| u32::try_from(v).ok())
+                                .unwrap_or(0);
+                            let (aid, resolved) = self.register_media_asset(
+                                raw_path,
+                                mat_name,
+                                MediaKind::Image,
+                                iw,
+                                ih,
+                                fps,
+                                dur_us,
+                                false,
+                            );
+                            (
+                                mat_name.to_string(),
+                                aid,
+                                resolved,
+                                MediaKind::Image,
+                                ClipSourceKind::Media,
+                                iw,
+                                ih,
+                                fps,
+                                false,
+                            )
+                        } else {
+                            continue;
+                        };
 
                         // Transform, crop, opacity, keyframes
                         let (mut motion, opacity, opacity_kfs, volume_kfs) =
                             parse_segment_motion_and_keyframes(seg, video_mat);
-                        let is_freeze = video_mat
-                            .and_then(|v| v.get("freeze"))
-                            .is_some_and(|f| !f.is_null());
 
                         // Speed / reverse / curve speed
                         let (speed_percent, reversed, speed_keyframes) = parse_segment_speed(
@@ -694,6 +801,7 @@ impl<'a> CapCutParseContext<'a> {
 
                         if !motion.position_keyframes.is_empty()
                             || !motion.scale_keyframes.is_empty()
+                            || !motion.scale_y_keyframes.is_empty()
                             || !motion.rotation_keyframes.is_empty()
                         {
                             motion.has_keyframes = true;
@@ -711,8 +819,8 @@ impl<'a> CapCutParseContext<'a> {
                                     tr_val.get("duration").and_then(Value::as_i64).unwrap_or(0);
                                 let tr_dur_frames = us_to_frames(tr_dur_us.max(0), fps).max(1);
                                 let half = tr_dur_frames / 2;
-                                let tr_start = (end_frame - half).max(0);
-                                let tr_end = tr_start + tr_dur_frames;
+                                let tr_start = end_frame.saturating_sub(half).max(0);
+                                let tr_end = tr_start.saturating_add(tr_dur_frames);
                                 let effect_id = map_capcut_transition_id(tr_name);
                                 v_transitions.push(Transition {
                                     name: tr_name.to_string(),
@@ -738,7 +846,7 @@ impl<'a> CapCutParseContext<'a> {
                             source_out_frame,
                             source_in_ticks: None,
                             source_out_ticks: None,
-                            source_fps: fps,
+                            source_fps: src_fps,
                             source_width: src_w,
                             source_height: src_h,
                             speed_percent,
@@ -867,12 +975,14 @@ impl<'a> CapCutParseContext<'a> {
                             continue;
                         }
                         let start_frame = us_to_frames(start_us, fps);
-                        let end_frame = us_to_frames(start_us + dur_us, fps).max(start_frame + 1);
+                        let end_frame = us_to_frames(start_us.saturating_add(dur_us), fps)
+                            .max(start_frame.saturating_add(1));
                         let (src_start_us, src_dur_us) =
                             read_timerange(seg.get("source_timerange")).unwrap_or((0, dur_us));
                         let source_in_frame = us_to_frames(src_start_us, fps);
                         let source_out_frame =
-                            us_to_frames(src_start_us + src_dur_us, fps).max(source_in_frame);
+                            us_to_frames(src_start_us.saturating_add(src_dur_us), fps)
+                                .max(source_in_frame);
 
                         let mat_id = seg
                             .get("material_id")
@@ -1051,8 +1161,8 @@ impl<'a> CapCutParseContext<'a> {
                                 track_style = Some(style.clone());
                             }
                             let start_frame = us_to_frames(start_us, fps);
-                            let end_frame =
-                                us_to_frames(start_us + dur_us, fps).max(start_frame + 1);
+                            let end_frame = us_to_frames(start_us.saturating_add(dur_us), fps)
+                                .max(start_frame.saturating_add(1));
                             let cue_id = seg
                                 .get("id")
                                 .and_then(Value::as_str)
@@ -1111,10 +1221,17 @@ impl<'a> CapCutParseContext<'a> {
                             };
                             let (text, style) = parse_capcut_text_material(tm, seg);
                             let start_frame = us_to_frames(start_us, fps);
-                            let end_frame =
-                                us_to_frames(start_us + dur_us, fps).max(start_frame + 1);
-                            let (motion, opacity, opacity_kfs, _) =
+                            let end_frame = us_to_frames(start_us.saturating_add(dur_us), fps)
+                                .max(start_frame.saturating_add(1));
+                            let (mut motion, opacity, opacity_kfs, _) =
                                 parse_segment_motion_and_keyframes(seg, None);
+                            if !motion.position_keyframes.is_empty()
+                                || !motion.scale_keyframes.is_empty()
+                                || !motion.scale_y_keyframes.is_empty()
+                                || !motion.rotation_keyframes.is_empty()
+                            {
+                                motion.has_keyframes = true;
+                            }
                             let enabled =
                                 seg.get("visible").and_then(Value::as_bool).unwrap_or(true);
                             let seg_id = seg
@@ -1145,7 +1262,7 @@ impl<'a> CapCutParseContext<'a> {
                                 start_frame,
                                 end_frame,
                                 source_in_frame: 0,
-                                source_out_frame: end_frame - start_frame,
+                                source_out_frame: end_frame.saturating_sub(start_frame),
                                 source_in_ticks: None,
                                 source_out_ticks: None,
                                 source_fps: fps,
@@ -1215,7 +1332,8 @@ impl<'a> CapCutParseContext<'a> {
                             continue;
                         }
                         let start_frame = us_to_frames(start_us, fps);
-                        let end_frame = us_to_frames(start_us + dur_us, fps).max(start_frame + 1);
+                        let end_frame = us_to_frames(start_us.saturating_add(dur_us), fps)
+                            .max(start_frame.saturating_add(1));
                         let mut refs = read_str_array(seg.get("extra_material_refs"));
                         if let Some(mid) = seg.get("material_id").and_then(Value::as_str)
                             && !mid.is_empty()
@@ -1258,7 +1376,7 @@ impl<'a> CapCutParseContext<'a> {
                             start_frame,
                             end_frame,
                             source_in_frame: 0,
-                            source_out_frame: end_frame - start_frame,
+                            source_out_frame: end_frame.saturating_sub(start_frame),
                             source_in_ticks: None,
                             source_out_ticks: None,
                             source_fps: fps,
@@ -1658,15 +1776,26 @@ fn parse_segment_motion_and_keyframes(
             .collect();
         all_times.sort_unstable();
         all_times.dedup();
+        let sample_axis = |track: &BTreeMap<i64, f64>, t_us: i64, fallback: f64| -> f64 {
+            if let Some(&v) = track.get(&t_us) {
+                return v;
+            }
+            let prev = track.range(..t_us).next_back();
+            let next = track.range(t_us..).next();
+            match (prev, next) {
+                (Some((&t0, &v0)), Some((&t1, &v1))) if t1 > t0 => {
+                    let frac = ((t_us as i128 - t0 as i128) as f64)
+                        / ((t1 as i128 - t0 as i128) as f64);
+                    v0 + (v1 - v0) * frac
+                }
+                (Some((_, &v0)), None) => v0,
+                (None, Some((_, &v1))) => v1,
+                _ => fallback,
+            }
+        };
         for t_us in all_times {
-            let x = pos_x_kfs
-                .get(&t_us)
-                .copied()
-                .unwrap_or(motion.position_x);
-            let y = pos_y_kfs
-                .get(&t_us)
-                .copied()
-                .unwrap_or(motion.position_y);
+            let x = sample_axis(&pos_x_kfs, t_us, motion.position_x);
+            let y = sample_axis(&pos_y_kfs, t_us, motion.position_y);
             motion.position_keyframes.push(PointKeyframe {
                 time_sec: (t_us as f64) / 1_000_000.0,
                 x,
@@ -1713,7 +1842,8 @@ fn parse_segment_speed(
             .filter_map(|p| {
                 let x = p.get("x").and_then(Value::as_f64)?;
                 let y = p.get("y").and_then(Value::as_f64)?;
-                (x.is_finite() && y.is_finite()).then_some((x.clamp(0.0, 1.0), y.max(0.01)))
+                (x.is_finite() && y.is_finite())
+                    .then_some((x.clamp(0.0, 1.0), y.clamp(0.01, 100.0)))
             })
             .collect();
         norm_pts.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -1729,7 +1859,7 @@ fn parse_segment_speed(
                 cum[i] = cum[i - 1] + dx * avg_y;
             }
             let total_area = cum.last().copied().unwrap_or(1.0);
-            if total_area > 1e-6 && tgt_sec > 1e-6 {
+            if total_area.is_finite() && total_area > 1e-6 && tgt_sec > 1e-6 {
                 let mut kfs = Vec::with_capacity(norm_pts.len());
                 for (i, &(x, _)) in norm_pts.iter().enumerate() {
                     let t_sec = x * tgt_sec;
@@ -2226,7 +2356,7 @@ fn parse_capcut_text_material(tm: &Value, seg: &Value) -> (String, TextStyle) {
 
 fn parse_hex_rgb(raw: &str) -> Option<[u8; 3]> {
     let hex = raw.trim().trim_start_matches('#');
-    if hex.len() == 6 {
+    if hex.is_ascii() && hex.len() == 6 {
         let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
         let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
         let b = u8::from_str_radix(&hex[4..6], 16).ok()?;

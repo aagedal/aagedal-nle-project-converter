@@ -497,6 +497,7 @@ fn is_likely_third_party_effect(match_name: &str) -> bool {
         || lower.starts_with("resolve.")
         || lower.starts_with("fcp.")
         || lower.starts_with("avid.")
+        || lower.starts_with("capcut.")
         || lower.starts_with("kdenlive.")
         || lower.starts_with("mlt.")
         || lower.starts_with("frei0r.")

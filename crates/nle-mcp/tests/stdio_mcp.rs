@@ -147,6 +147,7 @@ fn stdio_mcp_binary_end_to_end_scan_init_assemble_inspect_and_convert() {
                 "arguments": {
                     "input_path": nleproj_path.to_str().unwrap(),
                     "output_path": nleproj_path.to_str().unwrap(),
+                    "in_place": true,
                     "patch": {
                         "schema_version": 1,
                         "sequence_patches": [

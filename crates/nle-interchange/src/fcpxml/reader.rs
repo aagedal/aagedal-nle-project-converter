@@ -571,7 +571,10 @@ impl ParseContext {
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or(if has_audio { 2 } else { 0 });
         let audio_channels = if has_audio {
-            (per_source_channels.max(1) * audio_sources).min(32)
+            per_source_channels
+                .max(1)
+                .saturating_mul(audio_sources)
+                .min(32)
         } else {
             0
         };
@@ -1773,6 +1776,10 @@ impl ParseContext {
                 (timeline_offset, raw_local_start, raw_dur)
             };
 
+        if clamp_window.is_some() && eff_dur.num <= 0 {
+            return;
+        }
+
         let start_frame = (eff_tl_offset - tb.tc_start).to_frames(tb.seq_fps).max(0);
         let end_frame = (eff_tl_offset + eff_dur - tb.tc_start)
             .to_frames(tb.seq_fps)
@@ -2841,6 +2848,7 @@ impl ParseContext {
                     if let Some(rot) = child
                         .attribute("rotation")
                         .and_then(|s| s.parse::<f64>().ok())
+                        .filter(|v| v.is_finite())
                     {
                         // FCPXML rotation is CCW-positive; IR rotation is CW-positive (Premiere convention)
                         motion.rotation = -rot;
@@ -2959,19 +2967,31 @@ impl ParseContext {
                         .children()
                         .find(|n| n.is_element() && n.has_tag_name("trim-rect"))
                     {
-                        if let Some(v) = trim.attribute("left").and_then(|s| s.parse::<f64>().ok())
+                        if let Some(v) = trim
+                            .attribute("left")
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .filter(|v| v.is_finite())
                         {
                             motion.crop_left = (v / aspect).clamp(0.0, 100.0);
                         }
-                        if let Some(v) = trim.attribute("right").and_then(|s| s.parse::<f64>().ok())
+                        if let Some(v) = trim
+                            .attribute("right")
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .filter(|v| v.is_finite())
                         {
                             motion.crop_right = (v / aspect).clamp(0.0, 100.0);
                         }
-                        if let Some(v) = trim.attribute("top").and_then(|s| s.parse::<f64>().ok()) {
+                        if let Some(v) = trim
+                            .attribute("top")
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .filter(|v| v.is_finite())
+                        {
                             motion.crop_top = v.clamp(0.0, 100.0);
                         }
-                        if let Some(v) =
-                            trim.attribute("bottom").and_then(|s| s.parse::<f64>().ok())
+                        if let Some(v) = trim
+                            .attribute("bottom")
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .filter(|v| v.is_finite())
                         {
                             motion.crop_bottom = v.clamp(0.0, 100.0);
                         }
@@ -3073,6 +3093,7 @@ impl ParseContext {
                     if let Some(amt) = child
                         .attribute("amount")
                         .and_then(|s| s.parse::<f64>().ok())
+                        .filter(|v| v.is_finite())
                     {
                         opacity = (amt * 100.0).clamp(0.0, 100.0);
                     }
@@ -3888,7 +3909,7 @@ fn parse_f64_pair(raw: &str) -> Option<(f64, f64)> {
     let mut parts = raw.split_whitespace();
     let a = parts.next()?.parse::<f64>().ok()?;
     let b = parts.next()?.parse::<f64>().ok()?;
-    Some((a, b))
+    (a.is_finite() && b.is_finite()).then_some((a, b))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

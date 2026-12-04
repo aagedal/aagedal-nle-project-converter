@@ -413,6 +413,55 @@ fn find_attr_value<'a>(tag: &'a str, attr_name: &str) -> Option<&'a str> {
     None
 }
 
+/// Scan forward from `lt` (which must point to `<`) to find the matching closing `>`,
+/// ignoring any `>` characters inside `"..."` or `'...'` quoted attribute values.
+fn find_tag_end(xml: &str, lt: usize) -> Option<usize> {
+    let bytes = xml.as_bytes();
+    let mut i = lt;
+    let mut quote: u8 = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote != 0 {
+            if b == quote {
+                quote = 0;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = b;
+        } else if b == b'>' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Find the next occurrence of `needle` at or after `from` in `xml`, skipping over XML comments
+/// (`<!-- ... -->`) and CDATA sections (`<![CDATA[ ... ]]>`).
+fn find_outside_comment_or_cdata(xml: &str, from: usize, needle: &str) -> Option<usize> {
+    let mut pos = from;
+    let bytes = xml.as_bytes();
+    while pos < bytes.len() {
+        let rel_lt = xml[pos..].find('<')?;
+        let lt = pos + rel_lt;
+        let rest = &xml[lt..];
+        if let Some(after_comment) = rest.strip_prefix("<!--") {
+            let end = after_comment.find("-->")?;
+            pos = lt + 4 + end + 3;
+            continue;
+        }
+        if let Some(after_cdata) = rest.strip_prefix("<![CDATA[") {
+            let end = after_cdata.find("]]>")?;
+            pos = lt + 9 + end + 3;
+            continue;
+        }
+        if rest.starts_with(needle) {
+            return Some(lt);
+        }
+        pos = lt + 1;
+    }
+    None
+}
+
 /// Find every `<Project ObjectID="1" ... Version="(\d+)"...>` match in `xml`, returning the
 /// byte spans `(val_start, val_end)` of the decimal version digits in the document.
 fn find_project_version_spans(xml: &str) -> Vec<(usize, usize)> {
@@ -420,15 +469,14 @@ fn find_project_version_spans(xml: &str) -> Vec<(usize, usize)> {
     let bytes = xml.as_bytes();
     let mut spans = Vec::new();
     let mut search_from = 0usize;
-    while let Some(rel) = xml[search_from..].find(PREFIX) {
-        let tag_start = search_from + rel;
+    while let Some(tag_start) = find_outside_comment_or_cdata(xml, search_from, PREFIX) {
         let after_prefix = tag_start + PREFIX.len();
         // Require whitespace or '>' immediately after ObjectID="1"
         if after_prefix < bytes.len()
             && (bytes[after_prefix].is_ascii_whitespace() || bytes[after_prefix] == b'>')
-            && let Some(gt_rel) = xml[tag_start..].find('>')
+            && let Some(gt) = find_tag_end(xml, tag_start)
         {
-            let tag_end = tag_start + gt_rel + 1;
+            let tag_end = gt + 1;
             let open_tag = &xml[tag_start..tag_end];
             if let Some((vs, ve)) = find_numeric_attr_value_span(open_tag, "Version") {
                 spans.push((tag_start + vs, tag_start + ve));
@@ -564,7 +612,7 @@ fn parse_mini_xml(s: &str) -> NleResult<Vec<MiniNode>> {
             push_node(&mut stack, &mut roots, MiniNode::Text(s[pos..lt].to_string()));
         }
 
-        // Preserve XML comments verbatim (including any '>' inside comment bodies)
+        // Preserve XML comments and CDATA sections verbatim (including any '>' inside them)
         if s[lt..].starts_with("<!--") {
             let Some(rel_end) = s[lt + 4..].find("-->") else {
                 return Err(NleError::Xml("Unterminated XML comment".into()));
@@ -574,11 +622,20 @@ fn parse_mini_xml(s: &str) -> NleResult<Vec<MiniNode>> {
             pos = end;
             continue;
         }
+        if s[lt..].starts_with("<![CDATA[") {
+            let Some(rel_end) = s[lt + 9..].find("]]>") else {
+                return Err(NleError::Xml("Unterminated CDATA section".into()));
+            };
+            let end = lt + 9 + rel_end + 3;
+            push_node(&mut stack, &mut roots, MiniNode::Text(s[lt..end].to_string()));
+            pos = end;
+            continue;
+        }
 
-        let Some(rel_gt) = s[lt..].find('>') else {
+        let Some(gt) = find_tag_end(s, lt) else {
             return Err(NleError::Xml("Unterminated XML tag".into()));
         };
-        let end = lt + rel_gt + 1;
+        let end = gt + 1;
         let tok = &s[lt..end];
         pos = end;
 
@@ -741,20 +798,19 @@ fn reconstruct_positional_classes(xml: &str) -> NleResult<(String, BTreeMap<Stri
     let bytes = xml.as_bytes();
     let mut cursor = 0usize;
 
-    while let Some(rel) = xml[cursor..].find(OPEN_PREFIX) {
-        let start = cursor + rel;
+    while let Some(start) = find_outside_comment_or_cdata(xml, cursor, OPEN_PREFIX) {
         let after_name = start + OPEN_PREFIX.len();
         if after_name >= bytes.len() || !bytes[after_name].is_ascii_whitespace() {
             out.push_str(&xml[cursor..after_name]);
             cursor = after_name;
             continue;
         }
-        let Some(gt_rel) = xml[start..].find('>') else {
+        let Some(gt) = find_tag_end(xml, start) else {
             return Err(NleError::Xml(format!(
                 "Unterminated <{TAG}> opening tag at byte {start}"
             )));
         };
-        let open_end = start + gt_rel + 1;
+        let open_end = gt + 1;
         let open_tag = &xml[start..open_end];
 
         // Only match definition elements carrying Version="\d+" and a body (not self-closing refs).
@@ -764,12 +820,12 @@ fn reconstruct_positional_classes(xml: &str) -> NleResult<(String, BTreeMap<Stri
             continue;
         }
 
-        let Some(close_rel) = xml[open_end..].find(CLOSE_TAG) else {
+        let Some(close_pos) = find_outside_comment_or_cdata(xml, open_end, CLOSE_TAG) else {
             return Err(NleError::Xml(format!(
                 "Unclosed <{TAG}> definition starting at byte {start}"
             )));
         };
-        let region_end = open_end + close_rel + CLOSE_TAG.len();
+        let region_end = close_pos + CLOSE_TAG.len();
         let region = &xml[start..region_end];
 
         // Copy untouched bytes before this element.
@@ -819,11 +875,11 @@ fn verify_downgraded_xml(xml: &str, want_version: u32, reinserted: bool) -> NleR
             "Verification failed: output <Project> version is {got}, expected {want_version}"
         )));
     }
-    let (re_xml, stats) = reconstruct_positional_classes(xml)
-        .map_err(|e| NleError::Xml(format!("Verification re-parse failed: {e}")))?;
     if !reinserted {
         return Ok(());
     }
+    let (re_xml, stats) = reconstruct_positional_classes(xml)
+        .map_err(|e| NleError::Xml(format!("Verification re-parse failed: {e}")))?;
     let still_missing: Vec<String> = stats
         .iter()
         .filter(|(_, count)| **count > 0)
@@ -866,6 +922,11 @@ fn resolve_target_version(
         ));
     }
     if let Some(target) = requested {
+        if target == 0 {
+            return Err(ResolveTargetError::Other(NleError::InvalidFormat(
+                "Target Premiere Pro schema version must be >= 1".into(),
+            )));
+        }
         if target >= source_version {
             return Err(ResolveTargetError::NotOlder {
                 target,
@@ -972,7 +1033,7 @@ pub fn downgrade_prproj_file(
     target_version: Option<u32>,
     overwrite: bool,
 ) -> NleResult<PrprojDowngradeReport> {
-    if !overwrite && dst.exists() {
+    if !overwrite && dst.symlink_metadata().is_ok() {
         return Err(NleError::Io(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!("Output file '{}' already exists", dst.display()),
@@ -981,7 +1042,17 @@ pub fn downgrade_prproj_file(
     let xml_bytes = read_maybe_gzip_bounded(src, MAX_PRPROJ_XML_BYTES, ".prproj file")?;
     let xml = String::from_utf8(xml_bytes)
         .map_err(|e| NleError::InvalidFormat(format!(".prproj is not valid UTF-8 XML: {e}")))?;
-    let downgraded = downgrade_prproj_xml(&xml, target_version)?;
+    write_downgraded_prproj_xml(src, dst, &xml, target_version, overwrite)
+}
+
+fn write_downgraded_prproj_xml(
+    src: &Path,
+    dst: &Path,
+    xml: &str,
+    target_version: Option<u32>,
+    overwrite: bool,
+) -> NleResult<PrprojDowngradeReport> {
+    let downgraded = downgrade_prproj_xml(xml, target_version)?;
 
     if let Some(parent) = dst.parent()
         && !parent.as_os_str().is_empty()
@@ -1049,7 +1120,7 @@ struct RawProdsetVersions {
 fn decode_prodset_bytes(raw: &[u8]) -> NleResult<(String, bool)> {
     let (utf16_slice, is_utf16) = if raw.len() >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
         (&raw[2..], true)
-    } else if raw.len() >= 2 && raw[0] == b'{' && raw[1] == 0x00 {
+    } else if raw.len() >= 2 && raw[1] == 0x00 && (raw[0] == b'{' || raw[0].is_ascii_whitespace()) {
         (raw, true)
     } else {
         (raw, false)
@@ -1304,7 +1375,7 @@ pub fn downgrade_prodset_file(
     target_version: Option<u32>,
     overwrite: bool,
 ) -> NleResult<ProdsetDowngradeReport> {
-    if !overwrite && dst.exists() {
+    if !overwrite && dst.symlink_metadata().is_ok() {
         return Err(NleError::Io(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!("Output file '{}' already exists", dst.display()),
@@ -1348,7 +1419,7 @@ pub fn downgrade_production_dir(
     };
     check_production_target_version(target)?;
 
-    if dst_dir.exists() {
+    if dst_dir.symlink_metadata().is_ok() {
         return Err(NleError::Io(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!(
@@ -1358,29 +1429,49 @@ pub fn downgrade_production_dir(
         )));
     }
 
-    // Refuse creating dst_dir inside src_dir (would cause recursive copy).
-    let canon_src = fs::canonicalize(src_dir)?;
-    if let Some(dst_parent) = dst_dir.parent() {
-        let resolved_parent = if dst_parent.as_os_str().is_empty() {
-            std::env::current_dir()?
-        } else {
-            fs::create_dir_all(dst_parent)?;
-            fs::canonicalize(dst_parent)?
-        };
-        if resolved_parent.starts_with(&canon_src) {
-            return Err(NleError::InvalidFormat(
-                "Output Production folder cannot be created inside the source Production folder."
-                    .into(),
-            ));
-        }
-    }
-
     let dst_folder_name = dst_dir
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or_else(|| NleError::InvalidFormat("Output Production folder has no valid name".into()))?
         .to_string();
     let renamed_prodset_name = format!("{dst_folder_name}.prodset");
+
+    // Refuse creating dst_dir inside src_dir (would cause recursive copy) BEFORE creating any parent dirs.
+    let canon_src = fs::canonicalize(src_dir)?;
+    if let Some(dst_parent) = dst_dir.parent() {
+        let nearest_existing = if dst_parent.as_os_str().is_empty() {
+            std::env::current_dir()?
+        } else {
+            let mut probe = dst_parent;
+            while !probe.as_os_str().is_empty() && probe.symlink_metadata().is_err() {
+                probe = match probe.parent() {
+                    Some(p) => p,
+                    None => break,
+                };
+            }
+            if probe.as_os_str().is_empty() {
+                std::env::current_dir()?
+            } else {
+                fs::canonicalize(probe)?
+            }
+        };
+        if nearest_existing.starts_with(&canon_src) {
+            return Err(NleError::InvalidFormat(
+                "Output Production folder cannot be created inside the source Production folder."
+                    .into(),
+            ));
+        }
+        if !dst_parent.as_os_str().is_empty() {
+            fs::create_dir_all(dst_parent)?;
+            let resolved_parent = fs::canonicalize(dst_parent)?;
+            if resolved_parent.starts_with(&canon_src) {
+                return Err(NleError::InvalidFormat(
+                    "Output Production folder cannot be created inside the source Production folder."
+                        .into(),
+                ));
+            }
+        }
+    }
 
     fs::create_dir(dst_dir)?;
 
@@ -1443,8 +1534,23 @@ struct ProductionWalkState {
 }
 
 fn walk_production_dir(dir: &Path, state: &mut ProductionWalkState) -> NleResult<()> {
-    let mut entries: Vec<fs::DirEntry> = match fs::read_dir(dir) {
-        Ok(rd) => rd.filter_map(|e| e.ok()).collect(),
+    let mut entries: Vec<fs::DirEntry> = Vec::new();
+    match fs::read_dir(dir) {
+        Ok(rd) => {
+            for item in rd {
+                match item {
+                    Ok(e) => entries.push(e),
+                    Err(err) => {
+                        let rel = dir
+                            .strip_prefix(&state.src_root)
+                            .unwrap_or(dir)
+                            .to_string_lossy()
+                            .into_owned();
+                        state.failures.push(format!("{rel}: {err}"));
+                    }
+                }
+            }
+        }
         Err(err) => {
             let rel = dir
                 .strip_prefix(&state.src_root)
@@ -1454,7 +1560,7 @@ fn walk_production_dir(dir: &Path, state: &mut ProductionWalkState) -> NleResult
             state.failures.push(format!("{rel}: {err}"));
             return Ok(());
         }
-    };
+    }
     entries.sort_by_key(|e| e.file_name());
 
     for entry in entries {
@@ -1479,9 +1585,16 @@ fn walk_production_dir(dir: &Path, state: &mut ProductionWalkState) -> NleResult
         };
 
         if file_type.is_symlink() {
+            if !nle_core::local_media_probe_allowed(&src_path) {
+                state.warnings.push(format!(
+                    "Skipped symlink '{rel_display}' (target is outside allowed root directories)"
+                ));
+                continue;
+            }
             match fs::read_link(&src_path) {
                 Ok(link_target) => {
-                    if let Err(err) = recreate_symlink(&link_target, &dst_path) {
+                    let is_dir = fs::metadata(&src_path).map(|m| m.is_dir()).unwrap_or(false);
+                    if let Err(err) = recreate_symlink(&link_target, &dst_path, is_dir) {
                         state.failures.push(format!("{rel_display}: {err}"));
                     } else {
                         state.symlinks_recreated += 1;
@@ -1516,27 +1629,50 @@ fn walk_production_dir(dir: &Path, state: &mut ProductionWalkState) -> NleResult
 
         match ext.as_str() {
             "prodset" => {
-                match downgrade_prodset_file(&src_path, &dst_path, Some(state.target_version), false)
-                {
-                    Ok(rep) => {
-                        state.warnings.extend(rep.warnings);
+                let copy_unchanged = src_path != state.top_prodset
+                    && detect_prodset_version_file(&src_path)
+                        .is_ok_and(|info| info.project_version <= state.target_version);
+                if copy_unchanged {
+                    if let Err(err) = copy_file_exclusive(&src_path, &dst_path) {
+                        state.failures.push(format!("{rel_display}: {err}"));
+                    } else {
+                        state.other_files_copied += 1;
                     }
-                    Err(err) => state.failures.push(format!("{rel_display}: {err}")),
+                } else {
+                    match downgrade_prodset_file(
+                        &src_path,
+                        &dst_path,
+                        Some(state.target_version),
+                        false,
+                    ) {
+                        Ok(rep) => {
+                            state.warnings.extend(rep.warnings);
+                        }
+                        Err(err) => state.failures.push(format!("{rel_display}: {err}")),
+                    }
                 }
             }
             "prproj" => {
-                match detect_prproj_version_file(&src_path) {
-                    Ok(src_ver) if src_ver <= state.target_version => {
+                match read_maybe_gzip_bounded(&src_path, MAX_PRPROJ_XML_BYTES, ".prproj file")
+                    .and_then(|bytes| {
+                        String::from_utf8(bytes).map_err(|e| {
+                            NleError::InvalidFormat(format!(".prproj is not valid UTF-8 XML: {e}"))
+                        })
+                    })
+                    .and_then(|xml| detect_prproj_version_from_xml(&xml).map(|v| (v, xml)))
+                {
+                    Ok((src_ver, _)) if src_ver <= state.target_version => {
                         if let Err(err) = copy_file_exclusive(&src_path, &dst_path) {
                             state.failures.push(format!("{rel_display}: {err}"));
                         } else {
                             state.projects_copied_unchanged += 1;
                         }
                     }
-                    Ok(_) => {
-                        match downgrade_prproj_file(
+                    Ok((_, xml)) => {
+                        match write_downgraded_prproj_xml(
                             &src_path,
                             &dst_path,
+                            &xml,
                             Some(state.target_version),
                             false,
                         ) {
@@ -1580,14 +1716,15 @@ fn copy_file_exclusive(src: &Path, dst: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn recreate_symlink(target: &Path, dst: &Path) -> io::Result<()> {
+fn recreate_symlink(target: &Path, dst: &Path, is_dir: bool) -> io::Result<()> {
     #[cfg(unix)]
     {
+        let _ = is_dir;
         std::os::unix::fs::symlink(target, dst)
     }
     #[cfg(windows)]
     {
-        if target.is_dir() {
+        if is_dir {
             std::os::windows::fs::symlink_dir(target, dst)
         } else {
             std::os::windows::fs::symlink_file(target, dst)
@@ -1595,7 +1732,7 @@ fn recreate_symlink(target: &Path, dst: &Path) -> io::Result<()> {
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (target, dst);
+        let _ = (target, dst, is_dir);
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "Symlink recreation is not supported on this platform",
@@ -1696,12 +1833,12 @@ fn unique_sibling_path(
         dir.join(format!("{fitted}{tail}"))
     };
     let first = candidate("");
-    if !first.exists() {
+    if first.symlink_metadata().is_err() {
         return first;
     }
     for n in 1u32.. {
         let next = candidate(&format!("-{n}"));
-        if !next.exists() {
+        if next.symlink_metadata().is_err() {
             return next;
         }
     }
@@ -1876,12 +2013,6 @@ fn start_keyframe_scalar(param: Node<'_, '_>) -> Option<f64> {
     val.parse::<f64>().ok()
 }
 
-fn start_keyframe_int(param: Node<'_, '_>) -> Option<i64> {
-    let raw = direct_child_text(param, "StartKeyframe")?;
-    let val = raw.split(',').nth(1)?.trim();
-    val.parse::<i64>().ok()
-}
-
 fn param_has_non_empty_blob_or_keyframes(param: Node<'_, '_>) -> bool {
     if direct_child_text(param, "Keyframes").is_some() {
         return true;
@@ -1935,7 +2066,12 @@ fn tally_prproj_xml_features(xml: &str, count_sparse_bounds: bool) -> NleResult<
         let tag = node.tag_name().name();
 
         // 1. Sparse VideoComponentParam bounds + non-zero intrinsic Motion Crop
-        if tag == "VideoComponentParam" && node.attribute("Version").is_some() {
+        if tag == "VideoComponentParam"
+            && node
+                .attribute("Version")
+                .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+            && node.has_children()
+        {
             if count_sparse_bounds {
                 let mut has_lower = false;
                 let mut has_upper = false;
@@ -1985,7 +2121,8 @@ fn tally_prproj_xml_features(xml: &str, count_sparse_bounds: bool) -> NleResult<
                 for pref in collect_component_param_refs(node) {
                     if let Some(&pnode) = params_by_id.get(pref)
                         && direct_child_text(pnode, "ParameterID") == Some("22")
-                        && start_keyframe_int(pnode) == Some(4)
+                        && start_keyframe_scalar(pnode)
+                            .is_some_and(|v| v.is_finite() && v.round() as i64 == 4)
                     {
                         is_object_mask = true;
                         break;
@@ -2008,13 +2145,13 @@ fn tally_prproj_xml_features(xml: &str, count_sparse_bounds: bool) -> NleResult<
                 tallies.essential_graphics += 1;
             } else if lower == "ae.adbe lumetri" {
                 tallies.lumetri_count += 1;
-                // Check for selective Hue/Sat/Luma curves (ParameterID 40..=44) or Color Wheels (47)
+                // Check for selective Hue/Sat/Luma curves (ParameterID 40..=44, 106, 108, 110, 112) or Color Wheels (47)
                 let mut has_curves_or_wheels = false;
                 for pref in collect_component_param_refs(node) {
                     if let Some(&pnode) = params_by_id.get(pref)
                         && let Some(pid) = direct_child_text(pnode, "ParameterID")
                             .and_then(|s| s.parse::<u32>().ok())
-                        && matches!(pid, 40..=44 | 47)
+                        && matches!(pid, 40..=44 | 47 | 106 | 108 | 110 | 112)
                         && param_has_non_empty_blob_or_keyframes(pnode)
                     {
                         has_curves_or_wheels = true;
@@ -2961,5 +3098,35 @@ mod tests {
         assert!(p14.loss_count >= 7);
         assert!(p14.partial_count >= 2);
         assert_eq!(p14.auto_handled_count, 1);
+    }
+
+    #[test]
+    fn downgrade_ignores_comments_cdata_and_rejects_zero_or_nested_dst() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<PremiereData Version="3">
+    <!-- <Project ObjectID="1" Version="45" /> -->
+    <Project ObjectID="1" ClassID="62ad66dd-0dcd-42da-a660-6d8fbde94876" Version="45">
+        <Note><![CDATA[<Project ObjectID="1" Version="45"> > ]]></Note>
+    </Project>
+    <VideoComponentParam ObjectID="10" ClassID="fe47129e-6c94-4fc0-95d5-c056a517aaf3" Version="9">
+        <Name>Opacity</Name>
+        <ParameterID>1</ParameterID>
+    </VideoComponentParam>
+</PremiereData>"#;
+        assert!(downgrade_prproj_xml(xml, Some(0)).is_err());
+        let res = downgrade_prproj_xml(xml, Some(43)).expect("downgrade with comment & cdata");
+        assert_eq!(res.target_version, 43);
+        assert!(res.xml.contains("<![CDATA[<Project ObjectID=\"1\" Version=\"45\"> > ]]>"));
+
+        // Nested dst_dir inside src_dir must fail WITHOUT creating subdirectories inside src_dir.
+        let src = std::env::temp_dir().join("aagedal_prod_nested_dst_test");
+        let _ = fs::remove_dir_all(&src);
+        fs::create_dir_all(&src).unwrap();
+        let prodset_json = r#"{"mMinCompatibleProjectVersion":45,"mProjectVersion":45}"#;
+        fs::write(src.join("Show.prodset"), prodset_json).unwrap();
+        let nested_dst = src.join("sub_should_not_exist").join("out");
+        assert!(downgrade_production_dir(&src, &nested_dst, Some(43)).is_err());
+        assert!(!src.join("sub_should_not_exist").exists());
+        let _ = fs::remove_dir_all(&src);
     }
 }

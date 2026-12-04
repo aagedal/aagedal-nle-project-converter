@@ -35,11 +35,14 @@ const SAFE_XML_OPTIONS: ParsingOptions = ParsingOptions {
     nodes_limit: 4_000_000,
 };
 
+fn prepare_resolve_xml_safe(raw: &str) -> Option<String> {
+    let sanitized = sanitize_resolve_xml(raw);
+    nle_core::strip_safe_xml_doctype(&sanitized)
+        .ok()
+        .map(std::borrow::Cow::into_owned)
+}
+
 fn parse_resolve_xml_safe(xml: &str) -> Option<Document<'_>> {
-    // Callers pass an owned sanitized string; validate nesting depth & DTD before parsing.
-    if nle_core::strip_safe_xml_doctype(xml).is_err() {
-        return None;
-    }
     Document::parse_with_options(xml, SAFE_XML_OPTIONS).ok()
 }
 use std::collections::{BTreeMap, HashMap};
@@ -115,9 +118,10 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
     let mut clip_markers_by_id: HashMap<String, Vec<Marker>> = HashMap::new();
     let mut clip_color_by_id: HashMap<String, u32> = HashMap::new();
     let mut media_meta_by_info_id: HashMap<String, MediaMetadataPair> = HashMap::new();
-    if let Some(proj_xml) = members.get("project.xml") {
-        let sanitized = sanitize_resolve_xml(proj_xml);
-        if let Some(doc) = parse_resolve_xml_safe(&sanitized) {
+    if let Some(proj_xml) = members.get("project.xml")
+        && let Some(sanitized) = prepare_resolve_xml_safe(proj_xml)
+        && let Some(doc) = parse_resolve_xml_safe(&sanitized)
+    {
             for node in doc.root_element().descendants().filter(|n| n.is_element()) {
                 match node.tag_name().name() {
                     "Sm2SequenceLockableBlob" => {
@@ -180,7 +184,6 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
                     _ => {}
                 }
             }
-        }
     }
 
     struct SeqMeta {
@@ -206,7 +209,9 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
         if !member_name.starts_with("MediaPool/") || !member_name.ends_with("MpFolder.xml") {
             continue;
         }
-        let sanitized = sanitize_resolve_xml(xml);
+        let Some(sanitized) = prepare_resolve_xml_safe(xml) else {
+            continue;
+        };
         let Some(doc) = parse_resolve_xml_safe(&sanitized) else {
             continue;
         };
@@ -258,11 +263,11 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
                         let mark_in = child_text(node, "MarkInVideo")
                             .or_else(|| child_text(node, "MarkInAudio"))
                             .and_then(|s| s.trim().parse::<i64>().ok())
-                            .map(|v| (v - start_tc_frame).max(0));
+                            .map(|v| v.saturating_sub(start_tc_frame).max(0));
                         let mark_out = child_text(node, "MarkOutVideo")
                             .or_else(|| child_text(node, "MarkOutAudio"))
                             .and_then(|s| s.trim().parse::<i64>().ok())
-                            .map(|v| (v - start_tc_frame + 1).max(0));
+                            .map(|v| v.saturating_sub(start_tc_frame).saturating_add(1).max(0));
                         let fairlight = child_text(seq_el, "FieldsBlob")
                             .and_then(|h| hex_decode(&h).ok())
                             .and_then(|b| decode_fairlight_mixer(&b));
@@ -364,7 +369,8 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
                             audio_codec = decode_bt_clip_codec(&clip_hex);
                         }
                         if let Some(tracks_hex) = child_text(bai, "TracksBA") {
-                            let (streams, ch, sr, t_codec) = decode_bt_audio_tracks(&tracks_hex);
+                            let (streams, ch, sr, t_codec, a_dur_samples, a_start_sec) =
+                                decode_bt_audio_tracks(&tracks_hex);
                             audio_stream_channels = streams;
                             if let Some(c) = ch {
                                 audio_channels = c;
@@ -374,6 +380,24 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
                             }
                             if audio_codec.is_none() {
                                 audio_codec = t_codec;
+                            }
+                            if duration_frames == 0
+                                && let (Some(samples), Some(rate)) = (a_dur_samples, sr)
+                                && samples > 0
+                                && rate > 0
+                                && asset_fps.as_f64() > 0.0
+                            {
+                                duration_frames = ((samples as f64 / rate as f64)
+                                    * asset_fps.as_f64())
+                                .round() as i64;
+                            }
+                            if source_tc_frame == 0
+                                && let Some(st_sec) = a_start_sec
+                                && st_sec.is_finite()
+                                && st_sec > 0.0
+                                && asset_fps.as_f64() > 0.0
+                            {
+                                source_tc_frame = (st_sec * asset_fps.as_f64()).round() as i64;
                             }
                         }
                     }
@@ -485,7 +509,9 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
         if !member_name.starts_with("SeqContainer/") {
             continue;
         }
-        let sanitized = sanitize_resolve_xml(xml);
+        let Some(sanitized) = prepare_resolve_xml_safe(xml) else {
+            continue;
+        };
         let Some(doc) = parse_resolve_xml_safe(&sanitized) else {
             continue;
         };
@@ -711,7 +737,7 @@ fn parse_resolve_tracks(
                         .and_then(|s| s.trim().parse::<i64>().ok())
                         .unwrap_or(0);
                     if dur > 0 {
-                        let start = (raw_start - start_tc_frame).max(0);
+                        let start = raw_start.saturating_sub(start_tc_frame).max(0);
                         let ptype = child_text(tnode, "PrettyType")
                             .filter(|s| !s.is_empty())
                             .or_else(|| child_text(tnode, "Name").filter(|s| !s.is_empty()))
@@ -728,7 +754,7 @@ fn parse_resolve_tracks(
                             name: ptype.clone(),
                             effect_id: ptype,
                             start_frame: start,
-                            end_frame: start + dur,
+                            end_frame: start.saturating_add(dur),
                             alignment,
                         });
                     }
@@ -749,7 +775,7 @@ fn parse_resolve_tracks(
                         .and_then(|s| s.trim().parse::<i64>().ok())
                         .unwrap_or(0);
                     if dur > 0 {
-                        let start = (raw_start - start_tc_frame).max(0);
+                        let start = raw_start.saturating_sub(start_tc_frame).max(0);
                         let g_db_id = gnode.attribute("DbId").unwrap_or("").to_string();
                         let g_name = child_text(gnode, "Name")
                             .filter(|s| !s.is_empty())
@@ -806,7 +832,7 @@ fn parse_resolve_tracks(
                                 media_kind: MediaKind::Video,
                                 source_kind: ClipSourceKind::Title,
                                 start_frame: start,
-                                end_frame: start + dur,
+                                end_frame: start.saturating_add(dur),
                                 source_in_frame: 0,
                                 source_out_frame: dur,
                                 source_fps: seq_fps,
@@ -933,11 +959,11 @@ fn parse_resolve_tracks(
                     freeze_hold_sec
                 {
                     let h = (hold_sec * clip_fps.as_f64()).round() as i64;
-                    (h, h + dur.max(1))
+                    (h, h.saturating_add(dur.max(1)))
                 } else if let Some((s_min, s_max)) = sliced_source_range {
                     let s_in = (s_min.max(0.0) * clip_fps.as_f64()).round() as i64;
-                    let s_out =
-                        ((s_max.max(s_min) * clip_fps.as_f64()).round() as i64).max(s_in + 1);
+                    let s_out = ((s_max.max(s_min) * clip_fps.as_f64()).round() as i64)
+                        .max(s_in.saturating_add(1));
                     (s_in, s_out)
                 } else if let Some(first_kf) = speed_keyframes.first() {
                     let s_in = (first_kf.source_sec.max(0.0) * clip_fps.as_f64()).round() as i64;
@@ -945,7 +971,8 @@ fn parse_resolve_tracks(
                         .iter()
                         .map(|k| k.source_sec)
                         .fold(first_kf.source_sec, f64::max);
-                    let s_out = ((s_max.max(0.0) * clip_fps.as_f64()).round() as i64).max(s_in + 1);
+                    let s_out = ((s_max.max(0.0) * clip_fps.as_f64()).round() as i64)
+                        .max(s_in.saturating_add(1));
                     (s_in, s_out)
                 } else {
                     let fps_ratio = if seq_fps.as_f64() > 0.0
@@ -1330,7 +1357,7 @@ fn parse_resolve_subtitle_tracks(root: Node<'_, '_>, start_tc_frame: i64) -> Vec
                 if dur <= 0 {
                     continue;
                 }
-                let start = (raw_start - start_tc_frame).max(0);
+                let start = raw_start.saturating_sub(start_tc_frame).max(0);
                 let g_flags: u32 = child_text(gnode, "Flags")
                     .and_then(|s| s.trim().parse().ok())
                     .unwrap_or(0);
@@ -1575,17 +1602,28 @@ fn decode_bt_radiometry(hex: &str) -> (AlphaMode, DataLevels, Option<u16>) {
     (alpha_mode, data_levels, rotation_deg)
 }
 
-fn decode_bt_audio_tracks(hex: &str) -> (Vec<u32>, Option<u32>, Option<u32>, Option<String>) {
+type BtAudioTracksDecoded = (
+    Vec<u32>,
+    Option<u32>,
+    Option<u32>,
+    Option<String>,
+    Option<i64>,
+    Option<f64>,
+);
+
+fn decode_bt_audio_tracks(hex: &str) -> BtAudioTracksDecoded {
     let Ok(raw) = hex_decode(hex) else {
-        return (Vec::new(), None, None, None);
+        return (Vec::new(), None, None, None, None, None);
     };
     let Ok(phys) = decode_keyed_fields(&raw) else {
-        return (Vec::new(), None, None, None);
+        return (Vec::new(), None, None, None, None, None);
     };
     let mut indexed_streams: Vec<(u32, u32)> = Vec::new();
     let mut total_channels: u32 = 0;
     let mut sample_rate = None;
     let mut codec_name = None;
+    let mut duration_samples = None;
+    let mut start_time_sec = None;
     for (track_key, _, track_raw) in phys {
         if let Ok(tfields) = decode_keyed_fields(&track_raw) {
             let mut idx_track = track_key.trim().parse::<u32>().unwrap_or(u32::MAX);
@@ -1606,6 +1644,18 @@ fn decode_bt_audio_tracks(hex: &str) -> (Vec<u32>, Option<u32>, Option<u32>, Opt
                         let r = u32::from_be_bytes(v[0..4].try_into().unwrap());
                         if r > 0 && sample_rate.is_none() {
                             sample_rate = Some(r);
+                        }
+                    }
+                    "Duration" if kind == 4 && v.len() >= 8 => {
+                        let d = i64::from_be_bytes(v[0..8].try_into().unwrap());
+                        if d > 0 && duration_samples.is_none() {
+                            duration_samples = Some(d);
+                        }
+                    }
+                    "StartTime" if kind == 6 && v.len() >= 8 => {
+                        let st = f64::from_be_bytes(v[0..8].try_into().unwrap());
+                        if st.is_finite() && st >= 0.0 && start_time_sec.is_none() {
+                            start_time_sec = Some(st);
                         }
                     }
                     "CodecName" if kind == 10 => {
@@ -1629,7 +1679,14 @@ fn decode_bt_audio_tracks(hex: &str) -> (Vec<u32>, Option<u32>, Option<u32>, Opt
     indexed_streams.sort_by_key(|(idx, _)| *idx);
     let stream_channels: Vec<u32> = indexed_streams.into_iter().map(|(_, c)| c).collect();
     let channels = (total_channels > 0).then_some(total_channels);
-    (stream_channels, channels, sample_rate, codec_name)
+    (
+        stream_channels,
+        channels,
+        sample_rate,
+        codec_name,
+        duration_samples,
+        start_time_sec,
+    )
 }
 
 fn decode_bt_clip_path_bytes(raw: &[u8]) -> Option<String> {
@@ -2010,7 +2067,7 @@ fn trim_scalar_curve_to_clip(
     if pts.is_empty() {
         return Vec::new();
     }
-    let out_frame = in_frame + dur_frames.max(1);
+    let out_frame = in_frame.saturating_add(dur_frames.max(1));
     let mut clipped: Vec<(i64, f64)> = Vec::new();
     let has_before = pts.first().is_some_and(|(f, _)| *f < in_frame);
     let has_after = pts.last().is_some_and(|(f, _)| *f > out_frame);
@@ -2034,7 +2091,7 @@ fn trim_scalar_curve_to_clip(
     clipped
         .into_iter()
         .map(|(f, v)| ScalarKeyframe {
-            time_sec: ((f - in_frame) as f64 / fps.max(1.0)).max(0.0),
+            time_sec: (f.saturating_sub(in_frame) as f64 / fps.max(1.0)).max(0.0),
             value: v,
         })
         .collect()
@@ -2050,7 +2107,7 @@ fn trim_point_curve_to_clip(
     if pts.is_empty() {
         return Vec::new();
     }
-    let out_frame = in_frame + dur_frames.max(1);
+    let out_frame = in_frame.saturating_add(dur_frames.max(1));
     let mut clipped: Vec<(i64, f64, f64)> = Vec::new();
     let has_before = pts.first().is_some_and(|(f, _, _)| *f < in_frame);
     let has_after = pts.last().is_some_and(|(f, _, _)| *f > out_frame);
@@ -2077,7 +2134,7 @@ fn trim_point_curve_to_clip(
     clipped
         .into_iter()
         .map(|(f, x, y)| PointKeyframe {
-            time_sec: ((f - in_frame) as f64 / fps.max(1.0)).max(0.0),
+            time_sec: (f.saturating_sub(in_frame) as f64 / fps.max(1.0)).max(0.0),
             x,
             y,
         })

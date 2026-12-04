@@ -110,6 +110,7 @@ struct MediaLinkCacheKey {
     tab: MediaLinkTab,
     status_filter: MediaStatusFilter,
     timeline_filter: MediaTimelineFilter,
+    selected_seq_ids: Vec<String>,
     search_query: String,
     rules: Vec<(String, String, RelinkTarget)>,
 }
@@ -494,6 +495,7 @@ pub struct ConverterApp {
     capcut_scan_epoch: u64,
     capcut_projects: Vec<backend::CapCutProjectEntry>,
     capcut_searched_roots: Vec<PathBuf>,
+    capcut_first_existing_root: Option<PathBuf>,
     capcut_custom_root: Option<PathBuf>,
     capcut_search_input: Entity<InputState>,
     media_link_tab: MediaLinkTab,
@@ -506,6 +508,7 @@ pub struct ConverterApp {
     media_rule_stats: Vec<backend::RelinkRuleStats>,
     media_verify_epoch: u64,
     media_verifying: bool,
+    media_folder_dialog_open: bool,
     media_folder_scanning: bool,
     media_folder_scan_epoch: u64,
     media_relink_feedback: Option<(PillTone, String)>,
@@ -812,6 +815,7 @@ impl ConverterApp {
             capcut_scan_epoch: 0,
             capcut_projects: Vec::new(),
             capcut_searched_roots: Vec::new(),
+            capcut_first_existing_root: None,
             capcut_custom_root: None,
             capcut_search_input,
             media_link_tab: MediaLinkTab::HiRes,
@@ -824,6 +828,7 @@ impl ConverterApp {
             media_rule_stats: Vec::new(),
             media_verify_epoch: 0,
             media_verifying: false,
+            media_folder_dialog_open: false,
             media_folder_scanning: false,
             media_folder_scan_epoch: 0,
             media_relink_feedback: None,
@@ -1143,30 +1148,32 @@ impl ConverterApp {
         cx: &mut Context<Self>,
     ) {
         let is_proxy = tab.is_proxy();
-        let mut keep_indices = Vec::new();
-        for (idx, row) in self.relink_rows.iter().enumerate() {
+        let opposite_target = if is_proxy {
+            RelinkTarget::HiRes
+        } else {
+            RelinkTarget::Proxy
+        };
+        let mut new_rows = Vec::with_capacity(self.relink_rows.len());
+        let mut new_subs = Vec::with_capacity(self.relink_subscriptions.len());
+        let old_rows = std::mem::take(&mut self.relink_rows);
+        let old_subs = std::mem::take(&mut self.relink_subscriptions);
+        for (mut row, sub) in old_rows.into_iter().zip(old_subs) {
             if !row.target.applies_to(is_proxy) {
-                keep_indices.push(idx);
+                new_rows.push(row);
+                new_subs.push(sub);
+            } else if row.target == RelinkTarget::All {
+                // Narrow `Both` rules to the other tab rather than deleting active rules there.
+                row.target = opposite_target;
+                new_rows.push(row);
+                new_subs.push(sub);
             }
         }
-        if keep_indices.is_empty() {
+        if new_rows.is_empty() {
             self.clear_relink_rows(window, cx);
             if let Some(first) = self.relink_rows.first_mut() {
                 first.target = tab.default_target();
             }
             return;
-        }
-        let mut new_rows = Vec::with_capacity(keep_indices.len());
-        let mut new_subs = Vec::with_capacity(keep_indices.len());
-        let old_rows = std::mem::take(&mut self.relink_rows);
-        let old_subs = std::mem::take(&mut self.relink_subscriptions);
-        for (idx, (row, sub)) in old_rows.into_iter().zip(old_subs).enumerate() {
-            if !row.target.applies_to(is_proxy) {
-                new_rows.push(row);
-                new_subs.push(sub);
-            } else {
-                let _ = idx;
-            }
         }
         self.relink_rows = new_rows;
         self.relink_subscriptions = new_subs;
@@ -1528,7 +1535,7 @@ impl ConverterApp {
     }
 
     fn on_search_folder_for_media(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.media_folder_scanning {
+        if self.media_folder_scanning || self.media_folder_dialog_open {
             return;
         }
         let Some(loaded) = self.loaded.as_ref() else {
@@ -1540,36 +1547,18 @@ impl ConverterApp {
         let target = tab.default_target();
         let kind_label = if is_proxy { "proxy" } else { "HiRes" };
 
-        // Gather all currently missing items for the active tab (HiRes vs Proxies) and already-linked paths.
-        let mut missing_items: Vec<(String, String)> = Vec::new();
-        let mut already_linked_paths: Vec<String> = Vec::new();
-        for m in &loaded.inspection.media_preview {
+        let has_missing = loaded.inspection.media_preview.iter().any(|m| {
             if is_proxy {
-                let Some(ppath) = m.proxy_path.as_ref().filter(|p| !p.trim().is_empty()) else {
-                    continue;
-                };
-                let exists = self
-                    .proxy_effective_status(m)
-                    .map(|(_, ok)| ok)
-                    .unwrap_or(m.proxy_exists_on_disk);
-                if exists {
-                    already_linked_paths.push(ppath.clone());
-                } else {
-                    missing_items.push((m.id.clone(), ppath.clone()));
-                }
+                m.proxy_path.as_ref().is_some_and(|p| !p.trim().is_empty())
+                    && !self
+                        .proxy_effective_status(m)
+                        .map(|(_, ok)| ok)
+                        .unwrap_or(m.proxy_exists_on_disk)
             } else {
-                if m.path.trim().is_empty() {
-                    continue;
-                }
-                let (_, exists) = self.media_effective_status(m);
-                if exists {
-                    already_linked_paths.push(m.path.clone());
-                } else {
-                    missing_items.push((m.id.clone(), m.path.clone()));
-                }
+                !m.path.trim().is_empty() && !self.media_effective_status(m).1
             }
-        }
-        if missing_items.is_empty() {
+        });
+        if !has_missing {
             self.media_relink_feedback = Some((
                 PillTone::Green,
                 if is_proxy {
@@ -1593,6 +1582,7 @@ impl ConverterApp {
                 (!v.is_empty()).then(|| PathBuf::from(v))
             })
             .or_else(|| self.current_settings(cx).last_dir_path());
+        self.media_folder_dialog_open = true;
 
         cx.spawn_in(window, async move |this, cx| {
             let valid_dir = cx
@@ -1618,7 +1608,11 @@ impl ConverterApp {
             if let Some(dir) = valid_dir {
                 dialog = dialog.set_directory(dir);
             }
-            let Some(handle) = dialog.pick_folder().await else {
+            let handle_opt = dialog.pick_folder().await;
+            let Some(handle) = handle_opt else {
+                let _ = this.update(cx, |this, _| {
+                    this.media_folder_dialog_open = false;
+                });
                 return;
             };
             let picked_dir = handle.path().to_path_buf();
@@ -1628,12 +1622,57 @@ impl ConverterApp {
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string)
                 .unwrap_or_else(|| picked_dir.to_string_lossy().into_owned());
-            let missing_count = missing_items.len();
 
-            let scan_epoch = match this.update(cx, |this, cx| {
-                if this.project_epoch != epoch {
+            // Snapshot missing/linked items *after* the folder dialog returns so any relink edits
+            // made while the dialog was open are reflected accurately.
+            let scan_prep = match this.update(cx, |this, cx| {
+                this.media_folder_dialog_open = false;
+                if this.project_epoch != epoch || this.media_folder_scanning {
                     return None;
                 }
+                let loaded = this.loaded.as_ref()?;
+                let mut missing_items: Vec<(String, String)> = Vec::new();
+                let mut already_linked_paths: Vec<String> = Vec::new();
+                for m in &loaded.inspection.media_preview {
+                    if is_proxy {
+                        let Some(ppath) = m.proxy_path.as_ref().filter(|p| !p.trim().is_empty())
+                        else {
+                            continue;
+                        };
+                        let exists = this
+                            .proxy_effective_status(m)
+                            .map(|(_, ok)| ok)
+                            .unwrap_or(m.proxy_exists_on_disk);
+                        if exists {
+                            already_linked_paths.push(ppath.clone());
+                        } else {
+                            missing_items.push((m.id.clone(), ppath.clone()));
+                        }
+                    } else {
+                        if m.path.trim().is_empty() {
+                            continue;
+                        }
+                        let (_, exists) = this.media_effective_status(m);
+                        if exists {
+                            already_linked_paths.push(m.path.clone());
+                        } else {
+                            missing_items.push((m.id.clone(), m.path.clone()));
+                        }
+                    }
+                }
+                if missing_items.is_empty() {
+                    this.media_relink_feedback = Some((
+                        PillTone::Green,
+                        if is_proxy {
+                            "All project proxy files are already linked on disk.".to_string()
+                        } else {
+                            "All project HiRes media files are already linked on disk.".to_string()
+                        },
+                    ));
+                    cx.notify();
+                    return None;
+                }
+                let missing_count = missing_items.len();
                 this.media_folder_scan_epoch = this.media_folder_scan_epoch.wrapping_add(1);
                 this.media_folder_scanning = true;
                 this.media_relink_feedback = Some((
@@ -1643,11 +1682,16 @@ impl ConverterApp {
                     ),
                 ));
                 cx.notify();
-                Some(this.media_folder_scan_epoch)
+                Some((
+                    this.media_folder_scan_epoch,
+                    missing_items,
+                    already_linked_paths,
+                ))
             }) {
-                Ok(Some(se)) => se,
+                Ok(Some(prep)) => prep,
                 _ => return,
             };
+            let (scan_epoch, missing_items, already_linked_paths) = scan_prep;
 
             let search_root = picked_dir.clone();
             let result = cx
@@ -1868,16 +1912,18 @@ impl ConverterApp {
         cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
-            let (searched_roots, projects) = cx
+            let (searched_roots, first_existing_root, projects) = cx
                 .background_executor()
                 .spawn(async move {
-                    if let Some(root) = custom_root {
+                    let (searched, projects) = if let Some(root) = custom_root {
                         let projects = backend::discover_capcut_projects_in_root(&root);
                         (vec![root], projects)
                     } else {
                         let res = backend::discover_local_capcut_projects();
                         (res.searched_roots, res.projects)
-                    }
+                    };
+                    let first_existing = searched.iter().find(|p| p.is_dir()).cloned();
+                    (searched, first_existing, projects)
                 })
                 .await;
 
@@ -1885,6 +1931,7 @@ impl ConverterApp {
                 if this.capcut_scan_epoch == epoch {
                     this.capcut_scanning = false;
                     this.capcut_searched_roots = searched_roots;
+                    this.capcut_first_existing_root = first_existing_root;
                     this.capcut_projects = projects;
                     cx.notify();
                 }
@@ -1924,6 +1971,9 @@ impl ConverterApp {
                 .await;
 
             let _ = this.update_in(cx, |this, window, cx| {
+                if this.busy {
+                    return;
+                }
                 if is_single_project {
                     this.show_capcut_overlay = false;
                     this.open_project_path(picked, window, cx);
@@ -1989,7 +2039,9 @@ impl ConverterApp {
         self.show_media_link_overlay = false;
         self.show_capcut_overlay = false;
         self.media_link_tab = MediaLinkTab::HiRes;
+        self.media_link_cache = None;
         self.media_status_filter = MediaStatusFilter::All;
+        self.media_timeline_filter = MediaTimelineFilter::All;
         self.media_relink_status.clear();
         self.media_proxy_relink_status.clear();
         self.media_rule_stats.clear();
@@ -2023,6 +2075,9 @@ impl ConverterApp {
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.effect_search_input
             .update(cx, |state, cx| state.set_value("", window, cx));
+        self.media_search_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.rebuild_media_timeline_select(window, cx);
         self.clear_relink_rows(window, cx);
         self.report = None;
         self.error_msg = None;
@@ -2147,7 +2202,9 @@ impl ConverterApp {
         self.show_media_link_overlay = false;
         self.show_capcut_overlay = false;
         self.media_link_tab = MediaLinkTab::HiRes;
+        self.media_link_cache = None;
         self.media_status_filter = MediaStatusFilter::All;
+        self.media_timeline_filter = MediaTimelineFilter::All;
         self.media_relink_status.clear();
         self.media_proxy_relink_status.clear();
         self.media_rule_stats.clear();
@@ -2225,11 +2282,26 @@ impl ConverterApp {
         self.show_media_link_overlay = false;
         self.show_capcut_overlay = false;
         self.media_link_tab = MediaLinkTab::HiRes;
+        self.media_link_cache = None;
+        self.media_status_filter = MediaStatusFilter::All;
+        self.media_timeline_filter = MediaTimelineFilter::All;
         self.media_relink_status.clear();
         self.media_proxy_relink_status.clear();
+        self.media_rule_stats.clear();
         self.media_verify_epoch = self.media_verify_epoch.wrapping_add(1);
         self.media_verifying = false;
+        self.media_folder_scan_epoch = self.media_folder_scan_epoch.wrapping_add(1);
+        self.media_folder_scanning = false;
+        self.media_relink_feedback = None;
         self.expanded_info.clear();
+        self.seq_search_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.effect_search_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.media_search_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.rebuild_media_timeline_select(window, cx);
+        self.clear_relink_rows(window, cx);
         self.error_msg = None;
         self.status_toast = None;
         self.active_page = ActivePage::Converter;
@@ -3253,7 +3325,7 @@ impl ConverterApp {
         cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
-            let output_opt: Option<PathBuf> = if is_folder {
+            let output_opt: Option<(PathBuf, PathBuf)> = if is_folder {
                 let default_parent = src_path.parent().map(Path::to_path_buf);
                 let valid_dir = cx
                     .background_executor()
@@ -3264,29 +3336,38 @@ impl ConverterApp {
                 if let Some(dir) = valid_dir {
                     dialog = dialog.set_directory(dir);
                 }
-                dialog.pick_folder().await.map(|h| {
+                if let Some(h) = dialog.pick_folder().await {
                     let parent = h.path().to_path_buf();
-                    let suggested = nle_pipeline::default_downgraded_production_dir(
-                        &src_path,
-                        Some(target_ver),
-                    );
-                    let folder_name = suggested
-                        .file_name()
-                        .map(|n| n.to_os_string())
-                        .unwrap_or_else(|| "Production_downgraded".into());
-                    let mut candidate = parent.join(&folder_name);
-                    if candidate.exists() {
-                        let base = folder_name.to_string_lossy();
-                        for n in 1u32.. {
-                            let next = parent.join(format!("{base}-{n}"));
-                            if !next.exists() {
-                                candidate = next;
-                                break;
+                    let src_for_dir = src_path.clone();
+                    let candidate = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let suggested = nle_pipeline::default_downgraded_production_dir(
+                                &src_for_dir,
+                                Some(target_ver),
+                            );
+                            let folder_name = suggested
+                                .file_name()
+                                .map(|n| n.to_os_string())
+                                .unwrap_or_else(|| "Production_downgraded".into());
+                            let mut candidate = parent.join(&folder_name);
+                            if candidate.symlink_metadata().is_ok() {
+                                let base = folder_name.to_string_lossy();
+                                for n in 1u32.. {
+                                    let next = parent.join(format!("{base}-{n}"));
+                                    if next.symlink_metadata().is_err() {
+                                        candidate = next;
+                                        break;
+                                    }
+                                }
                             }
-                        }
-                    }
-                    candidate
-                })
+                            candidate
+                        })
+                        .await;
+                    Some((candidate.clone(), candidate))
+                } else {
+                    None
+                }
             } else {
                 let suggested =
                     nle_pipeline::default_downgraded_prodset_path(&src_path, Some(target_ver));
@@ -3308,11 +3389,13 @@ impl ConverterApp {
                     dialog = dialog.set_directory(dir);
                 }
                 dialog.save_file().await.map(|h| {
-                    ensure_file_extension(h.path().to_path_buf(), &["prodset"], "prodset")
+                    let chosen = h.path().to_path_buf();
+                    let out = ensure_file_extension(chosen.clone(), &["prodset"], "prodset");
+                    (chosen, out)
                 })
             };
 
-            let Some(output_path) = output_opt else {
+            let Some((chosen_path, output_path)) = output_opt else {
                 let _ = this.update(cx, |this, cx| {
                     this.busy = false;
                     this.busy_label = None;
@@ -3321,7 +3404,20 @@ impl ConverterApp {
                 return;
             };
 
-            if nle_pipeline::paths_refer_to_same_file(&src_path, &output_path) {
+            let src_check = src_path.clone();
+            let out_check = output_path.clone();
+            let chosen_check = chosen_path.clone();
+            let (same_file, appended_ext_exists) = cx
+                .background_executor()
+                .spawn(async move {
+                    let same = nle_pipeline::paths_refer_to_same_file(&src_check, &out_check);
+                    let appended_exists =
+                        !is_folder && out_check != chosen_check && out_check.symlink_metadata().is_ok();
+                    (same, appended_exists)
+                })
+                .await;
+
+            if same_file {
                 let _ = this.update(cx, |this, cx| {
                     this.busy = false;
                     this.busy_label = None;
@@ -3329,6 +3425,18 @@ impl ConverterApp {
                         "Cannot overwrite the source Production in place. Choose a different destination."
                             .into(),
                     );
+                    cx.notify();
+                });
+                return;
+            }
+            if appended_ext_exists {
+                let _ = this.update(cx, |this, cx| {
+                    this.busy = false;
+                    this.busy_label = None;
+                    this.error_msg = Some(format!(
+                        "Refusing to overwrite existing '{}' after adding the '.prodset' extension. Select that file explicitly in the Save dialog if you intend to replace it.",
+                        output_path.display()
+                    ));
                     cx.notify();
                 });
                 return;
@@ -3415,7 +3523,29 @@ impl ConverterApp {
             let Some(handle) = saved else {
                 return;
             };
-            let path = ensure_file_extension(handle.path().to_path_buf(), &["json"], "json");
+            let chosen_path = handle.path().to_path_buf();
+            let path = ensure_file_extension(chosen_path.clone(), &["json"], "json");
+            let appended_check = path.clone();
+            let chosen_check = chosen_path.clone();
+            let appended_exists = cx
+                .background_executor()
+                .spawn(async move {
+                    appended_check != chosen_check && appended_check.symlink_metadata().is_ok()
+                })
+                .await;
+            if appended_exists {
+                let _ = this.update(cx, |this, cx| {
+                    if this.project_epoch != epoch {
+                        return;
+                    }
+                    this.error_msg = Some(format!(
+                        "Refusing to overwrite existing '{}' after adding the '.json' extension. Select that file explicitly in the Save dialog if you intend to replace it.",
+                        path.display()
+                    ));
+                    cx.notify();
+                });
+                return;
+            }
             let remembered_path = path.clone();
             let path_display = path.to_string_lossy().into_owned();
             let result = cx
@@ -6135,6 +6265,14 @@ impl ConverterApp {
             .value()
             .trim()
             .to_ascii_lowercase();
+        let selected_seq_ids = if self.media_timeline_filter == MediaTimelineFilter::SelectedTimelines
+        {
+            let mut ids: Vec<String> = self.selected_seq_ids.iter().cloned().collect();
+            ids.sort();
+            ids
+        } else {
+            Vec::new()
+        };
         let key = MediaLinkCacheKey {
             project_epoch: self.project_epoch,
             verify_epoch: self.media_verify_epoch,
@@ -6142,6 +6280,7 @@ impl ConverterApp {
             tab,
             status_filter: self.media_status_filter,
             timeline_filter: self.media_timeline_filter.clone(),
+            selected_seq_ids,
             search_query,
             rules: rules_key,
         };
@@ -6607,45 +6746,39 @@ impl ConverterApp {
                         .get(idx)
                         .cloned()
                         .unwrap_or_default();
-                    let (label, tone, tip) = if stats.matched_paths == 0 {
+                    let (tab_matched, tab_verified) = stats.for_tab(is_proxy);
+                    let tab_kind_label = if is_proxy { "proxy" } else { "HiRes" };
+                    let (label, tone, tip) = if tab_matched == 0 {
                         (
                             "No match".to_string(),
                             PillTone::Red,
                             format!(
-                                "No {} paths match this From prefix",
-                                match row_target {
-                                    RelinkTarget::HiRes => "HiRes media",
-                                    RelinkTarget::Proxy => "proxy media",
-                                    RelinkTarget::All => "project media",
-                                }
+                                "No {tab_kind_label} paths match this From prefix"
                             ),
                         )
-                    } else if stats.verified_on_disk == stats.matched_paths {
+                    } else if tab_verified == tab_matched {
                         (
-                            format!("{} found", stats.verified_on_disk),
+                            format!("{tab_verified} found"),
                             PillTone::Green,
                             format!(
-                                "All {} matched file(s) verified on disk",
-                                stats.verified_on_disk
+                                "All {tab_verified} matched {tab_kind_label} file(s) verified on disk"
                             ),
                         )
-                    } else if stats.verified_on_disk > 0 {
-                        let missing_n = stats.matched_paths.saturating_sub(stats.verified_on_disk);
+                    } else if tab_verified > 0 {
+                        let missing_n = tab_matched.saturating_sub(tab_verified);
                         (
-                            format!("{}/{} found", stats.verified_on_disk, stats.matched_paths),
+                            format!("{tab_verified}/{tab_matched} found"),
                             PillTone::Cyan,
                             format!(
-                                "{} of {} matched file(s) found on disk ({} not found at target)",
-                                stats.verified_on_disk, stats.matched_paths, missing_n
+                                "{tab_verified} of {tab_matched} matched {tab_kind_label} file(s) found on disk ({missing_n} not found at target)"
                             ),
                         )
                     } else {
                         (
-                            format!("0/{} found", stats.matched_paths),
+                            format!("0/{tab_matched} found"),
                             PillTone::Red,
                             format!(
-                                "Rule matched {} path(s), but 0 files exist at the target location on disk",
-                                stats.matched_paths
+                                "Rule matched {tab_matched} {tab_kind_label} path(s), but 0 files exist at the target location on disk"
                             ),
                         )
                     };
@@ -7259,12 +7392,12 @@ impl ConverterApp {
                                         let total_rule_matched: usize = visible_rule_indices
                                             .iter()
                                             .filter_map(|&idx| self.media_rule_stats.get(idx))
-                                            .map(|s| s.matched_paths)
+                                            .map(|s| s.for_tab(is_proxy).0)
                                             .sum();
                                         let total_rule_verified: usize = visible_rule_indices
                                             .iter()
                                             .filter_map(|&idx| self.media_rule_stats.get(idx))
-                                            .map(|s| s.verified_on_disk)
+                                            .map(|s| s.for_tab(is_proxy).1)
                                             .sum();
                                         let path_kind = if is_proxy { "proxy" } else { "HiRes media" };
                                         let (color, label) = if self.media_verifying {
@@ -7488,8 +7621,7 @@ impl ConverterApp {
 
         let root_summary: String = if let Some(custom) = &self.capcut_custom_root {
             format!("Custom folder: {}", custom.display())
-        } else if let Some(first_existing) = self.capcut_searched_roots.iter().find(|p| p.is_dir())
-        {
+        } else if let Some(first_existing) = &self.capcut_first_existing_root {
             format!("Detected in: {}", first_existing.display())
         } else if let Some(first) = self.capcut_searched_roots.first() {
             format!("Default location: {}", first.display())
@@ -8018,49 +8150,76 @@ impl Render for ConverterApp {
                 this.on_load_demo(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ConvertProject, window, cx| {
-                if this.active_page == ActivePage::Converter {
+                if this.active_page == ActivePage::Converter
+                    && !this.show_media_link_overlay
+                    && !this.show_capcut_overlay
+                {
                     this.on_convert(window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &CloseProject, window, cx| {
-                if this.active_page == ActivePage::Converter {
+                if this.active_page == ActivePage::Converter
+                    && !this.show_media_link_overlay
+                    && !this.show_capcut_overlay
+                {
                     this.trigger_close_project(window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &LoadEffectPreset, window, cx| {
-                if this.active_page == ActivePage::Converter {
+                if this.active_page == ActivePage::Converter
+                    && !this.show_media_link_overlay
+                    && !this.show_capcut_overlay
+                {
                     this.trigger_load_preset(window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &SaveEffectPreset, window, cx| {
-                if this.active_page == ActivePage::Converter {
+                if this.active_page == ActivePage::Converter
+                    && !this.show_media_link_overlay
+                    && !this.show_capcut_overlay
+                {
                     this.trigger_save_preset(window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &SelectAllSequences, window, cx| {
-                if this.active_page == ActivePage::Converter {
+                if this.active_page == ActivePage::Converter
+                    && !this.show_media_link_overlay
+                    && !this.show_capcut_overlay
+                {
                     this.trigger_select_all_sequences(window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &DeselectAllSequences, window, cx| {
-                if this.active_page == ActivePage::Converter {
+                if this.active_page == ActivePage::Converter
+                    && !this.show_media_link_overlay
+                    && !this.show_capcut_overlay
+                {
                     this.trigger_deselect_all_sequences(window, cx);
                 }
             }))
             .on_action(
                 cx.listener(|this, _: &ApplyRecommendedEffects, window, cx| {
-                    if this.active_page == ActivePage::Converter {
+                    if this.active_page == ActivePage::Converter
+                        && !this.show_media_link_overlay
+                        && !this.show_capcut_overlay
+                    {
                         this.trigger_apply_recommended_effects(window, cx);
                     }
                 }),
             )
             .on_action(cx.listener(|this, _: &RevealOutput, _, cx| {
-                if this.active_page == ActivePage::Converter {
+                if this.active_page == ActivePage::Converter
+                    && !this.show_media_link_overlay
+                    && !this.show_capcut_overlay
+                {
                     this.trigger_reveal_output(cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &CopyConversionLog, _, cx| {
-                if this.active_page == ActivePage::Converter {
+                if this.active_page == ActivePage::Converter
+                    && !this.show_media_link_overlay
+                    && !this.show_capcut_overlay
+                {
                     this.trigger_copy_conversion_log(cx);
                 }
             }))

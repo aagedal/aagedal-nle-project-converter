@@ -480,7 +480,12 @@ fn scan_qvariant_payload(
                     .ok_or_else(|| {
                         NleError::InvalidFormat("Truncated QVariantMap key length".into())
                     })?;
-                let klen = u32::from_be_bytes(data[cur..kl_end].try_into().unwrap()) as usize;
+                let raw_klen = u32::from_be_bytes(data[cur..kl_end].try_into().unwrap());
+                let klen = if raw_klen == u32::MAX {
+                    0
+                } else {
+                    raw_klen as usize
+                };
                 let hdr_end = kl_end
                     .checked_add(klen)
                     .and_then(|e| e.checked_add(5))

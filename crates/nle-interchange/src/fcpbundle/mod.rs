@@ -4536,6 +4536,7 @@ fn parse_ozml_transform(
         let Some(val) = curve
             .and_then(|c| c.attribute("value"))
             .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
         else {
             continue;
         };
@@ -4553,12 +4554,20 @@ fn parse_ozml_transform(
         }
     }
 
-    if let Some(sx) = scale_x {
-        motion.scale = sx * 100.0;
-        if let Some(sy) = scale_y
-            && (sx - sy).abs() > 1e-4
-        {
-            motion.scale_y = Some(sy * 100.0);
+    if scale_x.is_some() || scale_y.is_some() {
+        let sx = scale_x.unwrap_or(1.0);
+        let sy = scale_y.unwrap_or(sx);
+        if sx < 0.0 {
+            motion.flip_h = true;
+        }
+        if sy < 0.0 {
+            motion.flip_v = true;
+        }
+        let abs_x = sx.abs();
+        let abs_y = sy.abs();
+        motion.scale = abs_x * 100.0;
+        if (abs_x - abs_y).abs() > 1e-4 {
+            motion.scale_y = Some(abs_y * 100.0);
         }
     }
 }
@@ -4593,6 +4602,7 @@ fn parse_ozml_crop(
         let Some(val) = curve
             .and_then(|c| c.attribute("value"))
             .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
         else {
             continue;
         };
@@ -4662,6 +4672,7 @@ fn parse_ozml_blend(
         let Some(val) = curve
             .and_then(|c| c.attribute("value"))
             .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
         else {
             continue;
         };

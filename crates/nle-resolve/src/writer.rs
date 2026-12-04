@@ -751,9 +751,13 @@ pub fn write_drp_file(
                     build_clip_fields_blob(&sibling_ids, clip.active_angle.as_deref())
                 {
                     node = set_child_text(&node, "FieldsBlob", &fb_hex);
+                } else {
+                    node = set_child_text(&node, "FieldsBlob", "");
                 }
                 if !sibling_ids.is_empty() {
                     node = set_child_text(&node, "LinkedItemSync", "744");
+                } else {
+                    node = set_child_text(&node, "LinkedItemSync", "");
                 }
 
                 // Motion transform (static + f10 keyframes), Crop, Opacity (static + f10 keyframes),
@@ -1027,14 +1031,14 @@ pub fn write_drp_file(
                 );
                 let is_51_track = !is_multicam_inner && track.audio_channels == 6;
                 let is_stereo_track =
-                    !is_multicam_inner && track.audio_channels != 1 && !is_51_track;
+                    !is_multicam_inner && matches!(track.audio_channels, 0 | 2);
+                let is_adaptive_track =
+                    !is_multicam_inner && track.audio_channels > 2 && !is_51_track;
                 let is_discrete_multi_mono =
                     physical_streams.len() > 1 && physical_streams.iter().all(|&c| c == 1);
                 let vat_hex = if is_multicam_inner {
                     let ch = track.audio_channels.max(1);
-                    let discrete_mxf =
-                        ch > 2 && clip.media_path.to_ascii_lowercase().ends_with(".mxf");
-                    adaptive_channel_mapping(ch, discrete_mxf)
+                    adaptive_channel_mapping(ch, is_discrete_multi_mono)
                 } else if is_multicam_ref
                     && (track.audio_channels == 1 || clip.audio_channel > 1 || mc_has_split_channels)
                 {
@@ -1055,6 +1059,8 @@ pub fn write_drp_file(
                         })
                         .unwrap_or(1);
                     surround_51_channel_mapping(stream_1based)
+                } else if is_adaptive_track {
+                    adaptive_channel_mapping(track.audio_channels.min(32), is_discrete_multi_mono)
                 } else if is_stereo_track {
                     let total_src_ch: u32 = physical_streams.iter().sum();
                     if total_src_ch == 1 {
@@ -1164,9 +1170,13 @@ pub fn write_drp_file(
                 });
                 if let Some(fb_hex) = build_clip_fields_blob(&sibling_ids, effective_audio_angle) {
                     node = set_child_text(&node, "FieldsBlob", &fb_hex);
+                } else {
+                    node = set_child_text(&node, "FieldsBlob", "");
                 }
                 if !sibling_ids.is_empty() {
                     node = set_child_text(&node, "LinkedItemSync", "744");
+                } else {
+                    node = set_child_text(&node, "LinkedItemSync", "");
                 }
 
                 if !clip.enabled {
@@ -1390,9 +1400,9 @@ pub fn write_drp_file(
                 &escaped_seq_name,
             );
 
-            // Update UTF-16LE hex container UUID inside Sm2Sequence FieldsBlob / SequenceContainer ref
-            let old_hex = hex_encode(&encode_utf16le(&orig_container_id));
-            let new_hex = hex_encode(&encode_utf16le(&new_container_id));
+            // Update UTF-16BE hex container UUID inside Sm2Sequence FieldsBlob / SequenceContainer ref
+            let old_hex = hex_encode(&encode_utf16be(&orig_container_id));
+            let new_hex = hex_encode(&encode_utf16be(&new_container_id));
             tl_block = tl_block.replace(&old_hex, &new_hex);
 
             // Update FrameRate, Resolution, MediaExtents, Marks
@@ -1464,7 +1474,7 @@ pub fn write_drp_file(
                                     .or(if i > 0 && !b.is_main { Some(0) } else { None });
                                 FairlightBusSpec {
                                     name: b.name.clone(),
-                                    channels: b.channels.max(1),
+                                    channels: if b.channels == 0 { 2 } else { b.channels },
                                     is_main: b.is_main || parent_idx.is_none(),
                                     parent_bus_index: parent_idx,
                                 }
@@ -1491,7 +1501,11 @@ pub fn write_drp_file(
                                     .filter_map(|bid| bus_idx_by_id.get(bid.as_str()).copied())
                                     .collect();
                                 FairlightTrackSpec {
-                                    channels: t.audio_channels.max(1),
+                                    channels: if t.audio_channels == 0 {
+                                        2
+                                    } else {
+                                        t.audio_channels
+                                    },
                                     name: t.name.clone(),
                                     enabled: t.enabled && !t.muted,
                                     locked: t.locked,
@@ -1694,7 +1708,13 @@ pub fn write_drp_file(
         let mut folder_paths: HashMap<String, String> = HashMap::new();
         for b in &unique_bins {
             let mut visiting = std::collections::HashSet::new();
-            let fpath = resolve_bin_zip_path(&b.id, &bins_by_id, &mut folder_paths, &mut visiting);
+            let fpath = resolve_bin_zip_path(
+                &b.id,
+                &bins_by_id,
+                &safe_parent_id,
+                &mut folder_paths,
+                &mut visiting,
+            );
             let folder_id = &folder_db_ids[b.id.as_str()];
             let parent_folder_id = safe_parent_id
                 .get(b.id.as_str())
@@ -2181,7 +2201,12 @@ fn ensure_media_pool_item(
         .max(1);
     let fps = asset
         .map(|a| a.frame_rate.as_f64())
-        .unwrap_or_else(|| clip.source_fps.as_f64());
+        .filter(|f| f.is_finite() && *f > 0.0)
+        .or_else(|| {
+            let f = clip.source_fps.as_f64();
+            (f.is_finite() && f > 0.0).then_some(f)
+        })
+        .unwrap_or(25.0);
     let width = asset.map(|a| a.width).unwrap_or(clip.source_width);
     let height = asset.map(|a| a.height).unwrap_or(clip.source_height);
     let source_start = asset.map(|a| a.source_tc_frame).unwrap_or(0);
@@ -2276,7 +2301,12 @@ fn ensure_media_pool_asset(
     let clip_display_name = (!asset.name.trim().is_empty()).then_some(asset.name.as_str());
 
     let duration = asset.duration_frames.max(25);
-    let fps = asset.frame_rate.as_f64();
+    let raw_fps = asset.frame_rate.as_f64();
+    let fps = if raw_fps.is_finite() && raw_fps > 0.0 {
+        raw_fps
+    } else {
+        25.0
+    };
     let width = asset.width;
     let height = asset.height;
     let source_start = asset.source_tc_frame;
@@ -2587,8 +2617,11 @@ fn build_resolve21_proxy_fields_blob_f2(
     let mut res_bytes = [0u8; 16];
     res_bytes[..8].copy_from_slice(&(width as u64).to_be_bytes());
     res_bytes[8..].copy_from_slice(&(height as u64).to_be_bytes());
-    let frame_size = ((width as u64).saturating_mul(height as u64) * 3 / 2)
-        .min(i32::MAX as u64) as i32;
+    let frame_size = ((width as u64)
+        .saturating_mul(height as u64)
+        .saturating_mul(3)
+        / 2)
+    .min(i32::MAX as u64) as i32;
     let mut geom_entries = vec![
         ("UniqueId".into(), 10u32, qstr(&uuid_str())),
         ("Resolution".into(), 12, res_bytes.to_vec()),
@@ -2656,7 +2689,9 @@ fn build_resolve21_proxy_fields_blob_f2(
                 for (idx, &stream_ch) in probe.stream_channels.iter().enumerate() {
                     let sch = stream_ch.clamp(1, 32);
                     let mut tfields = base_fields.clone();
-                    for (k, _, v) in &mut tfields {
+                    let mut saw_ch_layout = false;
+                    let mut saw_codec_name = false;
+                    for (k, kind, v) in &mut tfields {
                         if k == "UniqueId" {
                             *v = qstr(&uuid_str());
                         } else if k == "IdxTrack" {
@@ -2668,21 +2703,35 @@ fn build_resolve21_proxy_fields_blob_f2(
                         } else if k == "NumChannels" {
                             *v = sch.to_be_bytes().to_vec();
                         } else if k == "ChannelLayout" {
+                            saw_ch_layout = true;
                             if sch == 1 || sch == 2 {
+                                *kind = 2;
                                 *v = sch.to_be_bytes().to_vec();
                             } else if sch == 6 {
+                                *kind = 2;
                                 *v = 9u32.to_be_bytes().to_vec();
                             }
-                        } else if k == "CodecName"
-                            && let Some(ref ac) = proxy_acodec
-                        {
-                            *v = qstr(ac);
+                        } else if k == "CodecName" {
+                            saw_codec_name = true;
+                            if let Some(ref ac) = proxy_acodec {
+                                *kind = 10;
+                                *v = qstr(ac);
+                            }
                         }
                     }
-                    if sch != 1 && sch != 2 && sch != 6 {
+                    if matches!(sch, 1 | 2 | 6) {
+                        if !saw_ch_layout {
+                            let layout = if sch == 6 { 9u32 } else { sch };
+                            tfields.push(("ChannelLayout".into(), 2, layout.to_be_bytes().to_vec()));
+                        }
+                    } else {
                         tfields.retain(|(k, _, _)| k != "ChannelLayout");
                     }
-                    if proxy_acodec.is_none() {
+                    if let Some(ref ac) = proxy_acodec {
+                        if !saw_codec_name {
+                            tfields.push(("CodecName".into(), 10, qstr(ac)));
+                        }
+                    } else {
                         tfields.retain(|(k, _, _)| k != "CodecName");
                     }
                     new_phys.push((idx.to_string(), ttype, encode_keyed_fields(&tfields)));
@@ -2941,7 +2990,7 @@ fn rewrite_media_pool_av_blobs(
                             }
                             "NumFrames" if duration > 0 => {
                                 *kind = 2;
-                                *v = (duration as i32).to_be_bytes().to_vec();
+                                *v = (duration.min(i32::MAX as i64) as i32).to_be_bytes().to_vec();
                             }
                             "FrameRate" if fps > 0.0 => {
                                 *kind = 12;
@@ -3039,6 +3088,7 @@ fn rewrite_media_pool_av_blobs(
                 }
             } else if info_tag == "BtAudioInfo"
                 && duration > 0
+                && fps.is_finite()
                 && fps > 0.0
                 && let Some(tracks_hex) = extract_tag_inner(&block, "TracksBA")
                 && let Ok(raw) = hex_decode(&tracks_hex)
@@ -3058,6 +3108,8 @@ fn rewrite_media_pool_av_blobs(
                     for (idx, &stream_ch) in physical_streams.iter().enumerate() {
                         let sch = stream_ch.clamp(1, 32);
                         let mut tfields = base_fields.clone();
+                        let mut saw_ch_layout = false;
+                        let mut saw_codec_name = false;
                         for (k, kind, v) in &mut tfields {
                             if k == "UniqueId" {
                                 *v = encode_utf16be(&Uuid::new_v4().to_string());
@@ -3071,23 +3123,41 @@ fn rewrite_media_pool_av_blobs(
                             } else if k == "NumChannels" {
                                 *v = sch.to_be_bytes().to_vec();
                             } else if k == "ChannelLayout" {
+                                saw_ch_layout = true;
                                 if sch == 1 || sch == 2 {
+                                    *kind = 2;
                                     *v = sch.to_be_bytes().to_vec();
                                 } else if sch == 6 {
+                                    *kind = 2;
                                     *v = 9u32.to_be_bytes().to_vec();
                                 }
                             } else if k == "IdxTrack" {
                                 *v = (idx as u32).to_be_bytes().to_vec();
-                            } else if k == "CodecName"
-                                && let Some(ac) = effective_audio_codec
-                            {
-                                *v = encode_utf16be(ac);
+                            } else if k == "CodecName" {
+                                saw_codec_name = true;
+                                if let Some(ac) = effective_audio_codec {
+                                    *kind = 10;
+                                    *v = encode_utf16be(ac);
+                                }
                             }
                         }
-                        if sch != 1 && sch != 2 && sch != 6 {
+                        if matches!(sch, 1 | 2 | 6) {
+                            if !saw_ch_layout {
+                                let layout = if sch == 6 { 9u32 } else { sch };
+                                tfields.push((
+                                    "ChannelLayout".to_string(),
+                                    2,
+                                    layout.to_be_bytes().to_vec(),
+                                ));
+                            }
+                        } else {
                             tfields.retain(|(k, _, _)| k != "ChannelLayout");
                         }
-                        if effective_audio_codec.is_none() {
+                        if let Some(ac) = effective_audio_codec {
+                            if !saw_codec_name {
+                                tfields.push(("CodecName".to_string(), 10, encode_utf16be(ac)));
+                            }
+                        } else {
                             tfields.retain(|(k, _, _)| k != "CodecName");
                         }
                         new_phys.push((idx.to_string(), ttype, encode_keyed_fields(&tfields)));
@@ -3521,7 +3591,12 @@ fn build_video_effects_payload(
     }
 
     let mut outer_fields: Vec<ProtoField> = Vec::new();
-    let to_frame = |time_sec: f64| -> i64 { in_frame + (time_sec.max(0.0) * fps).round() as i64 };
+    let to_frame = |time_sec: f64| -> i64 {
+        if !time_sec.is_finite() || !fps.is_finite() {
+            return in_frame;
+        }
+        in_frame.saturating_add((time_sec.max(0.0) * fps).round() as i64)
+    };
 
     if has_transform {
         // Verified Resolve 21.2 Filter 4 (Transform) slot layout:
@@ -3769,7 +3844,12 @@ fn build_audio_effects_payload(clip: &Clip, in_frame: i64, seq_fps: f64) -> Opti
     }
 
     let fps = seq_fps.max(1.0);
-    let to_frame = |time_sec: f64| -> i64 { in_frame + (time_sec.max(0.0) * fps).round() as i64 };
+    let to_frame = |time_sec: f64| -> i64 {
+        if !time_sec.is_finite() || !fps.is_finite() {
+            return in_frame;
+        }
+        in_frame.saturating_add((time_sec.max(0.0) * fps).round() as i64)
+    };
     let mut outer_fields: Vec<ProtoField> = Vec::new();
 
     if has_vol || has_fade_in || has_fade_out {
@@ -4161,6 +4241,7 @@ fn inject_child_folders_into_blob(blob_hex: &str, child_folder_ids: &[String]) -
 fn resolve_bin_zip_path<'a>(
     bin_id: &'a str,
     bins_by_id: &HashMap<&'a str, &'a nle_core::ProjectBin>,
+    safe_parent_id: &HashMap<&'a str, Option<&'a str>>,
     cache: &mut HashMap<String, String>,
     visiting: &mut std::collections::HashSet<&'a str>,
 ) -> String {
@@ -4173,9 +4254,9 @@ fn resolve_bin_zip_path<'a>(
     if !visiting.insert(bin_id) {
         return "MediaPool/Master".to_string();
     }
-    let parent_path = match bin.parent_id.as_deref() {
+    let parent_path = match safe_parent_id.get(bin_id).copied().flatten() {
         Some(pid) if pid != bin_id && bins_by_id.contains_key(pid) => {
-            resolve_bin_zip_path(pid, bins_by_id, cache, visiting)
+            resolve_bin_zip_path(pid, bins_by_id, safe_parent_id, cache, visiting)
         }
         _ => "MediaPool/Master".to_string(),
     };

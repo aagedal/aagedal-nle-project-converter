@@ -885,7 +885,7 @@ pub fn patch_project_setup_defaults(
     } else {
         0.0
     };
-    if pb_fps > 0.0 {
+    if pb_fps.is_finite() && pb_fps > 0.0 {
         // Verified DaVinci Resolve 21.2 SetupBA field 248 (wire type 5 / f32le):
         // Project Settings -> Master Settings -> Playback frame rate.
         f32_updates.insert(248u32, pb_fps);

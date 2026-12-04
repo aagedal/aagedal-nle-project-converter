@@ -902,7 +902,13 @@ pub fn list_tools() -> Vec<Value> {
                             "required": ["from", "to"],
                             "properties": {
                                 "from": { "type": "string" },
-                                "to": { "type": "string" }
+                                "to": { "type": "string" },
+                                "target": {
+                                    "type": "string",
+                                    "enum": ["all", "hires", "proxy"],
+                                    "default": "all",
+                                    "description": "Which media paths to rewrite: 'all' (both HiRes and proxies), 'hires' (HiRes only), or 'proxy' (proxies only)."
+                                }
                             }
                         },
                         "description": "Optional path prefix relink rules."
@@ -950,6 +956,7 @@ pub fn list_tools() -> Vec<Value> {
                     "clamp": { "type": "boolean", "default": false },
                     "strict": { "type": "boolean", "default": false },
                     "validate_only": { "type": "boolean", "default": false },
+                    "in_place": { "type": "boolean", "default": false, "description": "Allow overwriting input_path in place (off by default to protect source projects)." },
                     "prober": { "type": "string", "enum": ["auto", "ffprobe", "native"], "default": "auto" }
                 }
             }
@@ -1006,6 +1013,25 @@ fn dispatch_tool_call(
 
 fn str_arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key).and_then(|v| v.as_str())
+}
+
+fn version_arg(args: &Value, key: &str) -> Result<Option<String>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .map(|v| Some(v.to_string()))
+            .ok_or_else(|| format!("'{key}' must be a version string or positive integer")),
+        Some(_) => Err(format!("'{key}' must be a version string or positive integer")),
+    }
 }
 
 fn bool_arg(args: &Value, key: &str, default: bool) -> bool {
@@ -1300,7 +1326,7 @@ fn tool_assemble_draft(args: &Value, config: &McpServerConfig) -> Result<Value, 
         pre_messages.extend(flat.messages);
     }
 
-    let premiere_target_version = match str_arg(args, "premiere_version") {
+    let premiere_target_version = match version_arg(args, "premiere_version")? {
         Some(spec) => {
             if target_fmt != NleFormat::PremierePro {
                 return Err(format!(
@@ -1308,7 +1334,7 @@ fn tool_assemble_draft(args: &Value, config: &McpServerConfig) -> Result<Value, 
                     target_fmt.display_name()
                 ));
             }
-            Some(nle_pipeline::resolve_premiere_release(spec)?)
+            Some(nle_pipeline::resolve_premiere_release(&spec)?)
         }
         None => None,
     };
@@ -1452,27 +1478,46 @@ fn tool_convert_project(args: &Value, config: &McpServerConfig) -> Result<Value,
     let selected_ids = resolve_selected_sequences(&project, &seq_selectors)?;
 
     let mut relink_rules = Vec::new();
-    if let Some(arr) = args.get("relink").and_then(|v| v.as_array()) {
+    if let Some(relink_val) = args.get("relink").filter(|v| !v.is_null()) {
+        let arr = relink_val
+            .as_array()
+            .ok_or("'relink' must be an array of {from, to, target?} objects")?;
         for item in arr {
             let from = item
                 .get("from")
                 .and_then(|v| v.as_str())
                 .ok_or("Each relink entry requires 'from' string")?;
+            if from.trim().is_empty() {
+                return Err("Each relink entry 'from' prefix must not be empty".into());
+            }
             let to = item
                 .get("to")
                 .and_then(|v| v.as_str())
                 .ok_or("Each relink entry requires 'to' string")?;
-            let target = match item.get("target").and_then(|v| v.as_str()) {
-                Some("hires") => nle_core::RelinkTarget::HiRes,
-                Some("proxy") => nle_core::RelinkTarget::Proxy,
-                _ => nle_core::RelinkTarget::All,
+            let target = match item.get("target") {
+                None | Some(Value::Null) => nle_core::RelinkTarget::All,
+                Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+                    "all" | "both" => nle_core::RelinkTarget::All,
+                    "hires" | "hi_res" | "hi-res" => nle_core::RelinkTarget::HiRes,
+                    "proxy" | "proxies" => nle_core::RelinkTarget::Proxy,
+                    other => {
+                        return Err(format!(
+                            "Invalid relink 'target' '{other}'; expected 'all', 'hires', or 'proxy'"
+                        ));
+                    }
+                },
+                Some(_) => {
+                    return Err(
+                        "Relink 'target' must be a string ('all', 'hires', or 'proxy')".into(),
+                    );
+                }
             };
             relink_rules.push(PathRelinkRule::with_target(from, to, target));
         }
     }
 
     let effect_policy = EffectPolicy::parse(str_arg(args, "effect_policy").unwrap_or("recommended"))?;
-    let premiere_target_version = match str_arg(args, "premiere_version") {
+    let premiere_target_version = match version_arg(args, "premiere_version")? {
         Some(spec) => {
             if target_fmt != NleFormat::PremierePro {
                 return Err(format!(
@@ -1480,7 +1525,7 @@ fn tool_convert_project(args: &Value, config: &McpServerConfig) -> Result<Value,
                     target_fmt.display_name()
                 ));
             }
-            Some(nle_pipeline::resolve_premiere_release(spec)?)
+            Some(nle_pipeline::resolve_premiere_release(&spec)?)
         }
         None => None,
     };
@@ -1522,8 +1567,12 @@ fn tool_downgrade_premiere_project(
 ) -> Result<Value, String> {
     let input_str = str_arg(args, "input_path").ok_or("Missing required argument 'input_path'")?;
     let input_path = config.validate_path(Path::new(input_str), false)?;
-    let target_version = match str_arg(args, "target_version").or_else(|| str_arg(args, "to")) {
-        Some(spec) => Some(nle_pipeline::resolve_premiere_release(spec)?),
+    let target_spec = match version_arg(args, "target_version")? {
+        Some(spec) => Some(spec),
+        None => version_arg(args, "to")?,
+    };
+    let target_version = match target_spec {
+        Some(spec) => Some(nle_pipeline::resolve_premiere_release(&spec)?),
         None => None,
     };
     if bool_arg(args, "dry_run", false) {
@@ -1579,6 +1628,17 @@ fn tool_patch_project(args: &Value, config: &McpServerConfig) -> Result<Value, S
     };
     if !validate_only && output_path.is_none() {
         return Err("Missing required 'output_path' (or set validate_only=true)".into());
+    }
+    let in_place = bool_arg(args, "in_place", false);
+    if !validate_only
+        && !in_place
+        && let Some(out) = &output_path
+        && paths_refer_to_same_file(&input_path, out)
+    {
+        return Err(format!(
+            "Refusing to overwrite input project '{}' in place; specify a different 'output_path' (or set in_place=true)",
+            input_path.display()
+        ));
     }
     let target_fmt = if let Some(out) = &output_path {
         let out_ext = out.extension().and_then(|s| s.to_str()).unwrap_or("");
@@ -1646,10 +1706,14 @@ fn tool_patch_project(args: &Value, config: &McpServerConfig) -> Result<Value, S
                 .map(|m| PathBuf::from(&m.media_root))
         })
         .or_else(|| {
-            input_path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .map(Path::to_path_buf)
+            if input_path.is_dir() {
+                Some(input_path.clone())
+            } else {
+                input_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(Path::to_path_buf)
+            }
         });
     let resolved_root = match resolved_root {
         Some(r) => Some(config.validate_path(&r, false)?),

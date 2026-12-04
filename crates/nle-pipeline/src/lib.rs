@@ -555,7 +555,8 @@ impl PremiereDowngradeOutcome {
 ///
 /// - When `target_version` is `None`, targets the release one step below the source.
 /// - When `output` is `None`, chooses a non-colliding sibling path next to `input`.
-/// - When `overwrite` is `false`, refuses to clobber an existing file or folder.
+/// - When `overwrite` is `false`, refuses to clobber an existing `.prproj` / `.prodset` file.
+///   Premiere Production folders are never overwritten in place or clobbered.
 pub fn downgrade_premiere_path(
     input: &Path,
     output: Option<&Path>,
@@ -567,11 +568,14 @@ pub fn downgrade_premiere_path(
     }
 
     if input.is_dir() {
-        let info = inspect_premiere_version(input).map_err(|e| e.to_string())?;
-        let effective_target = target_version.or(info.suggested_downgrade_version);
-        let dst = output
-            .map(PathBuf::from)
-            .unwrap_or_else(|| default_downgraded_production_dir(input, effective_target));
+        let dst = match output {
+            Some(p) => p.to_path_buf(),
+            None => {
+                let info = inspect_premiere_version(input).map_err(|e| e.to_string())?;
+                let effective_target = target_version.or(info.suggested_downgrade_version);
+                default_downgraded_production_dir(input, effective_target)
+            }
+        };
         let rep = nle_premiere::downgrade_production_dir(input, &dst, target_version)
             .map_err(|e| e.to_string())?;
         return Ok(PremiereDowngradeOutcome::Production(rep));
@@ -583,21 +587,27 @@ pub fn downgrade_premiere_path(
         .unwrap_or("")
         .to_ascii_lowercase();
     if ext == "prodset" {
-        let info = inspect_premiere_version(input).map_err(|e| e.to_string())?;
-        let effective_target = target_version.or(info.suggested_downgrade_version);
-        let dst = output
-            .map(PathBuf::from)
-            .unwrap_or_else(|| default_downgraded_prodset_path(input, effective_target));
+        let dst = match output {
+            Some(p) => p.to_path_buf(),
+            None => {
+                let info = inspect_premiere_version(input).map_err(|e| e.to_string())?;
+                let effective_target = target_version.or(info.suggested_downgrade_version);
+                default_downgraded_prodset_path(input, effective_target)
+            }
+        };
         let rep = nle_premiere::downgrade_prodset_file(input, &dst, target_version, overwrite)
             .map_err(|e| e.to_string())?;
         return Ok(PremiereDowngradeOutcome::Prodset(rep));
     }
 
-    let info = inspect_premiere_version(input).map_err(|e| e.to_string())?;
-    let effective_target = target_version.or(info.suggested_downgrade_version);
-    let dst = output
-        .map(PathBuf::from)
-        .unwrap_or_else(|| default_downgraded_prproj_path(input, effective_target));
+    let dst = match output {
+        Some(p) => p.to_path_buf(),
+        None => {
+            let info = inspect_premiere_version(input).map_err(|e| e.to_string())?;
+            let effective_target = target_version.or(info.suggested_downgrade_version);
+            default_downgraded_prproj_path(input, effective_target)
+        }
+    };
     let rep = nle_premiere::downgrade_prproj_file(input, &dst, target_version, overwrite)
         .map_err(|e| e.to_string())?;
     Ok(PremiereDowngradeOutcome::Project(rep))

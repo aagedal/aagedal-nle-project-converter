@@ -673,10 +673,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     )
                     .into());
                 }
-                relink_rules.push(nle_core::PathRelinkRule {
-                    from_prefix: from.to_string(),
-                    to_prefix: to.to_string(),
-                });
+                relink_rules.push(nle_core::PathRelinkRule::new(from, to));
             }
 
             let project = load_project(&input)?;

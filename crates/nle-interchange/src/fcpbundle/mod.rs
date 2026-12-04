@@ -283,6 +283,7 @@ struct BundleAsset {
     id: String,
     name: String,
     path: String,
+    proxy_path: Option<String>,
     media_kind: MediaKind,
     has_video: bool,
     has_audio: bool,
@@ -354,7 +355,7 @@ impl BundleAsset {
             id: self.id.clone(),
             name: self.name.clone(),
             path: self.path.clone(),
-            proxy_path: None,
+            proxy_path: self.proxy_path.clone(),
             audio_track_mappings: Vec::new(),
             media_kind: self.media_kind,
             width: if self.has_video { self.width } else { 0 },
@@ -510,8 +511,9 @@ fn read_event_assets_and_containers(
 ) -> NleResult<EventAssetsAndContainers> {
     let graph = EventGraph::load(event_db_path)?;
 
-    // Map md5Seed -> resolved path from FFMediaRep (prefer originalMediaRep)
+    // Map md5Seed -> resolved path from FFMediaRep (split original vs proxy)
     let mut rep_paths: HashMap<String, String> = HashMap::new();
+    let mut proxy_rep_paths: HashMap<String, String> = HashMap::new();
     for node in graph.nodes.values() {
         if node.ztype != "FFMediaRep" {
             continue;
@@ -524,6 +526,7 @@ fn read_event_assets_and_containers(
         };
         let rep_type = pl.get("repType").and_then(PlistValue::as_str).unwrap_or("");
         let is_original = rep_type == "originalMediaRep" || rep_type.is_empty();
+        let is_proxy = rep_type == "proxyMediaRep";
 
         if let Some(rel) = pl
             .get("projectRelativePath")
@@ -532,11 +535,34 @@ fn read_event_assets_and_containers(
         {
             let full = event_dir.join(rel);
             let full_str = full.to_string_lossy().into_owned();
-            if is_original || !rep_paths.contains_key(md5) {
+            if is_proxy {
+                proxy_rep_paths.insert(md5.to_string(), full_str);
+            } else if is_original || !rep_paths.contains_key(md5) {
                 rep_paths.insert(md5.to_string(), full_str);
             }
         }
     }
+
+    let resolve_child_media_rep = |asset_pk: i64, relation: &str| -> Option<String> {
+        for rep_pk in graph.named_child_items(asset_pk, relation) {
+            let Some(rep_node) = graph.nodes.get(&rep_pk) else {
+                continue;
+            };
+            if rep_node.ztype != "FFMediaRep" {
+                continue;
+            }
+            if let Some(rel) = rep_node
+                .plist
+                .as_ref()
+                .and_then(|p| p.get("projectRelativePath"))
+                .and_then(PlistValue::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                return Some(event_dir.join(rel).to_string_lossy().into_owned());
+            }
+        }
+        None
+    };
 
     // Collect videoProps from FFAnchoredCollection nodes in the event (for assets whose videoFormatName is empty, e.g. vertical iPhone clips!)
     let mut props_by_name: HashMap<String, (u32, u32, Rational, Option<String>)> = HashMap::new();
@@ -587,15 +613,18 @@ fn read_event_assets_and_containers(
             .unwrap_or(&id)
             .to_string();
 
-        let path = rep_paths
-            .get(&id)
-            .cloned()
+        let proxy_path = resolve_child_media_rep(pk, "proxyMediaRep")
+            .or_else(|| proxy_rep_paths.get(&id).cloned());
+
+        let path = resolve_child_media_rep(pk, "originalMediaRep")
+            .or_else(|| rep_paths.get(&id).cloned())
             .or_else(|| {
                 // Fallback: look in Original Media/ for a file whose stem matches displayName
                 let cache = original_media_by_stem
                     .get_or_insert_with(|| index_original_media_stems(event_dir));
                 cache.get(&name).cloned()
             })
+            .or_else(|| proxy_path.clone())
             .unwrap_or_default();
 
         let (start, duration) = pl
@@ -722,6 +751,7 @@ fn read_event_assets_and_containers(
             id,
             name,
             path,
+            proxy_path,
             media_kind,
             has_video,
             has_audio,
@@ -1398,6 +1428,18 @@ fn read_project_sequence(
     let mut metadata = BTreeMap::new();
     if let Some(cs) = color_space.as_ref() {
         metadata.insert("color_space".to_string(), cs.clone());
+    }
+    let is_interlaced = root_pl
+        .and_then(|p| p.get("videoProps"))
+        .and_then(|vp| vp.get("FFVideoFormat.name"))
+        .and_then(PlistValue::as_str)
+        .and_then(|n| n.strip_prefix("FFVideoFormat"))
+        .is_some_and(|b| {
+            let core = b.split('_').next().unwrap_or(b);
+            core.contains('i') && !core.contains('p')
+        });
+    if is_interlaced {
+        metadata.insert("interlaced".to_string(), "true".to_string());
     }
 
     let (video_tracks, audio_tracks, subtitle_tracks) = builder.finish();
@@ -6970,6 +7012,94 @@ mod tests {
             .effects
             .iter()
             .any(|fx| fx.match_name == "fcp.Noise Reduction:HENoiseReduction"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_fcpbundle_proxy_media_rep_with_distinct_md5_seed() {
+        let dir = std::env::temp_dir().join("aagedal_nle_fcpbundle_proxy_rep_test");
+        let _ = fs::remove_dir_all(&dir);
+        let bundle = dir.join("ProxyLib.fcpbundle");
+        let event_dir = bundle.join("2026-11-27");
+        fs::create_dir_all(&event_dir).unwrap();
+
+        let mut ev = MockFcpEventDb::new();
+        let orig_rep_pk = ev.add_node(
+            "FFMediaRep",
+            "",
+            "orig-rep-1",
+            Some(pdict(vec![
+                ("md5Seed", PlistValue::String("ORIG_MD5_1".into())),
+                ("repType", PlistValue::String("originalMediaRep".into())),
+                (
+                    "projectRelativePath",
+                    PlistValue::String("Original Media/C2PA_20251212_TRA_MOV_0224.mp4".into()),
+                ),
+            ])),
+        );
+        // Real FCP 11.x proxyMediaRep carries the proxy file's OWN md5Seed, linked via FFAsset -> NSSet("proxyMediaRep") -> FFMediaRep
+        let proxy_rep_pk = ev.add_node(
+            "FFMediaRep",
+            "",
+            "proxy-rep-1",
+            Some(pdict(vec![
+                ("md5Seed", PlistValue::String("PROXY_MD5_DIFFERENT".into())),
+                ("repType", PlistValue::String("proxyMediaRep".into())),
+                (
+                    "projectRelativePath",
+                    PlistValue::String(
+                        "Transcoded Media/Proxy Media/C2PA_20251212_TRA_MOV_0224.mov".into(),
+                    ),
+                ),
+            ])),
+        );
+        let orig_set_pk = ev.add_node("NSSet", "originalMediaRep", "set-orig", None);
+        let proxy_set_pk = ev.add_node("NSSet", "proxyMediaRep", "set-proxy", None);
+        let asset_pk = ev.add_node(
+            "FFAsset",
+            "",
+            "asset-guid-1",
+            Some(pdict(vec![
+                ("mediaIdentifier", PlistValue::String("ORIG_MD5_1".into())),
+                (
+                    "displayName",
+                    PlistValue::String("C2PA_20251212_TRA_MOV_0224".into()),
+                ),
+                ("mediaRange", PlistValue::String("{(0/50000),(240000/50000)}".into())),
+                ("hasAudio", PlistValue::Bool(true)),
+                ("audioChannelCount", PlistValue::Int(2)),
+                ("audioSampleRate", PlistValue::Float(48000.0)),
+                (
+                    "videoFormatName",
+                    PlistValue::String("FFVideoFormat3840x2160p50".into()),
+                ),
+            ])),
+        );
+        ev.add_edge(asset_pk, orig_set_pk);
+        ev.add_edge(orig_set_pk, orig_rep_pk);
+        ev.add_edge(asset_pk, proxy_set_pk);
+        ev.add_edge(proxy_set_pk, proxy_rep_pk);
+        ev.write_to(&event_dir.join("CurrentVersion.fcpevent"));
+
+        let project = read_fcpbundle_file(&bundle).expect("read fcpbundle with proxyMediaRep");
+        assert_eq!(project.media_assets.len(), 1);
+        let a = &project.media_assets[0];
+        assert!(
+            a.path
+                .ends_with("2026-11-27/Original Media/C2PA_20251212_TRA_MOV_0224.mp4"),
+            "unexpected original path: {}",
+            a.path
+        );
+        assert!(
+            a.proxy_path
+                .as_deref()
+                .is_some_and(|p| p.ends_with(
+                    "2026-11-27/Transcoded Media/Proxy Media/C2PA_20251212_TRA_MOV_0224.mov"
+                )),
+            "expected proxy_path to resolve via proxyMediaRep graph edge, got {:?}",
+            a.proxy_path
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

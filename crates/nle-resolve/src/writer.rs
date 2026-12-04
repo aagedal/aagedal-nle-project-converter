@@ -6,8 +6,8 @@ use crate::audio::{
 use crate::binary::{
     ProtoField, ProtoValue, decode_flag_prefixed_hex, decode_keyed_fields, decode_protobuf,
     decode_wrapper_hex, encode_flag_prefixed_hex, encode_keyed_fields, encode_protobuf,
-    encode_utf16be, encode_utf16le, encode_wrapper_bytes, encode_wrapper_hex, hex_decode,
-    hex_encode, replace_subslice,
+    encode_qvariant_bytearray_list, encode_utf16be, encode_utf16le, encode_wrapper_bytes,
+    encode_wrapper_hex, hex_decode, hex_encode, replace_subslice,
 };
 use crate::grade::{build_grade_and_effects_body, build_version_table_xml};
 use crate::state::{
@@ -1703,6 +1703,7 @@ pub fn write_drp_file(
         default_w,
         default_h,
         default_fps_int,
+        primary_seq.frame_rate.as_f64(),
         &project.color_config,
     )?;
 
@@ -1995,11 +1996,15 @@ fn ensure_media_pool_item(
         mp_audio_tpls.select_for_path(&full_path)
     };
 
-    let display_name = Path::new(&full_path.replace('\\', "/"))
+    let file_name = Path::new(&full_path.replace('\\', "/"))
         .file_name()
         .and_then(|s| s.to_str())
         .map(|s| s.to_string())
         .unwrap_or_else(|| clip.name.clone());
+    let clip_display_name = asset
+        .map(|a| a.name.as_str())
+        .filter(|n| !n.trim().is_empty())
+        .or_else(|| (!clip.name.trim().is_empty()).then_some(clip.name.as_str()));
 
     let duration = asset
         .map(|a| a.duration_frames)
@@ -2017,7 +2022,7 @@ fn ensure_media_pool_item(
     let audio_channels = asset.map(|a| a.audio_channels).unwrap_or(2);
     let (vcodec, acodec) = infer_resolve_codecs(
         &full_path,
-        &display_name,
+        &file_name,
         is_still,
         !is_video,
         asset.and_then(|a| a.video_codec.as_deref()),
@@ -2026,11 +2031,11 @@ fn ensure_media_pool_item(
 
     let mut node = replace_root_db_id(tpl, &item_id);
     node = set_child_text(&node, "UniqueMediaPoolItemId", &Uuid::new_v4().to_string());
-    node = set_child_text(&node, "Name", &xml_escape(&display_name));
+    node = set_child_text(&node, "Name", &xml_escape(&file_name));
     let (rewritten, primary_info_id) = rewrite_media_pool_av_blobs(
         &node,
         &full_path,
-        &display_name,
+        &file_name,
         duration,
         fps,
         width,
@@ -2049,9 +2054,7 @@ fn ensure_media_pool_item(
     )?;
     node = rewritten;
 
-    if let Some(a) = asset {
-        node = apply_mp_asset_extras(node, a, &display_name);
-    }
+    node = apply_mp_asset_extras(node, asset, clip_display_name, &file_name, !is_video);
 
     if let (Some(a), Some(info_id)) = (asset, primary_info_id.as_deref())
         && let Some(blob) =
@@ -2097,11 +2100,12 @@ fn ensure_media_pool_asset(
         mp_audio_tpls.select_for_path(&full_path)
     };
 
-    let display_name = Path::new(&full_path.replace('\\', "/"))
+    let file_name = Path::new(&full_path.replace('\\', "/"))
         .file_name()
         .and_then(|s| s.to_str())
         .map(|s| s.to_string())
         .unwrap_or_else(|| asset.name.clone());
+    let clip_display_name = (!asset.name.trim().is_empty()).then_some(asset.name.as_str());
 
     let duration = asset.duration_frames.max(25);
     let fps = asset.frame_rate.as_f64();
@@ -2112,7 +2116,7 @@ fn ensure_media_pool_asset(
     let audio_channels = asset.audio_channels;
     let (vcodec, acodec) = infer_resolve_codecs(
         &full_path,
-        &display_name,
+        &file_name,
         is_still,
         !is_video,
         asset.video_codec.as_deref(),
@@ -2121,11 +2125,11 @@ fn ensure_media_pool_asset(
 
     let mut node = replace_root_db_id(tpl, &item_id);
     node = set_child_text(&node, "UniqueMediaPoolItemId", &Uuid::new_v4().to_string());
-    node = set_child_text(&node, "Name", &xml_escape(&display_name));
+    node = set_child_text(&node, "Name", &xml_escape(&file_name));
     let (rewritten, primary_info_id) = rewrite_media_pool_av_blobs(
         &node,
         &full_path,
-        &display_name,
+        &file_name,
         duration,
         fps,
         width,
@@ -2144,7 +2148,7 @@ fn ensure_media_pool_asset(
     )?;
     node = rewritten;
 
-    node = apply_mp_asset_extras(node, asset, &display_name);
+    node = apply_mp_asset_extras(node, Some(asset), clip_display_name, &file_name, !is_video);
 
     if let Some(info_id) = primary_info_id.as_deref()
         && let Some(blob) =
@@ -2162,20 +2166,29 @@ fn ensure_media_pool_asset(
 
 /// Apply MediaPool asset extras to a `<Sm2MpVideoClip>` / `<Sm2MpAudioClip>` XML block:
 /// - `<VirtualAudioTracksBA>` when `asset.audio_track_mappings` is non-empty (Clip Attributes)
-/// - Root `<FieldsBlob>` custom display name (`f1.f1.f1.f2`) and linked proxy path
+/// - Root `<FieldsBlob>` custom display Clip Name (`f1.f1.f1.f2` for `Sm2MpVideoClip`,
+///   `f1.f1.f2` for `Sm2MpAudioClip` where `Sm2MpItem` sits one level shallower) and linked proxy path
 ///   (`f2` keyed-dict `"VIDEO_INFO"` -> `"Clip"` wrapper protobuf).
 fn apply_mp_asset_extras(
     mut node: String,
-    asset: &nle_core::MediaAsset,
+    asset: Option<&nle_core::MediaAsset>,
+    clip_display_name: Option<&str>,
     file_name: &str,
+    is_audio: bool,
 ) -> String {
-    if !asset.audio_track_mappings.is_empty() {
-        let vat_hex = encode_virtual_audio_tracks_map(&asset.audio_track_mappings);
+    if let Some(a) = asset
+        && !a.audio_track_mappings.is_empty()
+    {
+        let vat_hex = encode_virtual_audio_tracks_map(&a.audio_track_mappings);
         node = set_child_text(&node, "VirtualAudioTracksBA", &vat_hex);
     }
 
-    let custom_name = (!asset.name.is_empty() && asset.name != file_name).then_some(asset.name.as_str());
-    let proxy_path = asset.proxy_path.as_deref().filter(|p| !p.trim().is_empty());
+    let custom_name = clip_display_name
+        .map(str::trim)
+        .filter(|n| !n.is_empty() && *n != file_name);
+    let proxy_path = asset
+        .and_then(|a| a.proxy_path.as_deref())
+        .filter(|p| !p.trim().is_empty());
 
     if custom_name.is_none() && proxy_path.is_none() {
         return node;
@@ -2193,69 +2206,95 @@ fn apply_mp_asset_extras(
 
     if let Some(cname) = custom_name {
         let mut updated = false;
-        for f in &mut top_fields {
-            if f.number == 1
-                && let ProtoValue::Bytes(f1_bytes) = &mut f.value
-                && let Ok(mut f1_fields) = decode_protobuf(f1_bytes)
-            {
-                for sf in &mut f1_fields {
-                    if sf.number == 1
-                        && let ProtoValue::Bytes(f11_bytes) = &mut sf.value
-                        && let Ok(mut f11_fields) = decode_protobuf(f11_bytes)
-                    {
-                        let mut found_f111 = false;
-                        for ssf in &mut f11_fields {
-                            if ssf.number == 1
-                                && let ProtoValue::Bytes(f111_bytes) = &mut ssf.value
-                                && let Ok(mut f111_fields) = decode_protobuf(f111_bytes)
-                            {
-                                f111_fields.retain(|lf| lf.number != 2);
-                                f111_fields.push(ProtoField::bytes(2, cname.as_bytes().to_vec()));
-                                *f111_bytes = encode_protobuf(&f111_fields);
-                                found_f111 = true;
-                                updated = true;
-                            }
-                        }
-                        if !found_f111 {
-                            let f111 = encode_protobuf(&[ProtoField::bytes(
-                                2,
-                                cname.as_bytes().to_vec(),
-                            )]);
-                            f11_fields.insert(0, ProtoField::bytes(1, f111));
+        if is_audio {
+            // Sm2MpAudioClip inherits directly from Sm2MpItem: f1 (audio clip) -> f1 (Sm2MpItem) -> f2 (Clip Name).
+            for f in &mut top_fields {
+                if f.number == 1
+                    && let ProtoValue::Bytes(f1_bytes) = &mut f.value
+                    && let Ok(mut f1_fields) = decode_protobuf(f1_bytes)
+                {
+                    let mut found_f11 = false;
+                    for sf in &mut f1_fields {
+                        if sf.number == 1
+                            && let ProtoValue::Bytes(f11_bytes) = &mut sf.value
+                            && let Ok(mut f11_fields) = decode_protobuf(f11_bytes)
+                        {
+                            f11_fields.retain(|lf| lf.number != 2);
+                            f11_fields.push(ProtoField::bytes(2, cname.as_bytes().to_vec()));
+                            *f11_bytes = encode_protobuf(&f11_fields);
+                            found_f11 = true;
                             updated = true;
                         }
-                        *f11_bytes = encode_protobuf(&f11_fields);
                     }
+                    if !found_f11 {
+                        let f11 = encode_protobuf(&[ProtoField::bytes(
+                            2,
+                            cname.as_bytes().to_vec(),
+                        )]);
+                        f1_fields.insert(0, ProtoField::bytes(1, f11));
+                        updated = true;
+                    }
+                    *f1_bytes = encode_protobuf(&f1_fields);
                 }
-                *f1_bytes = encode_protobuf(&f1_fields);
             }
-        }
-        if !updated {
-            let f111 = encode_protobuf(&[ProtoField::bytes(2, cname.as_bytes().to_vec())]);
-            let f11 = encode_protobuf(&[ProtoField::bytes(1, f111)]);
-            let f1 = encode_protobuf(&[ProtoField::bytes(1, f11)]);
-            top_fields.insert(0, ProtoField::bytes(1, f1));
+            if !updated {
+                let f11 = encode_protobuf(&[ProtoField::bytes(2, cname.as_bytes().to_vec())]);
+                let f1 = encode_protobuf(&[ProtoField::bytes(1, f11)]);
+                top_fields.insert(0, ProtoField::bytes(1, f1));
+            }
+        } else {
+            // Sm2MpVideoClip -> Sm2MpClip -> Sm2MpItem: f1.f1.f1.f2 (Clip Name).
+            for f in &mut top_fields {
+                if f.number == 1
+                    && let ProtoValue::Bytes(f1_bytes) = &mut f.value
+                    && let Ok(mut f1_fields) = decode_protobuf(f1_bytes)
+                {
+                    for sf in &mut f1_fields {
+                        if sf.number == 1
+                            && let ProtoValue::Bytes(f11_bytes) = &mut sf.value
+                            && let Ok(mut f11_fields) = decode_protobuf(f11_bytes)
+                        {
+                            let mut found_f111 = false;
+                            for ssf in &mut f11_fields {
+                                if ssf.number == 1
+                                    && let ProtoValue::Bytes(f111_bytes) = &mut ssf.value
+                                    && let Ok(mut f111_fields) = decode_protobuf(f111_bytes)
+                                {
+                                    f111_fields.retain(|lf| lf.number != 2);
+                                    f111_fields
+                                        .push(ProtoField::bytes(2, cname.as_bytes().to_vec()));
+                                    *f111_bytes = encode_protobuf(&f111_fields);
+                                    found_f111 = true;
+                                    updated = true;
+                                }
+                            }
+                            if !found_f111 {
+                                let f111 = encode_protobuf(&[ProtoField::bytes(
+                                    2,
+                                    cname.as_bytes().to_vec(),
+                                )]);
+                                f11_fields.insert(0, ProtoField::bytes(1, f111));
+                                updated = true;
+                            }
+                            *f11_bytes = encode_protobuf(&f11_fields);
+                        }
+                    }
+                    *f1_bytes = encode_protobuf(&f1_fields);
+                }
+            }
+            if !updated {
+                let f111 = encode_protobuf(&[ProtoField::bytes(2, cname.as_bytes().to_vec())]);
+                let f11 = encode_protobuf(&[ProtoField::bytes(1, f111)]);
+                let f1 = encode_protobuf(&[ProtoField::bytes(1, f11)]);
+                top_fields.insert(0, ProtoField::bytes(1, f1));
+            }
         }
     }
 
-    if let Some(ppath) = proxy_path {
-        let norm = ppath.replace('\\', "/");
-        let p_dir = Path::new(&norm)
-            .parent()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let p_file = Path::new(&norm)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(&norm)
-            .to_string();
-        let clip_proto = encode_protobuf(&[
-            ProtoField::bytes(1, p_dir.as_bytes().to_vec()),
-            ProtoField::bytes(2, p_file.as_bytes().to_vec()),
-        ]);
-        let clip_wrapped = encode_wrapper_bytes(&clip_proto);
-        let vi_kd = encode_keyed_fields(&[("Clip".to_string(), 12u32, clip_wrapped)]);
-        let outer_kd = encode_keyed_fields(&[("VIDEO_INFO".to_string(), 12u32, vi_kd)]);
+    if let Some(ppath) = proxy_path
+        && !is_audio
+    {
+        let outer_kd = build_resolve21_proxy_fields_blob_f2(ppath, asset, &node);
         top_fields.retain(|f| f.number != 2);
         top_fields.push(ProtoField::bytes(2, outer_kd));
     }
@@ -2266,6 +2305,142 @@ fn apply_mp_asset_extras(
     next.push_str(&new_hex);
     next.push_str(&node[blob_end..]);
     next
+}
+
+fn extract_first_tag_hex(xml: &str, tag: &str) -> Option<Vec<u8>> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end = start + xml[start..].find(&close)?;
+    hex_decode(xml[start..end].trim()).ok()
+}
+
+/// Build Resolve 21.2's complete `Sm2MpVideoClip/FieldsBlob.f2` keyed-dict for an attached proxy:
+/// - `VIDEO_INFO` (`BtVideoInfo` with `Clip`, `Time`, `Geometry`, `Radiometry`, `Proxy`, `VideoMetadata`, `UniqueId`, `DbType`)
+/// - `AUDIO_TRACKS_EXTENTS` (`QVariantList` of `[0.0f64le, dur_sec_f64le]` bytearrays) when audio is present
+/// - `AUDIO_INFO_VEC` (`QVariantList` of `BtAudioInfo` keyed-dicts with `TracksBA` + proxy `Clip`) when audio is present
+fn build_resolve21_proxy_fields_blob_f2(
+    proxy_path: &str,
+    asset: Option<&nle_core::MediaAsset>,
+    node_xml: &str,
+) -> Vec<u8> {
+    let norm = proxy_path.replace('\\', "/");
+    let p_dir = Path::new(&norm)
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let p_file = Path::new(&norm)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&norm)
+        .to_string();
+
+    let width = asset.map(|a| a.width).filter(|&w| w > 0).unwrap_or(1920);
+    let height = asset.map(|a| a.height).filter(|&h| h > 0).unwrap_or(1080);
+    let fps = asset
+        .map(|a| a.frame_rate.as_f64())
+        .filter(|&f| f.is_finite() && f > 0.0)
+        .unwrap_or(25.0);
+    let start_frame = asset
+        .map(|a| a.source_tc_frame.clamp(0, i32::MAX as i64) as i32)
+        .unwrap_or(0);
+    let num_frames = asset
+        .map(|a| a.duration_frames.clamp(1, i32::MAX as i64) as i32)
+        .unwrap_or(100);
+    let dur_sec = (num_frames as f64) / fps;
+
+    let qstr = |s: &str| encode_utf16be(s);
+    let uuid_str = || Uuid::new_v4().to_string();
+
+    let video_metadata_kd = encode_keyed_fields(&[
+        ("UniqueId".into(), 10, qstr(&uuid_str())),
+        ("DbType".into(), 10, qstr("BtVideoMetadata")),
+    ]);
+
+    let mut fps_bytes = [0u8; 16];
+    fps_bytes[..8].copy_from_slice(&fps.to_le_bytes());
+    let time_kd = encode_keyed_fields(&[
+        ("UniqueId".into(), 10, qstr(&uuid_str())),
+        ("StartFrame".into(), 2, start_frame.to_be_bytes().to_vec()),
+        ("NumFrames".into(), 2, num_frames.to_be_bytes().to_vec()),
+        ("FrameRate".into(), 12, fps_bytes.to_vec()),
+        ("DbType".into(), 10, qstr("BtVideoTime")),
+    ]);
+
+    let radiometry_bytes = extract_first_tag_hex(node_xml, "Radiometry").unwrap_or_else(|| {
+        vec![
+            0x80, 0x08, 0x94, 0x03, 0x10, 0x02, 0x28, 0x10, 0x88, 0x01, 0x32, 0x90, 0x01, 0xd0,
+            0x80, 0xe8, 0x04, 0x98, 0x01, 0x00, 0xd8, 0x01, 0x00,
+        ]
+    });
+
+    let proxy_meta_kd = encode_keyed_fields(&[
+        ("UniqueId".into(), 10, qstr(&uuid_str())),
+        ("DbType".into(), 10, qstr("BtVideoProxy")),
+        ("DataManagerID".into(), 2, 50i32.to_be_bytes().to_vec()),
+    ]);
+
+    let mut res_bytes = [0u8; 16];
+    res_bytes[..8].copy_from_slice(&(width as u64).to_be_bytes());
+    res_bytes[8..].copy_from_slice(&(height as u64).to_be_bytes());
+    let frame_size = ((width as u64).saturating_mul(height as u64) * 3 / 2)
+        .min(i32::MAX as u64) as i32;
+    let geometry_kd = encode_keyed_fields(&[
+        ("UniqueId".into(), 10, qstr(&uuid_str())),
+        ("Resolution".into(), 12, res_bytes.to_vec()),
+        ("FrameSize".into(), 2, frame_size.to_be_bytes().to_vec()),
+        ("DbType".into(), 10, qstr("BtGeometry")),
+    ]);
+
+    let clip_proto = encode_protobuf(&[
+        ProtoField::bytes(1, p_dir.as_bytes().to_vec()),
+        ProtoField::bytes(2, p_file.as_bytes().to_vec()),
+        ProtoField::bytes(6, p_file.as_bytes().to_vec()),
+        ProtoField::bytes(7, uuid_str().into_bytes()),
+        ProtoField::varint(15, 2),
+        ProtoField::varint(16, 100),
+    ]);
+    let clip_wrapped = encode_wrapper_bytes(&clip_proto);
+
+    let vi_kd = encode_keyed_fields(&[
+        ("VideoMetadata".into(), 12, video_metadata_kd),
+        ("UniqueId".into(), 10, qstr(&uuid_str())),
+        ("Time".into(), 12, time_kd),
+        ("Radiometry".into(), 12, radiometry_bytes),
+        ("Proxy".into(), 12, proxy_meta_kd),
+        ("Geometry".into(), 12, geometry_kd),
+        ("DbType".into(), 10, qstr("BtVideoInfo")),
+        ("Clip".into(), 12, clip_wrapped),
+    ]);
+
+    let mut outer_entries = vec![("VIDEO_INFO".to_string(), 12u32, vi_kd)];
+
+    if let Some(tracks_ba) = extract_first_tag_hex(node_xml, "TracksBA") {
+        let mut ext_bytes = [0u8; 16];
+        ext_bytes[..8].copy_from_slice(&0.0f64.to_le_bytes());
+        ext_bytes[8..].copy_from_slice(&dur_sec.to_le_bytes());
+        let extents_list = encode_qvariant_bytearray_list(&[ext_bytes.to_vec()]);
+
+        let audio_clip_proto = encode_protobuf(&[
+            ProtoField::bytes(1, p_dir.as_bytes().to_vec()),
+            ProtoField::bytes(2, p_file.as_bytes().to_vec()),
+            ProtoField::varint(15, 2),
+            ProtoField::varint(16, 100),
+        ]);
+        let audio_clip_wrapped = encode_wrapper_bytes(&audio_clip_proto);
+        let audio_info_kd = encode_keyed_fields(&[
+            ("UniqueId".into(), 10, qstr(&uuid_str())),
+            ("TracksBA".into(), 12, tracks_ba),
+            ("DbType".into(), 10, qstr("BtAudioInfo")),
+            ("Clip".into(), 12, audio_clip_wrapped),
+        ]);
+        let audio_info_list = encode_qvariant_bytearray_list(&[audio_info_kd]);
+
+        outer_entries.push(("AUDIO_TRACKS_EXTENTS".into(), 9, extents_list));
+        outer_entries.push(("AUDIO_INFO_VEC".into(), 9, audio_info_list));
+    }
+
+    encode_keyed_fields(&outer_entries)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2567,7 +2742,7 @@ fn rewrite_media_pool_av_blobs(
                                 *v = rate.to_be_bytes().to_vec();
                             } else if k == "Duration" {
                                 *v = sample_dur.to_be_bytes().to_vec();
-                            } else if k == "NumChannels" {
+                            } else if k == "NumChannels" || k == "ChannelLayout" {
                                 *v = 1u32.to_be_bytes().to_vec();
                             } else if k == "IdxTrack" {
                                 *v = idx.to_be_bytes().to_vec();
@@ -2584,6 +2759,7 @@ fn rewrite_media_pool_av_blobs(
                     }
                     phys = new_phys;
                 } else {
+                    let update_ch = is_standalone_audio || audio_channels > 0;
                     for (_, _, track_raw) in &mut phys {
                         if let Ok(mut tfields) = decode_keyed_fields(track_raw) {
                             for (k, kind, v) in &mut tfields {
@@ -2596,8 +2772,9 @@ fn rewrite_media_pool_av_blobs(
                                     *v = rate.to_be_bytes().to_vec();
                                 } else if k == "Duration" {
                                     *v = sample_dur.to_be_bytes().to_vec();
-                                } else if k == "NumChannels"
-                                    && (is_standalone_audio || audio_channels > 0)
+                                } else if update_ch
+                                    && (k == "NumChannels"
+                                        || (k == "ChannelLayout" && (ch == 1 || ch == 2)))
                                 {
                                     *v = ch.to_be_bytes().to_vec();
                                 } else if k == "CodecName"
@@ -2605,6 +2782,9 @@ fn rewrite_media_pool_av_blobs(
                                 {
                                     *v = encode_utf16be(ac);
                                 }
+                            }
+                            if update_ch && ch > 2 {
+                                tfields.retain(|(k, _, _)| k != "ChannelLayout");
                             }
                             if audio_codec.is_none() {
                                 tfields.retain(|(k, _, _)| k != "CodecName");
@@ -2619,14 +2799,70 @@ fn rewrite_media_pool_av_blobs(
 
             out = out.replacen(&orig_block, &block, 1);
 
-            // Rewrite UTF-16LE MediaRef DbId inside the root clip's <FieldsBlob>
-            if !old_info_id.is_empty()
-                && let Some((blob_start, blob_end)) = find_immediate_mp_clip_fields_blob(&out)
+            // Update root clip's <FieldsBlob> audio track summary (f1.f1.f5 for Sm2MpVideoClip,
+            // f1.f5 for Sm2MpAudioClip): MediaRef (UTF-16BE BtAudioInfo DbId), MediaExtents
+            // ([start_sec, dur_sec]), Type (0 = Stereo, 4 = 5.1, 3 = Adaptive, omitted = Mono),
+            // CodecName, and ChannelVecBA ("0".."ch-1" with ChannelIdx).
+            if let Some((blob_start, blob_end)) = find_immediate_mp_clip_fields_blob(&out)
                 && let Ok(raw) = decode_wrapper_hex(&out[blob_start..blob_end])
             {
-                let old_u16 = encode_utf16le(&old_info_id);
-                let new_u16 = encode_utf16le(&new_info_id);
-                let updated_raw = replace_subslice(&raw, &old_u16, &new_u16);
+                let updated_raw = if info_tag == "BtAudioInfo" {
+                    let rate = if sample_rate > 0 { sample_rate } else { 48_000 };
+                    let start_sec = if source_start > 0 && fps > 0.0 {
+                        (source_start as f64) / fps
+                    } else {
+                        0.0
+                    };
+                    let dur_sec = if duration > 0 && fps > 0.0 {
+                        let sample_dur = ((duration as f64 / fps) * rate as f64).round() as i64;
+                        (sample_dur as f64) / (rate as f64)
+                    } else {
+                        2.0
+                    };
+                    let effective_ch = if is_standalone_audio || audio_channels > 0 {
+                        if audio_channels > 0 { audio_channels } else { 2 }
+                    } else {
+                        1
+                    };
+                    rebuild_mp_audio_fields_blob(
+                        &raw,
+                        is_standalone_audio,
+                        &new_info_id,
+                        effective_ch,
+                        start_sec,
+                        dur_sec,
+                        audio_codec,
+                    )
+                    .unwrap_or_else(|| {
+                        let mut fb = raw.clone();
+                        if !old_info_id.is_empty() {
+                            fb = replace_subslice(
+                                &fb,
+                                &encode_utf16be(&old_info_id),
+                                &encode_utf16be(&new_info_id),
+                            );
+                            fb = replace_subslice(
+                                &fb,
+                                &encode_utf16le(&old_info_id),
+                                &encode_utf16le(&new_info_id),
+                            );
+                        }
+                        fb
+                    })
+                } else if !old_info_id.is_empty() {
+                    let fb = replace_subslice(
+                        &raw,
+                        &encode_utf16be(&old_info_id),
+                        &encode_utf16be(&new_info_id),
+                    );
+                    replace_subslice(
+                        &fb,
+                        &encode_utf16le(&old_info_id),
+                        &encode_utf16le(&new_info_id),
+                    )
+                } else {
+                    raw
+                };
                 let new_hex = encode_wrapper_hex(&updated_raw);
                 let mut next =
                     String::with_capacity(out.len() - (blob_end - blob_start) + new_hex.len());
@@ -2639,6 +2875,134 @@ fn rewrite_media_pool_av_blobs(
     }
 
     Ok((out, primary_info_id))
+}
+
+/// Rebuild Resolve 21's Media Pool audio track descriptor inside `<Sm2MpVideoClip>` (`f1.f1.f5`)
+/// or `<Sm2MpAudioClip>` (`f1.f5`) `<FieldsBlob>` so `ChannelVecBA.MediaRef` points to the clip's
+/// actual `<BtAudioInfo DbId>`, `MediaExtents` covers the full source duration instead of the
+/// 2.0-second template clip, and `Type`/`ChannelVecBA` advertise all source channels (e.g. Stereo).
+fn rebuild_mp_audio_fields_blob(
+    raw: &[u8],
+    is_audio_clip: bool,
+    audio_info_id: &str,
+    channels: u32,
+    start_sec: f64,
+    dur_sec: f64,
+    audio_codec: Option<&str>,
+) -> Option<Vec<u8>> {
+    let mut top_fields = decode_protobuf(raw).ok()?;
+    let ch_count = channels.clamp(1, 32);
+
+    let build_f5_bytes = |existing_f5: &[u8]| -> Vec<u8> {
+        let mut preserved_bit_depth: Option<(u32, Vec<u8>)> = None;
+        if let Ok(outer) = decode_keyed_fields(existing_f5)
+            && let Some((_, _, first_track)) = outer.first()
+            && let Ok(inner) = decode_keyed_fields(first_track)
+            && let Some((_, kind, val)) = inner.into_iter().find(|(k, _, _)| k == "BitDepth")
+        {
+            preserved_bit_depth = Some((kind, val));
+        }
+
+        let mut extents = Vec::with_capacity(16);
+        extents.extend_from_slice(&start_sec.to_le_bytes());
+        extents.extend_from_slice(&dur_sec.max(0.0).to_le_bytes());
+
+        let mut chan_vec_entries: Vec<(String, u32, Vec<u8>)> =
+            Vec::with_capacity(ch_count as usize);
+        for c in 0..ch_count {
+            let mut ch_fields: Vec<(String, u32, Vec<u8>)> =
+                vec![("MediaRef".into(), 10, encode_utf16be(audio_info_id))];
+            if c > 0 {
+                ch_fields.push(("ChannelIdx".into(), 2, (c as i32).to_be_bytes().to_vec()));
+            }
+            chan_vec_entries.push((c.to_string(), 12, encode_keyed_fields(&ch_fields)));
+        }
+
+        let mut track_entries: Vec<(String, u32, Vec<u8>)> = Vec::new();
+        let track_type: Option<u32> = match ch_count {
+            1 => None, // Mono omits Type (matches neutral-source.mp4 & neutral-audio.wav)
+            2 => Some(0), // Stereo (matches neutral-audio.mp3 & neutral-audio.flac)
+            6 => Some(4), // 5.1 Surround
+            _ => Some(3), // Adaptive
+        };
+        if let Some(tt) = track_type {
+            track_entries.push(("Type".into(), 3, tt.to_be_bytes().to_vec()));
+        }
+        track_entries.push(("MediaExtents".into(), 12, extents));
+        if let Some(ac) = audio_codec {
+            track_entries.push(("CodecName".into(), 10, encode_utf16be(ac)));
+        }
+        track_entries.push(("ChannelVecBA".into(), 12, encode_keyed_fields(&chan_vec_entries)));
+        if let Some((bd_kind, bd_val)) = preserved_bit_depth {
+            track_entries.push(("BitDepth".into(), bd_kind, bd_val));
+        }
+
+        encode_keyed_fields(&[("0".into(), 12, encode_keyed_fields(&track_entries))])
+    };
+
+    let mut updated = false;
+    if is_audio_clip {
+        // Sm2MpAudioClip: f1 -> f5
+        for f in &mut top_fields {
+            if f.number == 1
+                && let ProtoValue::Bytes(f1_bytes) = &mut f.value
+                && let Ok(mut f1_fields) = decode_protobuf(f1_bytes)
+            {
+                let mut found_f5 = false;
+                for sf in &mut f1_fields {
+                    if sf.number == 5
+                        && let ProtoValue::Bytes(f5_bytes) = &mut sf.value
+                    {
+                        *f5_bytes = build_f5_bytes(f5_bytes);
+                        found_f5 = true;
+                        updated = true;
+                    }
+                }
+                if !found_f5 {
+                    f1_fields.push(ProtoField::bytes(5, build_f5_bytes(&[])));
+                    updated = true;
+                }
+                *f1_bytes = encode_protobuf(&f1_fields);
+            }
+        }
+    } else {
+        // Sm2MpVideoClip: f1 -> f1 -> f5
+        for f in &mut top_fields {
+            if f.number == 1
+                && let ProtoValue::Bytes(f1_bytes) = &mut f.value
+                && let Ok(mut f1_fields) = decode_protobuf(f1_bytes)
+            {
+                for sf in &mut f1_fields {
+                    if sf.number == 1
+                        && let ProtoValue::Bytes(f11_bytes) = &mut sf.value
+                        && let Ok(mut f11_fields) = decode_protobuf(f11_bytes)
+                    {
+                        let mut found_f5 = false;
+                        for ssf in &mut f11_fields {
+                            if ssf.number == 5
+                                && let ProtoValue::Bytes(f5_bytes) = &mut ssf.value
+                            {
+                                *f5_bytes = build_f5_bytes(f5_bytes);
+                                found_f5 = true;
+                                updated = true;
+                            }
+                        }
+                        if !found_f5 {
+                            f11_fields.push(ProtoField::bytes(5, build_f5_bytes(&[])));
+                            updated = true;
+                        }
+                        *f11_bytes = encode_protobuf(&f11_fields);
+                    }
+                }
+                *f1_bytes = encode_protobuf(&f1_fields);
+            }
+        }
+    }
+
+    if !updated {
+        return None;
+    }
+    Some(encode_protobuf(&top_fields))
 }
 
 /// Patch Resolve 21.2 `BtVideoInfo/Radiometry` protobuf (`0x80` / `0x81`) with:

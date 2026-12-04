@@ -19,12 +19,24 @@ pub fn fairlight_format_to_channels(fmt: u32) -> u32 {
     }
 }
 
-/// Map canonical channel count to Resolve Fairlight FlexBus format enum (`Sec0 0xBA` / `Sec7 0x1B4`).
+/// Map canonical channel count to Resolve Fairlight FlexBus format enum (`Sec0 0xBA`).
 pub fn channels_to_fairlight_format(channels: u32) -> u32 {
     match channels {
         1 => 1,
         6 => 13,
         8 => 19,
+        _ => 2,
+    }
+}
+
+/// Map canonical bus channel count to a verified Resolve 21.2 Fairlight FlexBus format enum (`Sec7 0x1B4`).
+/// Verified Resolve 21.2 bus enums: `1` = Mono, `2` = Stereo, `13` = 5.1 Surround.
+/// Unverified multi-channel layouts (e.g. Premiere 8-channel adaptive broadcast masters) fall back to
+/// Stereo (`2`) so Resolve never drops the buses from Fairlight -> Bus Format or silences timeline output.
+fn bus_channels_to_fairlight_format(channels: u32) -> u32 {
+    match channels {
+        1 => 1,
+        6 => 13,
         _ => 2,
     }
 }
@@ -632,6 +644,13 @@ pub fn rebuild_fairlight_track_model(
     new_wrapped.extend_from_slice(&compressed);
     *wrapped = new_wrapped;
 
+    let main_bus_fmt = bus_channels_to_fairlight_format(eff_buses[0].channels);
+    for (k, _, v) in &mut fields {
+        if k == "FirstMainBusFormat" {
+            *v = main_bus_fmt.to_be_bytes().to_vec();
+        }
+    }
+
     Ok(encode_keyed_fields(&fields))
 }
 
@@ -924,7 +943,7 @@ fn rebuild_model_payload(
 
             for (bus_idx, b) in buses.iter().enumerate() {
                 let is_root = b.parent_bus_index.is_none();
-                let is_surround = b.channels >= 6;
+                let is_surround = b.channels == 6;
                 let val = match *field {
                     0x0E => {
                         if is_surround {
@@ -968,7 +987,7 @@ fn rebuild_model_payload(
                             8
                         }
                     }
-                    0x1B4 => channels_to_fairlight_format(b.channels),
+                    0x1B4 => bus_channels_to_fairlight_format(b.channels),
                     0x400 => {
                         if is_root {
                             0

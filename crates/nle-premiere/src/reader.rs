@@ -1090,7 +1090,13 @@ fn extract_video_stream_par(vs: Node<'_, '_>) -> Option<f64> {
     let overridden = child_text(vs, "IsPAROverridden")
         .map(|v| v.trim().eq_ignore_ascii_case("true"))
         .unwrap_or(false);
-    let raw = child_text(vs, "PixelAspectRatio").or_else(|| child_text(vs, "OriginalPAR"))?;
+    let raw = if overridden {
+        child_text(vs, "OverriddenPAR")
+            .or_else(|| child_text(vs, "PixelAspectRatio"))
+            .or_else(|| child_text(vs, "OriginalPAR"))?
+    } else {
+        child_text(vs, "PixelAspectRatio").or_else(|| child_text(vs, "OriginalPAR"))?
+    };
     let (n_str, d_str) = raw.split_once(',')?;
     let num = n_str.trim().parse::<f64>().ok()?;
     let den = d_str.trim().parse::<f64>().ok()?;
@@ -1917,6 +1923,7 @@ fn parse_clip(
     let mut clip_markers: Vec<Marker> = Vec::new();
     let mut is_adjustment_layer = false;
     let mut is_synthetic_graphic = false;
+    let mut scale_to_frame_policy: u32 = 0;
     let mut master_clip_name: Option<String> = None;
 
     if let Some(sc_el) = cti
@@ -2115,6 +2122,11 @@ fn parse_clip(
                     2 => RetimeInterpolation::OpticalFlow,
                     _ => RetimeInterpolation::Default,
                 };
+            }
+            if let Some(stfp) = child_text(clip_el, "ScaleToFramePolicy")
+                .and_then(|s| s.trim().parse::<u32>().ok())
+            {
+                scale_to_frame_policy = stfp;
             }
 
             if let Some(inner) = clip_el.children().find(|n| n.has_tag_name("Clip")) {
@@ -2800,6 +2812,37 @@ fn parse_clip(
                 parameters: esp_params,
                 masks: Vec::new(),
             });
+        }
+    }
+
+    // Premiere Pro `ScaleToFramePolicy == 1` ("Scale to Frame Size") pre-scales the source
+    // raster `(source_w * par, source_h)` to fit inside `(seq_w, seq_h)` BEFORE `AE.ADBE Motion`
+    // Scale runs. Convert into canonical native-pixel scale so Resolve / FCP / Kdenlive / Premiere
+    // writers reproduce the exact same on-screen size.
+    if kind == TrackKind::Video
+        && scale_to_frame_policy == 1
+        && (source_kind == ClipSourceKind::Media || source_kind.is_nested_container())
+        && source_w > 0
+        && source_h > 0
+        && seq_w > 0
+        && seq_h > 0
+    {
+        let par = media_par
+            .filter(|p| p.is_finite() && *p > 0.0)
+            .unwrap_or(1.0);
+        let eff_w = (source_w as f64) * par;
+        let fit = (seq_w as f64 / eff_w).min(seq_h as f64 / source_h as f64);
+        if fit.is_finite() && fit > 1e-6 && (fit - 1.0).abs() > 1e-4 {
+            motion.scale *= fit;
+            if let Some(sy) = motion.scale_y.as_mut() {
+                *sy *= fit;
+            }
+            for kf in &mut motion.scale_keyframes {
+                kf.value *= fit;
+            }
+            for kf in &mut motion.scale_y_keyframes {
+                kf.value *= fit;
+            }
         }
     }
 

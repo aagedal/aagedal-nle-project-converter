@@ -3284,4 +3284,121 @@ mod tests {
         let insp = nle_core::ProjectInspection::from_project(&proj);
         assert!(insp.sequences[0].interlaced);
     }
+
+    #[test]
+    fn reads_overridden_par_and_scale_to_frame_policy() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<PremiereData Version="3">
+  <VideoStream ObjectID="vs-sd">
+    <FrameRect>0,0,720,576</FrameRect>
+    <OriginalPAR>768,702</OriginalPAR>
+    <IsPAROverridden>true</IsPAROverridden>
+    <OverriddenPAR>1024,702</OverriddenPAR>
+    <FrameRate>10160640000</FrameRate>
+  </VideoStream>
+  <Media ObjectUID="media-sd">
+    <FilePath>/Media/ArchiveSD.mov</FilePath>
+    <Title>ArchiveSD.mov</Title>
+    <VideoStream ObjectRef="vs-sd"/>
+  </Media>
+  <VideoMediaSource ObjectID="src-sd">
+    <MediaSource><Media ObjectURef="media-sd"/></MediaSource>
+  </VideoMediaSource>
+
+  <VideoClip ObjectID="vc-scaled">
+    <Clip><Source ObjectRef="src-sd"/><InPoint>0</InPoint><OutPoint>254016000000</OutPoint></Clip>
+    <ScaleToFramePolicy>1</ScaleToFramePolicy>
+  </VideoClip>
+  <VideoClip ObjectID="vc-native">
+    <Clip><Source ObjectRef="src-sd"/><InPoint>0</InPoint><OutPoint>254016000000</OutPoint></Clip>
+    <ScaleToFramePolicy>0</ScaleToFramePolicy>
+  </VideoClip>
+
+  <SubClip ObjectID="sub-scaled"><Name>ScaledClip</Name><Clip ObjectRef="vc-scaled"/></SubClip>
+  <SubClip ObjectID="sub-native"><Name>NativeClip</Name><Clip ObjectRef="vc-native"/></SubClip>
+
+  <VideoComponentChain ObjectID="cc-1">
+    <ComponentChain><Components><Component ObjectRef="mot-1"/></Components></ComponentChain>
+  </VideoComponentChain>
+  <VideoFilterComponent ObjectID="mot-1">
+    <Component><DisplayName>Motion</DisplayName><Params><Param ObjectRef="scale-1"/></Params></Component>
+    <MatchName>AE.ADBE Motion</MatchName>
+  </VideoFilterComponent>
+  <VideoComponentParam ObjectID="scale-1">
+    <Name>Scale</Name>
+    <ParameterID>2</ParameterID>
+    <StartKeyframe>-91445760000000000,104.0,0,0,0,0,0,0</StartKeyframe>
+  </VideoComponentParam>
+
+  <VideoComponentChain ObjectID="cc-2">
+    <ComponentChain><Components><Component ObjectRef="mot-2"/></Components></ComponentChain>
+  </VideoComponentChain>
+  <VideoFilterComponent ObjectID="mot-2">
+    <Component><DisplayName>Motion</DisplayName><Params><Param ObjectRef="scale-2"/></Params></Component>
+    <MatchName>AE.ADBE Motion</MatchName>
+  </VideoFilterComponent>
+  <VideoComponentParam ObjectID="scale-2">
+    <Name>Scale</Name>
+    <ParameterID>2</ParameterID>
+    <StartKeyframe>-91445760000000000,104.0,0,0,0,0,0,0</StartKeyframe>
+  </VideoComponentParam>
+
+  <VideoClipTrackItem ObjectID="vti-1">
+    <ClipTrackItem>
+      <ComponentOwner><Components ObjectRef="cc-1"/></ComponentOwner>
+      <TrackItem><Start>0</Start><End>254016000000</End></TrackItem>
+      <SubClip ObjectRef="sub-scaled"/>
+    </ClipTrackItem>
+  </VideoClipTrackItem>
+  <VideoClipTrackItem ObjectID="vti-2">
+    <ClipTrackItem>
+      <ComponentOwner><Components ObjectRef="cc-2"/></ComponentOwner>
+      <TrackItem><Start>254016000000</Start><End>508032000000</End></TrackItem>
+      <SubClip ObjectRef="sub-native"/>
+    </ClipTrackItem>
+  </VideoClipTrackItem>
+
+  <VideoClipTrack ObjectID="vt-1">
+    <ClipTrack><ClipItems><TrackItems><TrackItem ObjectRef="vti-1"/><TrackItem ObjectRef="vti-2"/></TrackItems></ClipItems></ClipTrack>
+  </VideoClipTrack>
+  <VideoTrackGroup ObjectID="vtg-1">
+    <FrameRect>0,0,1920,1080</FrameRect>
+    <TrackGroup><FrameRate>10160640000</FrameRate><Tracks><Track ObjectRef="vt-1"/></Tracks></TrackGroup>
+  </VideoTrackGroup>
+  <Sequence ObjectID="seq-1" ObjectUID="seq-uid-1">
+    <Name>HD1080</Name>
+    <TrackGroups><TrackGroup><Second ObjectRef="vtg-1"/></TrackGroup></TrackGroups>
+  </Sequence>
+</PremiereData>"#;
+
+        let proj = parse_prproj_xml(xml, "OverriddenParAndScale").expect("parse prproj");
+        let asset = proj
+            .media_assets
+            .iter()
+            .find(|a| a.path.ends_with("ArchiveSD.mov"))
+            .expect("SD asset");
+        let expected_par = 1024.0 / 702.0;
+        let par = asset
+            .pixel_aspect_ratio
+            .expect("OverriddenPAR should be read when IsPAROverridden=true");
+        assert!(
+            (par - expected_par).abs() < 1e-4,
+            "expected OverriddenPAR {expected_par}, got {par}"
+        );
+
+        let clips = &proj.sequences[0].video_tracks[0].clips;
+        assert_eq!(clips.len(), 2);
+        let expected_fit = (1920.0 / (720.0 * expected_par)).min(1080.0 / 576.0);
+        let expected_scaled = 104.0 * expected_fit;
+        assert!(
+            (clips[0].motion.scale - expected_scaled).abs() < 1e-2,
+            "ScaleToFramePolicy=1 should pre-multiply motion scale by PAR-aware fit ({expected_scaled}), got {}",
+            clips[0].motion.scale
+        );
+        assert!(
+            (clips[1].motion.scale - 104.0).abs() < 1e-2,
+            "ScaleToFramePolicy=0 should preserve raw motion scale 104.0, got {}",
+            clips[1].motion.scale
+        );
+    }
 }

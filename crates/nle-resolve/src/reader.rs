@@ -994,6 +994,7 @@ fn parse_resolve_tracks(
                 // could not be unpacked directly from MpFolder.xml.
                 let mut clip_w = width;
                 let mut clip_h = height;
+                let mut clip_par = 1.0_f64;
                 if source_kind.is_nested_container() {
                     if let Some(&(sw, sh)) = seq_dims_by_id.get(&resolved_media_id)
                         && sw > 0
@@ -1011,6 +1012,10 @@ fn parse_resolve_tracks(
                         clip_w = asset.width;
                         clip_h = asset.height;
                     }
+                    if let Some(par) = asset.pixel_aspect_ratio.filter(|p| p.is_finite() && *p > 0.0)
+                    {
+                        clip_par = par;
+                    }
                 }
 
                 // Resolve's ZoomX/ZoomY are relative to the fitted frame ("Scale entire image to fit"),
@@ -1022,12 +1027,13 @@ fn parse_resolve_tracks(
                     && clip_h > 0
                     && width > 0
                     && height > 0
-                    && (clip_w != width || clip_h != height)
+                    && (clip_w != width || clip_h != height || (clip_par - 1.0).abs() > 1e-3)
                 {
+                    let eff_w = (clip_w as f64) * clip_par;
                     let fit = if fx.scaling_mode == Some(3) {
-                        (width as f64 / clip_w as f64).max(height as f64 / clip_h as f64)
+                        (width as f64 / eff_w).max(height as f64 / clip_h as f64)
                     } else {
-                        (width as f64 / clip_w as f64).min(height as f64 / clip_h as f64)
+                        (width as f64 / eff_w).min(height as f64 / clip_h as f64)
                     };
                     if fit.is_finite() && fit > 1e-6 {
                         fx.motion.scale *= fit;

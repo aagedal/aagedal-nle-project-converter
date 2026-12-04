@@ -3910,6 +3910,24 @@ mod tests {
             .map(|(_, _, v)| binary::decode_utf16be(v).unwrap());
         assert_eq!(db_type.as_deref(), Some("BtVideoInfo"));
 
+        // Verify proxy VIDEO_INFO.Clip carries container demuxer (f18=16384 for MOV/MP4) and Time.StartFrame == 0
+        let proxy_clip_bytes = &vi_kd.iter().find(|(k, _, _)| k == "Clip").unwrap().2;
+        let proxy_clip_raw = binary::decode_wrapper_bytes(proxy_clip_bytes).unwrap();
+        let proxy_clip_pb = binary::decode_protobuf(&proxy_clip_raw).unwrap();
+        let f18 = proxy_clip_pb.iter().find_map(|f| match (f.number, &f.value) {
+            (18, binary::ProtoValue::Varint(v)) => Some(*v),
+            _ => None,
+        });
+        assert_eq!(f18, Some(16384), "MOV/MP4 proxy must set demuxer f18=16384");
+        let time_bytes = &vi_kd.iter().find(|(k, _, _)| k == "Time").unwrap().2;
+        let time_kd = binary::decode_keyed_fields(time_bytes).unwrap();
+        let start_frame_bytes = &time_kd.iter().find(|(k, _, _)| k == "StartFrame").unwrap().2;
+        assert_eq!(
+            i32::from_be_bytes(start_frame_bytes.as_slice().try_into().unwrap()),
+            0,
+            "proxy BtVideoTime.StartFrame must be 0"
+        );
+
         // Verify reader roundtrips proxy_path even with qtype=9 QVariantList entries present
         let back = read_drp_file(&out).expect("read back drp");
         let _ = std::fs::remove_file(&out);
@@ -3921,6 +3939,234 @@ mod tests {
         assert_eq!(
             a_back.proxy_path.as_deref(),
             Some("/Users/test/Movies/ProxyMedia/Users/test/Movies/TestVideo/IMG_0151.mov")
+        );
+    }
+
+    #[test]
+    fn resolves_mp4_and_ts_proxy_demuxers_and_anamorphic_sd_scale_roundtrip() {
+        let orig_path = "/Volumes/Offline/Media/clip.mxf".to_string();
+        let ts_proxy = "/Users/test/Movies/Mimir Media/clip-proxy-tsr0,7.ts".to_string();
+        let sd_path = "/Users/test/Movies/Mimir Media/sd_pal_wide.mov".to_string();
+        let par_16_9: f64 = 1024.0 / 702.0; // PAL 16:9 widescreen PAR
+        let fit_sd = (1920.0_f64 / (720.0 * par_16_9)).min(1080.0 / 576.0);
+
+        let proj = Project {
+            name: "ProxyAndAnamorphicSD".into(),
+            source_format: NleFormat::PremierePro,
+            source_path: None,
+            color_config: ColorConfig::default(),
+            scale_to_frame_size: false,
+            bins: Vec::new(),
+            media_assets: vec![
+                MediaAsset {
+                    id: "a-ts".into(),
+                    name: "B005.MXF".into(),
+                    path: orig_path.clone(),
+                    proxy_path: Some(ts_proxy.clone()),
+                    media_kind: MediaKind::Video,
+                    width: 1920,
+                    height: 1080,
+                    frame_rate: Rational::FPS_25,
+                    duration_frames: 200,
+                    source_tc_frame: 90_000, // 01:00:00:00 — StartFrame must still be 0!
+                    source_tc_string: "01:00:00:00".into(),
+                    audio_channels: 2,
+                    audio_sample_rate: 48_000,
+                    audio_track_mappings: Vec::new(),
+                    color_space: None,
+                    video_codec: None,
+                    audio_codec: None,
+                    alpha_mode: AlphaMode::Default,
+                    data_levels: DataLevels::Auto,
+                    pixel_aspect_ratio: None,
+                    rotation_deg: None,
+                    metadata: BTreeMap::new(),
+                    custom_metadata: BTreeMap::new(),
+                },
+                MediaAsset {
+                    id: "a-sd".into(),
+                    name: "sd_pal_wide.mov".into(),
+                    path: sd_path.clone(),
+                    proxy_path: None,
+                    media_kind: MediaKind::Video,
+                    width: 720,
+                    height: 576,
+                    frame_rate: Rational::FPS_25,
+                    duration_frames: 150,
+                    source_tc_frame: 0,
+                    source_tc_string: "00:00:00:00".into(),
+                    audio_channels: 2,
+                    audio_sample_rate: 48_000,
+                    audio_track_mappings: Vec::new(),
+                    color_space: None,
+                    video_codec: None,
+                    audio_codec: None,
+                    alpha_mode: AlphaMode::Default,
+                    data_levels: DataLevels::Auto,
+                    pixel_aspect_ratio: Some(par_16_9),
+                    rotation_deg: None,
+                    metadata: BTreeMap::new(),
+                    custom_metadata: BTreeMap::new(),
+                },
+            ],
+            sequences: vec![Sequence {
+                id: "s1".into(),
+                name: "Main".into(),
+                kind: SequenceKind::Timeline,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 200,
+                start_tc_frame: 0,
+                mark_in: None,
+                mark_out: None,
+                video_tracks: vec![Track {
+                    index: 1,
+                    kind: TrackKind::Video,
+                    name: "V1".into(),
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 0,
+                    output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
+                    clips: vec![
+                        Clip {
+                            id: "c-ts".into(),
+                            name: "B005.MXF".into(),
+                            media_id: "a-ts".into(),
+                            media_path: orig_path.clone(),
+                            media_kind: MediaKind::Video,
+                            start_frame: 0,
+                            end_frame: 100,
+                            source_in_frame: 0,
+                            source_out_frame: 100,
+                            source_fps: Rational::FPS_25,
+                            source_width: 1920,
+                            source_height: 1080,
+                            ..Default::default()
+                        },
+                        Clip {
+                            id: "c-sd".into(),
+                            name: "sd_pal_wide.mov".into(),
+                            media_id: "a-sd".into(),
+                            media_path: sd_path.clone(),
+                            media_kind: MediaKind::Video,
+                            start_frame: 100,
+                            end_frame: 200,
+                            source_in_frame: 0,
+                            source_out_frame: 100,
+                            source_fps: Rational::FPS_25,
+                            source_width: 720,
+                            source_height: 576,
+                            motion: MotionTransform {
+                                // Equivalent to Premiere ScaleToFramePolicy=1 + Motion Scale 104%
+                                scale: 104.0 * fit_sd,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                    ],
+                    transitions: Vec::new(),
+                    markers: Vec::new(),
+                }],
+                audio_tracks: Vec::new(),
+                subtitle_tracks: Vec::new(),
+                audio_buses: Vec::new(),
+                markers: Vec::new(),
+                metadata: BTreeMap::new(),
+            }],
+            metadata: BTreeMap::new(),
+            custom_metadata_schema: BTreeMap::new(),
+        };
+
+        let out = std::env::temp_dir().join(format!(
+            "nle_resolve_proxy_ts_sd_{}.drp",
+            uuid::Uuid::new_v4()
+        ));
+        write_drp_file(&proj, &out, &ConversionOptions::default()).expect("write drp");
+
+        // Inspect TS proxy FieldsBlob.f2 for f5="HDMV", f18=16398, StartFrame=0, Timecode="01:00:00:00"
+        let zip_file = std::fs::File::open(&out).expect("open drp");
+        let mut archive = zip::ZipArchive::new(zip_file).expect("zip");
+        let mut mp_xml = String::new();
+        std::io::Read::read_to_string(
+            &mut archive.by_name("MediaPool/Master/MpFolder.xml").unwrap(),
+            &mut mp_xml,
+        )
+        .unwrap();
+        let mut checked_ts = false;
+        let mut search_from = 0usize;
+        while let Some(rel) = mp_xml[search_from..].find("<Sm2MpVideoClip") {
+            let start = search_from + rel;
+            let end = mp_xml[start..].find("</Sm2MpVideoClip>").unwrap() + start;
+            let chunk = &mp_xml[start..end];
+            if chunk.contains("clip.mxf") {
+                let fb_s = chunk.find("<FieldsBlob>").unwrap() + "<FieldsBlob>".len();
+                let fb_e = chunk[fb_s..].find("</FieldsBlob>").unwrap() + fb_s;
+                let fb_raw = binary::decode_wrapper_hex(chunk[fb_s..fb_e].trim()).unwrap();
+                let fb_pb = binary::decode_protobuf(&fb_raw).unwrap();
+                let f2 = fb_pb
+                    .iter()
+                    .find_map(|f| match (f.number, &f.value) {
+                        (2, binary::ProtoValue::Bytes(b)) => Some(b.as_slice()),
+                        _ => None,
+                    })
+                    .unwrap();
+                let outer_kd = binary::decode_keyed_fields(f2).unwrap();
+                let vi_bytes = &outer_kd.iter().find(|(k, _, _)| k == "VIDEO_INFO").unwrap().2;
+                let vi_kd = binary::decode_keyed_fields(vi_bytes).unwrap();
+                let clip_bytes = &vi_kd.iter().find(|(k, _, _)| k == "Clip").unwrap().2;
+                let clip_pb =
+                    binary::decode_protobuf(&binary::decode_wrapper_bytes(clip_bytes).unwrap())
+                        .unwrap();
+                let f5 = clip_pb.iter().find_map(|f| match (f.number, &f.value) {
+                    (5, binary::ProtoValue::Bytes(b)) => Some(String::from_utf8_lossy(b).into_owned()),
+                    _ => None,
+                });
+                let f18 = clip_pb.iter().find_map(|f| match (f.number, &f.value) {
+                    (18, binary::ProtoValue::Varint(v)) => Some(*v),
+                    _ => None,
+                });
+                assert_eq!(f5.as_deref(), Some("HDMV"));
+                assert_eq!(f18, Some(16398));
+
+                let time_bytes = &vi_kd.iter().find(|(k, _, _)| k == "Time").unwrap().2;
+                let time_kd = binary::decode_keyed_fields(time_bytes).unwrap();
+                let sf = &time_kd.iter().find(|(k, _, _)| k == "StartFrame").unwrap().2;
+                assert_eq!(i32::from_be_bytes(sf.as_slice().try_into().unwrap()), 0);
+                let tc = time_kd
+                    .iter()
+                    .find(|(k, _, _)| k == "Timecode")
+                    .map(|(_, _, v)| binary::decode_utf16be(v).unwrap());
+                assert_eq!(tc.as_deref(), Some("01:00:00:00"));
+                checked_ts = true;
+            }
+            search_from = end;
+        }
+        assert!(checked_ts, "expected to verify TS proxy clip");
+
+        // Verify SD PAL 16:9 clip roundtrips PAR and fitted scale accurately (not shrunk to 0.55x!)
+        let back = read_drp_file(&out).expect("read back drp");
+        let _ = std::fs::remove_file(&out);
+        let sd_asset = back
+            .media_assets
+            .iter()
+            .find(|a| a.path == sd_path)
+            .expect("sd asset");
+        assert!(
+            (sd_asset.pixel_aspect_ratio.unwrap() - par_16_9).abs() < 1e-3,
+            "expected PAR ~1.4587, got {:?}",
+            sd_asset.pixel_aspect_ratio
+        );
+        let sd_clip = &back.sequences[0].video_tracks[0].clips[1];
+        assert!(
+            (sd_clip.motion.scale - 104.0 * fit_sd).abs() < 0.2,
+            "expected canonical scale ~{}, got {}",
+            104.0 * fit_sd,
+            sd_clip.motion.scale
         );
     }
 }

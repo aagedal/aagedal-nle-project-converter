@@ -730,6 +730,7 @@ mod tests {
                 source_tc_string: "01:00:00:00".into(),
                 audio_channels: 2,
                 audio_sample_rate: 48_000,
+                audio_stream_channels: Vec::new(),
                 audio_track_mappings: Vec::new(),
                 color_space: Some("bt709".into()),
                 video_codec: Some("apcn".into()),

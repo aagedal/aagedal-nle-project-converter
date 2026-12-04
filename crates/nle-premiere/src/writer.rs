@@ -395,6 +395,7 @@ impl<'a> PrprojBuilder<'a> {
                         name: clip.name.clone(),
                         path: clip.media_path.clone(),
                         proxy_path: None,
+                        audio_stream_channels: Vec::new(),
                         audio_track_mappings: Vec::new(),
                         media_kind: clip.media_kind,
                         width: clip.source_width,

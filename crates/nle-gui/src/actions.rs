@@ -18,6 +18,7 @@ gpui_kit::actions!(
         OpenShortcuts,
         OpenProject,
         OpenProjectFolder,
+        OpenCapCutProjects,
         LoadDemoProject,
         ConvertProject,
         CloseProject,
@@ -59,14 +60,20 @@ pub const SHORTCUT_CATALOG: &[ShortcutEntry] = &[
     ShortcutEntry {
         category: "File & Project",
         label: "Open Project",
-        description: "Open a .prproj, .drp/.drt, .fcpbundle/.fcpxml, .avp/.avb, .kdenlive, .otio/.otioz, .xml, .edl, or .aaf file",
+        description: "Open a .prproj, .drp/.drt, .fcpbundle/.fcpxml, .avp/.avb, CapCut draft, .kdenlive, .otio/.otioz, .xml, .edl, or .aaf file",
         keystroke: primary_key!("o"),
     },
     ShortcutEntry {
         category: "File & Project",
         label: "Open Project Bundle / Folder",
-        description: "Select an Avid project folder, .fcpbundle, .fcpxmld, or .otiod package folder directly",
+        description: "Select a Premiere Production, Avid project folder, CapCut draft folder, .fcpbundle, .fcpxmld, or .otiod folder directly",
         keystroke: primary_key!("shift-o"),
+    },
+    ShortcutEntry {
+        category: "File & Project",
+        label: "Open CapCut Project",
+        description: "Auto-detect local CapCut desktop projects and open one for conversion",
+        keystroke: primary_key!("alt-c"),
     },
     ShortcutEntry {
         category: "File & Project",
@@ -175,6 +182,7 @@ pub const SHORTCUT_CATALOG: &[ShortcutEntry] = &[
 ];
 
 pub const OPEN_PROJECT_KEYSTROKE: &str = primary_key!("o");
+pub const OPEN_CAPCUT_KEYSTROKE: &str = primary_key!("alt-c");
 pub const CONVERT_KEYSTROKE: &str = primary_key!("s");
 pub const SETTINGS_KEYSTROKE: &str = primary_key!(",");
 
@@ -185,6 +193,7 @@ pub fn bind_default_keys(cx: &mut App) {
         KeyBinding::new(primary_key!("/"), OpenShortcuts, None),
         KeyBinding::new(primary_key!("o"), OpenProject, None),
         KeyBinding::new(primary_key!("shift-o"), OpenProjectFolder, None),
+        KeyBinding::new(primary_key!("alt-c"), OpenCapCutProjects, None),
         KeyBinding::new(primary_key!("shift-d"), LoadDemoProject, None),
         KeyBinding::new(primary_key!("s"), ConvertProject, None),
         KeyBinding::new(primary_key!("e"), ConvertProject, None),
@@ -243,6 +252,7 @@ pub fn build_app_menus() -> Vec<Menu> {
             items: vec![
                 MenuItem::action("Open Project...", OpenProject),
                 MenuItem::action("Open Project Bundle / Folder...", OpenProjectFolder),
+                MenuItem::action("Open CapCut Project...", OpenCapCutProjects),
                 MenuItem::action("Load Demo Project", LoadDemoProject),
                 MenuItem::separator(),
                 MenuItem::action("Convert & Save...", ConvertProject),
@@ -315,6 +325,7 @@ mod tests {
                 .unwrap_or_else(|e| panic!("invalid keystroke for {}: {e}", entry.label));
         }
         Keystroke::parse(OPEN_PROJECT_KEYSTROKE).unwrap();
+        Keystroke::parse(OPEN_CAPCUT_KEYSTROKE).unwrap();
         Keystroke::parse(CONVERT_KEYSTROKE).unwrap();
         Keystroke::parse(SETTINGS_KEYSTROKE).unwrap();
     }

@@ -1502,6 +1502,7 @@ mod tests {
                 name: "A001.mov".into(),
                 path: "/shoot/CamA/A001.mov".into(),
                 proxy_path: None,
+                audio_stream_channels: Vec::new(),
                 audio_track_mappings: Vec::new(),
                 media_kind: MediaKind::Video,
                 width: 1920,

@@ -232,6 +232,7 @@ pub(crate) fn compile_draft_with_context(
             } else {
                 entry.audio_sample_rate
             },
+            audio_stream_channels: Vec::new(),
             audio_track_mappings: Vec::new(),
             color_space: entry.color_space.clone(),
             video_codec: entry.video_codec.clone(),

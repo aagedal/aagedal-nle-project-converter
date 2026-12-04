@@ -478,6 +478,17 @@ impl Fcp7ParseCtx {
             .filter_map(|m| parse_marker(m, MarkerScope::Sequence))
             .collect();
 
+        let mut seq_metadata = BTreeMap::new();
+        let is_interlaced = vid_sample
+            .and_then(|s| child_text(s, "fielddominance"))
+            .is_some_and(|fd| {
+                let l = fd.trim().to_ascii_lowercase();
+                matches!(l.as_str(), "upper" | "lower" | "odd" | "even")
+            });
+        if is_interlaced {
+            seq_metadata.insert("interlaced".to_string(), "true".to_string());
+        }
+
         let mut seq = Sequence {
             id: seq_id,
             name,
@@ -494,7 +505,7 @@ impl Fcp7ParseCtx {
             subtitle_tracks: Vec::new(),
             audio_buses: Vec::new(),
             markers,
-            metadata: BTreeMap::new(),
+            metadata: seq_metadata,
         };
         seq.duration_frames = seq.computed_duration_frames();
         Some(seq)

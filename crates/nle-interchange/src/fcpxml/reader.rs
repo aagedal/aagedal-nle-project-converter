@@ -250,6 +250,7 @@ struct FormatInfo {
     width: u32,
     height: u32,
     fps: Rational,
+    interlaced: bool,
     color_space: Option<String>,
 }
 
@@ -259,6 +260,7 @@ impl Default for FormatInfo {
             width: 1920,
             height: 1080,
             fps: Rational::FPS_25,
+            interlaced: false,
             color_space: None,
         }
     }
@@ -269,6 +271,7 @@ struct AssetInfo {
     id: String,
     name: String,
     path: String,
+    proxy_path: Option<String>,
     media_kind: MediaKind,
     has_video: bool,
     has_audio: bool,
@@ -302,7 +305,7 @@ impl AssetInfo {
             id: self.id.clone(),
             name: self.name.clone(),
             path: self.path.clone(),
-            proxy_path: None,
+            proxy_path: self.proxy_path.clone(),
             audio_track_mappings: Vec::new(),
             media_kind: self.media_kind,
             width: if self.has_video { fmt.width } else { 0 },
@@ -417,6 +420,21 @@ impl ParseContext {
             .attribute("colorSpace")
             .filter(|s| !s.trim().is_empty())
             .map(|s| s.to_string());
+        let interlaced = node
+            .attribute("fieldOrder")
+            .is_some_and(|fo| {
+                let l = fo.trim().to_ascii_lowercase();
+                l.contains("upper") || l.contains("lower")
+            })
+            || node
+                .attribute("name")
+                .and_then(|n| n.strip_prefix("FFVideoFormat"))
+                .is_some_and(|b| {
+                    let core = b.split('_').next().unwrap_or(b);
+                    (core.contains('i') && !core.contains('p'))
+                        || core.eq_ignore_ascii_case("PAL")
+                        || core.eq_ignore_ascii_case("NTSC")
+                });
 
         self.format_order.push(id.to_string());
         self.formats.insert(
@@ -425,6 +443,7 @@ impl ParseContext {
                 width,
                 height,
                 fps,
+                interlaced,
                 color_space,
             },
         );
@@ -440,7 +459,20 @@ impl ParseContext {
             .map(|s| s.to_string())
             .unwrap_or_else(|| format!("fcp-asset-{res_id}"));
 
-        // Locate media URL: prefer <media-rep kind="original-media" src="..."/>, then any <media-rep src="..."/>, then legacy asset@src
+        // Locate original and proxy media URLs:
+        // - original: prefer <media-rep kind="original-media" src="..."/>, then any non-proxy <media-rep src="..."/>,
+        //   then legacy asset@src, then proxy-media as last resort if the export is proxy-only.
+        // - proxy: <media-rep kind="proxy-media" src="..."/>
+        let proxy_url = node
+            .children()
+            .find(|n| {
+                n.is_element()
+                    && n.has_tag_name("media-rep")
+                    && n.attribute("kind") == Some("proxy-media")
+                    && n.attribute("src").is_some()
+            })
+            .and_then(|n| n.attribute("src"));
+
         let src_url = node
             .children()
             .find(|n| {
@@ -455,14 +487,19 @@ impl ParseContext {
                     .find(|n| {
                         n.is_element()
                             && n.has_tag_name("media-rep")
+                            && n.attribute("kind") != Some("proxy-media")
                             && n.attribute("src").is_some()
                     })
                     .and_then(|n| n.attribute("src"))
             })
             .or_else(|| node.attribute("src"))
+            .or(proxy_url)
             .unwrap_or("");
 
         let path = file_url_to_path(src_url);
+        let proxy_path = proxy_url
+            .map(file_url_to_path)
+            .filter(|p| !p.trim().is_empty());
         let name = node
             .attribute("name")
             .filter(|s| !s.trim().is_empty())
@@ -548,6 +585,7 @@ impl ParseContext {
             id: uid,
             name,
             path,
+            proxy_path,
             media_kind,
             has_video: has_video || media_kind == MediaKind::Image,
             has_audio,
@@ -851,6 +889,9 @@ impl ParseContext {
         let mut metadata = BTreeMap::new();
         if let Some(cs) = fmt.color_space {
             metadata.insert("color_space".to_string(), cs);
+        }
+        if fmt.interlaced {
+            metadata.insert("interlaced".to_string(), "true".to_string());
         }
 
         let (video_tracks, audio_tracks, subtitle_tracks) = tb.finish();

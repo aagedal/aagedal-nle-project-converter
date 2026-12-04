@@ -400,6 +400,7 @@ struct RegisteredAsset {
     res_id: String,
     name: String,
     path: String,
+    proxy_path: Option<String>,
     media_kind: MediaKind,
     format_id: Option<String>,
     fps: Rational,
@@ -602,6 +603,7 @@ impl<'a> ResourceRegistry<'a> {
             } else {
                 clip.media_path.clone()
             },
+            proxy_path: None,
             media_kind: clip.media_kind,
             format_id,
             fps: clip.source_fps,
@@ -667,6 +669,12 @@ impl<'a> ResourceRegistry<'a> {
             } else {
                 ma.path.clone()
             },
+            proxy_path: ma
+                .proxy_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(str::to_string),
             media_kind: ma.media_kind,
             format_id,
             fps: ma.frame_rate,
@@ -1034,6 +1042,13 @@ impl<'a> ResourceRegistry<'a> {
                 "      <media-rep kind=\"original-media\" src=\"{}\"/>\n",
                 xml_escape(&src_url)
             ));
+            if let Some(ref ppath) = a.proxy_path {
+                let proxy_url = path_to_file_url(ppath);
+                xml.push_str(&format!(
+                    "      <media-rep kind=\"proxy-media\" src=\"{}\"/>\n",
+                    xml_escape(&proxy_url)
+                ));
+            }
             write_standard_asset_metadata_xml(&a.standard_metadata, xml);
             xml.push_str("    </asset>\n");
         }

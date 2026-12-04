@@ -349,6 +349,162 @@ pub fn encode_flag_prefixed_hex(payload: &[u8]) -> String {
 
 pub type KeyedFields = BTreeMap<String, (u32, Vec<u8>)>;
 
+/// Advance `offset` past one serialized Qt QVariant payload of type `kind` (after the 5-byte `[kind][is_null]` header).
+/// Returns `(payload_start, payload_end)` slices suitable for storing the raw payload bytes.
+fn scan_qvariant_payload(
+    data: &[u8],
+    offset: &mut usize,
+    kind: u32,
+    depth: usize,
+) -> NleResult<(usize, usize)> {
+    if depth > 16 {
+        return Err(NleError::InvalidFormat(
+            "Keyed field QVariant nesting exceeded limit".into(),
+        ));
+    }
+    match kind {
+        1 => {
+            let start = *offset;
+            let end = start
+                .checked_add(1)
+                .filter(|&e| e <= data.len())
+                .ok_or_else(|| NleError::InvalidFormat("Truncated QVariant bool".into()))?;
+            *offset = end;
+            Ok((start, end))
+        }
+        2 | 3 => {
+            let start = *offset;
+            let end = start
+                .checked_add(4)
+                .filter(|&e| e <= data.len())
+                .ok_or_else(|| NleError::InvalidFormat("Truncated QVariant int".into()))?;
+            *offset = end;
+            Ok((start, end))
+        }
+        // 4=LongLong, 5=ULongLong, 6=Double, 135=QMetaType::Float (serialized as 8-byte double in Qt QDataStream)
+        4 | 5 | 6 | 135 => {
+            let start = *offset;
+            let end = start
+                .checked_add(8)
+                .filter(|&e| e <= data.len())
+                .ok_or_else(|| NleError::InvalidFormat("Truncated QVariant 64-bit value".into()))?;
+            *offset = end;
+            Ok((start, end))
+        }
+        10 | 12 => {
+            let vl_end = (*offset)
+                .checked_add(4)
+                .filter(|&e| e <= data.len())
+                .ok_or_else(|| {
+                    NleError::InvalidFormat("Truncated keyed field value length".into())
+                })?;
+            let raw_l = u32::from_be_bytes(data[*offset..vl_end].try_into().unwrap());
+            let start = vl_end;
+            let len = if raw_l == u32::MAX { 0 } else { raw_l as usize };
+            let end = start
+                .checked_add(len)
+                .filter(|&e| e <= data.len())
+                .ok_or_else(|| NleError::InvalidFormat("Invalid keyed field value bounds".into()))?;
+            *offset = end;
+            Ok((start, end))
+        }
+        // Qt QVariant::StringList: [u32be count][count × ([u32be byte_len][utf16be bytes])]
+        11 => {
+            let start = *offset;
+            let cnt_end = start
+                .checked_add(4)
+                .filter(|&e| e <= data.len())
+                .ok_or_else(|| NleError::InvalidFormat("Truncated QStringList count".into()))?;
+            let scnt = u32::from_be_bytes(data[start..cnt_end].try_into().unwrap()) as usize;
+            let mut cur = cnt_end;
+            for _ in 0..scnt {
+                let sl_end = cur
+                    .checked_add(4)
+                    .filter(|&e| e <= data.len())
+                    .ok_or_else(|| {
+                        NleError::InvalidFormat("Truncated QStringList item length".into())
+                    })?;
+                let slen = u32::from_be_bytes(data[cur..sl_end].try_into().unwrap());
+                cur = sl_end;
+                if slen != u32::MAX {
+                    cur = cur
+                        .checked_add(slen as usize)
+                        .filter(|&e| e <= data.len())
+                        .ok_or_else(|| {
+                            NleError::InvalidFormat("Truncated QStringList item bytes".into())
+                        })?;
+                }
+            }
+            *offset = cur;
+            Ok((start, cur))
+        }
+        // Qt QVariant::List: [u32be count][count × ([u32be item_kind][u8 is_null][item payload])]
+        9 => {
+            let start = *offset;
+            let cnt_end = start
+                .checked_add(4)
+                .filter(|&e| e <= data.len())
+                .ok_or_else(|| NleError::InvalidFormat("Truncated QVariantList count".into()))?;
+            let lcnt = u32::from_be_bytes(data[start..cnt_end].try_into().unwrap()) as usize;
+            let mut cur = cnt_end;
+            for _ in 0..lcnt {
+                let hdr_end = cur
+                    .checked_add(5)
+                    .filter(|&e| e <= data.len())
+                    .ok_or_else(|| {
+                        NleError::InvalidFormat("Truncated QVariantList item header".into())
+                    })?;
+                let item_kind = u32::from_be_bytes(data[cur..cur + 4].try_into().unwrap());
+                let item_null = data[cur + 4];
+                cur = hdr_end;
+                if item_null == 0 {
+                    let _ = scan_qvariant_payload(data, &mut cur, item_kind, depth + 1)?;
+                }
+            }
+            *offset = cur;
+            Ok((start, cur))
+        }
+        // Qt QVariant::Map: [u32be count][count × ([u32be key_len][utf16be key][u32be val_kind][u8 is_null][val payload])]
+        8 => {
+            let start = *offset;
+            let cnt_end = start
+                .checked_add(4)
+                .filter(|&e| e <= data.len())
+                .ok_or_else(|| NleError::InvalidFormat("Truncated QVariantMap count".into()))?;
+            let mcnt = u32::from_be_bytes(data[start..cnt_end].try_into().unwrap()) as usize;
+            let mut cur = cnt_end;
+            for _ in 0..mcnt {
+                let kl_end = cur
+                    .checked_add(4)
+                    .filter(|&e| e <= data.len())
+                    .ok_or_else(|| {
+                        NleError::InvalidFormat("Truncated QVariantMap key length".into())
+                    })?;
+                let klen = u32::from_be_bytes(data[cur..kl_end].try_into().unwrap()) as usize;
+                let hdr_end = kl_end
+                    .checked_add(klen)
+                    .and_then(|e| e.checked_add(5))
+                    .filter(|&e| e <= data.len())
+                    .ok_or_else(|| {
+                        NleError::InvalidFormat("Truncated QVariantMap entry header".into())
+                    })?;
+                let val_kind =
+                    u32::from_be_bytes(data[kl_end + klen..kl_end + klen + 4].try_into().unwrap());
+                let val_null = data[kl_end + klen + 4];
+                cur = hdr_end;
+                if val_null == 0 {
+                    let _ = scan_qvariant_payload(data, &mut cur, val_kind, depth + 1)?;
+                }
+            }
+            *offset = cur;
+            Ok((start, cur))
+        }
+        _ => Err(NleError::InvalidFormat(format!(
+            "Unsupported keyed field type {kind}"
+        ))),
+    }
+}
+
 /// Decode Resolve's version-1 keyed-dict binary format (`[1: u32be][count: u32be] ...`).
 pub fn decode_keyed_fields(data: &[u8]) -> NleResult<Vec<(String, u32, Vec<u8>)>> {
     if data.len() < 8 {
@@ -390,67 +546,23 @@ pub fn decode_keyed_fields(data: &[u8]) -> NleResult<Vec<(String, u32, Vec<u8>)>
             entries.push((key, kind, Vec::new()));
             continue;
         }
-        let val_len = match kind {
-            1 => 1usize,
-            2 | 3 => 4,
-            // 4=LongLong, 6=Double, 135=QMetaType::Float (serialized as 8-byte double in Qt QDataStream)
-            4 | 6 | 135 => 8,
-            10 | 12 => {
-                let vl_end = offset
-                    .checked_add(4)
-                    .filter(|&e| e <= data.len())
-                    .ok_or_else(|| {
-                        NleError::InvalidFormat("Truncated keyed field value length".into())
-                    })?;
-                let raw_l = u32::from_be_bytes(data[offset..vl_end].try_into().unwrap());
-                offset = vl_end;
-                if raw_l == u32::MAX { 0 } else { raw_l as usize }
-            }
-            // Qt QVariant::StringList: [u32be count][count × ([u32be byte_len][utf16be bytes])]
-            11 => {
-                let start = offset;
-                let cnt_end = offset
-                    .checked_add(4)
-                    .filter(|&e| e <= data.len())
-                    .ok_or_else(|| {
-                        NleError::InvalidFormat("Truncated QStringList count".into())
-                    })?;
-                let scnt = u32::from_be_bytes(data[offset..cnt_end].try_into().unwrap()) as usize;
-                let mut cur = cnt_end;
-                for _ in 0..scnt {
-                    let sl_end = cur
-                        .checked_add(4)
-                        .filter(|&e| e <= data.len())
-                        .ok_or_else(|| {
-                            NleError::InvalidFormat("Truncated QStringList item length".into())
-                        })?;
-                    let slen = u32::from_be_bytes(data[cur..sl_end].try_into().unwrap());
-                    cur = sl_end;
-                    if slen != u32::MAX {
-                        cur = cur
-                            .checked_add(slen as usize)
-                            .filter(|&e| e <= data.len())
-                            .ok_or_else(|| {
-                                NleError::InvalidFormat("Truncated QStringList item bytes".into())
-                            })?;
-                    }
-                }
-                cur - start
-            }
-            _ => {
-                return Err(NleError::InvalidFormat(format!(
-                    "Unsupported keyed field type {kind}"
-                )));
-            }
-        };
-        let val_end = offset
-            .checked_add(val_len)
-            .filter(|&e| e <= data.len())
-            .ok_or_else(|| NleError::InvalidFormat("Invalid keyed field value bounds".into()))?;
-        entries.push((key, kind, data[offset..val_end].to_vec()));
-        offset = val_end;
+        let (val_start, val_end) = scan_qvariant_payload(data, &mut offset, kind, 0)?;
+        entries.push((key, kind, data[val_start..val_end].to_vec()));
     }
     Ok(entries)
+}
+
+/// Encode a Qt `QVariantList` (`kind = 9`) whose elements are `QByteArray` (`kind = 12`) blobs.
+pub fn encode_qvariant_bytearray_list(items: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(items.len() as u32).to_be_bytes());
+    for item in items {
+        out.extend_from_slice(&12u32.to_be_bytes());
+        out.push(0u8);
+        out.extend_from_slice(&(item.len() as u32).to_be_bytes());
+        out.extend_from_slice(item);
+    }
+    out
 }
 
 /// Encode Resolve's version-1 keyed-dict binary format preserving insertion order.
@@ -463,7 +575,7 @@ pub fn encode_keyed_fields(entries: &[(String, u32, Vec<u8>)]) -> Vec<u8> {
         out.extend_from_slice(&(key_bytes.len() as u32).to_be_bytes());
         out.extend_from_slice(&key_bytes);
         out.extend_from_slice(&kind.to_be_bytes());
-        if matches!(*kind, 1 | 2 | 3 | 4 | 6 | 11 | 135) && value.is_empty() {
+        if matches!(*kind, 1 | 2 | 3 | 4 | 5 | 6 | 8 | 9 | 11 | 135) && value.is_empty() {
             out.push(1u8);
             continue;
         }

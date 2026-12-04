@@ -14,22 +14,23 @@ use crate::theme::{self, PillTone};
 use gpui_kit::{
     component::{
         ActiveTheme as _, Disableable as _, Icon, IconName, IndexPath, Selectable as _,
-        Sizable as _, TitleBar,
+        Sizable as _, TitleBar, VirtualListScrollHandle,
         button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
         h_flex,
         input::{Input, InputState},
         kbd::Kbd,
-        scroll::ScrollableElement as _,
+        scroll::{ScrollableElement as _, Scrollbar, ScrollbarMode},
         select::{Select, SelectEvent, SelectItem, SelectState},
         tooltip::Tooltip,
-        v_flex,
+        v_flex, v_virtual_list,
     },
     prelude::FluentBuilder as _,
     *,
 };
 use nle_core::{
-    ConversionOptions, ConversionReport, NleFormat, PathRelinkRule, SequenceKind, Severity,
+    ConversionOptions, ConversionReport, NleFormat, PathRelinkRule, RelinkTarget, SequenceKind,
+    Severity,
 };
 use nle_effects::{
     CrossNlePluginSummary, DetectedEffectGroup, EffectMappingPreset, InstalledPluginRegistry,
@@ -37,6 +38,7 @@ use nle_effects::{
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ActivePage {
@@ -66,12 +68,85 @@ enum MediaStatusFilter {
     Missing,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MediaLinkTab {
+    HiRes,
+    Proxies,
+}
+
+impl MediaLinkTab {
+    const fn is_proxy(self) -> bool {
+        matches!(self, Self::Proxies)
+    }
+
+    const fn default_target(self) -> RelinkTarget {
+        match self {
+            Self::HiRes => RelinkTarget::HiRes,
+            Self::Proxies => RelinkTarget::Proxy,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct RelinkRow {
+    from: Entity<InputState>,
+    to: Entity<InputState>,
+    target: RelinkTarget,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum MediaTimelineFilter {
     All,
     SelectedTimelines,
     Timeline(String),
     Unused,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MediaLinkCacheKey {
+    project_epoch: u64,
+    verify_epoch: u64,
+    media_verifying: bool,
+    tab: MediaLinkTab,
+    status_filter: MediaStatusFilter,
+    timeline_filter: MediaTimelineFilter,
+    search_query: String,
+    rules: Vec<(String, String, RelinkTarget)>,
+}
+
+#[derive(Clone)]
+struct CachedMediaLinkRow {
+    media_idx: usize,
+    row_height: Pixels,
+    status_label: &'static str,
+    status_tone: PillTone,
+    name: SharedString,
+    companion_badge: Option<(SharedString, PillTone, SharedString)>,
+    res_fps: SharedString,
+    usage_label: SharedString,
+    usage_tooltip: SharedString,
+    usage_tone: PillTone,
+    orig_path_display: SharedString,
+    rewritten_display: Option<(SharedString, SharedString, bool)>,
+    can_locate: bool,
+    locate_name: String,
+    locate_old_path: String,
+    locate_tip: &'static str,
+    default_target: RelinkTarget,
+}
+
+struct MediaLinkCache {
+    key: MediaLinkCacheKey,
+    total_linked: usize,
+    total_missing: usize,
+    relinked_verified: usize,
+    relink_matched: usize,
+    relink_total: usize,
+    scoped_total: usize,
+    scoped_linked: usize,
+    scoped_missing: usize,
+    rows: Rc<Vec<CachedMediaLinkRow>>,
+    item_sizes: Rc<Vec<Size<Pixels>>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -252,6 +327,92 @@ fn shortcut_hint_badge(keystroke: &'static str, on_primary: bool) -> Option<impl
     })
 }
 
+fn compact_color_space_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    // Extract parenthesized label from FCPXML NCLC strings like "1-1-1 (Rec. 709)" or "9-18-9 (Rec. 2020 HLG)"
+    let candidate = if let (Some(l), Some(r)) = (trimmed.find('('), trimmed.rfind(')')) {
+        if r > l + 1
+            && trimmed[..l]
+                .trim()
+                .chars()
+                .all(|c| c.is_ascii_digit() || c == '-')
+        {
+            trimmed[l + 1..r].trim()
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    // Strip Premiere verbose suffixes like ",8-bit,Display-Referred" or ",10-bit,Display-Referred"
+    let base = candidate.split(',').next().unwrap_or(candidate).trim();
+    let lower = base.to_ascii_lowercase();
+
+    if lower.contains("2100") && lower.contains("hlg") {
+        return "Rec.2100 HLG".to_string();
+    }
+    if lower.contains("2100") && (lower.contains("pq") || lower.contains("2084")) {
+        return "Rec.2100 PQ".to_string();
+    }
+    if lower.contains("2020") && lower.contains("hlg") {
+        return "Rec.2020 HLG".to_string();
+    }
+    if lower.contains("2020") && (lower.contains("pq") || lower.contains("2084")) {
+        return "Rec.2020 PQ".to_string();
+    }
+    if lower.contains("709-a") || lower.contains("709a") {
+        return "Rec.709-A".to_string();
+    }
+    if lower == "bt709"
+        || lower == "bt.709"
+        || lower == "rec709"
+        || lower == "rec.709"
+        || lower == "rec. 709"
+        || lower.starts_with("bt.709")
+        || lower.starts_with("rec. 709")
+        || lower.starts_with("rec.709")
+    {
+        return "Rec.709".to_string();
+    }
+    if lower == "bt2020"
+        || lower == "bt.2020"
+        || lower == "rec2020"
+        || lower == "rec.2020"
+        || lower == "rec. 2020"
+    {
+        return "Rec.2020".to_string();
+    }
+    if lower.contains("acescct") {
+        return "ACEScct".to_string();
+    }
+    if lower.contains("acescg") {
+        return "ACEScg".to_string();
+    }
+    if lower.contains("acescc") {
+        return "ACEScc".to_string();
+    }
+    if lower.contains("davinci") && lower.contains("wide") {
+        return "DaVinci WG".to_string();
+    }
+
+    base.replace("Rec. ", "Rec.").replace("BT. ", "BT.")
+}
+
+fn format_timeline_spec(seq: &nle_core::SequenceSummary) -> String {
+    let scan = if seq.interlaced { "i" } else { "p" };
+    let base = format!("{}x{}@{}{scan}", seq.width, seq.height, seq.fps_label);
+    if let Some(cs_raw) = seq.color_space.as_deref().filter(|s| !s.trim().is_empty()) {
+        let cs = compact_color_space_label(cs_raw);
+        if !cs.is_empty() {
+            return format!("{base} – {cs}");
+        }
+    }
+    base
+}
+
 fn target_items() -> Vec<TargetFormatItem> {
     SUPPORTED_TARGETS
         .iter()
@@ -321,18 +482,26 @@ pub struct ConverterApp {
     effect_search_input: Entity<InputState>,
     media_search_input: Entity<InputState>,
     media_timeline_select: Entity<SelectState<Vec<MediaTimelineItem>>>,
-    relink_rows: Vec<(Entity<InputState>, Entity<InputState>)>,
+    relink_rows: Vec<RelinkRow>,
     relink_subscriptions: Vec<(Subscription, Subscription)>,
     effect_selects: BTreeMap<String, Entity<SelectState<Vec<EffectActionItem>>>>,
     effect_filter: EffectFilter,
     report_severity_filter: Option<Severity>,
     show_report_log: bool,
     show_media_link_overlay: bool,
+    media_link_tab: MediaLinkTab,
+    media_list_scroll_handle: VirtualListScrollHandle,
+    media_link_cache: Option<MediaLinkCache>,
     media_status_filter: MediaStatusFilter,
     media_timeline_filter: MediaTimelineFilter,
     media_relink_status: HashMap<String, (Option<String>, bool)>,
+    media_proxy_relink_status: HashMap<String, (Option<String>, bool)>,
+    media_rule_stats: Vec<backend::RelinkRuleStats>,
     media_verify_epoch: u64,
     media_verifying: bool,
+    media_folder_scanning: bool,
+    media_folder_scan_epoch: u64,
+    media_relink_feedback: Option<(PillTone, String)>,
     expanded_info: HashSet<String>,
 
     // Subscriptions
@@ -491,7 +660,11 @@ impl ConverterApp {
                 }
             },
         );
-        let relink_rows = vec![(relink_from, relink_to)];
+        let relink_rows = vec![RelinkRow {
+            from: relink_from,
+            to: relink_to,
+            target: RelinkTarget::HiRes,
+        }];
         let relink_subscriptions = vec![(relink_from_obs, relink_to_obs)];
 
         let target_sub = cx.subscribe_in(
@@ -621,11 +794,19 @@ impl ConverterApp {
             report_severity_filter: None,
             show_report_log: false,
             show_media_link_overlay: false,
+            media_link_tab: MediaLinkTab::HiRes,
+            media_list_scroll_handle: VirtualListScrollHandle::new(),
+            media_link_cache: None,
             media_status_filter: MediaStatusFilter::All,
             media_timeline_filter: MediaTimelineFilter::All,
             media_relink_status: HashMap::new(),
+            media_proxy_relink_status: HashMap::new(),
+            media_rule_stats: Vec::new(),
             media_verify_epoch: 0,
             media_verifying: false,
+            media_folder_scanning: false,
+            media_folder_scan_epoch: 0,
+            media_relink_feedback: None,
             expanded_info: HashSet::new(),
             _base_subscriptions: vec![
                 target_sub,
@@ -727,7 +908,7 @@ impl ConverterApp {
     }
 
     fn on_browse_relink_to(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((_, to_input)) = self.relink_rows.get(idx).cloned() else {
+        let Some(to_input) = self.relink_rows.get(idx).map(|r| r.to.clone()) else {
             return;
         };
         let epoch = self.project_epoch;
@@ -820,8 +1001,11 @@ impl ConverterApp {
 
         if s.auto_fill_relink
             && (!s.default_relink_from.trim().is_empty() || !s.default_relink_to.trim().is_empty())
-            && let Some((first_from, first_to)) = self.relink_rows.first()
+            && let Some(first) = self.relink_rows.first_mut()
         {
+            first.target = RelinkTarget::All;
+            let first_from = first.from.clone();
+            let first_to = first.to.clone();
             if !s.default_relink_from.trim().is_empty() {
                 let from_val = s.default_relink_from.clone();
                 first_from.update(cx, |input, cx| {
@@ -841,9 +1025,24 @@ impl ConverterApp {
         &mut self,
         initial_from: String,
         initial_to: String,
+        target: RelinkTarget,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let idx = self.relink_rows.len();
+        self.insert_relink_row(idx, initial_from, initial_to, target, window, cx);
+    }
+
+    fn insert_relink_row(
+        &mut self,
+        idx: usize,
+        initial_from: String,
+        initial_to: String,
+        target: RelinkTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pos = idx.min(self.relink_rows.len());
         let from_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("From prefix (e.g. D:\\Media)")
@@ -860,9 +1059,31 @@ impl ConverterApp {
         let to_obs = cx.observe(&to_input, |this, _, cx| {
             this.refresh_media_relink_status(cx);
         });
-        self.relink_rows.push((from_input, to_input));
-        self.relink_subscriptions.push((from_obs, to_obs));
+        self.relink_rows.insert(
+            pos,
+            RelinkRow {
+                from: from_input,
+                to: to_input,
+                target,
+            },
+        );
+        self.relink_subscriptions.insert(pos, (from_obs, to_obs));
+        if pos <= self.media_rule_stats.len() {
+            self.media_rule_stats
+                .insert(pos, backend::RelinkRuleStats::default());
+        }
         self.refresh_media_relink_status(cx);
+    }
+
+    fn cycle_relink_row_target(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if let Some(row) = self.relink_rows.get_mut(idx) {
+            row.target = match row.target {
+                RelinkTarget::HiRes => RelinkTarget::Proxy,
+                RelinkTarget::Proxy => RelinkTarget::All,
+                RelinkTarget::All => RelinkTarget::HiRes,
+            };
+            self.refresh_media_relink_status(cx);
+        }
     }
 
     fn remove_relink_row(&mut self, idx: usize, cx: &mut Context<Self>) {
@@ -873,53 +1094,103 @@ impl ConverterApp {
         if idx < self.relink_subscriptions.len() {
             let _ = self.relink_subscriptions.remove(idx);
         }
+        if idx < self.media_rule_stats.len() {
+            let _ = self.media_rule_stats.remove(idx);
+        }
         self.refresh_media_relink_status(cx);
     }
 
     fn clear_relink_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.relink_rows.truncate(1);
         self.relink_subscriptions.truncate(1);
-        if let Some((first_from, first_to)) = self.relink_rows.first() {
+        if let Some(first) = self.relink_rows.first_mut() {
+            first.target = RelinkTarget::HiRes;
+            let first_from = first.from.clone();
+            let first_to = first.to.clone();
             first_from.update(cx, |s, cx| s.set_value("", window, cx));
             first_to.update(cx, |s, cx| s.set_value("", window, cx));
         }
+        self.media_rule_stats.clear();
+        self.media_relink_feedback = None;
+        self.refresh_media_relink_status(cx);
+    }
+
+    fn clear_relink_rows_for_tab(
+        &mut self,
+        tab: MediaLinkTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_proxy = tab.is_proxy();
+        let mut keep_indices = Vec::new();
+        for (idx, row) in self.relink_rows.iter().enumerate() {
+            if !row.target.applies_to(is_proxy) {
+                keep_indices.push(idx);
+            }
+        }
+        if keep_indices.is_empty() {
+            self.clear_relink_rows(window, cx);
+            if let Some(first) = self.relink_rows.first_mut() {
+                first.target = tab.default_target();
+            }
+            return;
+        }
+        let mut new_rows = Vec::with_capacity(keep_indices.len());
+        let mut new_subs = Vec::with_capacity(keep_indices.len());
+        let old_rows = std::mem::take(&mut self.relink_rows);
+        let old_subs = std::mem::take(&mut self.relink_subscriptions);
+        for (idx, (row, sub)) in old_rows.into_iter().zip(old_subs).enumerate() {
+            if !row.target.applies_to(is_proxy) {
+                new_rows.push(row);
+                new_subs.push(sub);
+            } else {
+                let _ = idx;
+            }
+        }
+        self.relink_rows = new_rows;
+        self.relink_subscriptions = new_subs;
+        self.media_rule_stats.clear();
+        self.media_relink_feedback = None;
         self.refresh_media_relink_status(cx);
     }
 
     fn apply_detected_relink_prefix(
         &mut self,
         prefix: String,
+        target: RelinkTarget,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some((from_input, _)) = self
-            .relink_rows
-            .iter()
-            .find(|(f, _)| f.read(cx).value().trim().is_empty())
-        {
+        if let Some(idx) = self.relink_rows.iter().position(|r| {
+            r.from.read(cx).value().trim().is_empty()
+                && (r.target == target || r.to.read(cx).value().trim().is_empty())
+        }) {
+            self.relink_rows[idx].target = target;
+            let from_input = self.relink_rows[idx].from.clone();
             from_input.update(cx, |input, cx| input.set_value(prefix, window, cx));
             self.refresh_media_relink_status(cx);
         } else {
-            self.add_relink_row(prefix, String::new(), window, cx);
+            self.add_relink_row(prefix, String::new(), target, window, cx);
         }
     }
 
-    fn active_relink_rules(&self, cx: &App) -> Vec<PathRelinkRule> {
+    fn row_relink_rules(&self, cx: &App) -> Vec<Option<PathRelinkRule>> {
         self.relink_rows
             .iter()
-            .filter_map(|(f, t)| {
-                let from_prefix = f.read(cx).value().to_string();
-                let to_prefix = t.read(cx).value().to_string();
+            .map(|r| {
+                let from_prefix = r.from.read(cx).value().to_string();
+                let to_prefix = r.to.read(cx).value().to_string();
                 if from_prefix.trim().is_empty() || to_prefix.trim().is_empty() {
                     None
                 } else {
-                    Some(PathRelinkRule {
-                        from_prefix,
-                        to_prefix,
-                    })
+                    Some(PathRelinkRule::with_target(from_prefix, to_prefix, r.target))
                 }
             })
             .collect()
+    }
+
+    fn active_relink_rules(&self, cx: &App) -> Vec<PathRelinkRule> {
+        self.row_relink_rules(cx).into_iter().flatten().collect()
     }
 
     fn rebuild_media_timeline_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -992,24 +1263,39 @@ impl ConverterApp {
     fn refresh_media_relink_status(&mut self, cx: &mut Context<Self>) {
         self.media_verify_epoch = self.media_verify_epoch.wrapping_add(1);
         let epoch = self.media_verify_epoch;
-        let rules = self.active_relink_rules(cx);
+        let row_rules = self.row_relink_rules(cx);
+        let has_any_active = row_rules.iter().any(Option::is_some);
         let Some(loaded) = self.loaded.as_ref() else {
             self.media_relink_status.clear();
+            self.media_proxy_relink_status.clear();
+            self.media_rule_stats.clear();
             self.media_verifying = false;
             cx.notify();
             return;
         };
-        if rules.is_empty() {
+        if !has_any_active {
             self.media_relink_status.clear();
+            self.media_proxy_relink_status.clear();
+            self.media_rule_stats = vec![backend::RelinkRuleStats::default(); row_rules.len()];
             self.media_verifying = false;
             cx.notify();
             return;
         }
-        let items: Vec<(String, String, bool)> = loaded
+        let hires_items: Vec<(String, String, bool)> = loaded
             .inspection
             .media_preview
             .iter()
             .map(|m| (m.id.clone(), m.path.clone(), m.exists_on_disk))
+            .collect();
+        let proxy_items: Vec<(String, String, bool)> = loaded
+            .inspection
+            .media_preview
+            .iter()
+            .filter_map(|m| {
+                m.proxy_path
+                    .as_ref()
+                    .map(|p| (m.id.clone(), p.clone(), m.proxy_exists_on_disk))
+            })
             .collect();
         self.media_verifying = true;
         cx.notify();
@@ -1025,14 +1311,23 @@ impl ConverterApp {
             if !still_current {
                 return;
             }
-            let status = cx
+            let result = cx
                 .background_executor()
-                .spawn(async move { backend::verify_relinked_media_paths(&items, &rules) })
+                .spawn(async move {
+                    backend::verify_relinked_media_paths_with_proxies(
+                        &hires_items,
+                        &proxy_items,
+                        &row_rules,
+                    )
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.media_verify_epoch == epoch {
-                    this.media_relink_status = status;
+                    this.media_relink_status = result.media_status;
+                    this.media_proxy_relink_status = result.proxy_status;
+                    this.media_rule_stats = result.row_stats;
                     this.media_verifying = false;
+                    this.media_link_cache = None;
                     cx.notify();
                 }
             });
@@ -1048,7 +1343,19 @@ impl ConverterApp {
         }
     }
 
-    /// Returns `(linked_count, missing_count, relinked_verified_count)` across all project media.
+    fn proxy_effective_status(
+        &self,
+        media: &nle_core::MediaSummary,
+    ) -> Option<(Option<&str>, bool)> {
+        media.proxy_path.as_ref()?;
+        if let Some((rewritten, exists)) = self.media_proxy_relink_status.get(&media.id) {
+            Some((rewritten.as_deref(), *exists))
+        } else {
+            Some((None, media.proxy_exists_on_disk))
+        }
+    }
+
+    /// Returns `(linked_count, missing_count, relinked_verified_count)` across all project HiRes media.
     fn effective_media_counts(&self, loaded: &LoadedProject) -> (usize, usize, usize) {
         let mut linked = 0usize;
         let mut missing = 0usize;
@@ -1058,6 +1365,27 @@ impl ConverterApp {
             if exists {
                 linked += 1;
                 if rewritten.is_some() && !m.exists_on_disk {
+                    relinked_verified += 1;
+                }
+            } else {
+                missing += 1;
+            }
+        }
+        (linked, missing, relinked_verified)
+    }
+
+    /// Returns `(linked_count, missing_count, relinked_verified_count)` across all attached proxies.
+    fn effective_proxy_counts(&self, loaded: &LoadedProject) -> (usize, usize, usize) {
+        let mut linked = 0usize;
+        let mut missing = 0usize;
+        let mut relinked_verified = 0usize;
+        for m in &loaded.inspection.media_preview {
+            let Some((rewritten, exists)) = self.proxy_effective_status(m) else {
+                continue;
+            };
+            if exists {
+                linked += 1;
+                if rewritten.is_some() && !m.proxy_exists_on_disk {
                     relinked_verified += 1;
                 }
             } else {
@@ -1087,20 +1415,315 @@ impl ConverterApp {
         }
     }
 
-    fn on_locate_media_file(
+    fn merge_inferred_relink_rules(
         &mut self,
-        media_name: String,
-        old_path: String,
+        new_rules: Vec<PathRelinkRule>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> usize {
+        let mut added = 0usize;
+        for rule in new_rules {
+            let from_norm = rule.from_prefix.trim().replace('\\', "/");
+            let to_norm = rule.to_prefix.trim().replace('\\', "/");
+            let already_present = self.relink_rows.iter().any(|r| {
+                r.target == rule.target
+                    && r.from
+                        .read(cx)
+                        .value()
+                        .trim()
+                        .replace('\\', "/")
+                        .eq_ignore_ascii_case(&from_norm)
+                    && r.to
+                        .read(cx)
+                        .value()
+                        .trim()
+                        .replace('\\', "/")
+                        .eq_ignore_ascii_case(&to_norm)
+            });
+            if already_present {
+                continue;
+            }
+            // If an existing rule with the same target has the exact same From prefix but found
+            // 0 files on disk, update its To prefix in place rather than leaving a dead rule.
+            let replaceable_idx = self.relink_rows.iter().enumerate().find_map(|(idx, r)| {
+                let same_target = r.target == rule.target;
+                let same_from = r
+                    .from
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .replace('\\', "/")
+                    .eq_ignore_ascii_case(&from_norm);
+                let zero_verified = self
+                    .media_rule_stats
+                    .get(idx)
+                    .is_some_and(|st| st.verified_on_disk == 0);
+                (same_target && same_from && zero_verified).then_some(idx)
+            });
+            if let Some(idx) = replaceable_idx {
+                let rt = self.relink_rows[idx].to.clone();
+                rt.update(cx, |i, cx| i.set_value(rule.to_prefix.clone(), window, cx));
+            } else if let Some(empty_idx) = self.relink_rows.iter().position(|r| {
+                r.from.read(cx).value().trim().is_empty()
+                    && r.to.read(cx).value().trim().is_empty()
+            }) {
+                self.relink_rows[empty_idx].target = rule.target;
+                let rf = self.relink_rows[empty_idx].from.clone();
+                let rt = self.relink_rows[empty_idx].to.clone();
+                rf.update(cx, |i, cx| i.set_value(rule.from_prefix.clone(), window, cx));
+                rt.update(cx, |i, cx| i.set_value(rule.to_prefix.clone(), window, cx));
+            } else {
+                // If an existing broader rule with overlapping target already matches `rule.from_prefix`,
+                // insert before it so first-match-wins lets this more specific rule take effect.
+                let shadow_idx = self.relink_rows.iter().position(|r| {
+                    if !r.target.overlaps(rule.target) {
+                        return false;
+                    }
+                    let ef = r.from.read(cx).value().to_string();
+                    let et = r.to.read(cx).value().to_string();
+                    if ef.trim().is_empty() || et.trim().is_empty() {
+                        return false;
+                    }
+                    let existing_rule = PathRelinkRule::with_target(ef, et, r.target);
+                    nle_core::preview_relink_path(
+                        &rule.from_prefix,
+                        std::slice::from_ref(&existing_rule),
+                    )
+                    .is_some()
+                });
+                let insert_at = shadow_idx.unwrap_or(self.relink_rows.len());
+                self.insert_relink_row(
+                    insert_at,
+                    rule.from_prefix.clone(),
+                    rule.to_prefix.clone(),
+                    rule.target,
+                    window,
+                    cx,
+                );
+            }
+            added += 1;
+        }
+        added
+    }
+
+    fn on_search_folder_for_media(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.media_folder_scanning {
+            return;
+        }
+        let Some(loaded) = self.loaded.as_ref() else {
+            return;
+        };
+
+        let tab = self.media_link_tab;
+        let is_proxy = tab.is_proxy();
+        let target = tab.default_target();
+        let kind_label = if is_proxy { "proxy" } else { "HiRes" };
+
+        // Gather all currently missing items for the active tab (HiRes vs Proxies) and already-linked paths.
+        let mut missing_items: Vec<(String, String)> = Vec::new();
+        let mut already_linked_paths: Vec<String> = Vec::new();
+        for m in &loaded.inspection.media_preview {
+            if is_proxy {
+                let Some(ppath) = m.proxy_path.as_ref().filter(|p| !p.trim().is_empty()) else {
+                    continue;
+                };
+                let exists = self
+                    .proxy_effective_status(m)
+                    .map(|(_, ok)| ok)
+                    .unwrap_or(m.proxy_exists_on_disk);
+                if exists {
+                    already_linked_paths.push(ppath.clone());
+                } else {
+                    missing_items.push((m.id.clone(), ppath.clone()));
+                }
+            } else {
+                if m.path.trim().is_empty() {
+                    continue;
+                }
+                let (_, exists) = self.media_effective_status(m);
+                if exists {
+                    already_linked_paths.push(m.path.clone());
+                } else {
+                    missing_items.push((m.id.clone(), m.path.clone()));
+                }
+            }
+        }
+        if missing_items.is_empty() {
+            self.media_relink_feedback = Some((
+                PillTone::Green,
+                if is_proxy {
+                    "All project proxy files are already linked on disk.".to_string()
+                } else {
+                    "All project HiRes media files are already linked on disk.".to_string()
+                },
+            ));
+            cx.notify();
+            return;
+        }
+
         let epoch = self.project_epoch;
         let initial_dir = self
             .relink_rows
             .iter()
             .rev()
-            .find_map(|(_, to)| {
-                let v = to.read(cx).value().trim().to_string();
+            .filter(|r| r.target.applies_to(is_proxy))
+            .find_map(|r| {
+                let v = r.to.read(cx).value().trim().to_string();
+                (!v.is_empty()).then(|| PathBuf::from(v))
+            })
+            .or_else(|| self.current_settings(cx).last_dir_path());
+
+        cx.spawn_in(window, async move |this, cx| {
+            let valid_dir = cx
+                .background_executor()
+                .spawn(async move {
+                    initial_dir.and_then(|p| {
+                        if p.is_dir() {
+                            Some(p)
+                        } else {
+                            p.parent()
+                                .filter(|parent| parent.is_dir())
+                                .map(Path::to_path_buf)
+                        }
+                    })
+                })
+                .await;
+
+            let mut dialog = rfd::AsyncFileDialog::new().set_title(if is_proxy {
+                "Search Folder for Missing Proxy Files"
+            } else {
+                "Search Folder for Missing HiRes Media"
+            });
+            if let Some(dir) = valid_dir {
+                dialog = dialog.set_directory(dir);
+            }
+            let Some(handle) = dialog.pick_folder().await else {
+                return;
+            };
+            let picked_dir = handle.path().to_path_buf();
+            let folder_display = picked_dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| picked_dir.to_string_lossy().into_owned());
+            let missing_count = missing_items.len();
+
+            let scan_epoch = match this.update(cx, |this, cx| {
+                if this.project_epoch != epoch {
+                    return None;
+                }
+                this.media_folder_scan_epoch = this.media_folder_scan_epoch.wrapping_add(1);
+                this.media_folder_scanning = true;
+                this.media_relink_feedback = Some((
+                    PillTone::Cyan,
+                    format!(
+                        "Searching \"{folder_display}\" for {missing_count} missing {kind_label} file(s)..."
+                    ),
+                ));
+                cx.notify();
+                Some(this.media_folder_scan_epoch)
+            }) {
+                Ok(Some(se)) => se,
+                _ => return,
+            };
+
+            let search_root = picked_dir.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    backend::search_folder_for_missing_media(
+                        &search_root,
+                        &missing_items,
+                        &already_linked_paths,
+                        target,
+                    )
+                })
+                .await;
+
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.project_epoch != epoch || this.media_folder_scan_epoch != scan_epoch {
+                    return;
+                }
+                this.media_folder_scanning = false;
+                // Remember searched folder as last directory for convenience
+                if let Some(global) = cx.try_global::<AppSettingsGlobal>()
+                    && global.0.remember_last_directory
+                {
+                    let dir_str = picked_dir.to_string_lossy().into_owned();
+                    if global.0.last_directory.as_deref() != Some(dir_str.as_str()) {
+                        let updated = {
+                            let g = cx.global_mut::<AppSettingsGlobal>();
+                            g.0.last_directory = Some(dir_str);
+                            g.0.clone()
+                        };
+                        Self::persist_settings_coalesced(updated, cx);
+                    }
+                }
+
+                let added_rules =
+                    this.merge_inferred_relink_rules(result.inferred_rules, window, cx);
+                let limit_note = if result.hit_scan_limit {
+                    " (scan limit reached — try a more specific subfolder)"
+                } else {
+                    ""
+                };
+                let rules_note = match added_rules {
+                    0 => String::new(),
+                    1 => format!(" · added 1 {kind_label} rule"),
+                    n => format!(" · added {n} {kind_label} rules"),
+                };
+                this.media_relink_feedback = Some(if result.matched_count == 0 {
+                    (
+                        PillTone::Amber,
+                        format!(
+                            "No {kind_label} matches found in \"{folder_display}\" (scanned {} file(s) for {} missing {kind_label}).{limit_note}",
+                            result.scanned_files, result.searched_missing_count
+                        ),
+                    )
+                } else if result.unmatched_count == 0 {
+                    (
+                        PillTone::Green,
+                        format!(
+                            "Found all {} missing {kind_label} file(s) in \"{folder_display}\"{rules_note}.{limit_note}",
+                            result.matched_count
+                        ),
+                    )
+                } else {
+                    (
+                        PillTone::Cyan,
+                        format!(
+                            "Found {} of {} missing {kind_label} file(s) in \"{folder_display}\" ({} still missing{rules_note}).{limit_note}",
+                            result.matched_count,
+                            result.searched_missing_count,
+                            result.unmatched_count
+                        ),
+                    )
+                });
+                this.refresh_media_relink_status(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn on_locate_media_file(
+        &mut self,
+        media_name: String,
+        old_path: String,
+        target: RelinkTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let epoch = self.project_epoch;
+        let is_proxy = target == RelinkTarget::Proxy;
+        let kind_label = if is_proxy { "proxy" } else { "HiRes" };
+        let initial_dir = self
+            .relink_rows
+            .iter()
+            .rev()
+            .filter(|r| r.target.applies_to(is_proxy))
+            .find_map(|r| {
+                let v = r.to.read(cx).value().trim().to_string();
                 (!v.is_empty()).then(|| PathBuf::from(v))
             })
             .or_else(|| self.current_settings(cx).last_dir_path());
@@ -1118,8 +1741,10 @@ impl ConverterApp {
                     })
                 })
                 .await;
-            let mut dialog =
-                rfd::AsyncFileDialog::new().set_title(format!("Locate \"{media_name}\""));
+            let mut dialog = rfd::AsyncFileDialog::new().set_title(format!(
+                "Locate {} \"{media_name}\"",
+                if is_proxy { "Proxy" } else { "HiRes Media" }
+            ));
             if let Some(dir) = valid_dir {
                 dialog = dialog.set_directory(dir);
             }
@@ -1128,41 +1753,31 @@ impl ConverterApp {
             };
             let picked = handle.path().to_path_buf();
             let picked_str = picked.to_string_lossy().into_owned();
-            let rule = backend::infer_relink_rule(&old_path, &picked_str);
+            let rule = backend::infer_relink_rule_for_target(&old_path, &picked_str, target);
+            let is_folder_rule = !rule
+                .from_prefix
+                .trim()
+                .replace('\\', "/")
+                .eq_ignore_ascii_case(&old_path.trim().replace('\\', "/"));
 
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.project_epoch != epoch {
                     return;
                 }
                 this.remember_directory(&picked, cx);
-                // Avoid adding a duplicate rule if an identical one already exists.
-                let already_present = this.relink_rows.iter().any(|(f, t)| {
-                    f.read(cx)
-                        .value()
-                        .trim()
-                        .eq_ignore_ascii_case(rule.from_prefix.trim())
-                        && t.read(cx)
-                            .value()
-                            .trim()
-                            .eq_ignore_ascii_case(rule.to_prefix.trim())
-                });
-                if !already_present {
-                    if let Some((empty_from, empty_to)) = this.relink_rows.iter().find(|(f, t)| {
-                        f.read(cx).value().trim().is_empty() && t.read(cx).value().trim().is_empty()
-                    }) {
-                        let rf = empty_from.clone();
-                        let rt = empty_to.clone();
-                        rf.update(cx, |i, cx| i.set_value(rule.from_prefix.clone(), window, cx));
-                        rt.update(cx, |i, cx| i.set_value(rule.to_prefix.clone(), window, cx));
+                let _ = this.merge_inferred_relink_rules(vec![rule], window, cx);
+                this.media_relink_feedback = Some((
+                    PillTone::Green,
+                    if is_folder_rule {
+                        format!(
+                            "Located {kind_label} \"{media_name}\" — added {kind_label} folder prefix rule for sibling files."
+                        )
                     } else {
-                        this.add_relink_row(
-                            rule.from_prefix.clone(),
-                            rule.to_prefix.clone(),
-                            window,
-                            cx,
-                        );
-                    }
-                }
+                        format!(
+                            "Located {kind_label} \"{media_name}\" — added exact {kind_label} file relink rule."
+                        )
+                    },
+                ));
                 this.refresh_media_relink_status(cx);
             });
         })
@@ -1238,10 +1853,16 @@ impl ConverterApp {
         self.report_severity_filter = None;
         self.show_report_log = false;
         self.show_media_link_overlay = false;
+        self.media_link_tab = MediaLinkTab::HiRes;
         self.media_status_filter = MediaStatusFilter::All;
         self.media_relink_status.clear();
+        self.media_proxy_relink_status.clear();
+        self.media_rule_stats.clear();
         self.media_verify_epoch = self.media_verify_epoch.wrapping_add(1);
         self.media_verifying = false;
+        self.media_folder_scan_epoch = self.media_folder_scan_epoch.wrapping_add(1);
+        self.media_folder_scanning = false;
+        self.media_relink_feedback = None;
         self.expanded_info.clear();
         self.include_bins = settings.default_include_bins;
         self.include_unused_media = settings.default_include_unused_media;
@@ -1389,10 +2010,16 @@ impl ConverterApp {
         self.report_severity_filter = None;
         self.show_report_log = false;
         self.show_media_link_overlay = false;
+        self.media_link_tab = MediaLinkTab::HiRes;
         self.media_status_filter = MediaStatusFilter::All;
         self.media_relink_status.clear();
+        self.media_proxy_relink_status.clear();
+        self.media_rule_stats.clear();
         self.media_verify_epoch = self.media_verify_epoch.wrapping_add(1);
         self.media_verifying = false;
+        self.media_folder_scan_epoch = self.media_folder_scan_epoch.wrapping_add(1);
+        self.media_folder_scanning = false;
+        self.media_relink_feedback = None;
         self.expanded_info.clear();
         self.report = None;
         self.error_msg = None;
@@ -1413,9 +2040,12 @@ impl ConverterApp {
         // Reset relink rows when switching projects, then auto-fill defaults if enabled
         self.clear_relink_rows(window, cx);
         if settings.auto_fill_relink
-            && let Some((first_from, first_to)) = self.relink_rows.first()
+            && let Some(first) = self.relink_rows.first_mut()
             && !settings.default_relink_from.trim().is_empty()
         {
+            first.target = RelinkTarget::All;
+            let first_from = first.from.clone();
+            let first_to = first.to.clone();
             let rf = settings.default_relink_from.clone();
             let rt = settings.default_relink_to.clone();
             first_from.update(cx, |input, cx| input.set_value(rf, window, cx));
@@ -1457,7 +2087,9 @@ impl ConverterApp {
         self.report_severity_filter = None;
         self.show_report_log = false;
         self.show_media_link_overlay = false;
+        self.media_link_tab = MediaLinkTab::HiRes;
         self.media_relink_status.clear();
+        self.media_proxy_relink_status.clear();
         self.media_verify_epoch = self.media_verify_epoch.wrapping_add(1);
         self.media_verifying = false;
         self.expanded_info.clear();
@@ -3819,43 +4451,79 @@ impl ConverterApp {
         let sequence_rows = filtered_seqs.into_iter().map(|(idx, seq)| {
             let sid = seq.id.clone();
             let is_selected = self.selected_seq_ids.contains(&sid);
-            let mut specs_line1 = format!(
-                "{}×{} · {} fps · {}",
-                seq.width, seq.height, seq.fps_label, seq.duration_tc
-            );
-            if let Some(cs) = seq.color_space.as_deref().filter(|s| !s.trim().is_empty()) {
-                specs_line1.push_str(&format!(" · {cs}"));
+            let format_spec = format_timeline_spec(seq);
+            let scan_word = if seq.interlaced {
+                "interlaced"
+            } else {
+                "progressive"
+            };
+            let format_tooltip = match seq.color_space.as_deref().filter(|s| !s.trim().is_empty()) {
+                Some(raw_cs) => format!(
+                    "{}×{} · {} fps ({scan_word}) · {raw_cs}",
+                    seq.width, seq.height, seq.fps_label
+                ),
+                None => format!(
+                    "{}×{} · {} fps ({scan_word})",
+                    seq.width, seq.height, seq.fps_label
+                ),
+            };
+
+            let mut stats_parts: Vec<String> = vec![
+                format!("V:{} ({})", seq.video_track_count, seq.video_clip_count),
+                format!("A:{} ({})", seq.audio_track_count, seq.audio_clip_count),
+            ];
+            let mut stats_tooltip_parts: Vec<String> = vec![
+                format!(
+                    "{} video track(s), {} clip(s)",
+                    seq.video_track_count, seq.video_clip_count
+                ),
+                format!(
+                    "{} audio track(s), {} clip(s)",
+                    seq.audio_track_count, seq.audio_clip_count
+                ),
+            ];
+            if seq.effect_count > 0 {
+                stats_parts.push(format!("{} fx", seq.effect_count));
+                stats_tooltip_parts.push(format!("{} effect(s)", seq.effect_count));
             }
-            let mut specs_line2 = format!(
-                "V:{} ({} clips) · A:{} ({} clips) · {} mk · {} fx",
-                seq.video_track_count,
-                seq.video_clip_count,
-                seq.audio_track_count,
-                seq.audio_clip_count,
-                seq.marker_count,
-                seq.effect_count
-            );
+            if seq.marker_count > 0 {
+                stats_parts.push(format!("{} mk", seq.marker_count));
+                stats_tooltip_parts.push(format!("{} marker(s)", seq.marker_count));
+            }
             if seq.transition_count > 0 {
-                specs_line2.push_str(&format!(" · {} tr", seq.transition_count));
+                stats_parts.push(format!("{} tr", seq.transition_count));
+                stats_tooltip_parts.push(format!("{} transition(s)", seq.transition_count));
             }
             if seq.retimed_clip_count > 0 {
-                specs_line2.push_str(&format!(" · {} retimed", seq.retimed_clip_count));
+                stats_parts.push(format!("{} spd", seq.retimed_clip_count));
+                stats_tooltip_parts.push(format!("{} retimed clip(s)", seq.retimed_clip_count));
             }
             if seq.nested_clip_count > 0 {
-                specs_line2.push_str(&format!(" · {} nested", seq.nested_clip_count));
+                stats_parts.push(format!("{} nest", seq.nested_clip_count));
+                stats_tooltip_parts.push(format!("{} nested clip(s)", seq.nested_clip_count));
             }
             if seq.title_clip_count > 0 {
-                specs_line2.push_str(&format!(" · {} titles", seq.title_clip_count));
+                stats_parts.push(format!("{} txt", seq.title_clip_count));
+                stats_tooltip_parts.push(format!("{} title(s)", seq.title_clip_count));
             }
             if seq.adjustment_layer_count > 0 {
-                specs_line2.push_str(&format!(" · {} adj", seq.adjustment_layer_count));
+                stats_parts.push(format!("{} adj", seq.adjustment_layer_count));
+                stats_tooltip_parts
+                    .push(format!("{} adjustment layer(s)", seq.adjustment_layer_count));
             }
             if seq.subtitle_cue_count > 0 {
-                specs_line2.push_str(&format!(
-                    " · ST:{} ({} subs)",
+                stats_parts.push(format!(
+                    "ST:{} ({})",
+                    seq.subtitle_track_count, seq.subtitle_cue_count
+                ));
+                stats_tooltip_parts.push(format!(
+                    "{} subtitle track(s), {} cue(s)",
                     seq.subtitle_track_count, seq.subtitle_cue_count
                 ));
             }
+            let stats_line = stats_parts.join(" · ");
+            let stats_tooltip = stats_tooltip_parts.join(" · ");
+
             let kind_badge = match seq.kind {
                 SequenceKind::CompoundClip => {
                     Some(theme::pill("Compound", PillTone::Cyan).flex_shrink_0())
@@ -3868,6 +4536,7 @@ impl ConverterApp {
 
             let sid_text = sid.clone();
             let full_seq_name = seq.name.clone();
+            let duration_tc = seq.duration_tc.clone();
             h_flex()
                 .id(("seq-row", idx))
                 .w_full()
@@ -3875,30 +4544,32 @@ impl ConverterApp {
                 .items_start()
                 .gap(px(10.))
                 .px(px(12.))
-                .py(px(10.))
+                .py(px(8.))
                 .rounded(px(9.))
                 .bg(rgb(theme::SURFACE_2))
                 .border_1()
                 .border_color(rgb(theme::BORDER))
                 .hover(|s| s.border_color(rgb(theme::BORDER_STRONG)))
                 .child(
-                    Checkbox::new(("seq-chk", idx))
-                        .checked(is_selected)
-                        .on_click(cx.listener(move |this, checked: &bool, window, cx| {
-                            if *checked {
-                                this.selected_seq_ids.insert(sid.clone());
-                            } else {
-                                this.selected_seq_ids.remove(&sid);
-                            }
-                            this.reanalyze_effects(window, cx);
-                        })),
+                    div().pt(px(2.)).child(
+                        Checkbox::new(("seq-chk", idx))
+                            .checked(is_selected)
+                            .on_click(cx.listener(move |this, checked: &bool, window, cx| {
+                                if *checked {
+                                    this.selected_seq_ids.insert(sid.clone());
+                                } else {
+                                    this.selected_seq_ids.remove(&sid);
+                                }
+                                this.reanalyze_effects(window, cx);
+                            })),
+                    ),
                 )
                 .child(
                     v_flex()
                         .id(("seq-info", idx))
                         .flex_1()
                         .min_w_0()
-                        .gap(px(2.))
+                        .gap(px(3.))
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if this.selected_seq_ids.contains(&sid_text) {
@@ -3913,40 +4584,68 @@ impl ConverterApp {
                                 .w_full()
                                 .min_w_0()
                                 .items_center()
-                                .gap(px(6.))
+                                .justify_between()
+                                .gap(px(8.))
                                 .child(
-                                    div()
-                                        .id(("seq-name", idx))
+                                    h_flex()
                                         .flex_1()
                                         .min_w_0()
-                                        .truncate()
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(theme::TEXT))
-                                        .tooltip(move |window, cx| {
-                                            Tooltip::new(full_seq_name.clone()).build(window, cx)
-                                        })
-                                        .child(seq.name.clone()),
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .id(("seq-name", idx))
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(theme::TEXT))
+                                                .tooltip(move |window, cx| {
+                                                    Tooltip::new(full_seq_name.clone())
+                                                        .build(window, cx)
+                                                })
+                                                .child(seq.name.clone()),
+                                        )
+                                        .when_some(kind_badge, |row, badge| row.child(badge)),
                                 )
-                                .when_some(kind_badge, |row, badge| row.child(badge)),
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_family(mono.clone())
+                                        .text_size(px(11.))
+                                        .text_color(rgb(theme::MUTED))
+                                        .child(duration_tc),
+                                ),
                         )
                         .child(
                             div()
+                                .id(("seq-spec", idx))
                                 .w_full()
                                 .min_w_0()
+                                .truncate()
                                 .font_family(mono.clone())
                                 .text_xs()
-                                .text_color(rgb(theme::MUTED))
-                                .child(specs_line1),
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::color_alpha(theme::TEXT, 0.86))
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(format_tooltip.clone()).build(window, cx)
+                                })
+                                .child(format_spec),
                         )
                         .child(
                             div()
+                                .id(("seq-stats", idx))
                                 .w_full()
                                 .min_w_0()
+                                .truncate()
                                 .font_family(mono.clone())
-                                .text_xs()
+                                .text_size(px(11.))
                                 .text_color(rgb(theme::MUTED))
-                                .child(specs_line2),
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(stats_tooltip.clone()).build(window, cx)
+                                })
+                                .child(stats_line),
                         ),
                 )
         });
@@ -3961,11 +4660,31 @@ impl ConverterApp {
             .py(px(16.))
             .gap(px(12.))
             .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::TEXT))
-                    .child("Project Overview"),
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::TEXT))
+                            .child("Project Overview"),
+                    )
+                    .when(insp.media_count > 0, |row| {
+                        let missing_info_open = self.is_info_open("missing_media");
+                        row.child(
+                            Button::new("info-missing-media")
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::Info)
+                                .selected(missing_info_open)
+                                .tooltip("About media linking & offline conversion")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_info("missing_media", cx);
+                                })),
+                        )
+                    }),
             )
             .child(
                 h_flex()
@@ -3975,24 +4694,45 @@ impl ConverterApp {
                     .child(self.stat_box(insp.media_count.to_string(), "Media", &mono)),
             )
             .when(insp.media_count > 0, |panel| {
-                let (linked_count, missing_count, relinked_verified) =
+                let (linked_count, missing_count, _relinked_verified) =
                     self.effective_media_counts(loaded);
+                let (proxy_linked, proxy_missing, _proxy_relinked) =
+                    self.effective_proxy_counts(loaded);
                 let missing_info_open = self.is_info_open("missing_media");
-                let (status_color, status_text) = if missing_count > 0 {
-                    (
-                        rgb(theme::AMBER_TEXT),
-                        format!("{missing_count} missing media file(s)"),
-                    )
-                } else if relinked_verified > 0 {
-                    (
-                        rgb(theme::GREEN_TEXT),
-                        format!("All {linked_count} media linked ({relinked_verified} relinked)"),
-                    )
-                } else {
-                    (
-                        rgb(theme::GREEN_TEXT),
-                        format!("All {linked_count} media linked"),
-                    )
+                let status_line = |label: &'static str, missing: usize, linked: usize| {
+                    h_flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .text_size(px(11.5))
+                        .line_height(px(15.))
+                        .whitespace_nowrap()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(theme::MUTED))
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if missing > 0 {
+                                    rgb(theme::AMBER_TEXT)
+                                } else {
+                                    rgb(theme::MUTED)
+                                })
+                                .child(format!("{missing} missing")),
+                        )
+                        .child(div().text_color(rgb(theme::BORDER_STRONG)).child("|"))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if linked > 0 {
+                                    rgb(theme::GREEN_TEXT)
+                                } else {
+                                    rgb(theme::MUTED)
+                                })
+                                .child(format!("{linked} linked")),
+                        )
                 };
                 panel
                     .child(
@@ -4002,37 +4742,22 @@ impl ConverterApp {
                             .justify_between()
                             .gap(px(8.))
                             .child(
-                                h_flex()
+                                v_flex()
                                     .flex_1()
                                     .min_w_0()
-                                    .items_center()
-                                    .gap(px(4.))
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(status_color)
-                                            .child(status_text),
-                                    )
-                                    .child(
-                                        Button::new("info-missing-media")
-                                            .xsmall()
-                                            .ghost()
-                                            .icon(IconName::Info)
-                                            .selected(missing_info_open)
-                                            .tooltip("About media linking & offline conversion")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.toggle_info("missing_media", cx);
-                                            })),
-                                    ),
+                                    .gap(px(2.))
+                                    .child(status_line("HighRes:", missing_count, linked_count))
+                                    .when(insp.proxy_count > 0, |col| {
+                                        col.child(status_line("Proxy:", proxy_missing, proxy_linked))
+                                    }),
                             )
                             .child(
                                 Button::new("open-media-link")
                                     .small()
                                     .icon(IconName::FolderOpen)
-                                    .label("Media Link...")
+                                    .label("Media Linking...")
                                     .on_click(cx.listener(|this, _, _, cx| {
+                                        this.media_link_cache = None;
                                         this.show_media_link_overlay = true;
                                         cx.notify();
                                     })),
@@ -4040,7 +4765,7 @@ impl ConverterApp {
                     )
                     .when(missing_info_open, |panel| {
                         panel.child(self.render_info_callout(
-                            "Open Media Link to inspect all project media, filter by timeline or missing status, and relink moved drives or individual files. Offline conversion also works without local media.",
+                            "Open Media Linking to search a folder for missing HiRes or Proxy media separately, inspect per-rule match status, filter by timeline, or locate individual files. Offline conversion also works without local media.",
                         ))
                     })
             })
@@ -5210,125 +5935,170 @@ impl ConverterApp {
             })
     }
 
-    fn render_media_link_overlay(
-        &self,
-        loaded: &LoadedProject,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let insp = &loaded.inspection;
-        let mono = cx.theme().mono_font_family.clone();
-        let (total_linked, total_missing, relinked_verified) = self.effective_media_counts(loaded);
+    fn ensure_media_link_cache(&mut self, cx: &App) {
+        let Some(loaded) = self.loaded.as_ref() else {
+            self.media_link_cache = None;
+            return;
+        };
+        let tab = self.media_link_tab;
+        let is_proxy = tab.is_proxy();
+        let default_target = tab.default_target();
         let active_rules = self.active_relink_rules(cx);
-        let relink_has_input = self.relink_rows.len() > 1
-            || self.relink_rows.iter().any(|(f, t)| {
-                !f.read(cx).value().trim().is_empty() || !t.read(cx).value().trim().is_empty()
-            });
-        let (relink_matched, relink_total) =
-            backend::count_matching_relink_rules(&loaded.project, &active_rules);
-        let detected_prefix = loaded.detected_prefix.clone();
-        let show_remove = self.relink_rows.len() > 1;
-        let rules_info_open = self.is_info_open("media_link_rules_help");
-
-        let relink_input_rows = self.relink_rows.iter().enumerate().map(|(idx, (rf, rt))| {
-            h_flex()
-                .id(("relink-row", idx))
-                .w_full()
-                .items_center()
-                .gap(px(6.))
-                .child(div().flex_1().min_w_0().child(Input::new(rf).small()))
-                .child(div().flex_1().min_w_0().child(Input::new(rt).small()))
-                .child(
-                    Button::new(("relink-browse", idx))
-                        .small()
-                        .icon(IconName::FolderOpen)
-                        .tooltip("Choose destination folder for To prefix")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.on_browse_relink_to(idx, window, cx);
-                        })),
-                )
-                .when(show_remove, |row| {
-                    row.child(
-                        Button::new(("relink-remove", idx))
-                            .small()
-                            .label("×")
-                            .tooltip("Remove relink rule")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.remove_relink_row(idx, cx);
-                            })),
-                    )
-                })
-        });
-
-        let media_query = self
+        let rules_key: Vec<(String, String, RelinkTarget)> = active_rules
+            .iter()
+            .map(|r| (r.from_prefix.clone(), r.to_prefix.clone(), r.target))
+            .collect();
+        let search_query = self
             .media_search_input
             .read(cx)
             .value()
             .trim()
             .to_ascii_lowercase();
-        let status_filter = self.media_status_filter;
+        let key = MediaLinkCacheKey {
+            project_epoch: self.project_epoch,
+            verify_epoch: self.media_verify_epoch,
+            media_verifying: self.media_verifying,
+            tab,
+            status_filter: self.media_status_filter,
+            timeline_filter: self.media_timeline_filter.clone(),
+            search_query,
+            rules: rules_key,
+        };
+        if self
+            .media_link_cache
+            .as_ref()
+            .is_some_and(|cache| cache.key == key)
+        {
+            return;
+        }
 
-        // First scope by timeline filter so status pill counts reflect the active timeline view.
-        let timeline_scoped: Vec<&nle_core::MediaSummary> = insp
-            .media_preview
-            .iter()
-            .filter(|m| self.media_matches_timeline_filter(loaded, &m.id))
-            .collect();
-
-        let scoped_total = timeline_scoped.len();
-        let scoped_linked = timeline_scoped
-            .iter()
-            .filter(|m| self.media_effective_status(m).1)
-            .count();
-        let scoped_missing = scoped_total.saturating_sub(scoped_linked);
-
-        let filtered_media: Vec<&nle_core::MediaSummary> = timeline_scoped
+        let insp = &loaded.inspection;
+        let (total_linked, total_missing, relinked_verified) = if is_proxy {
+            self.effective_proxy_counts(loaded)
+        } else {
+            self.effective_media_counts(loaded)
+        };
+        let tab_active_rules: Vec<PathRelinkRule> = active_rules
             .into_iter()
-            .filter(|m| {
-                let (rewritten, exists) = self.media_effective_status(m);
-                let matches_status = match status_filter {
-                    MediaStatusFilter::All => true,
-                    MediaStatusFilter::Linked => exists,
-                    MediaStatusFilter::Missing => !exists,
-                };
-                if !matches_status {
-                    return false;
-                }
-                if media_query.is_empty() {
-                    return true;
-                }
-                m.name.to_ascii_lowercase().contains(&media_query)
-                    || m.path.to_ascii_lowercase().contains(&media_query)
-                    || rewritten.is_some_and(|p| p.to_ascii_lowercase().contains(&media_query))
-            })
+            .filter(|r| r.target.applies_to(is_proxy))
             .collect();
+        let (relink_matched, relink_total) = backend::count_matching_relink_rules_for_target(
+            &loaded.project,
+            &tab_active_rules,
+            is_proxy,
+        );
 
-        let media_rows = filtered_media.iter().enumerate().map(|(idx, m)| {
-            let (rewritten_opt, exists) = self.media_effective_status(m);
-            let rewritten_owned = rewritten_opt.map(ToString::to_string);
+        let mut scoped_total = 0usize;
+        let mut scoped_linked = 0usize;
+        let mut rows = Vec::new();
+        let mut item_sizes = Vec::new();
+
+        for (media_idx, m) in insp.media_preview.iter().enumerate() {
+            if !self.media_matches_timeline_filter(loaded, &m.id) {
+                continue;
+            }
+            if is_proxy
+                && !m
+                    .proxy_path
+                    .as_deref()
+                    .is_some_and(|p| !p.trim().is_empty())
+            {
+                continue;
+            }
+            scoped_total += 1;
+            let (hires_rw, hires_exists) = self.media_effective_status(m);
+            let proxy_status = self.proxy_effective_status(m);
+            let (orig_path_str, orig_exists, rewritten_opt, exists) = if is_proxy {
+                let p = m.proxy_path.as_deref().unwrap_or("");
+                let (rw, ex) = proxy_status.unwrap_or((None, false));
+                (p, m.proxy_exists_on_disk, rw, ex)
+            } else {
+                (m.path.as_str(), m.exists_on_disk, hires_rw, hires_exists)
+            };
+            if exists {
+                scoped_linked += 1;
+            }
+
+            let matches_status = match key.status_filter {
+                MediaStatusFilter::All => true,
+                MediaStatusFilter::Linked => exists,
+                MediaStatusFilter::Missing => !exists,
+            };
+            if !matches_status {
+                continue;
+            }
+            if !key.search_query.is_empty()
+                && !m.name.to_ascii_lowercase().contains(&key.search_query)
+                && !orig_path_str
+                    .to_ascii_lowercase()
+                    .contains(&key.search_query)
+                && !rewritten_opt.is_some_and(|p| p.to_ascii_lowercase().contains(&key.search_query))
+            {
+                continue;
+            }
+
+            let row_height = if rewritten_opt.is_some() {
+                px(88.)
+            } else {
+                px(68.)
+            };
             let (status_label, status_tone) = if exists {
-                if rewritten_owned.is_some() && !m.exists_on_disk {
+                if rewritten_opt.is_some() && !orig_exists {
                     ("Relinked", PillTone::Cyan)
                 } else {
                     ("Linked", PillTone::Green)
                 }
+            } else if rewritten_opt.is_some() {
+                ("Not Found", PillTone::Red)
             } else {
                 ("Missing", PillTone::Amber)
+            };
+
+            let companion_badge: Option<(SharedString, PillTone, SharedString)> = if is_proxy {
+                let (lbl, tone) = if hires_exists {
+                    (SharedString::from("HiRes ✓"), PillTone::Green)
+                } else {
+                    (SharedString::from("HiRes ✗"), PillTone::Neutral)
+                };
+                let tip = if m.path.is_empty() {
+                    SharedString::from("HiRes path: (none)")
+                } else if let Some(rw) = hires_rw {
+                    SharedString::from(format!("HiRes path (relinked): {rw}"))
+                } else {
+                    SharedString::from(format!("HiRes path: {}", m.path))
+                };
+                Some((lbl, tone, tip))
+            } else if let Some((prw, pex)) = proxy_status {
+                let (lbl, tone) = if pex {
+                    (SharedString::from("Proxy ✓"), PillTone::Green)
+                } else {
+                    (SharedString::from("Proxy ✗"), PillTone::Neutral)
+                };
+                let ppath = prw.or(m.proxy_path.as_deref()).unwrap_or("(none)");
+                let tip = if prw.is_some() {
+                    SharedString::from(format!("Attached proxy (relinked): {ppath}"))
+                } else {
+                    SharedString::from(format!("Attached proxy: {ppath}"))
+                };
+                Some((lbl, tone, tip))
+            } else {
+                None
             };
 
             let seq_names = loaded
                 .media_sequence_names
                 .get(&m.id)
-                .cloned()
-                .unwrap_or_default();
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             let usage_label = match seq_names.len() {
-                0 => "Unused".to_string(),
-                1 => "1 timeline".to_string(),
-                n => format!("{n} timelines"),
+                0 => SharedString::from("Unused"),
+                1 => SharedString::from("1 timeline"),
+                n => SharedString::from(format!("{n} timelines")),
             };
             let usage_tooltip = if seq_names.is_empty() {
-                "Not used in any timeline (bin media only)".to_string()
+                SharedString::from("Not used in any timeline (bin media only)")
             } else {
-                format!("Used in: {}", seq_names.join(", "))
+                SharedString::from(format!("Used in: {}", seq_names.join(", ")))
             };
             let usage_tone = if seq_names.is_empty() {
                 PillTone::Neutral
@@ -5336,130 +6106,433 @@ impl ConverterApp {
                 PillTone::Purple
             };
 
-            let full_name = m.name.clone();
-            let orig_path_display = if m.path.is_empty() {
-                "(no recorded path)".to_string()
+            let orig_path_display = if orig_path_str.is_empty() {
+                SharedString::from("(no recorded path)")
             } else {
-                m.path.clone()
+                SharedString::from(orig_path_str.to_string())
             };
-            let full_orig_path = orig_path_display.clone();
-            let locate_name = m.name.clone();
-            let locate_old_path = m.path.clone();
-            let can_locate = !m.path.is_empty();
+            let rewritten_display = rewritten_opt.map(|rewritten| {
+                let display_line = if exists {
+                    SharedString::from(format!("✓ → {rewritten}"))
+                } else {
+                    SharedString::from(format!("✗ → {rewritten} (not found on disk)"))
+                };
+                (display_line, SharedString::from(rewritten.to_string()), exists)
+            });
 
-            h_flex()
-                .id(("media-link-row", idx))
-                .w_full()
-                .overflow_hidden()
-                .items_center()
-                .justify_between()
-                .gap(px(12.))
-                .px(px(12.))
-                .py(px(9.))
-                .rounded(px(9.))
-                .bg(rgb(theme::SURFACE_2))
-                .border_1()
-                .border_color(rgb(theme::BORDER))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(px(3.))
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .min_w_0()
-                                .items_center()
-                                .gap(px(8.))
-                                .child(theme::pill(status_label, status_tone).flex_shrink_0())
-                                .child(
-                                    div()
-                                        .id(("media-link-name", idx))
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_sm()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(theme::TEXT))
-                                        .tooltip(move |window, cx| {
-                                            Tooltip::new(full_name.clone()).build(window, cx)
-                                        })
-                                        .child(m.name.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .font_family(mono.clone())
-                                        .text_xs()
-                                        .text_color(rgb(theme::MUTED))
-                                        .child(format!("{} · {} fps", m.resolution, m.fps_label)),
-                                )
-                                .child(
-                                    div()
-                                        .id(("media-link-usage", idx))
-                                        .flex_shrink_0()
-                                        .tooltip(move |window, cx| {
-                                            Tooltip::new(usage_tooltip.clone()).build(window, cx)
-                                        })
-                                        .child(theme::pill(usage_label, usage_tone)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id(("media-link-path", idx))
-                                .w_full()
-                                .min_w_0()
-                                .truncate()
-                                .font_family(mono.clone())
-                                .text_xs()
-                                .text_color(rgb(theme::MUTED))
-                                .tooltip(move |window, cx| {
-                                    Tooltip::new(full_orig_path.clone()).build(window, cx)
-                                })
-                                .child(orig_path_display),
-                        )
-                        .when_some(rewritten_owned, |col, rewritten| {
-                            let full_rewritten = rewritten.clone();
-                            let color = if exists {
-                                rgb(theme::GREEN_TEXT)
-                            } else {
-                                rgb(theme::AMBER_TEXT)
-                            };
-                            col.child(
+            rows.push(CachedMediaLinkRow {
+                media_idx,
+                row_height,
+                status_label,
+                status_tone,
+                name: SharedString::from(m.name.clone()),
+                companion_badge,
+                res_fps: SharedString::from(format!("{} · {} fps", m.resolution, m.fps_label)),
+                usage_label,
+                usage_tooltip,
+                usage_tone,
+                orig_path_display,
+                rewritten_display,
+                can_locate: !orig_path_str.is_empty(),
+                locate_name: m.name.clone(),
+                locate_old_path: orig_path_str.to_string(),
+                locate_tip: if is_proxy {
+                    "Locate this proxy file on disk (auto-creates a Proxy-only folder prefix rule)"
+                } else {
+                    "Locate this HiRes file on disk (auto-creates a HiRes-only folder prefix rule)"
+                },
+                default_target,
+            });
+            item_sizes.push(size(px(0.), row_height));
+        }
+
+        let scoped_missing = scoped_total.saturating_sub(scoped_linked);
+        self.media_link_cache = Some(MediaLinkCache {
+            key,
+            total_linked,
+            total_missing,
+            relinked_verified,
+            relink_matched,
+            relink_total,
+            scoped_total,
+            scoped_linked,
+            scoped_missing,
+            rows: Rc::new(rows),
+            item_sizes: Rc::new(item_sizes),
+        });
+    }
+
+    fn render_media_link_row(
+        &self,
+        row: &CachedMediaLinkRow,
+        mono: &SharedString,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let media_idx = row.media_idx;
+        let full_name = row.name.clone();
+        let full_orig_path = row.orig_path_display.clone();
+        let usage_tooltip = row.usage_tooltip.clone();
+
+        div()
+            .w_full()
+            .h(row.row_height)
+            .pb(px(6.))
+            .child(
+                h_flex()
+                    .w_full()
+                    .h_full()
+                    .overflow_hidden()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .px(px(12.))
+                    .py(px(8.))
+                    .rounded(px(9.))
+                    .bg(rgb(theme::SURFACE_2))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(3.))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        theme::pill(row.status_label, row.status_tone)
+                                            .flex_shrink_0(),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("media-link-name", media_idx))
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(theme::TEXT))
+                                            .tooltip(move |window, cx| {
+                                                Tooltip::new(full_name.clone()).build(window, cx)
+                                            })
+                                            .child(row.name.clone()),
+                                    )
+                                    .when_some(
+                                        row.companion_badge.clone(),
+                                        |el, (lbl, tone, tip)| {
+                                            el.child(
+                                                div()
+                                                    .id(("media-link-companion", media_idx))
+                                                    .flex_shrink_0()
+                                                    .tooltip(move |window, cx| {
+                                                        Tooltip::new(tip.clone()).build(window, cx)
+                                                    })
+                                                    .child(theme::pill(lbl, tone)),
+                                            )
+                                        },
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font_family(mono.clone())
+                                            .text_xs()
+                                            .text_color(rgb(theme::MUTED))
+                                            .child(row.res_fps.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("media-link-usage", media_idx))
+                                            .flex_shrink_0()
+                                            .tooltip(move |window, cx| {
+                                                Tooltip::new(usage_tooltip.clone())
+                                                    .build(window, cx)
+                                            })
+                                            .child(theme::pill(
+                                                row.usage_label.clone(),
+                                                row.usage_tone,
+                                            )),
+                                    ),
+                            )
+                            .child(
                                 div()
-                                    .id(("media-link-rewritten", idx))
+                                    .id(("media-link-path", media_idx))
                                     .w_full()
                                     .min_w_0()
                                     .truncate()
                                     .font_family(mono.clone())
                                     .text_xs()
-                                    .text_color(color)
+                                    .text_color(rgb(theme::MUTED))
                                     .tooltip(move |window, cx| {
-                                        Tooltip::new(full_rewritten.clone()).build(window, cx)
+                                        Tooltip::new(full_orig_path.clone()).build(window, cx)
                                     })
-                                    .child(format!("→ {rewritten}")),
+                                    .child(row.orig_path_display.clone()),
                             )
-                        }),
-                )
-                .when(can_locate, |row| {
-                    row.child(
-                        Button::new(("media-locate", idx))
+                            .when_some(
+                                row.rewritten_display.clone(),
+                                |col, (display_line, full_rewritten, exists)| {
+                                    let color = if exists {
+                                        rgb(theme::GREEN_TEXT)
+                                    } else {
+                                        rgb(theme::RED_TEXT)
+                                    };
+                                    col.child(
+                                        div()
+                                            .id(("media-link-rewritten", media_idx))
+                                            .w_full()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_family(mono.clone())
+                                            .text_xs()
+                                            .text_color(color)
+                                            .tooltip(move |window, cx| {
+                                                Tooltip::new(full_rewritten.clone())
+                                                    .build(window, cx)
+                                            })
+                                            .child(display_line),
+                                    )
+                                },
+                            ),
+                    )
+                    .when(row.can_locate, |el| {
+                        let locate_name = row.locate_name.clone();
+                        let locate_old_path = row.locate_old_path.clone();
+                        let default_target = row.default_target;
+                        el.child(
+                            Button::new(("media-locate", media_idx))
+                                .small()
+                                .label("Locate...")
+                                .tooltip(row.locate_tip)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.on_locate_media_file(
+                                        locate_name.clone(),
+                                        locate_old_path.clone(),
+                                        default_target,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn render_media_link_overlay(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ensure_media_link_cache(cx);
+        let loaded = self
+            .loaded
+            .as_ref()
+            .expect("media link overlay requires a loaded project");
+        let insp = &loaded.inspection;
+        let mono = cx.theme().mono_font_family.clone();
+        let tab = self.media_link_tab;
+        let is_proxy = tab.is_proxy();
+        let default_target = tab.default_target();
+        let cache = self
+            .media_link_cache
+            .as_ref()
+            .expect("media link cache populated");
+        let total_linked = cache.total_linked;
+        let total_missing = cache.total_missing;
+        let relinked_verified = cache.relinked_verified;
+        let relink_matched = cache.relink_matched;
+        let relink_total = cache.relink_total;
+        let scoped_total = cache.scoped_total;
+        let scoped_linked = cache.scoped_linked;
+        let scoped_missing = cache.scoped_missing;
+        let cached_rows = Rc::clone(&cache.rows);
+        let item_sizes = Rc::clone(&cache.item_sizes);
+        let media_query_empty = cache.key.search_query.is_empty();
+        let has_tab_active_rules = cache
+            .key
+            .rules
+            .iter()
+            .any(|(_, _, t)| t.applies_to(is_proxy));
+
+        let visible_rule_indices: Vec<usize> = self
+            .relink_rows
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, r)| r.target.applies_to(is_proxy).then_some(idx))
+            .collect();
+        let relink_has_input = visible_rule_indices.len() > 1
+            || visible_rule_indices.iter().any(|&idx| {
+                let r = &self.relink_rows[idx];
+                !r.from.read(cx).value().trim().is_empty()
+                    || !r.to.read(cx).value().trim().is_empty()
+            });
+        let detected_prefix = if is_proxy {
+            loaded.detected_proxy_prefix.clone()
+        } else {
+            loaded.detected_prefix.clone()
+        };
+        let show_remove = self.relink_rows.len() > 1;
+        let rules_info_open = self.is_info_open("media_link_rules_help");
+        let status_filter = self.media_status_filter;
+
+        let relink_input_rows: Vec<AnyElement> = visible_rule_indices
+            .iter()
+            .map(|&idx| {
+                let row = &self.relink_rows[idx];
+                let rf = &row.from;
+                let rt = &row.to;
+                let row_target = row.target;
+                let from_nonempty = !rf.read(cx).value().trim().is_empty();
+                let to_nonempty = !rt.read(cx).value().trim().is_empty();
+                let rule_complete = from_nonempty && to_nonempty;
+                let scope_tone = match row_target {
+                    RelinkTarget::HiRes => PillTone::Neutral,
+                    RelinkTarget::Proxy => PillTone::Purple,
+                    RelinkTarget::All => PillTone::Cyan,
+                };
+                let scope_tip = match row_target {
+                    RelinkTarget::HiRes => {
+                        "Applies to HiRes media only — click to cycle scope (HiRes → Proxy → Both)"
+                    }
+                    RelinkTarget::Proxy => {
+                        "Applies to Proxy media only — click to cycle scope (Proxy → Both → HiRes)"
+                    }
+                    RelinkTarget::All => {
+                        "Applies to both HiRes & Proxy media — click to cycle scope (Both → HiRes → Proxy)"
+                    }
+                };
+                let row_badge: AnyElement = if !rule_complete {
+                    div()
+                        .w(px(92.))
+                        .flex_shrink_0()
+                        .text_center()
+                        .text_xs()
+                        .text_color(rgb(theme::MUTED))
+                        .child(if from_nonempty || to_nonempty {
+                            "Incomplete"
+                        } else {
+                            "—"
+                        })
+                        .into_any_element()
+                } else if self.media_verifying {
+                    div()
+                        .w(px(92.))
+                        .flex_shrink_0()
+                        .flex()
+                        .justify_center()
+                        .child(theme::pill("Checking...", PillTone::Neutral))
+                        .into_any_element()
+                } else {
+                    let stats = self
+                        .media_rule_stats
+                        .get(idx)
+                        .cloned()
+                        .unwrap_or_default();
+                    let (label, tone, tip) = if stats.matched_paths == 0 {
+                        (
+                            "No match".to_string(),
+                            PillTone::Red,
+                            format!(
+                                "No {} paths match this From prefix",
+                                match row_target {
+                                    RelinkTarget::HiRes => "HiRes media",
+                                    RelinkTarget::Proxy => "proxy media",
+                                    RelinkTarget::All => "project media",
+                                }
+                            ),
+                        )
+                    } else if stats.verified_on_disk == stats.matched_paths {
+                        (
+                            format!("{} found", stats.verified_on_disk),
+                            PillTone::Green,
+                            format!(
+                                "All {} matched file(s) verified on disk",
+                                stats.verified_on_disk
+                            ),
+                        )
+                    } else if stats.verified_on_disk > 0 {
+                        let missing_n = stats.matched_paths.saturating_sub(stats.verified_on_disk);
+                        (
+                            format!("{}/{} found", stats.verified_on_disk, stats.matched_paths),
+                            PillTone::Cyan,
+                            format!(
+                                "{} of {} matched file(s) found on disk ({} not found at target)",
+                                stats.verified_on_disk, stats.matched_paths, missing_n
+                            ),
+                        )
+                    } else {
+                        (
+                            format!("0/{} found", stats.matched_paths),
+                            PillTone::Red,
+                            format!(
+                                "Rule matched {} path(s), but 0 files exist at the target location on disk",
+                                stats.matched_paths
+                            ),
+                        )
+                    };
+                    div()
+                        .id(("relink-rule-status", idx))
+                        .w(px(92.))
+                        .flex_shrink_0()
+                        .flex()
+                        .justify_center()
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        .child(theme::pill(label, tone))
+                        .into_any_element()
+                };
+
+                h_flex()
+                    .id(("relink-row", idx))
+                    .w_full()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .id(("relink-scope", idx))
+                            .w(px(58.))
+                            .flex_shrink_0()
+                            .flex()
+                            .justify_center()
+                            .cursor_pointer()
+                            .tooltip(move |window, cx| Tooltip::new(scope_tip).build(window, cx))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.cycle_relink_row_target(idx, cx);
+                            }))
+                            .child(theme::pill(row_target.label(), scope_tone)),
+                    )
+                    .child(div().flex_1().min_w_0().child(Input::new(rf).small()))
+                    .child(div().flex_1().min_w_0().child(Input::new(rt).small()))
+                    .child(
+                        Button::new(("relink-browse", idx))
                             .small()
-                            .label("Locate...")
-                            .tooltip("Locate this file on disk (auto-creates a matching folder prefix rule)")
+                            .icon(IconName::FolderOpen)
+                            .tooltip("Choose destination folder for To prefix")
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.on_locate_media_file(
-                                    locate_name.clone(),
-                                    locate_old_path.clone(),
-                                    window,
-                                    cx,
-                                );
+                                this.on_browse_relink_to(idx, window, cx);
                             })),
                     )
-                })
-        });
+                    .child(row_badge)
+                    .when(show_remove, |row_el| {
+                        row_el.child(
+                            Button::new(("relink-remove", idx))
+                                .small()
+                                .label("×")
+                                .tooltip("Remove relink rule")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.remove_relink_row(idx, cx);
+                                })),
+                        )
+                    })
+                    .into_any_element()
+            })
+            .collect();
 
-        let list_body: AnyElement = if filtered_media.is_empty() {
+        let list_body: AnyElement = if cached_rows.is_empty() {
+            let empty_msg = if is_proxy && insp.proxy_count == 0 {
+                "No proxy media paths are recorded in this project."
+            } else if is_proxy {
+                "No proxy media files match the current filters."
+            } else {
+                "No HiRes media files match the current filters."
+            };
             v_flex()
                 .w_full()
                 .flex_1()
@@ -5471,16 +6544,12 @@ impl ConverterApp {
                 .bg(rgb(theme::BG))
                 .border_1()
                 .border_color(rgb(theme::BORDER))
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(theme::MUTED))
-                        .child("No media files match the current filters."),
-                )
+                .child(div().text_sm().text_color(rgb(theme::MUTED)).child(empty_msg))
                 .when(
-                    status_filter != MediaStatusFilter::All
-                        || !media_query.is_empty()
-                        || self.media_timeline_filter != MediaTimelineFilter::All,
+                    (!is_proxy || insp.proxy_count > 0)
+                        && (status_filter != MediaStatusFilter::All
+                            || !media_query_empty
+                            || self.media_timeline_filter != MediaTimelineFilter::All),
                     |col| {
                         col.child(
                             Button::new("media-link-reset-filters")
@@ -5489,6 +6558,8 @@ impl ConverterApp {
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.media_status_filter = MediaStatusFilter::All;
                                     this.media_timeline_filter = MediaTimelineFilter::All;
+                                    this.media_list_scroll_handle
+                                        .scroll_to_item(0, ScrollStrategy::Top);
                                     this.media_timeline_select.update(cx, |s, cx| {
                                         s.set_selected_value(&MediaTimelineFilter::All, window, cx);
                                     });
@@ -5502,62 +6573,69 @@ impl ConverterApp {
                 )
                 .into_any_element()
         } else {
+            let mono_for_list = mono.clone();
             div()
+                .relative()
                 .w_full()
                 .flex_1()
                 .min_h_0()
+                .overflow_hidden()
                 .rounded(px(10.))
                 .bg(rgb(theme::BG))
                 .border_1()
                 .border_color(rgb(theme::BORDER))
-                .p(px(10.))
                 .child(
-                    v_flex()
-                        .id("media-link-list-scroll")
-                        .size_full()
-                        .gap(px(6.))
-                        .overflow_y_scrollbar()
-                        .children(media_rows),
+                    v_virtual_list(
+                        cx.entity().clone(),
+                        "media-link-list-scroll",
+                        item_sizes,
+                        move |this, visible_range, _window, cx| {
+                            visible_range
+                                .filter_map(|row_ix| {
+                                    let row = cached_rows.get(row_ix)?;
+                                    Some(this.render_media_link_row(row, &mono_for_list, cx))
+                                })
+                                .collect()
+                        },
+                    )
+                    .size_full()
+                    .pt(px(10.))
+                    .pb(px(4.))
+                    .pl(px(10.))
+                    .pr(px(16.))
+                    .track_scroll(&self.media_list_scroll_handle),
+                )
+                .child(
+                    div().absolute().inset_0().child(
+                        Scrollbar::vertical(&self.media_list_scroll_handle)
+                            .id("media-link-list-scrollbar")
+                            .mode(ScrollbarMode::Always)
+                            .viewport_from_layout(),
+                    ),
                 )
                 .into_any_element()
         };
 
         div()
-            .id("media-link-backdrop")
-            .absolute()
-            .top(px(40.))
-            .left_0()
-            .right_0()
-            .bottom_0()
-            .bg(theme::color_alpha(0x000000, 0.64))
+            .id("media-link-view")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .bg(rgb(theme::BG))
             .flex()
-            .items_center()
             .justify_center()
-            .p(px(24.))
-            .occlude()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.show_media_link_overlay = false;
-                    cx.notify();
-                }),
-            )
+            .p(px(18.))
             .child(
                 v_flex()
                     .id("media-link-modal")
                     .w_full()
-                    .max_w(px(980.))
+                    .max_w(px(1060.))
                     .h_full()
-                    .max_h(px(760.))
                     .bg(rgb(theme::SURFACE))
                     .border_1()
                     .border_color(rgb(theme::BORDER_STRONG))
                     .rounded(px(14.))
-                    .shadow_xl()
                     .overflow_hidden()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
                     .child(
                         h_flex()
                             .w_full()
@@ -5581,22 +6659,112 @@ impl ConverterApp {
                                             .text_color(rgb(theme::TEXT))
                                             .child("Media Link"),
                                     )
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .p(px(2.))
+                                            .rounded(px(8.))
+                                            .bg(rgb(theme::BG))
+                                            .border_1()
+                                            .border_color(rgb(theme::BORDER))
+                                            .gap(px(2.))
+                                            .child(
+                                                div()
+                                                    .id("media-tab-hires")
+                                                    .cursor_pointer()
+                                                    .px(px(10.))
+                                                    .py(px(4.))
+                                                    .rounded(px(6.))
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .bg(if !is_proxy {
+                                                        theme::color_alpha(theme::ACCENT, 0.24)
+                                                    } else {
+                                                        theme::color_alpha(0x000000, 0.0)
+                                                    })
+                                                    .text_color(if !is_proxy {
+                                                        rgb(theme::TEXT)
+                                                    } else {
+                                                        rgb(theme::MUTED)
+                                                    })
+                                                    .tooltip(|window, cx| {
+                                                        Tooltip::new(
+                                                            "Relink full-resolution / camera original media paths",
+                                                        )
+                                                        .build(window, cx)
+                                                    })
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        if this.media_link_tab != MediaLinkTab::HiRes {
+                                                            this.media_link_tab = MediaLinkTab::HiRes;
+                                                            this.media_list_scroll_handle
+                                                                .scroll_to_item(0, ScrollStrategy::Top);
+                                                            cx.notify();
+                                                        }
+                                                    }))
+                                                    .child(format!("HiRes ({})", insp.media_count)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("media-tab-proxies")
+                                                    .cursor_pointer()
+                                                    .px(px(10.))
+                                                    .py(px(4.))
+                                                    .rounded(px(6.))
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .bg(if is_proxy {
+                                                        theme::color_alpha(theme::ACCENT, 0.24)
+                                                    } else {
+                                                        theme::color_alpha(0x000000, 0.0)
+                                                    })
+                                                    .text_color(if is_proxy {
+                                                        rgb(theme::TEXT)
+                                                    } else {
+                                                        rgb(theme::MUTED)
+                                                    })
+                                                    .tooltip(|window, cx| {
+                                                        Tooltip::new(
+                                                            "Relink attached proxy media paths (kept as proxies on export)",
+                                                        )
+                                                        .build(window, cx)
+                                                    })
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        if this.media_link_tab != MediaLinkTab::Proxies {
+                                                            this.media_link_tab = MediaLinkTab::Proxies;
+                                                            this.media_list_scroll_handle
+                                                                .scroll_to_item(0, ScrollStrategy::Top);
+                                                            cx.notify();
+                                                        }
+                                                    }))
+                                                    .child(format!("Proxies ({})", insp.proxy_count)),
+                                            ),
+                                    )
                                     .child(theme::pill(
                                         format!("{total_linked} Linked"),
                                         PillTone::Green,
                                     ))
+                                    .when(relinked_verified > 0, |row| {
+                                        row.child(theme::pill(
+                                            format!("{relinked_verified} Relinked"),
+                                            PillTone::Cyan,
+                                        ))
+                                    })
                                     .when(total_missing > 0, |row| {
                                         row.child(theme::pill(
                                             format!("{total_missing} Missing"),
                                             PillTone::Amber,
                                         ))
                                     })
-                                    .when(self.media_verifying, |row| {
+                                    .when(self.media_folder_scanning || self.media_verifying, |row| {
                                         row.child(
                                             div()
                                                 .text_xs()
-                                                .text_color(rgb(theme::MUTED))
-                                                .child("Verifying paths..."),
+                                                .text_color(rgb(theme::CYAN_TEXT))
+                                                .child(if self.media_folder_scanning {
+                                                    "Searching folder..."
+                                                } else {
+                                                    "Verifying paths..."
+                                                }),
                                         )
                                     }),
                             )
@@ -5645,7 +6813,11 @@ impl ConverterApp {
                                                             .text_xs()
                                                             .font_weight(FontWeight::SEMIBOLD)
                                                             .text_color(rgb(theme::TEXT))
-                                                            .child("Path Prefix Rules"),
+                                                            .child(if is_proxy {
+                                                                "Proxy Path Prefix Rules"
+                                                            } else {
+                                                                "HiRes Path Prefix Rules"
+                                                            }),
                                                     )
                                                     .child(
                                                         Button::new("info-relink")
@@ -5653,7 +6825,7 @@ impl ConverterApp {
                                                             .ghost()
                                                             .icon(IconName::Info)
                                                             .selected(rules_info_open)
-                                                            .tooltip("How path relinking works")
+                                                            .tooltip("How HiRes & Proxy path relinking works")
                                                             .on_click(cx.listener(
                                                                 |this, _, _, cx| {
                                                                     this.toggle_info(
@@ -5667,7 +6839,41 @@ impl ConverterApp {
                                             .child(
                                                 h_flex()
                                                     .items_center()
+                                                    .flex_wrap()
                                                     .gap(px(6.))
+                                                    .child(
+                                                        Button::new("relink-search-folder")
+                                                            .primary()
+                                                            .small()
+                                                            .icon(IconName::FolderOpen)
+                                                            .disabled(
+                                                                self.media_folder_scanning
+                                                                    || total_missing == 0,
+                                                            )
+                                                            .label(if self.media_folder_scanning {
+                                                                "Searching..."
+                                                            } else {
+                                                                "Search Folder..."
+                                                            })
+                                                            .tooltip(if total_missing == 0 {
+                                                                if is_proxy {
+                                                                    "All proxy media is already linked (or no proxies in project)"
+                                                                } else {
+                                                                    "All HiRes project media is already linked on disk"
+                                                                }
+                                                            } else if is_proxy {
+                                                                "Recursively search a folder for missing proxy files (leaves HiRes paths untouched)"
+                                                            } else {
+                                                                "Recursively search a folder for missing HiRes media files (leaves proxy paths untouched)"
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                |this, _, window, cx| {
+                                                                    this.on_search_folder_for_media(
+                                                                        window, cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
                                                     .when_some(
                                                         detected_prefix,
                                                         |row, prefix| {
@@ -5683,6 +6889,7 @@ impl ConverterApp {
                                                                         move |this, _, window, cx| {
                                                                             this.apply_detected_relink_prefix(
                                                                                 prefix_click.clone(),
+                                                                                default_target,
                                                                                 window,
                                                                                 cx,
                                                                             );
@@ -5696,10 +6903,11 @@ impl ConverterApp {
                                                             .small()
                                                             .label("+ Rule")
                                                             .on_click(cx.listener(
-                                                                |this, _, window, cx| {
+                                                                move |this, _, window, cx| {
                                                                     this.add_relink_row(
                                                                         String::new(),
                                                                         String::new(),
+                                                                        default_target,
                                                                         window,
                                                                         cx,
                                                                     );
@@ -5712,9 +6920,9 @@ impl ConverterApp {
                                                                 .small()
                                                                 .label("Clear")
                                                                 .on_click(cx.listener(
-                                                                    |this, _, window, cx| {
-                                                                        this.clear_relink_rows(
-                                                                            window, cx,
+                                                                    move |this, _, window, cx| {
+                                                                        this.clear_relink_rows_for_tab(
+                                                                            tab, window, cx,
                                                                         );
                                                                     },
                                                                 )),
@@ -5724,13 +6932,97 @@ impl ConverterApp {
                                     )
                                     .when(rules_info_open, |panel| {
                                         panel.child(self.render_info_callout(
-                                            "Rewrite one or more drive or folder prefixes when moving between workstations (e.g. D:\\Media → /Volumes/RAID/Media). You can also click Locate... on any file below to automatically infer a folder prefix rule for sibling clips.",
+                                            "HiRes and Proxy relinking are kept separate so relinking local proxy files never overwrites HiRes paths (and proxies remain attached as proxies in exported projects). Click a rule's Scope badge to switch between HiRes, Proxy, or Both.",
                                         ))
                                     })
+                                    .when_some(
+                                        self.media_relink_feedback.clone(),
+                                        |panel, (tone, msg)| {
+                                            let (bg, border, text) = match tone {
+                                                PillTone::Green => (
+                                                    theme::color_alpha(theme::GREEN, 0.14),
+                                                    theme::color_alpha(theme::GREEN, 0.42),
+                                                    rgb(theme::GREEN_TEXT),
+                                                ),
+                                                PillTone::Cyan => (
+                                                    theme::color_alpha(theme::CYAN, 0.14),
+                                                    theme::color_alpha(theme::CYAN, 0.42),
+                                                    rgb(theme::CYAN_TEXT),
+                                                ),
+                                                PillTone::Amber => (
+                                                    theme::color_alpha(theme::AMBER, 0.14),
+                                                    theme::color_alpha(theme::AMBER, 0.42),
+                                                    rgb(theme::AMBER_TEXT),
+                                                ),
+                                                PillTone::Red => (
+                                                    theme::color_alpha(theme::RED, 0.14),
+                                                    theme::color_alpha(theme::RED, 0.42),
+                                                    rgb(theme::RED_TEXT),
+                                                ),
+                                                PillTone::Purple => (
+                                                    theme::color_alpha(theme::ACCENT, 0.14),
+                                                    theme::color_alpha(theme::ACCENT, 0.42),
+                                                    rgb(theme::ACCENT_TEXT),
+                                                ),
+                                                PillTone::Neutral => (
+                                                    rgb(theme::SURFACE_2).into(),
+                                                    rgb(theme::BORDER).into(),
+                                                    rgb(theme::MUTED),
+                                                ),
+                                            };
+                                            panel.child(
+                                                h_flex()
+                                                    .w_full()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(8.))
+                                                    .px(px(10.))
+                                                    .py(px(7.))
+                                                    .rounded(px(7.))
+                                                    .bg(bg)
+                                                    .border_1()
+                                                    .border_color(border)
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(text)
+                                                            .child(msg),
+                                                    )
+                                                    .when(!self.media_folder_scanning, |row| {
+                                                        row.child(
+                                                            Button::new("relink-feedback-dismiss")
+                                                                .xsmall()
+                                                                .ghost()
+                                                                .label("×")
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.media_relink_feedback =
+                                                                            None;
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                        )
+                                                    }),
+                                            )
+                                        },
+                                    )
                                     .child(
                                         h_flex()
                                             .w_full()
                                             .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .w(px(58.))
+                                                    .flex_shrink_0()
+                                                    .text_center()
+                                                    .text_size(px(11.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(theme::MUTED))
+                                                    .child("Scope"),
+                                            )
                                             .child(
                                                 div()
                                                     .flex_1()
@@ -5747,22 +7039,90 @@ impl ConverterApp {
                                                     .text_color(rgb(theme::MUTED))
                                                     .child("To prefix"),
                                             )
-                                            .child(div().w(px(28.))),
+                                            .child(div().w(px(28.)))
+                                            .child(
+                                                div()
+                                                    .w(px(92.))
+                                                    .flex_shrink_0()
+                                                    .text_center()
+                                                    .text_size(px(11.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(theme::MUTED))
+                                                    .child("Match"),
+                                            )
+                                            .when(show_remove, |row| row.child(div().w(px(28.)))),
                                     )
-                                    .child(v_flex().w_full().gap(px(6.)).children(relink_input_rows))
-                                    .when(!active_rules.is_empty(), |panel| {
-                                        let (color, label) = if relink_matched > 0 {
+                                    .child(if relink_input_rows.is_empty() {
+                                        div()
+                                            .w_full()
+                                            .py(px(6.))
+                                            .text_xs()
+                                            .text_color(rgb(theme::MUTED))
+                                            .child(if is_proxy {
+                                                "No proxy relink rules yet — click Search Folder... or + Rule to relink proxy media."
+                                            } else {
+                                                "No HiRes relink rules yet — click Search Folder... or + Rule to relink HiRes media."
+                                            })
+                                            .into_any_element()
+                                    } else {
+                                        v_flex()
+                                            .id("relink-rules-scroll")
+                                            .w_full()
+                                            .max_h(px(156.))
+                                            .gap(px(6.))
+                                            .overflow_y_scrollbar()
+                                            .children(relink_input_rows)
+                                            .into_any_element()
+                                    })
+                                    .when(has_tab_active_rules, |panel| {
+                                        let total_rule_matched: usize = visible_rule_indices
+                                            .iter()
+                                            .filter_map(|&idx| self.media_rule_stats.get(idx))
+                                            .map(|s| s.matched_paths)
+                                            .sum();
+                                        let total_rule_verified: usize = visible_rule_indices
+                                            .iter()
+                                            .filter_map(|&idx| self.media_rule_stats.get(idx))
+                                            .map(|s| s.verified_on_disk)
+                                            .sum();
+                                        let path_kind = if is_proxy { "proxy" } else { "HiRes media" };
+                                        let (color, label) = if self.media_verifying {
+                                            (
+                                                rgb(theme::MUTED),
+                                                format!(
+                                                    "Checking {relink_matched} of {relink_total} {path_kind} path(s) on disk..."
+                                                ),
+                                            )
+                                        } else if relink_matched == 0 {
+                                            (
+                                                rgb(theme::RED_TEXT),
+                                                format!(
+                                                    "No match — 0 of {relink_total} {path_kind} paths match active rules"
+                                                ),
+                                            )
+                                        } else if total_rule_verified == total_rule_matched
+                                            && total_rule_matched > 0
+                                        {
                                             (
                                                 rgb(theme::GREEN_TEXT),
                                                 format!(
-                                                    "{relink_matched} of {relink_total} media paths match rules · {relinked_verified} verified on disk"
+                                                    "Match found — all {total_rule_verified} of {total_rule_matched} rewritten path(s) verified on disk"
+                                                ),
+                                            )
+                                        } else if total_rule_verified > 0 {
+                                            let missing_n = total_rule_matched
+                                                .saturating_sub(total_rule_verified);
+                                            (
+                                                rgb(theme::CYAN_TEXT),
+                                                format!(
+                                                    "Partial match — {total_rule_verified} of {total_rule_matched} rewritten path(s) found on disk ({missing_n} not found)"
                                                 ),
                                             )
                                         } else {
                                             (
-                                                rgb(theme::AMBER_TEXT),
+                                                rgb(theme::RED_TEXT),
                                                 format!(
-                                                    "0 of {relink_total} media paths match active rules"
+                                                    "No files found at target — {total_rule_matched} path(s) matched rules, but 0 exist on disk"
                                                 ),
                                             )
                                         };
@@ -5906,33 +7266,67 @@ impl ConverterApp {
 
 impl Render for ConverterApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let banners = self.render_banners(cx);
-        let sticky_bar: Option<AnyElement> =
-            if self.active_page == ActivePage::Converter {
-                self.loaded
-                    .as_ref()
-                    .map(|loaded| self.render_sticky_convert_bar(loaded, cx).into_any_element())
-            } else {
-                None
+        let media_link_active = self.show_media_link_overlay
+            && self.active_page == ActivePage::Converter
+            && self.loaded.is_some();
+
+        let body_content: AnyElement = if media_link_active {
+            self.render_media_link_overlay(cx).into_any_element()
+        } else {
+            let banners = self.render_banners(cx);
+            let sticky_bar: Option<AnyElement> =
+                if self.active_page == ActivePage::Converter {
+                    self.loaded
+                        .as_ref()
+                        .map(|loaded| self.render_sticky_convert_bar(loaded, cx).into_any_element())
+                } else {
+                    None
+                };
+
+            let main_body: AnyElement = match self.active_page {
+                ActivePage::Settings => self.settings_view.clone().into_any_element(),
+                ActivePage::Converter => match (&self.loaded, &self.loaded_production) {
+                    (Some(loaded), _) => self.render_workspace(loaded, cx).into_any_element(),
+                    (None, Some(prod)) => {
+                        self.render_production_workspace(prod, cx).into_any_element()
+                    }
+                    (None, None) => self.render_hero(cx).into_any_element(),
+                },
             };
 
-        let main_body: AnyElement = match self.active_page {
-            ActivePage::Settings => self.settings_view.clone().into_any_element(),
-            ActivePage::Converter => match (&self.loaded, &self.loaded_production) {
-                (Some(loaded), _) => self.render_workspace(loaded, cx).into_any_element(),
-                (None, Some(prod)) => self.render_production_workspace(prod, cx).into_any_element(),
-                (None, None) => self.render_hero(cx).into_any_element(),
-            },
-        };
-
-        let media_link_overlay: Option<AnyElement> = if self.show_media_link_overlay
-            && self.active_page == ActivePage::Converter
-        {
-            self.loaded
-                .as_ref()
-                .map(|loaded| self.render_media_link_overlay(loaded, cx).into_any_element())
-        } else {
-            None
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .border_2()
+                .border_color(theme::color_alpha(0xffffff, 0.0))
+                .drag_over::<ExternalPaths>(|style, _, _, _| {
+                    style
+                        .border_color(rgb(theme::ACCENT_HOVER))
+                        .bg(theme::color_alpha(theme::ACCENT, 0.06))
+                })
+                .when_some(sticky_bar, |shell, bar| shell.child(bar))
+                .child(
+                    div()
+                        .id("main-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_y_scrollbar()
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .max_w(px(1320.))
+                                .mx_auto()
+                                .px(px(22.))
+                                .pt(px(20.))
+                                .pb(px(32.))
+                                .gap(px(16.))
+                                .children(banners)
+                                .child(main_body),
+                        ),
+                )
+                .into_any_element()
         };
 
         v_flex()
@@ -6045,41 +7439,7 @@ impl Render for ConverterApp {
                 }
             }))
             .child(self.render_topbar(window, cx))
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .border_2()
-                    .border_color(theme::color_alpha(0xffffff, 0.0))
-                    .drag_over::<ExternalPaths>(|style, _, _, _| {
-                        style
-                            .border_color(rgb(theme::ACCENT_HOVER))
-                            .bg(theme::color_alpha(theme::ACCENT, 0.06))
-                    })
-                    .when_some(sticky_bar, |shell, bar| shell.child(bar))
-                    .child(
-                        div()
-                            .id("main-scroll")
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .overflow_y_scrollbar()
-                            .child(
-                                v_flex()
-                                    .w_full()
-                                    .max_w(px(1320.))
-                                    .mx_auto()
-                                    .px(px(22.))
-                                    .pt(px(20.))
-                                    .pb(px(32.))
-                                    .gap(px(16.))
-                                    .children(banners)
-                                    .child(main_body),
-                            ),
-                    ),
-            )
-            .when_some(media_link_overlay, |shell, overlay| shell.child(overlay))
+            .child(body_content)
     }
 }
 
@@ -6099,7 +7459,8 @@ fn ensure_file_extension(path: PathBuf, expected_exts: &[&str], default_ext: &st
 
 #[cfg(test)]
 mod tests {
-    use super::ensure_file_extension;
+    use super::{compact_color_space_label, ensure_file_extension, format_timeline_spec};
+    use nle_core::{SequenceKind, SequenceSummary};
     use std::path::PathBuf;
 
     #[test]
@@ -6116,5 +7477,70 @@ mod tests {
             ensure_file_extension(PathBuf::from("/tmp/Preset_v2.1"), &["json"], "json"),
             PathBuf::from("/tmp/Preset_v2.1.json")
         );
+    }
+
+    #[test]
+    fn timeline_spec_formats_resolution_fps_scan_and_color_space() {
+        let base_seq = SequenceSummary {
+            id: "s1".into(),
+            name: "Main Cut".into(),
+            kind: SequenceKind::Timeline,
+            width: 1920,
+            height: 1080,
+            fps_label: "50".into(),
+            interlaced: false,
+            duration_tc: "00:01:00:00".into(),
+            duration_frames: 3000,
+            video_track_count: 2,
+            audio_track_count: 2,
+            video_clip_count: 10,
+            audio_clip_count: 10,
+            marker_count: 0,
+            effect_count: 0,
+            transition_count: 0,
+            retimed_clip_count: 0,
+            speed_ramp_clip_count: 0,
+            nested_clip_count: 0,
+            audio_bus_count: 0,
+            subtitle_track_count: 0,
+            subtitle_cue_count: 0,
+            title_clip_count: 0,
+            adjustment_layer_count: 0,
+            color_space: Some("BT.709,8-bit,Display-Referred".into()),
+        };
+        assert_eq!(format_timeline_spec(&base_seq), "1920x1080@50p – Rec.709");
+
+        let interlaced_seq = SequenceSummary {
+            fps_label: "25".into(),
+            interlaced: true,
+            color_space: Some("1-1-1 (Rec. 709)".into()),
+            ..base_seq.clone()
+        };
+        assert_eq!(
+            format_timeline_spec(&interlaced_seq),
+            "1920x1080@25i – Rec.709"
+        );
+
+        let hdr_seq = SequenceSummary {
+            width: 3840,
+            height: 2160,
+            fps_label: "23.976".into(),
+            interlaced: false,
+            color_space: Some("BT.2100 HLG,10-bit,Display-Referred".into()),
+            ..base_seq.clone()
+        };
+        assert_eq!(
+            format_timeline_spec(&hdr_seq),
+            "3840x2160@23.976p – Rec.2100 HLG"
+        );
+
+        let no_cs_seq = SequenceSummary {
+            color_space: None,
+            ..base_seq
+        };
+        assert_eq!(format_timeline_spec(&no_cs_seq), "1920x1080@50p");
+
+        assert_eq!(compact_color_space_label("9-16-9 (Rec. 2020 PQ)"), "Rec.2020 PQ");
+        assert_eq!(compact_color_space_label("ACEScct"), "ACEScct");
     }
 }

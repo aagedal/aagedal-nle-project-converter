@@ -458,7 +458,7 @@ impl<'a> PrprojBuilder<'a> {
                 .copied()
                 .or_else(|| media_max_audio_ch.get(&asset.path).copied())
                 .unwrap_or(0);
-            let effective_ch = asset.audio_channels.max(placed_max_ch);
+            let effective_ch = asset.audio_channels.max(placed_max_ch).min(64);
             let uses_discrete_mono = media_uses_discrete_mono.contains(&asset.id)
                 || media_uses_discrete_mono.contains(&asset.path);
             let has_explicit_51 = asset
@@ -1838,7 +1838,10 @@ impl<'a> PrprojBuilder<'a> {
                 && self
                     .media_by_id
                     .get(&c.media_id)
-                    .or_else(|| self.media_by_path.get(&c.media_path))
+                    .or_else(|| {
+                        self.media_by_path
+                            .get(&c.media_path.replace('\\', "/").to_ascii_lowercase())
+                    })
                     .map(|h| h.is_stereo && !h.is_multi_mono)
                     .unwrap_or(false)
         });
@@ -2675,7 +2678,10 @@ impl<'a> PrprojBuilder<'a> {
         let media_handle = self
             .media_by_id
             .get(&clip.media_id)
-            .or_else(|| self.media_by_path.get(&clip.media_path));
+            .or_else(|| {
+                self.media_by_path
+                    .get(&clip.media_path.replace('\\', "/").to_ascii_lowercase())
+            });
         let is_stereo = media_handle.map(|h| h.is_stereo).unwrap_or(true);
         let is_multi_mono = media_handle.map(|h| h.is_multi_mono).unwrap_or(false);
         let start_ch = clip.audio_channel.saturating_sub(1);
@@ -4763,7 +4769,15 @@ impl<'a> PrprojBuilder<'a> {
         clip_dur_sec: f64,
         asset_dur_ticks: i64,
     ) -> Option<EmittedTimeRemapping> {
-        if keyframes.len() <= 2 {
+        if keyframes.len() <= 2
+            || !clip_dur_sec.is_finite()
+            || keyframes.iter().any(|k| {
+                !k.timeline_sec.is_finite()
+                    || !k.source_sec.is_finite()
+                    || !k.ease_in_sec.is_finite()
+                    || !k.ease_out_sec.is_finite()
+            })
+        {
             return None;
         }
         let t_origin = keyframes[0].timeline_sec;
@@ -4842,7 +4856,7 @@ impl<'a> PrprojBuilder<'a> {
         let in_ticks = (u_offset * ADOBE_TICKS_PER_SECOND as f64).round() as i64;
         let out_ticks = ((u_offset + clip_span) * ADOBE_TICKS_PER_SECOND as f64)
             .round()
-            .max((in_ticks + 1) as f64) as i64;
+            .max(in_ticks.saturating_add(1) as f64) as i64;
 
         // Premiere's type 7/8 ease pairs are symmetric around the interior knot.
         let raw_eases = clamped_speed_ease_handles(&work_kfs);
@@ -4905,7 +4919,7 @@ impl<'a> PrprojBuilder<'a> {
             }
             let mut ticks = (u_sec.max(0.0) * ADOBE_TICKS_PER_SECOND as f64).round() as i64;
             if ticks <= prev_tick {
-                ticks = prev_tick + 1;
+                ticks = prev_tick.saturating_add(1);
             }
             prev_tick = ticks;
             kfs_str.push_str(&format!("{ticks},{src_sec:.12},{ktype},0,0,0,0,0;"));
@@ -5036,6 +5050,9 @@ impl<'a> PrprojBuilder<'a> {
             .find_map(|p| {
                 let n = p.name.trim().to_ascii_lowercase();
                 let v: f64 = p.value.trim().parse().ok()?;
+                if !v.is_finite() {
+                    return None;
+                }
                 if n == "hstrength" {
                     Some((v * 60.0).clamp(1.0, 100.0))
                 } else if n == "amount" || n == "blurriness" {
@@ -5108,6 +5125,7 @@ impl<'a> PrprojBuilder<'a> {
                         .trim()
                         .parse::<f64>()
                         .ok()
+                        .filter(|v| v.is_finite())
                         .map(|v| v.clamp(4.0, 200.0))
                 } else {
                     None
@@ -5988,7 +6006,7 @@ fn format_premiere_par(par: f64) -> String {
             return format!("{n},{d}");
         }
     }
-    let num = (par * 10_000.0).round() as i64;
+    let num = ((par * 10_000.0).round() as i64).max(1);
     format!("{num},10000")
 }
 

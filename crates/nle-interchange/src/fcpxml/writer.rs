@@ -2080,18 +2080,49 @@ fn write_clip_element(
                         "{cpad}    </keyframeAnimation>\n{cpad}  </param>\n"
                     ));
                 }
-                if m.scale_keyframes.len() > 1 {
+                if m.scale_keyframes.len() > 1 || m.scale_y_keyframes.len() > 1 {
+                    let mut times: Vec<f64> = m
+                        .scale_keyframes
+                        .iter()
+                        .chain(m.scale_y_keyframes.iter())
+                        .map(|kf| kf.time_sec)
+                        .filter(|t| t.is_finite())
+                        .collect();
+                    times.sort_by(|a, b| a.total_cmp(b));
+                    times.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+                    let sample_scalar = |kfs: &[nle_core::ScalarKeyframe], t: f64, fallback: f64| -> f64 {
+                        if kfs.is_empty() {
+                            return fallback;
+                        }
+                        if t <= kfs[0].time_sec {
+                            return kfs[0].value;
+                        }
+                        for w in kfs.windows(2) {
+                            if t <= w[1].time_sec {
+                                let dt = w[1].time_sec - w[0].time_sec;
+                                if dt.abs() < 1e-9 {
+                                    return w[1].value;
+                                }
+                                let frac = (t - w[0].time_sec) / dt;
+                                return w[0].value + (w[1].value - w[0].value) * frac;
+                            }
+                        }
+                        kfs.last().map(|k| k.value).unwrap_or(fallback)
+                    };
+                    let base_y = m.scale_y.unwrap_or(m.scale);
                     xml.push_str(&format!(
                         "{cpad}  <param name=\"scale\">\n{cpad}    <keyframeAnimation>\n"
                     ));
-                    for (i, kf) in m.scale_keyframes.iter().enumerate() {
-                        let t = fcpxml_kf_time(local_start, kf.time_sec, seq.frame_rate);
-                        let ksx = ((kf.value / 100.0) / fit) * sx_sign;
-                        let ksy = m
-                            .scale_y_keyframes
-                            .get(i)
-                            .map(|y| ((y.value / 100.0) / fit) * sy_sign)
-                            .unwrap_or(((kf.value / 100.0) / fit) * sy_sign);
+                    for t_sec in times {
+                        let t = fcpxml_kf_time(local_start, t_sec, seq.frame_rate);
+                        let vx = sample_scalar(&m.scale_keyframes, t_sec, m.scale);
+                        let vy = if m.scale_y_keyframes.is_empty() {
+                            if m.scale_y.is_some() { base_y } else { vx }
+                        } else {
+                            sample_scalar(&m.scale_y_keyframes, t_sec, base_y)
+                        };
+                        let ksx = ((vx / 100.0) / fit) * sx_sign;
+                        let ksy = ((vy / 100.0) / fit) * sy_sign;
                         xml.push_str(&format!(
                             "{cpad}      <keyframe time=\"{}\" value=\"{ksx:.4} {ksy:.4}\"/>\n",
                             t.to_fcpxml_string()

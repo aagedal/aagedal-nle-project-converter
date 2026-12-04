@@ -12,6 +12,12 @@ use nle_effects::{
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+pub use nle_interchange::{
+    CapCutDiscoveryResult, CapCutProjectEntry, default_capcut_draft_roots,
+    discover_capcut_projects_in_root, discover_local_capcut_projects, is_capcut_draft_file,
+    is_capcut_draft_root, is_capcut_project_dir,
+};
+
 /// Supported writable extensions list for consistent user-facing error messages.
 pub const SUPPORTED_WRITABLE_EXTS_MSG: &str =
     ".drp, .prproj, .fcpxml, .kdenlive, .otio, .xml, .edl, .aaf, .nleproject, .nleprojz";
@@ -135,6 +141,9 @@ pub fn load_project(path: &Path) -> Result<Project, String> {
     if path.is_dir() && ext.is_empty() && nle_interchange::is_avid_project_dir(path) {
         return nle_interchange::read_avid_project(path).map_err(|e| e.to_string());
     }
+    if nle_interchange::is_capcut_project_dir(path) || nle_interchange::is_capcut_draft_file(path) {
+        return nle_interchange::read_capcut_project(path).map_err(|e| e.to_string());
+    }
     match ext.as_str() {
         "prproj" => nle_premiere::read_prproj_file(path).map_err(|e| e.to_string()),
         "drp" | "drt" => nle_resolve::read_drp_file(path).map_err(|e| e.to_string()),
@@ -155,7 +164,7 @@ pub fn load_project(path: &Path) -> Result<Project, String> {
             nle_interchange::read_avid_project(path).map_err(|e| e.to_string())
         }
         _ => Err(format!(
-            "Unsupported input format '.{ext}'. Supported inputs: .prproj, .drp, .drt, .fcpxml, .fcpxmld, .fcpbundle, Avid project folder/.avp/.avb, .kdenlive, .otio, .otiod, .otioz, .xml, .edl, .aaf, .nleproject, .nleprojz"
+            "Unsupported input format '.{ext}'. Supported inputs: .prproj, .drp, .drt, .fcpxml, .fcpxmld, .fcpbundle, Avid project folder/.avp/.avb, CapCut draft folder/draft_info.json, .kdenlive, .otio, .otiod, .otioz, .xml, .edl, .aaf, .nleproject, .nleprojz"
         )),
     }
 }
@@ -200,6 +209,10 @@ pub fn write_project(
             .map_err(|e| e.to_string()),
         NleFormat::AvidMediaComposer => Err(
             "Writing native Avid .avp/.avb bins is not supported yet; export to .aaf for Avid Media Composer."
+                .to_string(),
+        ),
+        NleFormat::CapCut => Err(
+            "Writing native CapCut draft projects is not supported yet; convert CapCut projects to .drp, .prproj, .fcpxml, .kdenlive, .otio, .xml, .edl, .aaf, or .nleproject."
                 .to_string(),
         ),
     }

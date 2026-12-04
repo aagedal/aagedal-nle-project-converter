@@ -1,5 +1,6 @@
 pub mod aaf;
 pub mod avid;
+pub mod capcut;
 pub mod edl;
 pub mod fcp7xml;
 pub mod fcpbundle;
@@ -37,6 +38,12 @@ pub(crate) fn read_file_string_bounded(
 pub use aaf::{AafReader, AafWriter, parse_aaf_bytes, read_aaf_file, write_aaf_file};
 pub use avid::{
     AvidReader, is_avid_project_dir, parse_avb_bytes, read_avid_bin_file, read_avid_project,
+};
+pub use capcut::{
+    CAPCUT_DRAFT_JSON_FILENAMES, CapCutDiscoveryResult, CapCutProjectEntry, CapCutReader,
+    default_capcut_draft_roots, discover_capcut_projects_in_root, discover_local_capcut_projects,
+    inspect_capcut_project_dir, is_capcut_draft_file, is_capcut_draft_root, is_capcut_project_dir,
+    parse_capcut_draft_str, read_capcut_project, resolve_capcut_draft_json,
 };
 pub use edl::{EdlReader, EdlWriter, parse_edl_str, read_edl_file, write_edl_file};
 pub use fcp7xml::{

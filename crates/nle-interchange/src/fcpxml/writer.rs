@@ -15,6 +15,11 @@ const FCP_FADE_TO_COLOR_UID: &str = "FxPlug:F779C565-486D-4633-8035-0374B4DB8F5C
 const FCP_WIPE_UID: &str = "FxPlug:857E2FBA-98DB-411B-A88C-CE6ABC1F65D8";
 const FCP_SLIDE_UID: &str = "FxPlug:6AAB0D54-FCD8-4EBD-A62D-D352A5ED1648";
 const FCP_PUSH_UID: &str = ".../Transitions.localized/Movements.localized/Push.localized/Push.motr";
+const FCP_CROSS_ZOOM_UID: &str =
+    ".../Transitions.localized/Blurs.localized/Cross Zoom.localized/Cross Zoom.motr";
+const FCP_FOCUS_UID: &str =
+    ".../Transitions.localized/Blurs.localized/Focus.localized/Focus.motr";
+const FCP_FLOW_UID: &str = "FFFlowTransition";
 const FCP_AUDIO_CROSSFADE_UID: &str = "FFAudioTransition";
 const FCP_BASIC_TITLE_UID: &str =
     ".../Titles.localized/Bumper:Opener.localized/Basic Title.localized/Basic Title.moti";
@@ -2034,7 +2039,21 @@ fn write_clip_element(
         }
 
         // 2b. Corner Pin (<adjust-corners>)
-        if let Some(cp) = m.corner_pin.filter(|c| !c.is_identity()) {
+        if let Some(cp) = m.corner_pin.filter(|c| {
+            !c.is_identity()
+                && [
+                    c.bot_left.0,
+                    c.bot_left.1,
+                    c.top_left.0,
+                    c.top_left.1,
+                    c.top_right.0,
+                    c.top_right.1,
+                    c.bot_right.0,
+                    c.bot_right.1,
+                ]
+                .into_iter()
+                .all(f64::is_finite)
+        }) {
             xml.push_str(&format!(
                 "{cpad}<adjust-corners botLeft=\"{:.6} {:.6}\" topLeft=\"{:.6} {:.6}\" topRight=\"{:.6} {:.6}\" botRight=\"{:.6} {:.6}\"/>\n",
                 cp.bot_left.0,
@@ -2427,6 +2446,7 @@ fn write_clip_element(
             } else {
                 "dialogue".to_string()
             };
+            let role_esc = xml_escape(&role);
             if let Some(&(emb, c_start, c_dur)) = by_ch.get(&ch) {
                 // Only span multiple channels (e.g. "1, 2") when no subsequent channel inside that
                 // span has its own discrete audio clip (Premiere Standard tracks report width=2
@@ -2445,7 +2465,7 @@ fn write_clip_element(
                 };
                 if !emb.clip.enabled {
                     xml.push_str(&format!(
-                        "{cpad}<audio-channel-source srcCh=\"{src_ch}\" role=\"{role}\" active=\"0\"/>\n"
+                        "{cpad}<audio-channel-source srcCh=\"{src_ch}\" role=\"{role_esc}\" active=\"0\"/>\n"
                     ));
                 } else {
                     let timing = if c_start != audio_env_start || c_dur != audio_env_dur {
@@ -2467,18 +2487,18 @@ fn write_clip_element(
                     );
                     if inner.is_empty() {
                         xml.push_str(&format!(
-                            "{cpad}<audio-channel-source srcCh=\"{src_ch}\" role=\"{role}\"{timing}/>\n"
+                            "{cpad}<audio-channel-source srcCh=\"{src_ch}\" role=\"{role_esc}\"{timing}/>\n"
                         ));
                     } else {
                         xml.push_str(&format!(
-                            "{cpad}<audio-channel-source srcCh=\"{src_ch}\" role=\"{role}\"{timing}>\n{inner}{cpad}</audio-channel-source>\n"
+                            "{cpad}<audio-channel-source srcCh=\"{src_ch}\" role=\"{role_esc}\"{timing}>\n{inner}{cpad}</audio-channel-source>\n"
                         ));
                     }
                 }
                 ch += width;
             } else {
                 xml.push_str(&format!(
-                    "{cpad}<audio-channel-source srcCh=\"{ch}\" role=\"{role}\" active=\"0\"/>\n"
+                    "{cpad}<audio-channel-source srcCh=\"{ch}\" role=\"{role_esc}\" active=\"0\"/>\n"
                 ));
                 ch += 1;
             }
@@ -2823,6 +2843,15 @@ fn write_timemap_element(
     xml.push_str(&format!("{pad}</timeMap>\n"));
 }
 
+fn sanitize_fcp_transition_name(name: &str) -> &str {
+    let trimmed = name.rsplit('→').next().unwrap_or(name).trim();
+    if trimmed.is_empty() {
+        "Cross Dissolve"
+    } else {
+        trimmed
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_fcp_transition_effect(tr: &Transition) -> (&'static str, &'static str) {
     let lower = format!("{} {}", tr.name, tr.effect_id).to_ascii_lowercase();
@@ -2832,12 +2861,25 @@ fn resolve_fcp_transition_effect(tr: &Transition) -> (&'static str, &'static str
         || lower.contains("impact_blur_to_color")
     {
         ("Fade To Color", FCP_FADE_TO_COLOR_UID)
+    } else if lower.contains("cross zoom")
+        || lower.contains("zoom blur")
+        || lower.contains("fcp.cross_zoom")
+    {
+        ("Cross Zoom", FCP_CROSS_ZOOM_UID)
+    } else if lower.contains("flow")
+        || lower.contains("morph cut")
+        || lower.contains("smooth cut")
+        || lower.contains("fcp.flow")
+    {
+        ("Flow", FCP_FLOW_UID)
     } else if lower.contains("wipe") {
         ("Wipe", FCP_WIPE_UID)
     } else if lower.contains("slide") {
         ("Slide", FCP_SLIDE_UID)
     } else if lower.contains("push") {
         ("Push", FCP_PUSH_UID)
+    } else if lower.contains("focus") || lower.contains("fcp.blur") || lower.contains("blur") {
+        ("Focus", FCP_FOCUS_UID)
     } else {
         ("Cross Dissolve", FCP_CROSS_DISSOLVE_UID)
     }
@@ -2865,9 +2907,10 @@ fn write_transition_element(
     let pad = " ".repeat(indent);
     let off = tc_start + FcpTime::from_frames(timing_tr.start_frame.max(0), fps);
     let dur = FcpTime::from_frames((timing_tr.end_frame - timing_tr.start_frame).max(1), fps);
+    let display_name = sanitize_fcp_transition_name(&timing_tr.name);
     xml.push_str(&format!(
         "{pad}<transition name=\"{}\" offset=\"{}\" duration=\"{}\">\n",
-        xml_escape(&timing_tr.name),
+        xml_escape(display_name),
         off.to_fcpxml_string(),
         dur.to_fcpxml_string()
     ));

@@ -960,8 +960,13 @@ fn parse_audio_track_mixer_state(
                 {
                     muted = true;
                 } else if pname.eq_ignore_ascii_case("Volume") {
-                    let lin = child_text(p, "StartKeyframe")
-                        .and_then(|sk| parse_keyframe_scalar(&sk))
+                    let lin = child_text(p, "Keyframes")
+                        .as_deref()
+                        .and_then(parse_first_keyframe_list_scalar)
+                        .or_else(|| {
+                            child_text(p, "StartKeyframe")
+                                .and_then(|sk| parse_keyframe_scalar(&sk))
+                        })
                         .or_else(|| {
                             child_text(p, "CurrentValue")
                                 .and_then(|s| s.trim().parse::<f64>().ok())
@@ -983,23 +988,31 @@ fn parse_audio_track_mixer_state(
         .and_then(|r| resolve_node(r, by_id, by_uid))
         && let Some(params) = find_descendant(panner_node, "Params")
     {
+        let is_pan_processor = panner_node.tag_name().name().ends_with("PanProcessor");
         for pref in params.children().filter(|n| n.has_tag_name("Param")) {
             let Some(p) = resolve_node(pref, by_id, by_uid) else {
                 continue;
             };
+            let pid = child_text(p, "ParameterID").unwrap_or_default();
             let pname = child_text(p, "Name").unwrap_or_default().to_ascii_lowercase();
-            if pname == "balance" || pname == "pan" || pname.is_empty() {
-                let raw = child_text(p, "StartKeyframe")
-                    .and_then(|sk| parse_keyframe_scalar(&sk))
+            let is_pan_param = pid == "1"
+                || pname == "balance"
+                || pname == "pan"
+                || pname.contains("balance")
+                || pname.contains("pan")
+                || pname.is_empty();
+            if is_pan_param {
+                let raw = child_text(p, "Keyframes")
+                    .as_deref()
+                    .and_then(parse_first_keyframe_list_scalar)
+                    .or_else(|| {
+                        child_text(p, "StartKeyframe").and_then(|sk| parse_keyframe_scalar(&sk))
+                    })
                     .or_else(|| {
                         child_text(p, "CurrentValue").and_then(|s| s.trim().parse::<f64>().ok())
                     });
                 if let Some(v) = raw.filter(|v| v.is_finite()) {
-                    let pval = if (0.0..=1.0).contains(&v) {
-                        ((v - 0.5) * 200.0).clamp(-100.0, 100.0)
-                    } else {
-                        (v * 100.0).clamp(-100.0, 100.0)
-                    };
+                    let pval = premiere_pan_decoder(p, is_pan_processor)(v);
                     if pval.abs() > 1e-3 {
                         pan = pval;
                     }
@@ -3721,6 +3734,68 @@ fn parse_volume_component(
     }
 }
 
+fn parse_first_keyframe_list_scalar(raw_kf: &str) -> Option<f64> {
+    let mut best: Option<(i64, f64)> = None;
+    for entry in raw_kf.split(';') {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split(',');
+        let Some(t_str) = parts.next() else { continue };
+        let Some(v_str) = parts.next() else { continue };
+        let Ok(t_ticks) = t_str.trim().parse::<i64>() else {
+            continue;
+        };
+        let Ok(val) = v_str.trim().parse::<f64>() else {
+            continue;
+        };
+        if !val.is_finite() {
+            continue;
+        }
+        if best.is_none_or(|(bt, _)| t_ticks < bt) {
+            best = Some((t_ticks, val));
+        }
+    }
+    best.map(|(_, v)| v)
+}
+
+fn premiere_pan_decoder(p: Node<'_, '_>, is_pan_processor: bool) -> impl Fn(f64) -> f64 {
+    let is_percent = child_text(p, "UnitsString")
+        .as_deref()
+        .is_some_and(|u| u.contains('%'));
+    let lower_bound = child_text(p, "LowerBound").and_then(|s| s.trim().parse::<f64>().ok());
+    let upper_bound = child_text(p, "UpperBound").and_then(|s| s.trim().parse::<f64>().ok());
+    let is_inverted = child_text(p, "IsInverted")
+        .map(|s| s.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+
+    move |raw: f64| -> f64 {
+        let pct = if is_percent
+            || upper_bound.is_some_and(|u| u >= 50.0)
+            || lower_bound.is_some_and(|l| l <= -50.0)
+        {
+            raw
+        } else if lower_bound.is_some_and(|l| l < -0.5) && upper_bound.is_some_and(|u| u > 0.5) {
+            raw * 100.0
+        } else if is_pan_processor
+            || (lower_bound.is_some_and(|l| l >= -1e-6)
+                && upper_bound.is_some_and(|u| (u - 1.0).abs() < 1e-3))
+        {
+            if is_inverted {
+                (0.5 - raw) * 200.0
+            } else {
+                (raw - 0.5) * 200.0
+            }
+        } else if raw.abs() > 1.5 {
+            raw
+        } else {
+            raw * 100.0
+        };
+        pct.clamp(-100.0, 100.0)
+    }
+}
+
 fn parse_panner_component(
     component: Node<'_, '_>,
     by_id: &HashMap<&str, Node<'_, '_>>,
@@ -3751,38 +3826,7 @@ fn parse_panner_component(
         if !is_pan_param {
             continue;
         }
-        let units = child_text(p, "UnitsString").unwrap_or_default();
-        let lower_bound = child_text(p, "LowerBound").and_then(|s| s.trim().parse::<f64>().ok());
-        let upper_bound = child_text(p, "UpperBound").and_then(|s| s.trim().parse::<f64>().ok());
-        let is_inverted = child_text(p, "IsInverted")
-            .map(|s| s.trim().eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
-
-        let to_canonical_pan = |raw: f64| -> f64 {
-            let pct = if units.contains('%')
-                || upper_bound.is_some_and(|u| u >= 50.0)
-                || lower_bound.is_some_and(|l| l <= -50.0)
-            {
-                raw
-            } else if lower_bound.is_some_and(|l| l < -0.5) && upper_bound.is_some_and(|u| u > 0.5)
-            {
-                raw * 100.0
-            } else if is_pan_processor
-                || (lower_bound.is_some_and(|l| l >= -1e-6)
-                    && upper_bound.is_some_and(|u| (u - 1.0).abs() < 1e-3))
-            {
-                if is_inverted {
-                    (0.5 - raw) * 200.0
-                } else {
-                    (raw - 0.5) * 200.0
-                }
-            } else if raw.abs() > 1.5 {
-                raw
-            } else {
-                raw * 100.0
-            };
-            pct.clamp(-100.0, 100.0)
-        };
+        let to_canonical_pan = premiere_pan_decoder(p, is_pan_processor);
 
         let raw_kf = child_text(p, "Keyframes").unwrap_or_default();
         if !raw_kf.trim().is_empty() {
@@ -4177,7 +4221,7 @@ fn parse_ae_crop_component(
             if let Some(start_raw) = child_text(p, "StartKeyframe")
                 && let Some(v) = parse_keyframe_scalar(&start_raw)
                 && v.is_finite()
-                && v.abs() > 1e-4
+                && v > 1e-4
             {
                 feather_val = Some(v);
             }
@@ -4248,8 +4292,8 @@ fn parse_ae_crop_component(
     if let Some(v) = bottom_val.filter(|v| *v > 1e-4) {
         motion.crop_bottom = motion.crop_bottom.max(v);
     }
-    if let Some(v) = feather_val.filter(|v| v.abs() > 1e-4) {
-        motion.crop_softness = v;
+    if let Some(v) = feather_val.filter(|v| v.is_finite() && *v > 0.0) {
+        motion.crop_softness = -(v.clamp(0.0, 100.0));
     }
     if !left_kfs.is_empty() {
         motion.crop_left_keyframes = left_kfs;

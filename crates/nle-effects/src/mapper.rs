@@ -1,6 +1,6 @@
 use crate::catalog::{
     MappingFidelity, TargetEffectOption, builtin_effect_catalog_ref,
-    find_catalog_rule_for_conversion,
+    find_catalog_rule_for_conversion, known_items_for_nle,
 };
 use crate::plugins::{InstalledPlugin, InstalledPluginRegistry};
 use nle_core::{
@@ -98,6 +98,104 @@ pub struct CustomMappingRule {
     pub note: String,
 }
 
+fn tokenize_alnum(s: &str) -> Vec<&str> {
+    s.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+fn is_namespace_prefix(tok: &str) -> bool {
+    matches!(
+        tok,
+        "ae" | "adbe"
+            | "impact"
+            | "film"
+            | "premiere"
+            | "resolve"
+            | "resolvefx"
+            | "ofx"
+            | "com"
+            | "blackmagicdesign"
+            | "apple"
+            | "adobe"
+            | "avid"
+            | "capcut"
+            | "kdenlive"
+            | "avfilter"
+            | "frei0r"
+            | "mlt"
+            | "fcp"
+            | "eff"
+            | "eff2"
+            | "paint"
+            | "templates"
+            | "edit"
+            | "transitions"
+            | "video"
+            | "audio"
+            | "effects"
+            | "filter"
+            | "vst3"
+            | "au"
+            | "plugin"
+    )
+}
+
+fn is_boilerplate_suffix(tok: &str) -> bool {
+    matches!(
+        tok,
+        "fx" | "moef" | "motr" | "2" | "v2" | "3" | "v3" | "effect" | "transition"
+    )
+}
+
+fn strip_namespace_tokens<'a, 'b>(mut tokens: &'a [&'b str]) -> &'a [&'b str] {
+    while tokens.len() > 1 && is_namespace_prefix(tokens[0]) {
+        tokens = &tokens[1..];
+    }
+    while tokens.len() > 1 && is_boilerplate_suffix(tokens[tokens.len() - 1]) {
+        tokens = &tokens[..tokens.len() - 1];
+    }
+    tokens
+}
+
+fn candidate_matches_pattern_tokens(candidate: &str, pat_tokens: &[&str]) -> bool {
+    if candidate.is_empty() || pat_tokens.is_empty() {
+        return false;
+    }
+    let cand_tokens = tokenize_alnum(candidate);
+    if cand_tokens.is_empty() {
+        return false;
+    }
+    if pat_tokens.len() >= 2 {
+        return cand_tokens
+            .windows(pat_tokens.len())
+            .any(|w| w == pat_tokens);
+    }
+    // Single-token pattern: require at least 3 chars and exact match on the candidate's
+    // namespace-stripped core token (or colon-prefix / path basename core token) so short
+    // patterns like "noise" do NOT match "Noise Reduction", "VR De-Noise", or "DeNoise".
+    let single = pat_tokens[0];
+    if single.len() < 3 {
+        return false;
+    }
+    if strip_namespace_tokens(&cand_tokens) == [single] {
+        return true;
+    }
+    if let Some((prefix, _)) = candidate.split_once(':') {
+        let p_tokens = tokenize_alnum(prefix);
+        if !p_tokens.is_empty() && strip_namespace_tokens(&p_tokens) == [single] {
+            return true;
+        }
+    }
+    if let Some((_, tail)) = candidate.rsplit_once('/') {
+        let t_tokens = tokenize_alnum(tail);
+        if !t_tokens.is_empty() && strip_namespace_tokens(&t_tokens) == [single] {
+            return true;
+        }
+    }
+    false
+}
+
 impl CustomMappingRule {
     /// Returns true if this rule applies to a detected group with the given keys/names.
     pub fn matches_group(&self, key: &str, match_name: &str, display_name: &str) -> bool {
@@ -111,15 +209,52 @@ impl CustomMappingRule {
         if k == pat || m == pat || d == pat {
             return true;
         }
-        pat.len() >= 3 && (k.contains(&pat) || m.contains(&pat) || d.contains(&pat))
+        let pat_tokens = tokenize_alnum(&pat);
+        if pat_tokens.is_empty() {
+            return false;
+        }
+        candidate_matches_pattern_tokens(&k, &pat_tokens)
+            || candidate_matches_pattern_tokens(&m, &pat_tokens)
+            || candidate_matches_pattern_tokens(&d, &pat_tokens)
     }
+}
+
+fn fidelity_for_action(action: &MappingAction, has_targets: bool) -> MappingFidelity {
+    match action {
+        MappingAction::NativeConvert => MappingFidelity::NativeAutomatic,
+        MappingAction::MapToEquivalent { .. } | MappingAction::Skip => {
+            MappingFidelity::AskUserSuggested
+        }
+        MappingAction::PlaceMarkerOnly => {
+            if has_targets {
+                MappingFidelity::AskUserSuggested
+            } else {
+                MappingFidelity::Unmapped
+            }
+        }
+    }
+}
+
+fn is_standard_audio_transition_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.contains("constant power")
+        || lower.contains("constant gain")
+        || lower.contains("exponential fade")
+        || lower.contains("custom fade")
+        || lower.contains("cross fade")
+        || lower.contains("crossfade")
+        || lower.contains("audio fade")
+        || lower.contains("ffaudiotransition")
+        || lower.contains("kgaudiotranscrossfade")
+        || lower == "mix"
 }
 
 /// Overlay user-defined persistent default mapping rules onto an analyzed `EffectMappingPlan`.
 ///
-/// Matching rules promote unmapped items to `AskUserSuggested`, insert custom target equivalents
-/// into `available_targets` so they appear in UI selectors, and update `default_action`.
-/// Returns the set of matched `DetectedEffectGroup.key` strings.
+/// Matching rules update fidelity consistently across all `MappingAction` variants, insert custom
+/// target equivalents into `available_targets` so they appear in UI selectors, surface custom
+/// overrides targeting standard native transitions, update `default_action`, and recompute plan
+/// fidelity counters. Returns the set of matched `DetectedEffectGroup.key` strings.
 pub fn apply_custom_mapping_rules(
     plan: &mut EffectMappingPlan,
     rules: &[CustomMappingRule],
@@ -148,35 +283,29 @@ pub fn apply_custom_mapping_rules(
             target_display_name,
             ..
         } = &rule.action
-        {
-            if !group
+            && !group
                 .available_targets
                 .iter()
                 .any(|t| t.id == *target_effect_id && t.display_name == *target_display_name)
-            {
-                group.available_targets.insert(
-                    0,
-                    TargetEffectOption {
-                        id: target_effect_id.clone(),
-                        display_name: target_display_name.clone(),
-                        target_nle: plan.target_format,
-                        category: group.category,
-                        studio_only: false,
-                        notes: if rule.note.trim().is_empty() {
-                            "Custom default mapping from Settings.".to_string()
-                        } else {
-                            rule.note.trim().to_string()
-                        },
+        {
+            group.available_targets.insert(
+                0,
+                TargetEffectOption {
+                    id: target_effect_id.clone(),
+                    display_name: target_display_name.clone(),
+                    target_nle: plan.target_format,
+                    category: group.category,
+                    studio_only: false,
+                    notes: if rule.note.trim().is_empty() {
+                        "Custom default mapping from Settings.".to_string()
+                    } else {
+                        rule.note.trim().to_string()
                     },
-                );
-            }
-            if group.fidelity == MappingFidelity::Unmapped {
-                group.fidelity = MappingFidelity::AskUserSuggested;
-                plan.unmapped_count = plan.unmapped_count.saturating_sub(1);
-                plan.needs_user_review_count += 1;
-            }
+                },
+            );
         }
 
+        group.fidelity = fidelity_for_action(&rule.action, !group.available_targets.is_empty());
         group.default_action = rule.action.clone();
         if !rule.note.trim().is_empty() {
             let note = format!("Default mapping note: {}", rule.note.trim());
@@ -187,6 +316,109 @@ pub fn apply_custom_mapping_rules(
             }
         }
     }
+
+    // Surface persistent custom transition rules that target standard native transitions
+    // (which `analyze_project_effects` omits from `plan.effects` by default to keep UI uncluttered)
+    // so Settings overrides for e.g. "Cross Dissolve" or "Push" actually apply.
+    let mut synthesized_rev: Vec<DetectedEffectGroup> = Vec::new();
+    let known_source_transitions =
+        known_items_for_nle(plan.source_format, plan.target_format, true);
+    for rule in rules.iter().rev() {
+        if rule.source_nle != plan.source_format
+            || rule.target_nle != plan.target_format
+            || !rule.is_transition
+        {
+            continue;
+        }
+        let pattern = rule.source_pattern.trim();
+        if pattern.is_empty() || !is_standard_native_transition(pattern, pattern) {
+            continue;
+        }
+        let already_present = plan
+            .effects
+            .iter()
+            .chain(synthesized_rev.iter())
+            .any(|g| {
+                g.category == EffectCategory::Transition
+                    && rule.matches_group(&g.key, &g.match_name, &g.display_name)
+            });
+        if already_present {
+            continue;
+        }
+        let key = pattern.to_ascii_lowercase();
+        let known_match = known_source_transitions.iter().find(|item| {
+            item.match_pattern.eq_ignore_ascii_case(pattern)
+                || item.display_name.eq_ignore_ascii_case(pattern)
+        });
+        let display_name = known_match
+            .map(|item| item.display_name.clone())
+            .unwrap_or_else(|| pattern.to_string());
+        let is_audio = known_match
+            .is_some_and(|item| item.kind_label.to_ascii_lowercase().contains("audio"))
+            || is_standard_audio_transition_name(pattern);
+        let mut available_targets = Vec::new();
+        if let MappingAction::MapToEquivalent {
+            target_effect_id,
+            target_display_name,
+            ..
+        } = &rule.action
+        {
+            available_targets.push(TargetEffectOption {
+                id: target_effect_id.clone(),
+                display_name: target_display_name.clone(),
+                target_nle: plan.target_format,
+                category: EffectCategory::Transition,
+                studio_only: false,
+                notes: if rule.note.trim().is_empty() {
+                    "Custom default mapping from Settings.".to_string()
+                } else {
+                    rule.note.trim().to_string()
+                },
+            });
+        }
+        let fidelity = fidelity_for_action(&rule.action, !available_targets.is_empty());
+        let notes = if rule.note.trim().is_empty() {
+            "Custom default transition mapping from Settings.".to_string()
+        } else {
+            format!("Default mapping note: {}", rule.note.trim())
+        };
+        matched_keys.insert(key.clone());
+        synthesized_rev.push(DetectedEffectGroup {
+            key,
+            match_name: pattern.to_string(),
+            display_name,
+            category: EffectCategory::Transition,
+            media_kind: if is_audio {
+                TrackKind::Audio
+            } else {
+                TrackKind::Video
+            },
+            clip_count: 0,
+            sample_clips: Vec::new(),
+            has_keyframes: false,
+            fidelity,
+            notes,
+            available_targets,
+            default_action: rule.action.clone(),
+        });
+    }
+    synthesized_rev.reverse();
+    plan.effects.extend(synthesized_rev);
+
+    // Recompute fidelity counters from `plan.effects` so counts stay strictly synchronized.
+    let mut native_auto_count = 0usize;
+    let mut needs_user_review_count = 0usize;
+    let mut unmapped_count = 0usize;
+    for group in &plan.effects {
+        match group.fidelity {
+            MappingFidelity::NativeAutomatic => native_auto_count += 1,
+            MappingFidelity::AskUserSuggested => needs_user_review_count += 1,
+            MappingFidelity::Unmapped => unmapped_count += 1,
+        }
+    }
+    plan.native_auto_count = native_auto_count;
+    plan.needs_user_review_count = needs_user_review_count;
+    plan.unmapped_count = unmapped_count;
 
     matched_keys
 }
@@ -246,6 +478,7 @@ where
         display_name: String,
         category: EffectCategory,
         media_kind: TrackKind,
+        is_transition: bool,
         clip_count: usize,
         sample_clips: Vec<String>,
         has_keyframes: bool,
@@ -272,6 +505,7 @@ where
                         display_name: "Motion (Transform)".to_string(),
                         category: EffectCategory::Transform,
                         media_kind: TrackKind::Video,
+                        is_transition: false,
                         clip_count: 0,
                         sample_clips: Vec::new(),
                         has_keyframes: false,
@@ -291,6 +525,7 @@ where
                         display_name: "Lumetri Color".to_string(),
                         category: EffectCategory::Color,
                         media_kind: TrackKind::Video,
+                        is_transition: false,
                         clip_count: 0,
                         sample_clips: Vec::new(),
                         has_keyframes: false,
@@ -318,6 +553,7 @@ where
                         display_name: eff.display_name.clone(),
                         category: eff.category,
                         media_kind: eff.media_kind,
+                        is_transition: false,
                         clip_count: 0,
                         sample_clips: Vec::new(),
                         has_keyframes: false,
@@ -346,6 +582,7 @@ where
                     display_name: tr.name.clone(),
                     category: EffectCategory::Transition,
                     media_kind: track.kind,
+                    is_transition: true,
                     clip_count: 0,
                     sample_clips: Vec::new(),
                     has_keyframes: false,
@@ -404,6 +641,7 @@ where
                 project.source_format,
                 target_format,
                 acc.media_kind,
+                acc.is_transition,
                 &acc.match_name,
                 &acc.display_name,
             )
@@ -604,6 +842,9 @@ fn is_likely_third_party_effect(match_name: &str) -> bool {
         return true;
     }
     if lower.starts_with("ae.adbe ")
+        || lower.starts_with("ae.adbe_")
+        || lower.starts_with("ae.impact_")
+        || lower.starts_with("ae.ae_impact_")
         || lower.starts_with("premiere.")
         || lower.starts_with("resolve.")
         || lower.starts_with("fcp.")
@@ -710,7 +951,7 @@ pub fn apply_effect_decisions(
         .iter()
         .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.clone()))
         .collect();
-    let resolved: HashMap<String, MappingAction> = plan
+    let mut resolved: HashMap<String, MappingAction> = plan
         .effects
         .iter()
         .map(|g| {
@@ -723,6 +964,11 @@ pub fn apply_effect_decisions(
             (g.key.clone(), action)
         })
         .collect();
+    // Honor explicit user decisions even for entries omitted from `plan.effects`
+    // (such as direct overrides targeting standard native transitions).
+    for (k, v) in lower_decisions {
+        resolved.entry(k).or_insert(v);
+    }
 
     let lumetri_action = resolved.get("ae.adbe lumetri").cloned();
     let motion_action = resolved.get("ae.adbe motion").cloned();
@@ -1163,11 +1409,8 @@ pub fn apply_effect_decisions(
                 }
             }
 
-            // Apply decisions to non-standard / third-party / app-exclusive transitions
+            // Apply decisions to transitions (honoring explicit overrides for standard native transitions too)
             track.transitions.retain_mut(|tr| {
-                if is_standard_native_transition(&tr.effect_id, &tr.name) {
-                    return true;
-                }
                 let match_name = if tr.effect_id.is_empty() {
                     tr.name.clone()
                 } else {
@@ -1175,10 +1418,23 @@ pub fn apply_effect_decisions(
                 };
                 let orig_name = tr.name.clone();
                 let key = match_name.trim().to_ascii_lowercase();
-                let action = resolved
+                let name_key = orig_name.trim().to_ascii_lowercase();
+                let explicit_action = resolved
                     .get(&key)
-                    .cloned()
-                    .unwrap_or(MappingAction::PlaceMarkerOnly);
+                    .or_else(|| {
+                        if name_key.is_empty() {
+                            None
+                        } else {
+                            resolved.get(&name_key)
+                        }
+                    })
+                    .cloned();
+                if explicit_action.is_none()
+                    && is_standard_native_transition(&tr.effect_id, &tr.name)
+                {
+                    return true;
+                }
+                let action = explicit_action.unwrap_or(MappingAction::PlaceMarkerOnly);
                 let dur = (tr.end_frame - tr.start_frame).max(1);
 
                 match action {
@@ -1189,14 +1445,33 @@ pub fn apply_effect_decisions(
                         add_review_marker,
                     } => {
                         // Rewrite the transition's target identity so downstream NLE writers
-                        // emit the chosen native equivalent (e.g. Premiere Whip → Resolve Push).
-                        tr.name = target_display_name.clone();
-                        tr.effect_id = target_effect_id;
+                        // emit the chosen native equivalent (e.g. Premiere Whip → Resolve Push),
+                        // translating synthetic catalog IDs and stripping UI menu breadcrumbs.
+                        if let Some((native_name, native_id)) = builtin_native_target_transition(
+                            &target_effect_id,
+                            &target_display_name,
+                            plan.target_format,
+                        ) {
+                            tr.name = strip_ui_breadcrumb(&native_name);
+                            tr.effect_id = native_id.unwrap_or_else(|| tr.name.clone());
+                        } else {
+                            let clean_name = strip_ui_breadcrumb(&target_display_name);
+                            tr.name = if clean_name.is_empty() {
+                                strip_ui_breadcrumb(&target_effect_id)
+                            } else {
+                                clean_name
+                            };
+                            tr.effect_id = if target_effect_id.trim().is_empty() {
+                                tr.name.clone()
+                            } else {
+                                strip_ui_breadcrumb(&target_effect_id)
+                            };
+                        }
                         if inject_markers && add_review_marker {
                             new_markers.push(Marker {
                                 frame: tr.start_frame,
                                 duration_frames: dur,
-                                name: format!("Transition → {}", target_display_name),
+                                name: format!("Transition → {}", tr.name),
                                 comment: format!(
                                     "[{track_prefix}] Mapped transition '{}' ({}) → {}",
                                     orig_name, match_name, target_display_name
@@ -1295,6 +1570,65 @@ fn installed_plugin_to_target_option(
     }
 }
 
+fn strip_ui_breadcrumb(label: &str) -> String {
+    label
+        .rsplit('→')
+        .next()
+        .unwrap_or(label)
+        .trim()
+        .to_string()
+}
+
+fn builtin_native_target_transition(
+    target_effect_id: &str,
+    target_display_name: &str,
+    target_nle: NleFormat,
+) -> Option<(String, Option<String>)> {
+    match target_effect_id {
+        "resolve.transition.smooth_cut" => {
+            Some(("Smooth Cut".to_string(), Some("Smooth Cut".to_string())))
+        }
+        "resolve.transition.zoom_blur" => Some((
+            "Zoom Blur".to_string(),
+            Some("Templates/Edit/Transitions/Zoom Blur".to_string()),
+        )),
+        "resolve.transition.blur_dissolve" => Some((
+            "Blur Dissolve".to_string(),
+            Some("Blur Dissolve".to_string()),
+        )),
+        "premiere.morph_cut" => Some((
+            "Morph Cut".to_string(),
+            Some("AE.ADBE Morph Cut".to_string()),
+        )),
+        "premiere.zoom_blur" => Some((
+            "Zoom Blur".to_string(),
+            Some("AE.AE_Impact_Zoom_Blur".to_string()),
+        )),
+        "premiere.lens_blur" => Some((
+            "Lens Blur".to_string(),
+            Some("AE.AE_Impact_Lens_Blur".to_string()),
+        )),
+        "fcp.flow" => Some(("Flow".to_string(), Some("Flow".to_string()))),
+        "fcp.cross_zoom" => Some(("Cross Zoom".to_string(), Some("Cross Zoom".to_string()))),
+        "fcp.blur" => Some(("Focus".to_string(), Some("Focus".to_string()))),
+        _ => {
+            let clean_name = strip_ui_breadcrumb(target_display_name);
+            let is_synthetic = target_effect_id.starts_with("resolve.transition.")
+                || target_effect_id.starts_with("premiere.")
+                || target_effect_id.starts_with("fcp.");
+            if is_synthetic && !clean_name.is_empty() {
+                let native_id = match target_nle {
+                    NleFormat::PremierePro => format!("AE.ADBE {clean_name}"),
+                    _ => clean_name.clone(),
+                };
+                Some((clean_name, Some(native_id)))
+            } else {
+                None
+            }
+        }
+    }
+}
+
 fn builtin_native_target_match_name(target_effect_id: &str) -> Option<&'static str> {
     match target_effect_id {
         "resolve.ofx.gaussian_blur" => Some("com.blackmagicdesign.resolvefx.gaussianblur"),
@@ -1329,13 +1663,60 @@ fn extract_target_plugin_id(target_effect_id: &str) -> Option<(&str, &str)> {
     None
 }
 
-/// Returns true for standard cross-NLE video dissolves and audio crossfades
-/// that translate natively without needing user effect review.
+/// Returns true for standard cross-NLE video dissolves, simple geometric transitions, and audio
+/// crossfades that translate natively without needing user effect review.
 pub fn is_standard_native_transition(effect_id: &str, name: &str) -> bool {
-    let id = effect_id.to_ascii_lowercase();
-    let nm = name.to_ascii_lowercase();
-    const STANDARD: &[&str] = &[
+    let id = effect_id.trim().to_ascii_lowercase();
+    let nm = name.trim().to_ascii_lowercase();
+
+    // Never treat Fusion templates or third-party plugin transitions as standard native transitions.
+    if id.contains("templates/")
+        || nm.contains("templates/")
+        || id.contains("fxplug:")
+        || nm.contains("fxplug:")
+        || id.contains("~/transitions.localized")
+        || (id.contains("motion templates.localized")
+            && !id.contains("final cut pro.app")
+            && !id.contains("motion.app"))
+        || id.starts_with("bcc")
+        || nm.starts_with("bcc")
+        || id.contains("com.borisfx")
+        || id.contains("red giant")
+        || id.contains("sapphire")
+        || id.contains("universe")
+    {
+        return false;
+    }
+
+    const EXACT_STANDARD_IDS: &[&str] = &[
+        // Premiere Pro built-in video transitions (classic & 2026 Film Impact native replacements)
+        "ae.adbe cross dissolve",
+        "ae.adbe film dissolve",
+        "ae.adbe additive dissolve",
+        "ae.adbe non-additive dissolve",
+        "ae.adbe dip to black",
+        "ae.adbe dip to white",
+        "ae.adbe wipe",
+        "ae.adbe linear wipe",
+        "ae.adbe push",
+        "ae.adbe slide",
+        "ae.ae_impact_dissolve",
+        "ae.ae_impact_blur_to_color",
+        "ae.ae_impact_push",
+        "ae.ae_impact_linear_wipe",
+        "ae.impact_dissolve",
+        "ae.impact_blur_to_color",
+        // Final Cut Pro / FCP7 / Avid / Kdenlive / CapCut native transition IDs
+        "ffaudiotransition",
+        "smpte_dissolve",
+        "kgaudiotranscrossfade",
+        "luma",
+        "mix",
+    ];
+
+    const EXACT_STANDARD_NAMES: &[&str] = &[
         "cross dissolve",
+        "dissolve",
         "film dissolve",
         "additive dissolve",
         "non-additive dissolve",
@@ -1343,7 +1724,10 @@ pub fn is_standard_native_transition(effect_id: &str, name: &str) -> bool {
         "dip to black",
         "dip to white",
         "dip to color",
+        "dip to color dissolve",
         "fade to color",
+        "black fade",
+        "white fade",
         "fade in",
         "fade out",
         "audio fade",
@@ -1352,17 +1736,45 @@ pub fn is_standard_native_transition(effect_id: &str, name: &str) -> bool {
         "exponential fade",
         "custom fade",
         "cross fade",
+        "cross fade +3db",
+        "cross fade 0db",
+        "cross fade -3db",
+        "cross fade (+3db)",
+        "cross fade (0db)",
+        "cross fade (-3db)",
+        "crossfade",
         "audio crossfade",
-        "ffaudiotransition",
         "wipe",
+        "linear wipe",
+        "edge wipe",
         "push",
         "slide",
-        "impact_dissolve",
-        "impact_blur_to_color",
-        "smpte_dissolve",
-        "kgaudiotranscrossfade",
+        "cross zoom",
     ];
-    STANDARD.iter().any(|s| id.contains(s) || nm.contains(s))
+
+    if !id.is_empty() {
+        if EXACT_STANDARD_IDS.contains(&id.as_str())
+            || id.contains("ffaudiotransition")
+            || id.contains("smpte_dissolve")
+            || id.contains("kgaudiotranscrossfade")
+        {
+            return true;
+        }
+        // Built-in FCPXML transition format `"Name (UID)"` where UID is a built-in Apple/FF identifier.
+        if let Some((prefix, rest)) = id.split_once(" (")
+            && let Some(uid) = rest.strip_suffix(')')
+            && (uid.starts_with("ff")
+                || uid.starts_with(".../")
+                || uid.starts_with("com.apple.")
+                || uid.contains("transitions.localized"))
+        {
+            return EXACT_STANDARD_NAMES.contains(&prefix.trim());
+        }
+        let bare_id = id.strip_prefix("ae.adbe ").unwrap_or(id.as_str());
+        return EXACT_STANDARD_NAMES.contains(&bare_id);
+    }
+
+    EXACT_STANDARD_NAMES.contains(&nm.as_str())
 }
 
 #[cfg(test)]
@@ -2143,6 +2555,7 @@ mod tests {
             NleFormat::OpenTimelineIo,
             NleFormat::PremierePro,
             TrackKind::Video,
+            false,
             "Gaussian Blur",
             "Gaussian Blur",
         )
@@ -2230,5 +2643,515 @@ mod tests {
         assert_eq!(tr.name, "Push (Enable Motion Blur)");
         assert_eq!(summary.markers_injected, 1);
         assert!(summary.messages.iter().any(|m| m.code == "TR_MAPPED"));
+    }
+
+    #[test]
+    fn clip_blur_effects_are_not_reclassified_as_transitions() {
+        let mut pr_project = Project {
+            source_format: NleFormat::PremierePro,
+            ..Default::default()
+        };
+        pr_project.sequences.push(Sequence {
+            id: "s-pr".into(),
+            name: "Edit".into(),
+            kind: SequenceKind::Timeline,
+            width: 1920,
+            height: 1080,
+            frame_rate: Rational::FPS_25,
+            duration_frames: 100,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![Track {
+                index: 1,
+                kind: TrackKind::Video,
+                name: "V1".into(),
+                clips: vec![Clip {
+                    id: "c1".into(),
+                    name: "Shot.mov".into(),
+                    start_frame: 0,
+                    end_frame: 100,
+                    effects: vec![EffectInstance {
+                        id: "e1".into(),
+                        match_name: "AE.ADBE Camera Lens Blur".into(),
+                        display_name: "Camera Lens Blur".into(),
+                        category: EffectCategory::Blur,
+                        media_kind: TrackKind::Video,
+                        enabled: true,
+                        is_intrinsic: false,
+                        is_animated: false,
+                        parameters: vec![],
+                        masks: vec![],
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            audio_tracks: vec![],
+            subtitle_tracks: vec![],
+            audio_buses: vec![],
+            markers: vec![],
+            metadata: BTreeMap::new(),
+        });
+
+        let pr_plan = analyze_project_effects(&pr_project, &[], NleFormat::DaVinciResolve);
+        let clb = pr_plan
+            .effects
+            .iter()
+            .find(|e| e.key == "ae.adbe camera lens blur")
+            .expect("Camera Lens Blur group");
+        assert_ne!(clb.category, EffectCategory::Transition);
+        assert_eq!(clb.category, EffectCategory::Blur);
+
+        let mut dr_project = Project {
+            source_format: NleFormat::DaVinciResolve,
+            ..Default::default()
+        };
+        dr_project.sequences.push(Sequence {
+            id: "s-dr".into(),
+            name: "Edit".into(),
+            kind: SequenceKind::Timeline,
+            width: 1920,
+            height: 1080,
+            frame_rate: Rational::FPS_25,
+            duration_frames: 100,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![Track {
+                index: 1,
+                kind: TrackKind::Video,
+                name: "V1".into(),
+                clips: vec![Clip {
+                    id: "c1".into(),
+                    name: "Shot.mov".into(),
+                    start_frame: 0,
+                    end_frame: 100,
+                    effects: vec![
+                        EffectInstance {
+                            id: "e1".into(),
+                            match_name: "com.blackmagicdesign.resolvefx.lensblur".into(),
+                            display_name: "Lens Blur".into(),
+                            category: EffectCategory::Blur,
+                            media_kind: TrackKind::Video,
+                            enabled: true,
+                            is_intrinsic: false,
+                            is_animated: false,
+                            parameters: vec![],
+                            masks: vec![],
+                        },
+                        EffectInstance {
+                            id: "e2".into(),
+                            match_name: "com.blackmagicdesign.resolvefx.zoomblur".into(),
+                            display_name: "Zoom Blur".into(),
+                            category: EffectCategory::Blur,
+                            media_kind: TrackKind::Video,
+                            enabled: true,
+                            is_intrinsic: false,
+                            is_animated: false,
+                            parameters: vec![],
+                            masks: vec![],
+                        },
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            audio_tracks: vec![],
+            subtitle_tracks: vec![],
+            audio_buses: vec![],
+            markers: vec![],
+            metadata: BTreeMap::new(),
+        });
+
+        let dr_plan = analyze_project_effects(&dr_project, &[], NleFormat::PremierePro);
+        for key in [
+            "com.blackmagicdesign.resolvefx.lensblur",
+            "com.blackmagicdesign.resolvefx.zoomblur",
+        ] {
+            let fx = dr_plan
+                .effects
+                .iter()
+                .find(|e| e.key == key)
+                .unwrap_or_else(|| panic!("expected group {key}"));
+            assert_ne!(fx.category, EffectCategory::Transition);
+            assert_eq!(fx.category, EffectCategory::Blur);
+        }
+    }
+
+    #[test]
+    fn standard_native_transition_filter_is_narrow_and_overridable() {
+        // Known standard native transitions
+        assert!(is_standard_native_transition("AE.ADBE Cross Dissolve", "Cross Dissolve"));
+        assert!(is_standard_native_transition("AE.AE_Impact_Dissolve", "Cross Dissolve"));
+        assert!(is_standard_native_transition("AE.AE_Impact_Linear_Wipe", "Linear Wipe"));
+        assert!(is_standard_native_transition("AE.AE_Impact_Push", "Push"));
+        assert!(is_standard_native_transition("AE.ADBE Slide", "Slide"));
+        assert!(is_standard_native_transition("Edge Wipe", "Edge Wipe"));
+        assert!(is_standard_native_transition("Dip to Black", "Dip to Black"));
+        assert!(is_standard_native_transition("Constant Power", "Constant Power"));
+        assert!(is_standard_native_transition("Exponential Fade", "Exponential Fade"));
+        assert!(is_standard_native_transition("Cross Zoom", "Cross Zoom"));
+        assert!(is_standard_native_transition(
+            "Cross Dissolve (FFVideoTransition:FFCrossDissolve)",
+            "Cross Dissolve"
+        ));
+
+        // Non-standard / third-party / Fusion transitions must NOT be swallowed
+        assert!(!is_standard_native_transition("AE.Impact_Radial_Wipe", "Radial Wipe"));
+        assert!(!is_standard_native_transition("AE.Impact_Radial_Wipe", "Wipe"));
+        assert!(!is_standard_native_transition("Clock Wipe", "Clock Wipe"));
+        assert!(!is_standard_native_transition("Star Wipe", "Star Wipe"));
+        assert!(!is_standard_native_transition("BCC Swish Push", "BCC Swish Push"));
+        assert!(!is_standard_native_transition("Whip Push", "Whip Push"));
+        assert!(!is_standard_native_transition(
+            "Templates/Edit/Transitions/Slide Right",
+            "Slide Right"
+        ));
+        assert!(!is_standard_native_transition("AE.Impact_Whip", "Whip"));
+        assert!(!is_standard_native_transition("AE.AE_Impact_Zoom_Blur", "Zoom Blur"));
+        assert!(!is_standard_native_transition("AE.AE_Impact_Lens_Blur", "Lens Blur"));
+
+        // Custom rule overriding a standard native transition ("Cross Dissolve")
+        let mut project = Project {
+            source_format: NleFormat::PremierePro,
+            ..Default::default()
+        };
+        project.sequences.push(Sequence {
+            id: "s1".into(),
+            name: "Edit".into(),
+            kind: SequenceKind::Timeline,
+            width: 1920,
+            height: 1080,
+            frame_rate: Rational::FPS_25,
+            duration_frames: 200,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![Track {
+                index: 1,
+                kind: TrackKind::Video,
+                name: "V1".into(),
+                transitions: vec![
+                    Transition {
+                        name: "Cross Dissolve".into(),
+                        effect_id: "AE.ADBE Cross Dissolve".into(),
+                        start_frame: 40,
+                        end_frame: 60,
+                        alignment: "center".into(),
+                        ..Default::default()
+                    },
+                    Transition {
+                        name: "Push".into(),
+                        effect_id: "AE.AE_Impact_Push".into(),
+                        start_frame: 90,
+                        end_frame: 110,
+                        alignment: "center".into(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+            audio_tracks: vec![],
+            subtitle_tracks: vec![],
+            audio_buses: vec![],
+            markers: vec![],
+            metadata: BTreeMap::new(),
+        });
+
+        let mut plan = analyze_project_effects(&project, &[], NleFormat::DaVinciResolve);
+        assert!(plan.effects.is_empty());
+
+        let rules = vec![CustomMappingRule {
+            id: "r-cd".into(),
+            source_nle: NleFormat::PremierePro,
+            target_nle: NleFormat::DaVinciResolve,
+            is_transition: true,
+            source_pattern: "Cross Dissolve".into(),
+            action: MappingAction::MapToEquivalent {
+                target_effect_id: "Dip To Color Dissolve".into(),
+                target_display_name: "Video Transitions → Dip To Color Dissolve".into(),
+                add_review_marker: true,
+            },
+            note: "Use Dip instead of Cross Dissolve".into(),
+        }];
+        let matched = apply_custom_mapping_rules(&mut plan, &rules);
+        assert!(matched.contains("cross dissolve"));
+        assert_eq!(plan.needs_user_review_count, 1);
+
+        // Also override "Push" directly via explicit UserEffectDecisions
+        let mut decisions = UserEffectDecisions::default();
+        decisions
+            .actions
+            .insert("ae.ae_impact_push".into(), MappingAction::Skip);
+
+        apply_effect_decisions(&mut project, &plan, &decisions, true);
+        let trs = &project.sequences[0].video_tracks[0].transitions;
+        assert_eq!(trs.len(), 1, "Push should have been skipped by explicit decision");
+        assert_eq!(trs[0].effect_id, "Dip To Color Dissolve");
+        assert_eq!(trs[0].name, "Dip To Color Dissolve");
+        assert!(!trs[0].name.contains('→'));
+    }
+
+    #[test]
+    fn transition_mapping_translates_synthetic_ids_and_strips_breadcrumbs() {
+        let mut project = Project {
+            source_format: NleFormat::PremierePro,
+            ..Default::default()
+        };
+        project.sequences.push(Sequence {
+            id: "s1".into(),
+            name: "Edit".into(),
+            kind: SequenceKind::Timeline,
+            width: 1920,
+            height: 1080,
+            frame_rate: Rational::FPS_25,
+            duration_frames: 300,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![Track {
+                index: 1,
+                kind: TrackKind::Video,
+                name: "V1".into(),
+                transitions: vec![
+                    Transition {
+                        name: "Zoom Blur".into(),
+                        effect_id: "AE.AE_Impact_Zoom_Blur".into(),
+                        start_frame: 40,
+                        end_frame: 60,
+                        alignment: "center".into(),
+                        ..Default::default()
+                    },
+                    Transition {
+                        name: "Lens Blur".into(),
+                        effect_id: "AE.AE_Impact_Lens_Blur".into(),
+                        start_frame: 100,
+                        end_frame: 120,
+                        alignment: "center".into(),
+                        ..Default::default()
+                    },
+                    Transition {
+                        name: "Morph Cut".into(),
+                        effect_id: "AE.ADBE Morph Cut".into(),
+                        start_frame: 160,
+                        end_frame: 180,
+                        alignment: "center".into(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+            audio_tracks: vec![],
+            subtitle_tracks: vec![],
+            audio_buses: vec![],
+            markers: vec![],
+            metadata: BTreeMap::new(),
+        });
+
+        let plan = analyze_project_effects(&project, &[], NleFormat::DaVinciResolve);
+        apply_effect_decisions(&mut project, &plan, &UserEffectDecisions::default(), true);
+        let trs = &project.sequences[0].video_tracks[0].transitions;
+        assert_eq!(trs[0].name, "Zoom Blur");
+        assert_eq!(trs[0].effect_id, "Templates/Edit/Transitions/Zoom Blur");
+        assert_eq!(trs[1].name, "Blur Dissolve");
+        assert_eq!(trs[1].effect_id, "Blur Dissolve");
+        assert_eq!(trs[2].name, "Smooth Cut");
+        assert_eq!(trs[2].effect_id, "Smooth Cut");
+        for tr in trs {
+            assert!(!tr.name.contains('→'), "breadcrumb leaked into tr.name: {}", tr.name);
+        }
+    }
+
+    #[test]
+    fn custom_rule_boundary_matching_premiere_2026_allowlist_and_fidelity_sync() {
+        // Premiere 2026 built-ins are NOT third-party plugins
+        for builtin_id in [
+            "AE.ADBE_Noise_FX",
+            "AE.Impact_Vignette_FX",
+            "AE.AE_Impact_Zoom_Blur",
+            "AE.AE_Impact_Lens_Blur",
+            "AE.Impact_Blur_FX",
+            "AE.Impact_Mosaic_FX",
+        ] {
+            assert!(
+                !is_likely_third_party_effect(builtin_id),
+                "{builtin_id} should be recognized as a Premiere 2026 built-in"
+            );
+        }
+
+        // Tight boundary matching: "noise" must NOT match Noise Reduction / VR De-Noise / DeNoise
+        let noise_rule = CustomMappingRule {
+            id: "r-noise".into(),
+            source_nle: NleFormat::PremierePro,
+            target_nle: NleFormat::DaVinciResolve,
+            is_transition: false,
+            source_pattern: "noise".into(),
+            action: MappingAction::Skip,
+            note: String::new(),
+        };
+        assert!(noise_rule.matches_group("ae.adbe_noise_fx", "AE.ADBE_Noise_FX", "Noise"));
+        assert!(!noise_rule.matches_group(
+            "fcp.noise reduction:henoisereduction",
+            "fcp.Noise Reduction:HENoiseReduction",
+            "Noise Reduction"
+        ));
+        assert!(!noise_rule.matches_group(
+            "ae.adbe vr de-noise",
+            "AE.ADBE VR De-Noise",
+            "VR De-Noise"
+        ));
+        assert!(!noise_rule.matches_group("ae.adbe denoise", "AE.ADBE DeNoise", "DeNoise"));
+
+        // Real patterns still match cleanly
+        let whip_rule = CustomMappingRule {
+            id: "r-whip".into(),
+            source_nle: NleFormat::PremierePro,
+            target_nle: NleFormat::DaVinciResolve,
+            is_transition: true,
+            source_pattern: "whip".into(),
+            action: MappingAction::Skip,
+            note: String::new(),
+        };
+        assert!(whip_rule.matches_group("ae.impact_whip", "AE.Impact_Whip", "Film Impact Whip"));
+        assert!(!whip_rule.matches_group("whip push", "Whip Push", "Whip Push"));
+
+        let gblur_rule = CustomMappingRule {
+            id: "r-gb".into(),
+            source_nle: NleFormat::PremierePro,
+            target_nle: NleFormat::DaVinciResolve,
+            is_transition: false,
+            source_pattern: "gaussian blur".into(),
+            action: MappingAction::Skip,
+            note: String::new(),
+        };
+        assert!(gblur_rule.matches_group(
+            "ae.adbe gaussian blur 2",
+            "AE.ADBE Gaussian Blur 2",
+            "Gaussian Blur"
+        ));
+
+        // Fidelity & counter sync across all MappingAction variants in apply_custom_mapping_rules
+        let mut plan = EffectMappingPlan {
+            source_format: NleFormat::PremierePro,
+            target_format: NleFormat::DaVinciResolve,
+            selected_sequence_ids: vec![],
+            effects: vec![
+                DetectedEffectGroup {
+                    key: "ae.vendor.fx_native".into(),
+                    match_name: "AE.Vendor.FxNative".into(),
+                    display_name: "FxNative".into(),
+                    category: EffectCategory::Other,
+                    media_kind: TrackKind::Video,
+                    clip_count: 1,
+                    sample_clips: vec![],
+                    has_keyframes: false,
+                    fidelity: MappingFidelity::Unmapped,
+                    notes: String::new(),
+                    available_targets: vec![],
+                    default_action: MappingAction::PlaceMarkerOnly,
+                },
+                DetectedEffectGroup {
+                    key: "ae.vendor.fx_skip".into(),
+                    match_name: "AE.Vendor.FxSkip".into(),
+                    display_name: "FxSkip".into(),
+                    category: EffectCategory::Other,
+                    media_kind: TrackKind::Video,
+                    clip_count: 1,
+                    sample_clips: vec![],
+                    has_keyframes: false,
+                    fidelity: MappingFidelity::Unmapped,
+                    notes: String::new(),
+                    available_targets: vec![],
+                    default_action: MappingAction::PlaceMarkerOnly,
+                },
+                DetectedEffectGroup {
+                    key: "ae.vendor.fx_marker_empty".into(),
+                    match_name: "AE.Vendor.FxMarkerEmpty".into(),
+                    display_name: "FxMarkerEmpty".into(),
+                    category: EffectCategory::Other,
+                    media_kind: TrackKind::Video,
+                    clip_count: 1,
+                    sample_clips: vec![],
+                    has_keyframes: false,
+                    fidelity: MappingFidelity::AskUserSuggested,
+                    notes: String::new(),
+                    available_targets: vec![],
+                    default_action: MappingAction::Skip,
+                },
+                DetectedEffectGroup {
+                    key: "ae.vendor.fx_marker_targets".into(),
+                    match_name: "AE.Vendor.FxMarkerTargets".into(),
+                    display_name: "FxMarkerTargets".into(),
+                    category: EffectCategory::Other,
+                    media_kind: TrackKind::Video,
+                    clip_count: 1,
+                    sample_clips: vec![],
+                    has_keyframes: false,
+                    fidelity: MappingFidelity::NativeAutomatic,
+                    notes: String::new(),
+                    available_targets: vec![TargetEffectOption {
+                        id: "resolve.ofx.gaussian_blur".into(),
+                        display_name: "Gaussian Blur".into(),
+                        target_nle: NleFormat::DaVinciResolve,
+                        category: EffectCategory::Blur,
+                        studio_only: false,
+                        notes: String::new(),
+                    }],
+                    default_action: MappingAction::NativeConvert,
+                },
+            ],
+            native_auto_count: 1,
+            needs_user_review_count: 1,
+            unmapped_count: 2,
+        };
+
+        let rules = vec![
+            CustomMappingRule {
+                id: "r1".into(),
+                source_nle: NleFormat::PremierePro,
+                target_nle: NleFormat::DaVinciResolve,
+                is_transition: false,
+                source_pattern: "AE.Vendor.FxNative".into(),
+                action: MappingAction::NativeConvert,
+                note: String::new(),
+            },
+            CustomMappingRule {
+                id: "r2".into(),
+                source_nle: NleFormat::PremierePro,
+                target_nle: NleFormat::DaVinciResolve,
+                is_transition: false,
+                source_pattern: "AE.Vendor.FxSkip".into(),
+                action: MappingAction::Skip,
+                note: String::new(),
+            },
+            CustomMappingRule {
+                id: "r3".into(),
+                source_nle: NleFormat::PremierePro,
+                target_nle: NleFormat::DaVinciResolve,
+                is_transition: false,
+                source_pattern: "AE.Vendor.FxMarkerEmpty".into(),
+                action: MappingAction::PlaceMarkerOnly,
+                note: String::new(),
+            },
+            CustomMappingRule {
+                id: "r4".into(),
+                source_nle: NleFormat::PremierePro,
+                target_nle: NleFormat::DaVinciResolve,
+                is_transition: false,
+                source_pattern: "AE.Vendor.FxMarkerTargets".into(),
+                action: MappingAction::PlaceMarkerOnly,
+                note: String::new(),
+            },
+        ];
+
+        apply_custom_mapping_rules(&mut plan, &rules);
+        assert_eq!(plan.effects[0].fidelity, MappingFidelity::NativeAutomatic);
+        assert_eq!(plan.effects[1].fidelity, MappingFidelity::AskUserSuggested);
+        assert_eq!(plan.effects[2].fidelity, MappingFidelity::Unmapped);
+        assert_eq!(plan.effects[3].fidelity, MappingFidelity::AskUserSuggested);
+        assert_eq!(plan.native_auto_count, 1);
+        assert_eq!(plan.needs_user_review_count, 2);
+        assert_eq!(plan.unmapped_count, 1);
     }
 }

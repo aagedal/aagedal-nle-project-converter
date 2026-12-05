@@ -3634,8 +3634,8 @@ fn build_video_effects_payload(
         || motion.position_x.abs() > 1e-6
         || motion.position_y.abs() > 1e-6
         || motion.rotation.abs() > 1e-6
-        || motion.pitch.abs() > 1e-6
-        || motion.yaw.abs() > 1e-6
+        || (motion.pitch.is_finite() && motion.pitch.abs() > 1e-6)
+        || (motion.yaw.is_finite() && motion.yaw.abs() > 1e-6)
         || motion.anchor_x.abs() > 1e-6
         || motion.anchor_y.abs() > 1e-6
         || motion.flip_h
@@ -3649,7 +3649,7 @@ fn build_video_effects_payload(
         || motion.crop_right.abs() > 1e-6
         || motion.crop_top.abs() > 1e-6
         || motion.crop_bottom.abs() > 1e-6
-        || motion.crop_softness.abs() > 1e-6;
+        || (motion.crop_softness.is_finite() && motion.crop_softness.abs() > 1e-6);
     let has_opacity_kfs = clip.opacity_keyframes.len() > 1;
     let has_opacity = has_opacity_kfs || (opacity.is_finite() && (opacity - 100.0).abs() > 1e-3);
     let has_blend = !blend_mode.is_normal();
@@ -3760,10 +3760,10 @@ fn build_video_effects_payload(
                 encode_keyframed_point_param(48, &[(in_frame, motion.anchor_x, -motion.anchor_y)]);
         }
 
-        if motion.pitch.abs() > 1e-6 {
+        if motion.pitch.is_finite() && motion.pitch.abs() > 1e-6 {
             slots[7] = encode_static_f64_param(45, motion.pitch);
         }
-        if motion.yaw.abs() > 1e-6 {
+        if motion.yaw.is_finite() && motion.yaw.abs() > 1e-6 {
             slots[8] = encode_static_f64_param(46, motion.yaw);
         }
         if motion.flip_h {
@@ -3831,7 +3831,7 @@ fn build_video_effects_payload(
         if motion.crop_softness.is_finite() && motion.crop_softness.abs() > 1e-6 {
             crop_fields.push(ProtoField::bytes(
                 9,
-                encode_static_f64_param(58, motion.crop_softness),
+                encode_static_f64_param(58, motion.crop_softness.clamp(-100.0, 100.0)),
             ));
         }
         outer_fields.push(ProtoField::bytes(1, encode_protobuf(&crop_fields)));
@@ -4055,29 +4055,42 @@ fn resolve_transition_position(
     clips: &[nle_core::Clip],
     align_code: u32,
 ) -> u32 {
-    let mut outgoing_idx: Option<usize> = None;
-    let mut incoming_idx: Option<usize> = None;
+    let edit_frame = match align_code {
+        1 => tr.start_frame,
+        3 => tr.end_frame,
+        _ => (tr.start_frame + tr.end_frame) / 2,
+    };
+    let tol: i64 = if align_code == 2 { 1 } else { 0 };
+
+    let mut outgoing: Option<(usize, i64)> = None;
+    let mut incoming: Option<(usize, i64)> = None;
     for (idx, c) in clips.iter().enumerate() {
         if c.end_frame <= c.start_frame {
             continue;
         }
-        if c.start_frame < tr.end_frame
-            && c.end_frame >= tr.start_frame.saturating_sub(1)
-            && c.end_frame <= tr.end_frame + 1
-            && outgoing_idx.is_none()
-        {
-            outgoing_idx = Some(idx);
+        let out_dist = (c.end_frame - edit_frame).abs();
+        if out_dist <= tol && outgoing.is_none_or(|(_, best)| out_dist < best) {
+            outgoing = Some((idx, out_dist));
         }
-        if c.end_frame > tr.start_frame
-            && c.start_frame >= tr.start_frame.saturating_sub(1)
-            && c.start_frame <= tr.end_frame + 1
-            && incoming_idx.is_none()
-        {
-            incoming_idx = Some(idx);
+        let in_dist = (c.start_frame - edit_frame).abs();
+        if in_dist <= tol && incoming.is_none_or(|(_, best)| in_dist < best) {
+            incoming = Some((idx, in_dist));
         }
     }
-    match (outgoing_idx, incoming_idx) {
-        (Some(out_i), Some(in_i)) if out_i != in_i => 2,
+
+    match (outgoing, incoming) {
+        (Some((out_i, _)), Some((in_i, _)))
+            if out_i != in_i && clips[out_i].end_frame == clips[in_i].start_frame =>
+        {
+            2
+        }
+        (Some((_, out_d)), Some((_, in_d))) if out_d != in_d => {
+            if out_d < in_d {
+                3
+            } else {
+                1
+            }
+        }
         (None, Some(_)) => 1,
         (Some(_), None) => 3,
         _ => align_code,
@@ -4240,6 +4253,18 @@ fn build_resolve_push_slide_effect_filters_hex(
     encode_wrapper_hex(&outer)
 }
 
+fn encode_fusion_transition_fields_blob(template_path: &str) -> String {
+    let f1 = encode_protobuf(&[ProtoField::bytes(4, template_path.as_bytes().to_vec())]);
+    let f2: Vec<u8> = vec![
+        0x00, 0x00, 0x00, 0x2c, 0x78, 0x9c, 0x63, 0x66, 0x60, 0x64, 0x00, 0x01, 0xe1, 0xf9, 0x13,
+        0x0d, 0x18, 0x08, 0x00, 0x00, 0x32, 0xb5, 0x01, 0x78,
+    ];
+    encode_wrapper_hex(&encode_protobuf(&[
+        ProtoField::bytes(1, f1),
+        ProtoField::bytes(2, f2),
+    ]))
+}
+
 fn build_resolve_transition_xml(
     tr: &nle_core::Transition,
     clips: &[nle_core::Clip],
@@ -4253,7 +4278,8 @@ fn build_resolve_transition_xml(
     let id_lower = tr.effect_id.to_ascii_lowercase();
     let nm_lower = tr.name.to_ascii_lowercase();
 
-    let (pretty_type, approximated) = if is_audio {
+    let (pretty_type, approximated, fusion_target): (&str, bool, Option<(&str, &str)>) = if is_audio
+    {
         if id_lower.contains("exponential")
             || nm_lower.contains("exponential")
             || id_lower.contains("-3db")
@@ -4261,7 +4287,7 @@ fn build_resolve_transition_xml(
             || id_lower.contains("-3 db")
             || nm_lower.contains("-3 db")
         {
-            ("Cross Fade -3DB", false)
+            ("Cross Fade -3DB", false, None)
         } else if id_lower.contains("constant gain")
             || nm_lower.contains("constant gain")
             || id_lower.contains("0db")
@@ -4271,7 +4297,7 @@ fn build_resolve_transition_xml(
             || id_lower.contains("custom fade")
             || nm_lower.contains("custom fade")
         {
-            ("Cross Fade 0DB", false)
+            ("Cross Fade 0DB", false, None)
         } else if id_lower.contains("constant power")
             || nm_lower.contains("constant power")
             || id_lower.contains("+3db")
@@ -4283,9 +4309,9 @@ fn build_resolve_transition_xml(
             || id_lower.contains("fade")
             || nm_lower.contains("fade")
         {
-            ("Cross Fade +3DB", false)
+            ("Cross Fade +3DB", false, None)
         } else {
-            ("Cross Fade +3DB", true)
+            ("Cross Fade +3DB", true, None)
         }
     } else if id_lower.contains("dip to black")
         || nm_lower.contains("dip to black")
@@ -4297,15 +4323,15 @@ fn build_resolve_transition_xml(
         || nm_lower.contains("fade to color")
         || id_lower.contains("impact_blur_to_color")
     {
-        ("Dip To Color Dissolve", false)
+        ("Dip To Color Dissolve", false, None)
     } else if id_lower.contains("non-additive")
         || nm_lower.contains("non-additive")
         || id_lower.contains("non additive")
         || nm_lower.contains("non additive")
     {
-        ("Non-Additive Dissolve", false)
+        ("Non-Additive Dissolve", false, None)
     } else if id_lower.contains("additive dissolve") || nm_lower.contains("additive dissolve") {
-        ("Additive Dissolve", false)
+        ("Additive Dissolve", false, None)
     } else if id_lower.contains("smooth cut")
         || nm_lower.contains("smooth cut")
         || id_lower.contains("morph cut")
@@ -4313,13 +4339,27 @@ fn build_resolve_transition_xml(
         || id_lower.contains("flow")
         || nm_lower.contains("flow")
     {
-        ("Smooth Cut", false)
+        ("Smooth Cut", false, None)
     } else if id_lower.contains("wipe") || nm_lower.contains("wipe") {
-        ("Edge Wipe", false)
+        ("Edge Wipe", false, None)
     } else if id_lower.contains("push") || nm_lower.contains("push") {
-        ("Push", false)
+        ("Push", false, None)
     } else if id_lower.contains("slide") || nm_lower.contains("slide") {
-        ("Slide", false)
+        ("Slide", false, None)
+    } else if id_lower.contains("blur dissolve")
+        || nm_lower.contains("blur dissolve")
+        || id_lower.contains("blur_dissolve")
+    {
+        ("Blur Dissolve", false, None)
+    } else if id_lower.contains("zoom blur")
+        || nm_lower.contains("zoom blur")
+        || id_lower.contains("zoom_blur")
+    {
+        (
+            "Fusion Transition",
+            false,
+            Some(("Zoom Blur", "Templates/Edit/Transitions/Zoom Blur")),
+        )
     } else if id_lower.contains("cross dissolve")
         || nm_lower.contains("cross dissolve")
         || id_lower.contains("film dissolve")
@@ -4329,9 +4369,9 @@ fn build_resolve_transition_xml(
         || id_lower.contains("fade")
         || nm_lower.contains("fade")
     {
-        ("Cross Dissolve", false)
+        ("Cross Dissolve", false, None)
     } else {
-        ("Cross Dissolve", true)
+        ("Cross Dissolve", true, None)
     };
 
     let align_code = match tr.alignment.as_str() {
@@ -4345,25 +4385,50 @@ fn build_resolve_transition_xml(
 
     let ef_xml = if !is_audio && matches!(pretty_type, "Push" | "Slide") {
         let combined = format!("{nm_lower} {id_lower}");
-        let direction_enum = tr
-            .parameters
-            .get("direction")
-            .and_then(|d| match d.to_ascii_lowercase().as_str() {
+        let explicit_dir = tr.parameters.get("direction").and_then(|d| {
+            let trimmed = d.trim().to_ascii_lowercase();
+            match trimmed.as_str() {
                 "left" => Some(0u64),
                 "right" => Some(1u64),
                 "up" => Some(2u64),
                 "down" => Some(3u64),
-                other => other.parse::<u64>().ok(),
-            })
-            .filter(|&d| d > 0)
-            .or_else(|| combined.contains("right").then_some(1u64));
+                other => other.parse::<u64>().ok().filter(|&v| v <= 3),
+            }
+        });
+        let has_word = |w: &str| {
+            combined
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|tok| tok == w)
+        };
+        let direction_enum = explicit_dir.or_else(|| {
+            if has_word("right")
+                || combined.contains("pushright")
+                || combined.contains("slideright")
+            {
+                Some(1u64)
+            } else if has_word("up")
+                || combined.contains("pushup")
+                || combined.contains("slideup")
+            {
+                Some(2u64)
+            } else if has_word("down")
+                || combined.contains("pushdown")
+                || combined.contains("slidedown")
+            {
+                Some(3u64)
+            } else {
+                None
+            }
+        });
         let motion_blur = tr
             .parameters
             .get("motion_blur")
             .and_then(|s| s.parse::<f64>().ok())
             .filter(|v| v.is_finite() && *v > 0.0)
-            .or_else(|| parse_transition_motion_blur(&combined));
-        if direction_enum.is_some() || motion_blur.is_some() {
+            .or_else(|| {
+                parse_transition_motion_blur(&combined).filter(|&v| v.is_finite() && v > 0.0)
+            });
+        if direction_enum.is_some_and(|d| d > 0) || motion_blur.is_some() {
             let ef_hex = build_resolve_push_slide_effect_filters_hex(
                 pretty_type == "Slide",
                 dur,
@@ -4378,9 +4443,23 @@ fn build_resolve_transition_xml(
         "<EffectFiltersBA/>".to_string()
     };
 
+    let (fields_blob_xml, name_xml) = if let Some((disp_name, tpl_path)) = fusion_target {
+        let fb_hex = encode_fusion_transition_fields_blob(tpl_path);
+        let escaped_name = xml_escape(disp_name);
+        (
+            format!("<FieldsBlob>{fb_hex}</FieldsBlob>"),
+            format!("<Name>{escaped_name}</Name>"),
+        )
+    } else {
+        (
+            "<FieldsBlob/>".to_string(),
+            "<Name>Transition</Name>".to_string(),
+        )
+    };
+
     Some((
         format!(
-            "<Sm2TiTransition DbId=\"{db_id}\"><FieldsBlob/><PrettyType>{pretty_type}</PrettyType><Name>Transition</Name><Start>{abs_start}</Start><Duration>{dur}</Duration><LinkedItemSync/><WasDisbanded>false</WasDisbanded><MarkersBA/><UiMemento>0</UiMemento><Flags>0</Flags><PriorityIndex>0</PriorityIndex>{ef_xml}<ImportExportMetadataBA/><RenderTextEnabled>true</RenderTextEnabled><RenderTextGanged>true</RenderTextGanged><RenderTextPrefixed>true</RenderTextPrefixed><AlignmentType>{align_code}</AlignmentType><Position>{pos_code}</Position></Sm2TiTransition>"
+            "<Sm2TiTransition DbId=\"{db_id}\">{fields_blob_xml}<PrettyType>{pretty_type}</PrettyType>{name_xml}<Start>{abs_start}</Start><Duration>{dur}</Duration><LinkedItemSync/><WasDisbanded>false</WasDisbanded><MarkersBA/><UiMemento>0</UiMemento><Flags>0</Flags><PriorityIndex>0</PriorityIndex>{ef_xml}<ImportExportMetadataBA/><RenderTextEnabled>true</RenderTextEnabled><RenderTextGanged>true</RenderTextGanged><RenderTextPrefixed>true</RenderTextPrefixed><AlignmentType>{align_code}</AlignmentType><Position>{pos_code}</Position></Sm2TiTransition>"
         ),
         approximated,
     ))
@@ -5123,4 +5202,257 @@ fn build_subtitle_track_xml(
          <LayersVec/>\
         </Sm2TiTrack>"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nle_core::{MotionTransform, Transition};
+
+    fn make_clip(start: i64, end: i64) -> Clip {
+        Clip {
+            start_frame: start,
+            end_frame: end,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn resolve_transition_position_handles_short_clips_and_one_frame_gaps() {
+        // End-on-Edit transition [0, 25] on short clip [0, 25] adjacent to [25, 100] -> Position 2 (cut)
+        let short_clips = vec![make_clip(0, 25), make_clip(25, 100)];
+        let end_on_edit = Transition {
+            name: "Cross Dissolve".into(),
+            effect_id: "Cross Dissolve".into(),
+            start_frame: 0,
+            end_frame: 25,
+            alignment: "end".into(),
+            ..Default::default()
+        };
+        assert_eq!(resolve_transition_position(&end_on_edit, &short_clips, 3), 2);
+
+        // Tail fade-out [75, 100] on [0, 100] next to 1-frame gap [100, 101] + [101, 200] -> Position 3 (tail)
+        let gap_clips = vec![make_clip(0, 100), make_clip(101, 200)];
+        let tail_fade = Transition {
+            name: "Cross Dissolve".into(),
+            effect_id: "Cross Dissolve".into(),
+            start_frame: 75,
+            end_frame: 100,
+            alignment: "end".into(),
+            ..Default::default()
+        };
+        assert_eq!(resolve_transition_position(&tail_fade, &gap_clips, 3), 3);
+
+        // Centered odd-duration cut transition [87, 112] on cut 100 between [0, 100] and [100, 200] -> Position 2
+        let adj_clips = vec![make_clip(0, 100), make_clip(100, 200)];
+        let odd_center = Transition {
+            name: "Cross Dissolve".into(),
+            effect_id: "Cross Dissolve".into(),
+            start_frame: 87,
+            end_frame: 112,
+            alignment: "center".into(),
+            ..Default::default()
+        };
+        assert_eq!(resolve_transition_position(&odd_center, &adj_clips, 2), 2);
+    }
+
+    #[test]
+    fn resolve_transition_push_slide_direction_blur_and_blur_dissolve_zoom_blur() {
+        let clips = vec![make_clip(0, 100), make_clip(100, 200)];
+
+        // 1. Explicit "left" parameter must NOT be overridden by "Right" in the name
+        let mut tr_left = Transition {
+            name: "Push Right".into(),
+            effect_id: "Push Right".into(),
+            start_frame: 88,
+            end_frame: 112,
+            alignment: "center".into(),
+            ..Default::default()
+        };
+        tr_left
+            .parameters
+            .insert("direction".into(), "left".into());
+        let (xml_left, approx) = build_resolve_transition_xml(&tr_left, &clips, 0, false).unwrap();
+        assert!(!approx);
+        assert!(xml_left.contains("<PrettyType>Push</PrettyType>"));
+        assert!(
+            xml_left.contains("<EffectFiltersBA/>"),
+            "explicit left direction without blur must emit empty EffectFiltersBA, got: {xml_left}"
+        );
+
+        // 2. Premiere degree angles ("90", "180", "270") must be rejected as Resolve direction enums
+        for deg in ["90", "180", "270"] {
+            let mut tr_deg = Transition {
+                name: "Push".into(),
+                effect_id: "Push".into(),
+                start_frame: 88,
+                end_frame: 112,
+                alignment: "center".into(),
+                ..Default::default()
+            };
+            tr_deg.parameters.insert("direction".into(), deg.into());
+            let (xml_deg, _) = build_resolve_transition_xml(&tr_deg, &clips, 0, false).unwrap();
+            assert!(
+                xml_deg.contains("<EffectFiltersBA/>"),
+                "degree angle {deg} must not emit EffectFiltersBA, got: {xml_deg}"
+            );
+        }
+
+        // 3. 0% motion blur in name must NOT emit EffectFiltersBA
+        let tr_zero_blur = Transition {
+            name: "Push (Motion Blur 0%)".into(),
+            effect_id: "Push (Motion Blur 0%)".into(),
+            start_frame: 88,
+            end_frame: 112,
+            alignment: "center".into(),
+            ..Default::default()
+        };
+        let (xml_zb, _) = build_resolve_transition_xml(&tr_zero_blur, &clips, 0, false).unwrap();
+        assert!(
+            xml_zb.contains("<EffectFiltersBA/>"),
+            "0% motion blur must not emit EffectFiltersBA, got: {xml_zb}"
+        );
+
+        // 4. "Slide Up" falls back to direction enum 2 when no explicit parameter is set
+        let tr_up = Transition {
+            name: "Slide Up".into(),
+            effect_id: "Slide Up".into(),
+            start_frame: 88,
+            end_frame: 112,
+            alignment: "center".into(),
+            ..Default::default()
+        };
+        let (xml_up, _) = build_resolve_transition_xml(&tr_up, &clips, 0, false).unwrap();
+        assert!(xml_up.contains("<PrettyType>Slide</PrettyType>"));
+        assert!(!xml_up.contains("<EffectFiltersBA/>"));
+
+        // 5. Blur Dissolve maps natively without falling through to Cross Dissolve
+        let tr_bd = Transition {
+            name: "Blur Dissolve".into(),
+            effect_id: "resolve.transition.blur_dissolve".into(),
+            start_frame: 88,
+            end_frame: 112,
+            alignment: "center".into(),
+            ..Default::default()
+        };
+        let (xml_bd, approx_bd) = build_resolve_transition_xml(&tr_bd, &clips, 0, false).unwrap();
+        assert!(!approx_bd);
+        assert!(xml_bd.contains("<PrettyType>Blur Dissolve</PrettyType>"));
+
+        // 6. Zoom Blur maps to Fusion Transition with Templates/Edit/Transitions/Zoom Blur FieldsBlob
+        let tr_zoom = Transition {
+            name: "Zoom Blur".into(),
+            effect_id: "resolve.transition.zoom_blur".into(),
+            start_frame: 88,
+            end_frame: 112,
+            alignment: "center".into(),
+            ..Default::default()
+        };
+        let (xml_zoom, approx_zoom) =
+            build_resolve_transition_xml(&tr_zoom, &clips, 0, false).unwrap();
+        assert!(!approx_zoom);
+        assert!(xml_zoom.contains("<PrettyType>Fusion Transition</PrettyType>"));
+        assert!(xml_zoom.contains("<Name>Zoom Blur</Name>"));
+        let doc = roxmltree::Document::parse(&xml_zoom).unwrap();
+        let fb_hex = doc
+            .descendants()
+            .find(|n| n.has_tag_name("FieldsBlob"))
+            .and_then(|n| n.text())
+            .expect("Fusion Transition FieldsBlob");
+        let raw = decode_wrapper_hex(fb_hex).expect("decode wrapper");
+        let outer = decode_protobuf(&raw).expect("decode outer");
+        let f1_bytes = outer
+            .iter()
+            .find_map(|f| match (f.number, &f.value) {
+                (1, ProtoValue::Bytes(b)) => Some(b.as_slice()),
+                _ => None,
+            })
+            .expect("f1");
+        let inner = decode_protobuf(f1_bytes).expect("decode inner");
+        let tpl = inner
+            .iter()
+            .find_map(|f| match (f.number, &f.value) {
+                (4, ProtoValue::Bytes(b)) => std::str::from_utf8(b).ok(),
+                _ => None,
+            })
+            .expect("f1.f4 template path");
+        assert_eq!(tpl, "Templates/Edit/Transitions/Zoom Blur");
+    }
+
+    #[test]
+    fn video_effects_payload_guards_nonfinite_pitch_yaw_crop_softness_and_clamps_softness() {
+        let nonfinite_clip = Clip {
+            motion: MotionTransform {
+                pitch: f64::NAN,
+                yaw: f64::INFINITY,
+                crop_softness: f64::NEG_INFINITY,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(
+            build_video_effects_payload(&nonfinite_clip, 0, 25.0, (1920, 1080), 1.0, (1920, 1080))
+                .is_none(),
+            "non-finite pitch/yaw/crop_softness must not trigger Filter 4 / Filter 6"
+        );
+
+        let extreme_soft_clip = Clip {
+            motion: MotionTransform {
+                crop_softness: -250.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let hex = build_video_effects_payload(
+            &extreme_soft_clip,
+            0,
+            25.0,
+            (1920, 1080),
+            1.0,
+            (1920, 1080),
+        )
+        .expect("payload for extreme crop_softness");
+        let raw = decode_wrapper_hex(&hex).unwrap();
+        let outer = decode_protobuf(&raw).unwrap();
+        let f6_bytes = outer
+            .iter()
+            .find_map(|f| match (f.number, &f.value) {
+                (1, ProtoValue::Bytes(b)) => Some(b.as_slice()),
+                _ => None,
+            })
+            .unwrap();
+        let f6 = decode_protobuf(f6_bytes).unwrap();
+        let param58_val = f6
+            .iter()
+            .filter(|f| f.number == 9)
+            .find_map(|f| {
+                let ProtoValue::Bytes(pb) = &f.value else {
+                    return None;
+                };
+                let pf = decode_protobuf(pb).ok()?;
+                let pid = pf.iter().find_map(|x| match (x.number, &x.value) {
+                    (1, ProtoValue::Varint(v)) => Some(*v),
+                    _ => None,
+                })?;
+                if pid != 58 {
+                    return None;
+                }
+                let curve = pf.iter().find_map(|x| match (x.number, &x.value) {
+                    (3, ProtoValue::Bytes(b)) => Some(b.as_slice()),
+                    _ => None,
+                })?;
+                let cf = decode_protobuf(curve).ok()?;
+                let kf = cf.iter().find_map(|x| match (x.number, &x.value) {
+                    (1, ProtoValue::Bytes(b)) => Some(b.as_slice()),
+                    _ => None,
+                })?;
+                let kff = decode_protobuf(kf).ok()?;
+                kff.iter().find_map(|x| match (x.number, &x.value) {
+                    (2, ProtoValue::Fixed64(arr)) => Some(f64::from_le_bytes(*arr)),
+                    _ => None,
+                })
+            })
+            .expect("Param 58");
+        assert!((param58_val - (-100.0)).abs() < 1e-6);
+    }
 }

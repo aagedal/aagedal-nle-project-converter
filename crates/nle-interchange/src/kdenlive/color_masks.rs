@@ -40,7 +40,10 @@ pub(crate) fn strip_mlt_keyframe_modifier(t_raw: &str) -> (&str, Option<char>) {
 /// Convert canonical `ColorWheel` (`hue_deg` 0..360, `luma` 0..1 neutral 0.5, `saturation` 0..1)
 /// into signed per-channel RGB deltas `[dr, dg, db]`.
 pub(crate) fn color_wheel_to_rgb_deltas(w: ColorWheel) -> [f64; 3] {
-    let luma_delta = (w.luma - 0.5) * 2.0; // [-1.0..1.0]
+    if !w.hue_deg.is_finite() || !w.luma.is_finite() || !w.saturation.is_finite() {
+        return [0.0; 3];
+    }
+    let luma_delta = (w.luma.clamp(0.0, 1.0) - 0.5) * 2.0; // [-1.0..1.0]
     let rad = w.hue_deg.to_radians();
     let sat = w.saturation.clamp(0.0, 1.0);
     let r_c = rad.cos() * sat;
@@ -56,7 +59,7 @@ pub(crate) fn color_wheel_to_rgb_deltas(w: ColorWheel) -> [f64; 3] {
 /// Convert signed per-channel RGB deltas `[dr, dg, db]` (relative to neutral `0.0`) back into
 /// a canonical `ColorWheel`. Returns `None` if effectively neutral.
 pub(crate) fn rgb_deltas_to_color_wheel(deltas: [f64; 3]) -> Option<ColorWheel> {
-    if deltas.iter().all(|d| d.abs() < 1e-4) {
+    if !deltas.iter().all(|d| d.is_finite()) || deltas.iter().all(|d| d.abs() < 1e-4) {
         return None;
     }
     let avg = (deltas[0] + deltas[1] + deltas[2]) / 3.0;
@@ -217,7 +220,9 @@ fn parse_bpoint_list(val: &Value) -> Vec<BezierVertex> {
             if pair.len() < 2 {
                 return None;
             }
-            Some((pair[0].as_f64()?, pair[1].as_f64()?))
+            let x = pair[0].as_f64()?;
+            let y = pair[1].as_f64()?;
+            (x.is_finite() && y.is_finite()).then_some((x, y))
         };
         if let (Some((h1x, h1y)), Some((px, py)), Some((h2x, h2y))) = (
             read_pt(&triple[0]),
@@ -263,7 +268,22 @@ pub(crate) fn parse_rotoscoping_mask(
         return None;
     }
     let json_val: Value = serde_json::from_str(spline_raw).ok()?;
-    let fps_f = seq_fps.as_f64().max(1.0);
+    let raw_fps = seq_fps.as_f64();
+    let fps_f = if raw_fps.is_finite() {
+        raw_fps.max(1.0)
+    } else {
+        25.0
+    };
+    let safe_w = if seq_w.is_finite() {
+        seq_w.max(1.0)
+    } else {
+        1920.0
+    };
+    let safe_h = if seq_h.is_finite() {
+        seq_h.max(1.0)
+    } else {
+        1080.0
+    };
 
     let mut frame_splines: Vec<(i64, Vec<BezierVertex>)> = Vec::new();
     match &json_val {
@@ -289,38 +309,61 @@ pub(crate) fn parse_rotoscoping_mask(
         return None;
     }
 
-    let base_verts = frame_splines[0].1.clone();
+    // Decide clip-absolute vs clip-relative consistently across the spline map so pre-in
+    // keyframes never collide with post-in keyframes.
+    let max_kf_frame = frame_splines.last().map(|(f, _)| *f).unwrap_or(0);
+    let is_clip_absolute = entry_in_frame > 0 && max_kf_frame >= entry_in_frame;
+    let origin_frame = if is_clip_absolute { entry_in_frame } else { 0 };
+
+    // Pick base vertices closest to clip start: first frame >= origin_frame, falling back to
+    // the last frame <= origin_frame.
+    let base_verts = frame_splines
+        .iter()
+        .find(|(f, _)| *f >= origin_frame)
+        .or_else(|| frame_splines.iter().rev().find(|(f, _)| *f <= origin_frame))
+        .map(|(_, verts)| verts.clone())
+        .unwrap_or_else(|| frame_splines[0].1.clone());
     let geometry = MaskGeometry::Bezier {
         vertices: base_verts,
         closed: true,
     };
 
     let keyframes = if frame_splines.len() > 1 {
-        frame_splines
-            .iter()
-            .map(|(frame, verts)| {
-                let g = MaskGeometry::Bezier {
-                    vertices: verts.clone(),
-                    closed: true,
-                };
-                let (cx, cy, rx, ry, rot) = g.bounding_center_and_radii_in_frame(seq_w, seq_h);
-                let local_f = if *frame >= entry_in_frame {
-                    *frame - entry_in_frame
-                } else {
-                    (*frame).max(0)
-                };
-                MaskKeyframe {
-                    time_sec: local_f as f64 / fps_f,
-                    center_x: cx,
-                    center_y: cy,
-                    radius_x: rx,
-                    radius_y: ry,
-                    rotation_deg: rot,
-                    feather: None,
-                    homography: None,
-                }
-            })
-            .collect()
+        let mut out: Vec<MaskKeyframe> = Vec::with_capacity(frame_splines.len());
+        for (frame, verts) in &frame_splines {
+            let g = MaskGeometry::Bezier {
+                vertices: verts.clone(),
+                closed: true,
+            };
+            let (cx, cy, rx, ry, rot) = g.bounding_center_and_radii_in_frame(safe_w, safe_h);
+            let local_f = (*frame).saturating_sub(origin_frame).max(0);
+            let time_sec = local_f as f64 / fps_f;
+            let kf = MaskKeyframe {
+                time_sec,
+                center_x: cx,
+                center_y: cy,
+                radius_x: rx,
+                radius_y: ry,
+                rotation_deg: rot,
+                feather: None,
+                homography: None,
+            };
+            // When pre-in frames clamp to 0.0 and an exact origin frame follows, keep the
+            // later (closer-to-origin) sample rather than emitting duplicate 0.0 timestamps.
+            if let Some(last) = out.last_mut()
+                && (last.time_sec - kf.time_sec).abs() < 1e-6
+            {
+                *last = kf;
+            } else {
+                out.push(kf);
+            }
+        }
+        out.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+        if out.len() <= 1 {
+            Vec::new()
+        } else {
+            out
+        }
     } else {
         Vec::new()
     };
@@ -331,8 +374,9 @@ pub(crate) fn parse_rotoscoping_mask(
     let inverted = get("invert").is_some_and(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"));
     let feather_px = get("feather")
         .and_then(|s| s.trim().replace(',', ".").parse::<f64>().ok())
+        .filter(|v| v.is_finite())
         .unwrap_or(0.0);
-    let feather = (feather_px / seq_w.max(1.0)).clamp(0.0, 1.0);
+    let feather = (feather_px / safe_w).clamp(0.0, 1.0);
 
     Some(MaskLayer {
         name: name.to_string(),
@@ -348,15 +392,28 @@ pub(crate) fn parse_rotoscoping_mask(
 }
 
 /// Parse a Kdenlive `frei0r.alphaspot` or `mask_start-frei0r.alphaspot` filter into a `MaskLayer`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn parse_alphaspot_mask(
     props: &BTreeMap<String, String>,
     prefix: &str,
     entry_in_sec: f64,
     seq_fps: Rational,
+    seq_w: f64,
+    seq_h: f64,
     disabled: bool,
     name: &str,
     parse_scalar_kfs: fn(&str, f64, Rational) -> Vec<nle_core::ScalarKeyframe>,
 ) -> Option<MaskLayer> {
+    let safe_w = if seq_w.is_finite() {
+        seq_w.max(1.0)
+    } else {
+        1920.0
+    };
+    let safe_h = if seq_h.is_finite() {
+        seq_h.max(1.0)
+    } else {
+        1080.0
+    };
     let get = |k: &str| -> Option<&str> {
         let full = format!("{prefix}{k}");
         props
@@ -366,7 +423,12 @@ pub(crate) fn parse_alphaspot_mask(
     };
     let read_kfs = |k: &str, default_val: f64| -> Vec<nle_core::ScalarKeyframe> {
         get(k)
-            .map(|raw| parse_scalar_kfs(raw, entry_in_sec, seq_fps))
+            .map(|raw| {
+                parse_scalar_kfs(raw, entry_in_sec, seq_fps)
+                    .into_iter()
+                    .filter(|kf| kf.time_sec.is_finite() && kf.value.is_finite())
+                    .collect::<Vec<_>>()
+            })
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| {
                 vec![nle_core::ScalarKeyframe {
@@ -378,6 +440,7 @@ pub(crate) fn parse_alphaspot_mask(
 
     let shape_val = get("Shape")
         .and_then(|s| s.trim().replace(',', ".").parse::<f64>().ok())
+        .filter(|v| v.is_finite())
         .unwrap_or(0.0);
     let px_kfs = read_kfs("Position X", 0.5);
     let py_kfs = read_kfs("Position Y", 0.5);
@@ -403,10 +466,15 @@ pub(crate) fn parse_alphaspot_mask(
             rotation_deg: rot_deg,
         }
     } else {
+        // Rotate Quad corners in isotropic pixel space to preserve aspect ratio.
         let rad = rot_deg.to_radians();
         let (sin_r, cos_r) = rad.sin_cos();
-        let corner = |dx: f64, dy: f64| -> (f64, f64) {
-            (cx + dx * cos_r - dy * sin_r, cy + dx * sin_r + dy * cos_r)
+        let corner = |dx_norm: f64, dy_norm: f64| -> (f64, f64) {
+            let dx_px = dx_norm * safe_w;
+            let dy_px = dy_norm * safe_h;
+            let rx_px = dx_px * cos_r - dy_px * sin_r;
+            let ry_px = dx_px * sin_r + dy_px * cos_r;
+            (cx + rx_px / safe_w, cy + ry_px / safe_h)
         };
         MaskGeometry::Quad {
             corners: [
@@ -473,6 +541,7 @@ pub(crate) fn parse_alphaspot_mask(
 
     let op_val = get("Operation")
         .and_then(|s| s.trim().replace(',', ".").parse::<f64>().ok())
+        .filter(|v| v.is_finite())
         .unwrap_or(0.0);
     let blend_mode = if op_val >= 0.85 {
         MaskBlendMode::Subtract
@@ -484,9 +553,11 @@ pub(crate) fn parse_alphaspot_mask(
 
     let min_v = get("Min")
         .and_then(|s| s.trim().replace(',', ".").parse::<f64>().ok())
+        .filter(|v| v.is_finite())
         .unwrap_or(0.0);
     let max_v = get("Max")
         .and_then(|s| s.trim().replace(',', ".").parse::<f64>().ok())
+        .filter(|v| v.is_finite())
         .unwrap_or(1.0);
     let inverted = min_v > max_v;
 
@@ -506,10 +577,17 @@ pub(crate) fn parse_alphaspot_mask(
 // ── Rotoscoping Mask Serialization (Writer) ──────────────────────────────────
 
 fn serialize_bezier_verts_json(verts: &[BezierVertex]) -> Value {
+    let clean = |v: f64| if v.is_finite() { v } else { 0.0 };
     Value::Array(
         verts
             .iter()
-            .map(|v| json!([[v.in_x, v.in_y], [v.x, v.y], [v.out_x, v.out_y]]))
+            .map(|v| {
+                json!([
+                    [clean(v.in_x), clean(v.in_y)],
+                    [clean(v.x), clean(v.y)],
+                    [clean(v.out_x), clean(v.out_y)]
+                ])
+            })
             .collect(),
     )
 }
@@ -541,18 +619,62 @@ fn transform_bezier_verts_for_keyframe(
             .collect();
     }
 
+    let safe_w = if seq_w.is_finite() {
+        seq_w.max(1.0)
+    } else {
+        1920.0
+    };
+    let safe_h = if seq_h.is_finite() {
+        seq_h.max(1.0)
+    } else {
+        1080.0
+    };
     let (bcx, bcy, brx, bry, brot) = base_bounds;
-    let sx = if brx > 1e-6 { kf.radius_x / brx } else { 1.0 };
-    let sy = if bry > 1e-6 { kf.radius_y / bry } else { 1.0 };
-    let drot = (kf.rotation_deg - brot).to_radians();
-    let (sin_r, cos_r) = drot.sin_cos();
+    let bcx = if bcx.is_finite() { bcx } else { 0.5 };
+    let bcy = if bcy.is_finite() { bcy } else { 0.5 };
+    let kf_cx = if kf.center_x.is_finite() {
+        kf.center_x
+    } else {
+        bcx
+    };
+    let kf_cy = if kf.center_y.is_finite() {
+        kf.center_y
+    } else {
+        bcy
+    };
+    let sx = if brx.is_finite() && brx > 1e-6 && kf.radius_x.is_finite() {
+        kf.radius_x / brx
+    } else {
+        1.0
+    };
+    let sy = if bry.is_finite() && bry > 1e-6 && kf.radius_y.is_finite() {
+        kf.radius_y / bry
+    } else {
+        1.0
+    };
+    let brot_rad = if brot.is_finite() {
+        brot.to_radians()
+    } else {
+        0.0
+    };
+    let kf_rot_rad = if kf.rotation_deg.is_finite() {
+        kf.rotation_deg.to_radians()
+    } else {
+        brot_rad
+    };
+    // Un-rotate by `-brot` in isotropic pixel space before scaling along local axes,
+    // then rotate to `kf.rotation_deg`.
+    let (sin_b, cos_b) = (-brot_rad).sin_cos();
+    let (sin_k, cos_k) = kf_rot_rad.sin_cos();
 
     let xform = |x: f64, y: f64| -> (f64, f64) {
-        let dx_px = (x - bcx) * sx * seq_w;
-        let dy_px = (y - bcy) * sy * seq_h;
-        let rx = dx_px * cos_r - dy_px * sin_r;
-        let ry = dx_px * sin_r + dy_px * cos_r;
-        (kf.center_x + rx / seq_w, kf.center_y + ry / seq_h)
+        let dx_px = (x - bcx) * safe_w;
+        let dy_px = (y - bcy) * safe_h;
+        let lx = (dx_px * cos_b - dy_px * sin_b) * sx;
+        let ly = (dx_px * sin_b + dy_px * cos_b) * sy;
+        let rx = lx * cos_k - ly * sin_k;
+        let ry = lx * sin_k + ly * cos_k;
+        (kf_cx + rx / safe_w, kf_cy + ry / safe_h)
     };
 
     base_verts
@@ -584,21 +706,59 @@ pub(crate) fn build_rotoscoping_spline_json(
     seq_h: f64,
     seq_fps: Rational,
 ) -> Option<String> {
-    let base_verts = mask.geometry.to_bezier_vertices(seq_w, seq_h)?;
+    let safe_w = if seq_w.is_finite() {
+        seq_w.max(1.0)
+    } else {
+        1920.0
+    };
+    let safe_h = if seq_h.is_finite() {
+        seq_h.max(1.0)
+    } else {
+        1080.0
+    };
+    let base_verts = mask.geometry.to_bezier_vertices(safe_w, safe_h)?;
     if base_verts.len() < 3 {
         return None;
     }
-    let fps_f = seq_fps.as_f64().max(1.0);
-    let max_frame = entry_out_f.max(entry_in_f).max(1) as f64;
-    let pad_width = (max_frame.log10().floor() as usize) + 1;
+    let raw_fps = seq_fps.as_f64();
+    let fps_f = if raw_fps.is_finite() {
+        raw_fps.max(1.0)
+    } else {
+        25.0
+    };
+
+    let mut kf_entries: Vec<(i64, Vec<BezierVertex>)> = Vec::new();
+    if mask.keyframes.len() > 1 {
+        let base_bounds = mask
+            .geometry
+            .bounding_center_and_radii_in_frame(safe_w, safe_h);
+        for kf in &mask.keyframes {
+            if !kf.time_sec.is_finite() {
+                continue;
+            }
+            let offset_f = (kf.time_sec * fps_f).round();
+            if !offset_f.is_finite() {
+                continue;
+            }
+            let frame = entry_in_f
+                .saturating_add(offset_f.clamp(-1e12, 1e12) as i64)
+                .max(0);
+            let verts =
+                transform_bezier_verts_for_keyframe(&base_verts, base_bounds, kf, safe_w, safe_h);
+            kf_entries.push((frame, verts));
+        }
+        kf_entries.sort_by_key(|(f, _)| *f);
+    }
+
+    let mut max_frame_i64 = entry_out_f.max(entry_in_f).max(1);
+    for (frame, _) in &kf_entries {
+        max_frame_i64 = max_frame_i64.max(*frame);
+    }
+    let pad_width = ((max_frame_i64 as f64).log10().floor() as usize).saturating_add(1);
 
     let mut obj = Map::new();
-    if mask.keyframes.len() > 1 {
-        let base_bounds = mask.geometry.bounding_center_and_radii_in_frame(seq_w, seq_h);
-        for kf in &mask.keyframes {
-            let frame = (entry_in_f + (kf.time_sec * fps_f).round() as i64).max(0);
-            let verts =
-                transform_bezier_verts_for_keyframe(&base_verts, base_bounds, kf, seq_w, seq_h);
+    if !kf_entries.is_empty() {
+        for (frame, verts) in kf_entries {
             let key = format!("{frame:0>pad_width$}");
             obj.insert(key, serialize_bezier_verts_json(&verts));
         }
@@ -637,7 +797,16 @@ pub(crate) fn emit_kdenlive_mask_start_chain(
         let (norm_blend, norm_invert) = mask.normalized_blend_and_invert();
         let alpha_op = mask_blend_to_roto_alpha_op(norm_blend, !emitted_any);
         let invert_flag = if norm_invert { 1 } else { 0 };
-        let feather_px = (mask.feather * seq_w).round().clamp(0.0, 500.0) as i64;
+        let safe_w = if seq_w.is_finite() {
+            seq_w.max(1.0)
+        } else {
+            1920.0
+        };
+        let feather_px = if mask.feather.is_finite() {
+            (mask.feather * safe_w).round().clamp(0.0, 500.0) as i64
+        } else {
+            0
+        };
         let fid = format!("filter{next_filter_idx}");
         *next_filter_idx += 1;
 
@@ -705,18 +874,35 @@ pub(crate) fn emit_lumetri_as_kdenlive_filters(
     seq_fps: Rational,
     next_filter_idx: &mut usize,
 ) -> bool {
-    let has_exposure = grade.exposure.is_some_and(|v| v.abs() > 1e-4)
-        || grade.blacks.is_some_and(|v| v.abs() > 1e-4);
-    let has_eq = grade.contrast.is_some_and(|v| v.abs() > 1e-4)
-        || grade.saturation.is_some_and(|v| (v - 100.0).abs() > 1e-3);
-    let has_temp = grade.temperature.is_some_and(|v| v.abs() > 1e-4);
-    let has_vibrance = grade.vibrance.is_some_and(|v| v.abs() > 1e-4);
-    let has_sharpen = grade.sharpen.is_some_and(|v| v.abs() > 1e-4);
-    let has_hue = grade.hue.is_some_and(|v| v.abs() > 1e-4);
-    let has_wheels = grade.shadows_wheel.is_some_and(|w| !w.is_neutral())
-        || grade.midtones_wheel.is_some_and(|w| !w.is_neutral())
-        || grade.highlights_wheel.is_some_and(|w| !w.is_neutral());
-    let has_curves = grade.curves.as_ref().is_some_and(|c| !c.is_empty());
+    let finite_nonzero = |opt: Option<f64>, eps: f64| opt.is_some_and(|v| v.is_finite() && v.abs() > eps);
+    let is_valid_wheel = |w: ColorWheel| {
+        w.hue_deg.is_finite() && w.luma.is_finite() && w.saturation.is_finite() && !w.is_neutral()
+    };
+    let has_exposure =
+        finite_nonzero(grade.exposure, 1e-4) || finite_nonzero(grade.blacks, 1e-4);
+    let has_eq = finite_nonzero(grade.contrast, 1e-4)
+        || grade
+            .saturation
+            .is_some_and(|v| v.is_finite() && (v - 100.0).abs() > 1e-3);
+    let has_temp = finite_nonzero(grade.temperature, 1e-4);
+    let has_vibrance = finite_nonzero(grade.vibrance, 1e-4);
+    let has_sharpen = finite_nonzero(grade.sharpen, 1e-4);
+    let has_hue = finite_nonzero(grade.hue, 1e-4);
+    let has_wheels = grade.shadows_wheel.is_some_and(is_valid_wheel)
+        || grade.midtones_wheel.is_some_and(is_valid_wheel)
+        || grade.highlights_wheel.is_some_and(is_valid_wheel);
+    let formatted_curves = grade.curves.as_ref().and_then(|curves| {
+        let luma = format_avfilter_curve_points(&curves.luma);
+        let red = format_avfilter_curve_points(&curves.red);
+        let green = format_avfilter_curve_points(&curves.green);
+        let blue = format_avfilter_curve_points(&curves.blue);
+        if luma.is_empty() && red.is_empty() && green.is_empty() && blue.is_empty() {
+            None
+        } else {
+            Some((luma, red, green, blue))
+        }
+    });
+    let has_curves = formatted_curves.is_some();
 
     if !(has_exposure
         || has_eq
@@ -748,8 +934,12 @@ pub(crate) fn emit_lumetri_as_kdenlive_filters(
     if has_exposure {
         let fid = format!("filter{next_filter_idx}");
         *next_filter_idx += 1;
-        let exp = grade.exposure.unwrap_or(0.0).clamp(-3.0, 3.0);
-        let blk = (grade.blacks.unwrap_or(0.0) / 100.0).clamp(-1.0, 1.0);
+        let exp = grade
+            .exposure
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0)
+            .clamp(-3.0, 3.0);
+        let blk = (grade.blacks.filter(|v| v.is_finite()).unwrap_or(0.0) / 100.0).clamp(-1.0, 1.0);
         out.push_str(&format!(
             "   <filter id=\"{fid}\">\n\
              \x20   <property name=\"mlt_service\">avfilter.exposure</property>\n\
@@ -763,8 +953,10 @@ pub(crate) fn emit_lumetri_as_kdenlive_filters(
     if has_eq {
         let fid = format!("filter{next_filter_idx}");
         *next_filter_idx += 1;
-        let contrast = (1.0 + grade.contrast.unwrap_or(0.0) / 100.0).clamp(0.0, 3.0);
-        let sat = (grade.saturation.unwrap_or(100.0) / 100.0).clamp(0.0, 5.0);
+        let contrast =
+            (1.0 + grade.contrast.filter(|v| v.is_finite()).unwrap_or(0.0) / 100.0).clamp(0.0, 3.0);
+        let sat =
+            (grade.saturation.filter(|v| v.is_finite()).unwrap_or(100.0) / 100.0).clamp(0.0, 5.0);
         out.push_str(&format!(
             "   <filter id=\"{fid}\">\n\
              \x20   <property name=\"mlt_service\">avfilter.eq</property>\n\
@@ -780,14 +972,16 @@ pub(crate) fn emit_lumetri_as_kdenlive_filters(
     if has_temp {
         let fid = format!("filter{next_filter_idx}");
         *next_filter_idx += 1;
-        let temp_k = (6500.0 + grade.temperature.unwrap_or(0.0) * 35.0).clamp(1000.0, 40000.0);
+        // Positive canonical `temperature` = warmer (< 6500K in FFmpeg colortemperature);
+        // negative = cooler (> 6500K).
+        let temp = grade.temperature.filter(|v| v.is_finite()).unwrap_or(0.0);
+        let temp_k = (6500.0 - temp * 35.0).clamp(1000.0, 40000.0);
         out.push_str(&format!(
             "   <filter id=\"{fid}\">\n\
              \x20   <property name=\"mlt_service\">avfilter.colortemperature</property>\n\
              \x20   <property name=\"kdenlive_id\">avfilter.colortemperature</property>\n\
              \x20   <property name=\"av.temperature\">{temp_k:.1}</property>\n\
              \x20   <property name=\"av.mix\">1</property>\n\
-             \x20   <property name=\"av.saturation\">0.5</property>\n\
              \x20   <property name=\"av.pl\">0</property>\n\
              \x20  </filter>\n"
         ));
@@ -796,14 +990,18 @@ pub(crate) fn emit_lumetri_as_kdenlive_filters(
     if has_hue {
         let fid = format!("filter{next_filter_idx}");
         *next_filter_idx += 1;
-        let hue = grade.hue.unwrap_or(0.0).clamp(-180.0, 180.0);
+        let hue = grade
+            .hue
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0)
+            .clamp(-180.0, 180.0);
         out.push_str(&format!(
             "   <filter id=\"{fid}\">\n\
              \x20   <property name=\"mlt_service\">avfilter.huesaturation</property>\n\
              \x20   <property name=\"kdenlive_id\">avfilter.huesaturation</property>\n\
              \x20   <property name=\"av.colors\">a</property>\n\
              \x20   <property name=\"av.hue\">{hue:.2}</property>\n\
-             \x20   <property name=\"av.sat\">0</property>\n\
+             \x20   <property name=\"av.saturation\">0</property>\n\
              \x20   <property name=\"av.intensity\">0</property>\n\
              \x20  </filter>\n"
         ));
@@ -812,7 +1010,8 @@ pub(crate) fn emit_lumetri_as_kdenlive_filters(
     if has_vibrance {
         let fid = format!("filter{next_filter_idx}");
         *next_filter_idx += 1;
-        let intensity = (grade.vibrance.unwrap_or(0.0) / 50.0).clamp(-2.0, 2.0);
+        let intensity =
+            (grade.vibrance.filter(|v| v.is_finite()).unwrap_or(0.0) / 50.0).clamp(-2.0, 2.0);
         out.push_str(&format!(
             "   <filter id=\"{fid}\">\n\
              \x20   <property name=\"mlt_service\">avfilter.vibrance</property>\n\
@@ -825,7 +1024,8 @@ pub(crate) fn emit_lumetri_as_kdenlive_filters(
     if has_sharpen {
         let fid = format!("filter{next_filter_idx}");
         *next_filter_idx += 1;
-        let la = (grade.sharpen.unwrap_or(0.0) / 100.0 * 1.5).clamp(-2.0, 5.0);
+        let la =
+            (grade.sharpen.filter(|v| v.is_finite()).unwrap_or(0.0) / 100.0 * 1.5).clamp(-2.0, 5.0);
         out.push_str(&format!(
             "   <filter id=\"{fid}\">\n\
              \x20   <property name=\"mlt_service\">avfilter.unsharp</property>\n\
@@ -883,9 +1083,7 @@ pub(crate) fn emit_lumetri_as_kdenlive_filters(
         ));
     }
 
-    if let Some(curves) = &grade.curves
-        && !curves.is_empty()
-    {
+    if let Some((luma, red, green, blue)) = formatted_curves {
         let fid = format!("filter{next_filter_idx}");
         *next_filter_idx += 1;
         out.push_str(&format!(
@@ -893,29 +1091,19 @@ pub(crate) fn emit_lumetri_as_kdenlive_filters(
              \x20   <property name=\"mlt_service\">avfilter.curves</property>\n\
              \x20   <property name=\"kdenlive_id\">avfilter.curves</property>\n"
         ));
-        if !curves.luma.is_empty() {
+        if !luma.is_empty() {
             out.push_str(&format!(
-                "    <property name=\"av.master\">{}</property>\n",
-                format_avfilter_curve_points(&curves.luma)
+                "    <property name=\"av.master\">{luma}</property>\n"
             ));
         }
-        if !curves.red.is_empty() {
-            out.push_str(&format!(
-                "    <property name=\"av.r\">{}</property>\n",
-                format_avfilter_curve_points(&curves.red)
-            ));
+        if !red.is_empty() {
+            out.push_str(&format!("    <property name=\"av.r\">{red}</property>\n"));
         }
-        if !curves.green.is_empty() {
-            out.push_str(&format!(
-                "    <property name=\"av.g\">{}</property>\n",
-                format_avfilter_curve_points(&curves.green)
-            ));
+        if !green.is_empty() {
+            out.push_str(&format!("    <property name=\"av.g\">{green}</property>\n"));
         }
-        if !curves.blue.is_empty() {
-            out.push_str(&format!(
-                "    <property name=\"av.b\">{}</property>\n",
-                format_avfilter_curve_points(&curves.blue)
-            ));
+        if !blue.is_empty() {
+            out.push_str(&format!("    <property name=\"av.b\">{blue}</property>\n"));
         }
         out.push_str("   </filter>\n");
     }

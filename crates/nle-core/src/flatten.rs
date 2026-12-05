@@ -381,6 +381,17 @@ fn expand_container_clip(
             continue;
         }
         let ch = inner_track.audio_channels;
+        let inner_track_vol_db =
+            if kind == TrackKind::Audio && inner_track.volume_db.is_finite() {
+                inner_track.volume_db
+            } else {
+                0.0
+            };
+        let inner_track_pan = if kind == TrackKind::Audio && inner_track.pan.is_finite() {
+            inner_track.pan
+        } else {
+            0.0
+        };
 
         for inner in &inner_track.clips {
             if !inner.enabled {
@@ -617,6 +628,52 @@ fn expand_container_clip(
                 m.crop_right = m.crop_right.max(outer_motion.crop_right);
                 m.crop_top = m.crop_top.max(outer_motion.crop_top);
                 m.crop_bottom = m.crop_bottom.max(outer_motion.crop_bottom);
+                let inner_soft = if m.crop_softness.is_finite() {
+                    m.crop_softness
+                } else {
+                    0.0
+                };
+                let outer_soft = if outer_motion.crop_softness.is_finite() {
+                    outer_motion.crop_softness
+                } else {
+                    0.0
+                };
+                m.crop_softness = (inner_soft + outer_soft).clamp(-100.0, 100.0);
+                if outer_motion.pitch.is_finite() {
+                    m.pitch += outer_motion.pitch;
+                }
+                if outer_motion.yaw.is_finite() {
+                    m.yaw += outer_motion.yaw;
+                }
+                m.corner_pin = match (m.corner_pin, outer_motion.corner_pin) {
+                    (None, other) | (other, None) => other,
+                    (Some(inner_cp), Some(outer_cp)) => {
+                        if inner_cp.is_identity() {
+                            Some(outer_cp)
+                        } else if outer_cp.is_identity() {
+                            Some(inner_cp)
+                        } else {
+                            Some(crate::CornerPin {
+                                top_left: (
+                                    inner_cp.top_left.0 + outer_cp.top_left.0,
+                                    inner_cp.top_left.1 + outer_cp.top_left.1,
+                                ),
+                                top_right: (
+                                    inner_cp.top_right.0 + outer_cp.top_right.0,
+                                    inner_cp.top_right.1 + outer_cp.top_right.1,
+                                ),
+                                bot_left: (
+                                    inner_cp.bot_left.0 + outer_cp.bot_left.0,
+                                    inner_cp.bot_left.1 + outer_cp.bot_left.1,
+                                ),
+                                bot_right: (
+                                    inner_cp.bot_right.0 + outer_cp.bot_right.0,
+                                    inner_cp.bot_right.1 + outer_cp.bot_right.1,
+                                ),
+                            })
+                        }
+                    }
+                };
                 if m.anchor_x.abs() < 1e-4 && m.anchor_y.abs() < 1e-4 {
                     m.anchor_x = outer_motion.anchor_x;
                     m.anchor_y = outer_motion.anchor_y;
@@ -818,11 +875,16 @@ fn expand_container_clip(
                 flat.speed_percent = composed_speed;
                 flat.reversed = composed_reversed;
             }
+            let total_static_vol_offset = inner_track_vol_db + outer.volume_db;
+            let total_static_pan_offset = inner_track_pan + outer.pan;
+            let mut inner_vol_eff = inner.volume_db + inner_track_vol_db;
+            let mut inner_pan_eff = inner.pan + inner_track_pan;
+
             flat.enabled = outer.enabled && inner.enabled;
             flat.opacity = composed_opacity;
             flat.volume_db =
-                (inner.volume_db + outer.volume_db).clamp(crate::AUDIO_SILENCE_DB, 24.0);
-            flat.pan = (inner.pan + outer.pan).clamp(-100.0, 100.0);
+                (inner_vol_eff + outer.volume_db).clamp(crate::AUDIO_SILENCE_DB, 24.0);
+            flat.pan = (inner_pan_eff + outer.pan).clamp(-100.0, 100.0);
             flat.pitch_semitones =
                 (inner.pitch_semitones + outer.pitch_semitones).clamp(-24.0, 24.0);
             if is_freeze {
@@ -833,12 +895,15 @@ fn expand_container_clip(
                 }
                 if !flat.volume_keyframes.is_empty() {
                     let v = eval_scalar_at(&flat.volume_keyframes, inner_t_start);
-                    flat.volume_db = (v + outer.volume_db).clamp(crate::AUDIO_SILENCE_DB, 24.0);
+                    inner_vol_eff = v + inner_track_vol_db;
+                    flat.volume_db =
+                        (inner_vol_eff + outer.volume_db).clamp(crate::AUDIO_SILENCE_DB, 24.0);
                     flat.volume_keyframes.clear();
                 }
                 if !flat.pan_keyframes.is_empty() {
                     let v = eval_scalar_at(&flat.pan_keyframes, inner_t_start);
-                    flat.pan = (v + outer.pan).clamp(-100.0, 100.0);
+                    inner_pan_eff = v + inner_track_pan;
+                    flat.pan = (inner_pan_eff + outer.pan).clamp(-100.0, 100.0);
                     flat.pan_keyframes.clear();
                 }
             } else if needs_inner_remap {
@@ -862,8 +927,9 @@ fn expand_container_clip(
                     outer.reversed,
                 );
                 if flat.volume_keyframes.len() == 1 {
-                    flat.volume_db = (flat.volume_keyframes[0].value + outer.volume_db)
-                        .clamp(crate::AUDIO_SILENCE_DB, 24.0);
+                    inner_vol_eff = flat.volume_keyframes[0].value + inner_track_vol_db;
+                    flat.volume_db =
+                        (inner_vol_eff + outer.volume_db).clamp(crate::AUDIO_SILENCE_DB, 24.0);
                     flat.volume_keyframes.clear();
                 }
                 remap_scalar_keyframes(
@@ -874,7 +940,8 @@ fn expand_container_clip(
                     outer.reversed,
                 );
                 if flat.pan_keyframes.len() == 1 {
-                    flat.pan = (flat.pan_keyframes[0].value + outer.pan).clamp(-100.0, 100.0);
+                    inner_pan_eff = flat.pan_keyframes[0].value + inner_track_pan;
+                    flat.pan = (inner_pan_eff + outer.pan).clamp(-100.0, 100.0);
                     flat.pan_keyframes.clear();
                 }
             }
@@ -913,24 +980,24 @@ fn expand_container_clip(
             }
             if !outer_vol_kfs.is_empty() {
                 if flat.volume_keyframes.is_empty() {
-                    let inner_vol = inner.volume_db;
                     flat.volume_keyframes = outer_vol_kfs
                         .into_iter()
                         .map(|kf| crate::ScalarKeyframe {
                             time_sec: kf.time_sec,
-                            value: (inner_vol + kf.value).clamp(crate::AUDIO_SILENCE_DB, 24.0),
+                            value: (inner_vol_eff + kf.value).clamp(crate::AUDIO_SILENCE_DB, 24.0),
                         })
                         .collect();
                 } else {
                     flat.volume_keyframes = combine_scalar_curves(
                         &flat.volume_keyframes,
                         &outer_vol_kfs,
-                        |a, b| (a + b).clamp(crate::AUDIO_SILENCE_DB, 24.0),
+                        |a, b| (a + inner_track_vol_db + b).clamp(crate::AUDIO_SILENCE_DB, 24.0),
                     );
                 }
-            } else if !flat.volume_keyframes.is_empty() && outer.volume_db.abs() > 1e-4 {
+            } else if !flat.volume_keyframes.is_empty() && total_static_vol_offset.abs() > 1e-4 {
                 for kf in &mut flat.volume_keyframes {
-                    kf.value = (kf.value + outer.volume_db).clamp(crate::AUDIO_SILENCE_DB, 24.0);
+                    kf.value =
+                        (kf.value + total_static_vol_offset).clamp(crate::AUDIO_SILENCE_DB, 24.0);
                 }
             }
 
@@ -940,24 +1007,23 @@ fn expand_container_clip(
             }
             if !outer_pan_kfs.is_empty() {
                 if flat.pan_keyframes.is_empty() {
-                    let inner_pan = inner.pan;
                     flat.pan_keyframes = outer_pan_kfs
                         .into_iter()
                         .map(|kf| crate::ScalarKeyframe {
                             time_sec: kf.time_sec,
-                            value: (inner_pan + kf.value).clamp(-100.0, 100.0),
+                            value: (inner_pan_eff + kf.value).clamp(-100.0, 100.0),
                         })
                         .collect();
                 } else {
                     flat.pan_keyframes = combine_scalar_curves(
                         &flat.pan_keyframes,
                         &outer_pan_kfs,
-                        |a, b| (a + b).clamp(-100.0, 100.0),
+                        |a, b| (a + inner_track_pan + b).clamp(-100.0, 100.0),
                     );
                 }
-            } else if !flat.pan_keyframes.is_empty() && outer.pan.abs() > 1e-4 {
+            } else if !flat.pan_keyframes.is_empty() && total_static_pan_offset.abs() > 1e-4 {
                 for kf in &mut flat.pan_keyframes {
-                    kf.value = (kf.value + outer.pan).clamp(-100.0, 100.0);
+                    kf.value = (kf.value + total_static_pan_offset).clamp(-100.0, 100.0);
                 }
             }
             let mut fade_in = if trim_head_inner > 0.5 {
@@ -972,18 +1038,43 @@ fn expand_container_clip(
             };
             fade_in = ((fade_in as f64) / fade_scale).round().max(0.0) as i64;
             fade_out = ((fade_out as f64) / fade_scale).round().max(0.0) as i64;
+            let mut fade_in_curve = if fade_in > 0 {
+                flat.fade_in_curve
+            } else {
+                None
+            };
+            let mut fade_out_curve = if fade_out > 0 {
+                flat.fade_out_curve
+            } else {
+                None
+            };
             if outer.reversed {
                 std::mem::swap(&mut fade_in, &mut fade_out);
+                std::mem::swap(&mut fade_in_curve, &mut fade_out_curve);
             }
             let flat_len = (clipped_end - clipped_start).max(0);
             if clipped_start == outer.start_frame && outer.fade_in_frames > 0 {
-                fade_in = fade_in.max(outer.fade_in_frames.min(flat_len));
+                let outer_in = outer.fade_in_frames.min(flat_len);
+                if outer_in > fade_in {
+                    fade_in = outer_in;
+                    fade_in_curve = outer.fade_in_curve;
+                } else if outer_in == fade_in && fade_in_curve.is_none() {
+                    fade_in_curve = outer.fade_in_curve;
+                }
             }
             if clipped_end == outer.end_frame && outer.fade_out_frames > 0 {
-                fade_out = fade_out.max(outer.fade_out_frames.min(flat_len));
+                let outer_out = outer.fade_out_frames.min(flat_len);
+                if outer_out > fade_out {
+                    fade_out = outer_out;
+                    fade_out_curve = outer.fade_out_curve;
+                } else if outer_out == fade_out && fade_out_curve.is_none() {
+                    fade_out_curve = outer.fade_out_curve;
+                }
             }
             flat.fade_in_frames = fade_in;
             flat.fade_out_frames = fade_out;
+            flat.fade_in_curve = if fade_in > 0 { fade_in_curve } else { None };
+            flat.fade_out_curve = if fade_out > 0 { fade_out_curve } else { None };
             if flat.blend_mode.is_normal() && !outer.blend_mode.is_normal() {
                 flat.blend_mode = outer.blend_mode;
             }
@@ -2373,5 +2464,197 @@ mod tests {
         assert!(proj.sequences.iter().any(|s| s.id == "seq-b"));
         let main = proj.sequences.iter().find(|s| s.id == "seq-a").unwrap();
         assert_eq!(main.video_tracks[0].clips[0].media_id, "seq-b");
+    }
+
+    #[test]
+    fn flatten_folds_inner_track_volume_pan_and_composes_new_motion_and_fade_curves() {
+        // 1. Inner audio clips on a track with volume_db = -4.0, pan = -15.0
+        let mut inner_static = make_media_clip("ia-static", "A.wav", "/media/A.wav", 0, 50, 0, 50);
+        inner_static.media_kind = MediaKind::Audio;
+        inner_static.volume_db = -2.0;
+        inner_static.pan = 5.0;
+        inner_static.fade_in_frames = 10;
+        inner_static.fade_in_curve = Some([0.2, 0.8]);
+        inner_static.fade_out_frames = 20;
+        inner_static.fade_out_curve = Some([0.7, 0.3]);
+
+        let mut inner_kf = make_media_clip("ia-kf", "B.wav", "/media/B.wav", 50, 100, 0, 50);
+        inner_kf.media_kind = MediaKind::Audio;
+        inner_kf.volume_keyframes = vec![
+            crate::ScalarKeyframe {
+                time_sec: 0.0,
+                value: 0.0,
+            },
+            crate::ScalarKeyframe {
+                time_sec: 2.0,
+                value: -6.0,
+            },
+        ];
+        inner_kf.pan_keyframes = vec![
+            crate::ScalarKeyframe {
+                time_sec: 0.0,
+                value: -10.0,
+            },
+            crate::ScalarKeyframe {
+                time_sec: 2.0,
+                value: 10.0,
+            },
+        ];
+
+        let mut inner_audio_track = make_track(
+            1,
+            "A1",
+            TrackKind::Audio,
+            vec![inner_static, inner_kf],
+        );
+        inner_audio_track.volume_db = -4.0;
+        inner_audio_track.pan = -15.0;
+
+        // 2. Inner video clip with non-identity motion (scale + softness + pitch/yaw + corner_pin)
+        let mut inner_vid = make_media_clip("iv-motion", "V.mov", "/media/V.mov", 0, 100, 0, 100);
+        inner_vid.motion.scale = 120.0;
+        inner_vid.motion.crop_softness = -10.0;
+        inner_vid.motion.pitch = 5.0;
+        inner_vid.motion.yaw = -3.0;
+        inner_vid.motion.corner_pin = Some(crate::CornerPin {
+            top_left: (0.01, 0.02),
+            top_right: (0.0, 0.0),
+            bot_left: (0.0, 0.0),
+            bot_right: (-0.01, -0.02),
+        });
+        inner_vid.fade_in_frames = 15;
+        inner_vid.fade_in_curve = Some([0.1, 0.9]);
+        inner_vid.fade_out_frames = 10;
+        inner_vid.fade_out_curve = Some([0.8, 0.2]);
+
+        let comp_seq = Sequence {
+            id: "comp-ir".into(),
+            name: "CompIR".into(),
+            kind: SequenceKind::CompoundClip,
+            width: 1920,
+            height: 1080,
+            frame_rate: Rational::FPS_25,
+            duration_frames: 100,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![make_track(1, "V1", TrackKind::Video, vec![inner_vid])],
+            audio_tracks: vec![inner_audio_track],
+            subtitle_tracks: Vec::new(),
+            audio_buses: Vec::new(),
+            markers: Vec::new(),
+            metadata: BTreeMap::new(),
+        };
+
+        // Outer reversed audio clip covering 0..50 (static inner clip) with outer fade_in overriding swapped fade_in
+        let mut outer_a_rev = make_media_clip("oa-rev", "CompIR", "", 0, 50, 0, 50);
+        outer_a_rev.media_kind = MediaKind::Audio;
+        outer_a_rev.source_kind = ClipSourceKind::CompoundClip;
+        outer_a_rev.media_id = "comp-ir".into();
+        outer_a_rev.reversed = true;
+        outer_a_rev.volume_db = -3.0;
+        outer_a_rev.pan = 10.0;
+        outer_a_rev.fade_in_frames = 25; // wins over swapped inner fade_out (20)
+        outer_a_rev.fade_in_curve = Some([0.4, 0.6]);
+
+        // Outer forward audio clip covering 50..100 (keyframed inner clip)
+        let mut outer_a_kf = make_media_clip("oa-kf", "CompIR", "", 50, 100, 50, 100);
+        outer_a_kf.media_kind = MediaKind::Audio;
+        outer_a_kf.source_kind = ClipSourceKind::CompoundClip;
+        outer_a_kf.media_id = "comp-ir".into();
+        outer_a_kf.volume_db = -1.0;
+        outer_a_kf.pan = 5.0;
+
+        // Outer video clip trimming head by 20 frames (clears inner 15f fade_in + curve) and composing motion
+        let mut outer_v = make_media_clip("ov", "CompIR", "", 0, 80, 20, 100);
+        outer_v.source_kind = ClipSourceKind::CompoundClip;
+        outer_v.media_id = "comp-ir".into();
+        outer_v.motion.scale = 50.0;
+        outer_v.motion.crop_softness = -15.0;
+        outer_v.motion.pitch = 7.0;
+        outer_v.motion.yaw = 8.0;
+        outer_v.motion.corner_pin = Some(crate::CornerPin {
+            top_left: (0.02, -0.01),
+            top_right: (0.03, 0.04),
+            bot_left: (0.0, 0.0),
+            bot_right: (0.0, 0.0),
+        });
+        outer_v.fade_out_frames = 30;
+        outer_v.fade_out_curve = Some([0.6, 0.4]);
+
+        let main_seq = Sequence {
+            id: "main-ir".into(),
+            name: "MainIR".into(),
+            kind: SequenceKind::Timeline,
+            width: 1920,
+            height: 1080,
+            frame_rate: Rational::FPS_25,
+            duration_frames: 100,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![make_track(1, "V1", TrackKind::Video, vec![outer_v])],
+            audio_tracks: vec![make_track(
+                1,
+                "A1",
+                TrackKind::Audio,
+                vec![outer_a_rev, outer_a_kf],
+            )],
+            subtitle_tracks: Vec::new(),
+            audio_buses: Vec::new(),
+            markers: Vec::new(),
+            metadata: BTreeMap::new(),
+        };
+
+        let mut proj = Project {
+            sequences: vec![comp_seq, main_seq],
+            ..Default::default()
+        };
+        flatten_nested_and_multicam_clips(&mut proj);
+        let main = proj.sequences.iter().find(|s| s.id == "main-ir").unwrap();
+
+        // Check static reversed audio clip:
+        // volume: inner(-2) + inner_track(-4) + outer(-3) = -9 dB
+        // pan: inner(5) + inner_track(-15) + outer(10) = 0
+        // fade_in: outer(25) won over swapped inner fade_out(20) -> curve is outer [0.4, 0.6]
+        // fade_out: swapped from inner fade_in(10) -> curve is inner fade_in_curve [0.2, 0.8]
+        let fa0 = &main.audio_tracks[0].clips[0];
+        assert!((fa0.volume_db - (-9.0)).abs() < 1e-4);
+        assert!(fa0.pan.abs() < 1e-4);
+        assert_eq!(fa0.fade_in_frames, 25);
+        assert_eq!(fa0.fade_in_curve, Some([0.4, 0.6]));
+        assert_eq!(fa0.fade_out_frames, 10);
+        assert_eq!(fa0.fade_out_curve, Some([0.2, 0.8]));
+
+        // Check keyframed audio clip:
+        // volume kfs: [0, -6] + inner_track(-4) + outer(-1) = [-5, -11]
+        // pan kfs: [-10, 10] + inner_track(-15) + outer(5) = [-20, 0]
+        let fa1 = &main.audio_tracks[0].clips[1];
+        assert_eq!(fa1.volume_keyframes.len(), 2);
+        assert!((fa1.volume_keyframes[0].value - (-5.0)).abs() < 1e-4);
+        assert!((fa1.volume_keyframes[1].value - (-11.0)).abs() < 1e-4);
+        assert_eq!(fa1.pan_keyframes.len(), 2);
+        assert!((fa1.pan_keyframes[0].value - (-20.0)).abs() < 1e-4);
+        assert!(fa1.pan_keyframes[1].value.abs() < 1e-4);
+
+        // Check video clip motion composition and fade curve trim/override:
+        let fv = &main.video_tracks[0].clips[0];
+        assert!((fv.motion.scale - 60.0).abs() < 1e-4);
+        assert!((fv.motion.crop_softness - (-25.0)).abs() < 1e-4);
+        assert!((fv.motion.pitch - 12.0).abs() < 1e-4);
+        assert!((fv.motion.yaw - 5.0).abs() < 1e-4);
+        let cp = fv.motion.corner_pin.expect("composed corner_pin");
+        assert!((cp.top_left.0 - 0.03).abs() < 1e-6);
+        assert!((cp.top_left.1 - 0.01).abs() < 1e-6);
+        assert!((cp.top_right.0 - 0.03).abs() < 1e-6);
+        assert!((cp.top_right.1 - 0.04).abs() < 1e-6);
+        assert!((cp.bot_right.0 - (-0.01)).abs() < 1e-6);
+        assert!((cp.bot_right.1 - (-0.02)).abs() < 1e-6);
+        // Head trimmed by 20 frames cleared inner 15f fade_in and its curve
+        assert_eq!(fv.fade_in_frames, 0);
+        assert_eq!(fv.fade_in_curve, None);
+        // Outer 30f fade_out beat inner 10f fade_out and propagated outer curve
+        assert_eq!(fv.fade_out_frames, 30);
+        assert_eq!(fv.fade_out_curve, Some([0.6, 0.4]));
     }
 }

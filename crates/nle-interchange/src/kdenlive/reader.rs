@@ -796,7 +796,7 @@ fn parse_producer_node(
         .get("rotate")
         .or_else(|| props.get("meta.media.0.stream.rotate"))
         .and_then(|s| s.trim().parse::<i32>().ok())
-        .map(|deg| ((deg % 360) + 360) % 360)
+        .map(|deg| deg.rem_euclid(360))
         .filter(|&deg| matches!(deg, 90 | 180 | 270))
         .map(|deg| deg as u16);
 
@@ -1172,7 +1172,11 @@ fn resolve_resource_path(
         && trimmed.as_bytes()[0].is_ascii_alphabetic()
         && trimmed.as_bytes()[1] == b':'
         && (trimmed.as_bytes()[2] == b'\\' || trimmed.as_bytes()[2] == b'/');
-    if p.is_absolute() || is_windows_abs || trimmed.starts_with("\\\\") {
+    if p.is_absolute()
+        || is_windows_abs
+        || trimmed.starts_with('/')
+        || trimmed.starts_with("\\\\")
+    {
         return trimmed.to_string();
     }
     if let Some(base) = project_dir {
@@ -2437,8 +2441,9 @@ fn apply_clip_filters(
             continue;
         }
 
-        if (svc == "rotoscoping" || kid == "rotoscoping") && track_kind == TrackKind::Video {
-            if let Some(mask) = parse_rotoscoping_mask(
+        if (svc == "rotoscoping" || kid == "rotoscoping")
+            && track_kind == TrackKind::Video
+            && let Some(mask) = parse_rotoscoping_mask(
                 &f.props,
                 "",
                 entry_in_frame,
@@ -2447,30 +2452,30 @@ fn apply_clip_filters(
                 seq_h,
                 f.disabled,
                 "Rotoscoping",
-            ) {
-                if let Some(block) = active_mask_block.as_mut() {
-                    block.masks.push(mask);
-                    continue;
-                }
-                clip.effects.push(EffectInstance {
-                    id: f.id.clone(),
-                    match_name: "rotoscoping".to_string(),
-                    display_name: "Rotoscoping".to_string(),
-                    category: EffectCategory::Keying,
-                    media_kind: track_kind,
-                    enabled: !f.disabled,
-                    is_intrinsic: false,
-                    is_animated: mask.is_tracked(),
-                    parameters: Vec::new(),
-                    masks: vec![mask],
-                });
+            )
+        {
+            if let Some(block) = active_mask_block.as_mut() {
+                block.masks.push(mask);
                 continue;
             }
+            clip.effects.push(EffectInstance {
+                id: f.id.clone(),
+                match_name: "rotoscoping".to_string(),
+                display_name: "Rotoscoping".to_string(),
+                category: EffectCategory::Keying,
+                media_kind: track_kind,
+                enabled: !f.disabled,
+                is_intrinsic: false,
+                is_animated: mask.is_tracked(),
+                parameters: Vec::new(),
+                masks: vec![mask],
+            });
+            continue;
         }
 
-        if (svc == "frei0r.alphaspot" || kid == "frei0r.alphaspot") && track_kind == TrackKind::Video
-        {
-            if let Some(mask) = parse_alphaspot_mask(
+        if (svc == "frei0r.alphaspot" || kid == "frei0r.alphaspot")
+            && track_kind == TrackKind::Video
+            && let Some(mask) = parse_alphaspot_mask(
                 &f.props,
                 "",
                 entry_in_sec,
@@ -2478,25 +2483,25 @@ fn apply_clip_filters(
                 f.disabled,
                 "Alpha Shape",
                 parse_mlt_scalar_keyframes,
-            ) {
-                if let Some(block) = active_mask_block.as_mut() {
-                    block.masks.push(mask);
-                    continue;
-                }
-                clip.effects.push(EffectInstance {
-                    id: f.id.clone(),
-                    match_name: "frei0r.alphaspot".to_string(),
-                    display_name: "Alpha Shapes".to_string(),
-                    category: EffectCategory::Keying,
-                    media_kind: track_kind,
-                    enabled: !f.disabled,
-                    is_intrinsic: false,
-                    is_animated: mask.is_tracked(),
-                    parameters: Vec::new(),
-                    masks: vec![mask],
-                });
+            )
+        {
+            if let Some(block) = active_mask_block.as_mut() {
+                block.masks.push(mask);
                 continue;
             }
+            clip.effects.push(EffectInstance {
+                id: f.id.clone(),
+                match_name: "frei0r.alphaspot".to_string(),
+                display_name: "Alpha Shapes".to_string(),
+                category: EffectCategory::Keying,
+                media_kind: track_kind,
+                enabled: !f.disabled,
+                is_intrinsic: false,
+                is_animated: mask.is_tracked(),
+                parameters: Vec::new(),
+                masks: vec![mask],
+            });
+            continue;
         }
 
         // Fade In / Fade Out handles (audio & video)

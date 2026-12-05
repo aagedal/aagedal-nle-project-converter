@@ -1,9 +1,13 @@
+use super::color_masks::{
+    build_rotoscoping_spline_json, emit_kdenlive_mask_apply, emit_kdenlive_mask_start_chain,
+    emit_lumetri_as_kdenlive_filters,
+};
 use crate::fcpxml::time::xml_escape;
 use nle_core::{
     BlendMode, Clip, ClipSourceKind, ConversionMessage, ConversionOptions, ConversionReport,
-    MediaAsset, MediaKind, NleError, NleFormat, NleResult, Project, ProjectWriter, Rational,
-    RetimeInterpolation, Sequence, SequenceKind, Severity, SubtitleTrack, TextAlignment, TextStyle,
-    TitleData, Track, TrackKind, Transition, flatten_nested_and_multicam_clips,
+    Marker, MediaAsset, MediaKind, NleError, NleFormat, NleResult, Project, ProjectWriter,
+    Rational, RetimeInterpolation, Sequence, SequenceKind, Severity, SubtitleTrack, TextAlignment,
+    TextStyle, TitleData, Track, TrackKind, Transition, flatten_nested_and_multicam_clips,
 };
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -152,6 +156,7 @@ pub fn write_kdenlive_file(
         kdenlive_id: usize,
         control_uuid: String,
         path: String,
+        proxy_path: Option<String>,
         name: String,
         width: u32,
         height: u32,
@@ -162,6 +167,10 @@ pub fn write_kdenlive_file(
         media_kind: MediaKind,
         folder_id: String,
         source_tc: String,
+        description: Option<String>,
+        rotation_deg: Option<u16>,
+        tag_color: Option<String>,
+        markers: Vec<Marker>,
     }
 
     let mut bin_assets: Vec<BinAssetEntry> = Vec::new();
@@ -222,11 +231,18 @@ pub fn write_kdenlive_file(
             .get(&pkey)
             .cloned()
             .unwrap_or_else(|| "-1".to_string());
+        let description = asset
+            .metadata
+            .get("Description")
+            .or_else(|| asset.metadata.get("Comments"))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         bin_assets.push(BinAssetEntry {
             chain_id,
             kdenlive_id: kid,
             control_uuid: format!("{{{}}}", Uuid::new_v4()),
             path: asset.path.clone(),
+            proxy_path: asset.proxy_path.clone(),
             name: asset.name.clone(),
             width: if asset.width > 0 { asset.width } else { profile_w },
             height: if asset.height > 0 {
@@ -249,6 +265,10 @@ pub fn write_kdenlive_file(
             media_kind: asset.media_kind,
             folder_id,
             source_tc: asset.source_tc_string.clone(),
+            description,
+            rotation_deg: asset.rotation_deg,
+            tag_color: None,
+            markers: Vec::new(),
         });
         bin_asset_idx_by_path.insert(pkey, idx);
         bin_asset_idx_by_id.insert(asset.id.clone(), idx);
@@ -266,6 +286,26 @@ pub fn write_kdenlive_file(
                     if clip.source_out_frame > bin_assets[idx].duration_frames {
                         bin_assets[idx].duration_frames = clip.source_out_frame;
                     }
+                    if options.include_clip_colors
+                        && bin_assets[idx].tag_color.is_none()
+                        && let Some(lbl) = &clip.label_name
+                    {
+                        bin_assets[idx].tag_color = Some(lbl.clone());
+                    }
+                    if options.include_markers {
+                        for m in &clip.markers {
+                            let src_frame = (clip.source_in_frame + m.frame).max(0);
+                            if !bin_assets[idx]
+                                .markers
+                                .iter()
+                                .any(|ex| ex.frame == src_frame && ex.comment == m.comment)
+                            {
+                                let mut bm = m.clone();
+                                bm.frame = src_frame;
+                                bin_assets[idx].markers.push(bm);
+                            }
+                        }
+                    }
                     continue;
                 }
                 let idx = bin_assets.len();
@@ -275,11 +315,20 @@ pub fn write_kdenlive_file(
                     .get(&pkey)
                     .cloned()
                     .unwrap_or_else(|| "-1".to_string());
+                let mut init_markers = Vec::new();
+                if options.include_markers {
+                    for m in &clip.markers {
+                        let mut bm = m.clone();
+                        bm.frame = (clip.source_in_frame + m.frame).max(0);
+                        init_markers.push(bm);
+                    }
+                }
                 bin_assets.push(BinAssetEntry {
                     chain_id: format!("bin_chain{idx}"),
                     kdenlive_id: kid,
                     control_uuid: format!("{{{}}}", Uuid::new_v4()),
                     path: clip.media_path.clone(),
+                    proxy_path: None,
                     name: clip.name.clone(),
                     width: if clip.source_width > 0 {
                         clip.source_width
@@ -305,6 +354,14 @@ pub fn write_kdenlive_file(
                     media_kind: clip.media_kind,
                     folder_id,
                     source_tc: String::new(),
+                    description: None,
+                    rotation_deg: None,
+                    tag_color: if options.include_clip_colors {
+                        clip.label_name.clone()
+                    } else {
+                        None
+                    },
+                    markers: init_markers,
                 });
                 bin_asset_idx_by_path.insert(pkey, idx);
                 if !clip.media_id.is_empty() {
@@ -370,6 +427,7 @@ pub fn write_kdenlive_file(
     let mut total_v_clips = 0usize;
     let mut total_a_clips = 0usize;
     let mut total_markers = 0usize;
+    let mut total_grades = 0usize;
     let mut extra_bin_producers: Vec<(String, i64)> = Vec::new(); // (producer_id, dur_frames) for titles/colors
     let mut companion_subtitle_files: Vec<(std::path::PathBuf, String)> = Vec::new();
 
@@ -415,19 +473,116 @@ pub fn write_kdenlive_file(
             let mut sorted_clips: Vec<&Clip> = track.clips.iter().collect();
             sorted_clips.sort_by_key(|c| (c.start_frame, c.end_frame));
 
-            let mut playlist_body = String::new();
-            let mut cursor = 0i64;
+            // Plan dual-playlist same-track mixes (`trackmodel.cpp:2150-2205`, `2773-2850`):
+            // When a transition bridges two adjacent clips `i` and `i+1` on the same track,
+            // alternate `i+1` onto the opposite sub-playlist (A <-> B), extend their in/out
+            // handles across the overlap, and emit the mix `<transition>` inside the track tractor.
+            struct TrackMixPlan<'a> {
+                in_frame: i64,
+                out_frame: i64,
+                mix_cut: i64,
+                reverse: bool,
+                transition: &'a Transition,
+            }
+
+            let n_clips = sorted_clips.len();
+            let mut clip_playlist: Vec<usize> = vec![0; n_clips];
+            let mut clip_start_ext: Vec<i64> = sorted_clips.iter().map(|c| c.start_frame).collect();
+            let mut clip_end_ext: Vec<i64> = sorted_clips.iter().map(|c| c.end_frame).collect();
+            let mut clip_left_shift_seq: Vec<i64> = vec![0; n_clips];
+            let mut track_mixes: Vec<TrackMixPlan<'_>> = Vec::new();
+            let mut matched_transition_indices: HashSet<usize> = HashSet::new();
+
+            if n_clips >= 2 && !track.transitions.is_empty() {
+                for i in 0..(n_clips - 1) {
+                    let c1 = sorted_clips[i];
+                    let c2 = sorted_clips[i + 1];
+                    let cut = c1.end_frame;
+                    if (c2.start_frame - cut).abs() > 1 {
+                        continue;
+                    }
+                    // Find a track transition spanning this cut
+                    let found = track.transitions.iter().enumerate().find(|(tidx, tr)| {
+                        !matched_transition_indices.contains(tidx)
+                            && tr.start_frame < cut
+                            && tr.end_frame > cut
+                    });
+                    let Some((tidx, tr)) = found else {
+                        continue;
+                    };
+
+                    // Only apply dual-playlist overlap for normal/const-speed clips (skip speed ramps
+                    // whose time_map is clip-relative)
+                    if c1.speed_keyframes.len() >= 2 || c2.speed_keyframes.len() >= 2 {
+                        continue;
+                    }
+
+                    let src2_fps = c2.source_fps.as_f64().max(1.0);
+                    let avail_left_seq =
+                        ((c2.source_in_frame.max(0) as f64) * (seq_fps_f / src2_fps)).floor()
+                            as i64;
+                    let max_left = (cut - c1.start_frame - 1).max(0).min(avail_left_seq);
+                    let max_right = (c2.end_frame - cut - 1).max(0);
+                    let ext_left = (cut - tr.start_frame).clamp(0, max_left);
+                    let ext_right = (tr.end_frame - cut).clamp(0, max_right);
+                    if ext_left + ext_right <= 0 {
+                        continue;
+                    }
+
+                    // Ensure extending c1 right / c2 left does not collide with an earlier clip
+                    // on the same sub-playlist.
+                    let pl1 = clip_playlist[i];
+                    let pl2 = 1 - pl1;
+                    let prev_on_pl2_end = (0..i)
+                        .rev()
+                        .find(|&k| clip_playlist[k] == pl2)
+                        .map(|k| clip_end_ext[k])
+                        .unwrap_or(0);
+                    let eff_in = (cut - ext_left).max(prev_on_pl2_end);
+                    let eff_left = (cut - eff_in).max(0);
+                    let eff_out = cut + ext_right;
+                    if eff_out <= eff_in {
+                        continue;
+                    }
+
+                    clip_playlist[i + 1] = pl2;
+                    clip_end_ext[i] = eff_out;
+                    clip_start_ext[i + 1] = eff_in;
+                    clip_left_shift_seq[i + 1] = eff_left;
+                    matched_transition_indices.insert(tidx);
+                    track_mixes.push(TrackMixPlan {
+                        in_frame: eff_in,
+                        out_frame: eff_out,
+                        mix_cut: eff_left,
+                        reverse: pl1 == 1,
+                        transition: tr,
+                    });
+                }
+            }
+
+            let remaining_transitions: Vec<Transition> = track
+                .transitions
+                .iter()
+                .enumerate()
+                .filter(|(tidx, _)| !matched_transition_indices.contains(tidx))
+                .map(|(_, tr)| tr.clone())
+                .collect();
+
+            let mut playlist_bodies = [String::new(), String::new()];
+            let mut cursors = [0i64, 0i64];
             let mut track_max_frame = 0i64;
 
-            for clip in sorted_clips {
-                let start = clip.start_frame.max(cursor);
-                let dur = (clip.end_frame - start).max(0);
+            for (clip_idx, clip) in sorted_clips.into_iter().enumerate() {
+                let pl_idx = clip_playlist[clip_idx];
+                let start = clip_start_ext[clip_idx].max(cursors[pl_idx]);
+                let dur = (clip_end_ext[clip_idx] - start).max(0);
                 if dur <= 0 {
                     continue;
                 }
-                if start > cursor {
-                    let gap = start - cursor;
-                    playlist_body.push_str(&format!(
+                let left_shift_seq = clip_left_shift_seq[clip_idx];
+                if start > cursors[pl_idx] {
+                    let gap = start - cursors[pl_idx];
+                    playlist_bodies[pl_idx].push_str(&format!(
                         "  <blank length=\"{}\"/>\n",
                         format_mlt_clock(gap, seq_fps)
                     ));
@@ -440,7 +595,7 @@ pub fn write_kdenlive_file(
                         | ClipSourceKind::CompoundClip
                         | ClipSourceKind::MulticamClip => {
                             if let Some(target_uuid) = seq_uuid_map.get(&clip.media_id) {
-                                let tin = clip.source_in_frame.max(0);
+                                let tin = (clip.source_in_frame - left_shift_seq).max(0);
                                 let tout = (tin + dur - 1).max(tin);
                                 let tkid = seq_kid_map.get(&clip.media_id).copied().unwrap_or(3);
                                 (target_uuid.clone(), tin, tout, tkid)
@@ -541,8 +696,10 @@ pub fn write_kdenlive_file(
                                 .or_else(|| asset_by_path.get(&pkey).copied());
                             let src_fps = clip.source_fps;
                             let fps_scale = seq_fps_f / src_fps.as_f64().max(1.0);
-                            let in_seq_f =
-                                ((clip.source_in_frame.max(0) as f64) * fps_scale).round() as i64;
+                            let in_seq_f = (((clip.source_in_frame.max(0) as f64) * fps_scale)
+                                .round() as i64)
+                                .saturating_sub(left_shift_seq)
+                                .max(0);
                             let out_seq_f =
                                 ((clip.source_out_frame.max(clip.source_in_frame.max(0)) as f64)
                                     * fps_scale)
@@ -598,6 +755,7 @@ pub fn write_kdenlive_file(
                                     chain_dur,
                                     seq_fps,
                                     kind,
+                                    clip.enabled,
                                     clip.audio_channel,
                                     asset_audio_ch,
                                     asset_kind,
@@ -635,6 +793,7 @@ pub fn write_kdenlive_file(
                                     warped_len,
                                     seq_fps,
                                     kind,
+                                    clip.enabled,
                                     clip.audio_channel,
                                     asset_kind,
                                 );
@@ -654,6 +813,7 @@ pub fn write_kdenlive_file(
                                     chain_dur,
                                     seq_fps,
                                     kind,
+                                    clip.enabled,
                                     clip.audio_channel,
                                     asset_audio_ch,
                                     asset_kind,
@@ -676,19 +836,20 @@ pub fn write_kdenlive_file(
                 // Emit <entry> + clip-level filters
                 let in_clock = format_mlt_clock(entry_in_f, seq_fps);
                 let out_clock = format_mlt_clock(entry_out_f, seq_fps);
-                playlist_body.push_str(&format!(
+                playlist_bodies[pl_idx].push_str(&format!(
                     "  <entry in=\"{in_clock}\" out=\"{out_clock}\" producer=\"{}\">\n",
                     xml_escape(&producer_id)
                 ));
-                playlist_body.push_str(&format!(
+                playlist_bodies[pl_idx].push_str(&format!(
                     "   <property name=\"kdenlive:id\">{clip_kid}</property>\n"
                 ));
                 if !clip.enabled {
-                    playlist_body.push_str("   <property name=\"kdenlive:disabled\">1</property>\n");
+                    playlist_bodies[pl_idx]
+                        .push_str("   <property name=\"kdenlive:disabled\">1</property>\n");
                 }
 
-                emit_clip_filters(
-                    &mut playlist_body,
+                total_grades += emit_clip_filters(
+                    &mut playlist_bodies[pl_idx],
                     clip,
                     kind,
                     entry_in_f,
@@ -697,13 +858,14 @@ pub fn write_kdenlive_file(
                     seq_w,
                     seq_h,
                     seq_fps,
+                    options.include_lumetri_grades,
                     &mut next_filter_idx,
                 );
 
-                playlist_body.push_str("  </entry>\n");
+                playlist_bodies[pl_idx].push_str("  </entry>\n");
 
-                cursor = start + dur;
-                track_max_frame = track_max_frame.max(cursor);
+                cursors[pl_idx] = start + dur;
+                track_max_frame = track_max_frame.max(cursors[pl_idx]);
 
                 match kind {
                     TrackKind::Video => total_v_clips += 1,
@@ -711,20 +873,23 @@ pub fn write_kdenlive_file(
                 }
             }
 
-            // Emit Playlist A & empty Playlist B
+            // Emit Playlist A & Playlist B
             xml.push_str(&format!(" <playlist id=\"{pl_a_id}\">\n"));
             if kind == TrackKind::Audio {
                 xml.push_str("  <property name=\"kdenlive:audio_track\">1</property>\n");
             }
-            xml.push_str(&playlist_body);
+            xml.push_str(&playlist_bodies[0]);
             xml.push_str(" </playlist>\n");
 
-            if kind == TrackKind::Audio {
-                xml.push_str(&format!(
-                    " <playlist id=\"{pl_b_id}\">\n  <property name=\"kdenlive:audio_track\">1</property>\n </playlist>\n"
-                ));
-            } else {
+            if playlist_bodies[1].is_empty() && kind != TrackKind::Audio {
                 xml.push_str(&format!(" <playlist id=\"{pl_b_id}\"/>\n"));
+            } else {
+                xml.push_str(&format!(" <playlist id=\"{pl_b_id}\">\n"));
+                if kind == TrackKind::Audio {
+                    xml.push_str("  <property name=\"kdenlive:audio_track\">1</property>\n");
+                }
+                xml.push_str(&playlist_bodies[1]);
+                xml.push_str(" </playlist>\n");
             }
 
             // Emit Track Tractor
@@ -764,6 +929,21 @@ pub fn write_kdenlive_file(
             xml.push_str(&format!(
                 "  <track hide=\"{inner_hide}\" producer=\"{pl_b_id}\"/>\n"
             ));
+
+            // Emit native Kdenlive same-track mix transitions inside this track tractor
+            for mix in &track_mixes {
+                emit_same_track_mix_transition(
+                    &mut xml,
+                    mix.transition,
+                    kind,
+                    mix.in_frame,
+                    mix.out_frame,
+                    mix.mix_cut,
+                    mix.reverse,
+                    seq_fps,
+                    &mut next_transition_idx,
+                );
+            }
 
             if kind == TrackKind::Audio {
                 let f_vol = format!("filter{next_filter_idx}");
@@ -823,7 +1003,7 @@ pub fn write_kdenlive_file(
                 tractor_id: tr_id,
                 kind,
                 hide_attr,
-                transitions: track.transitions.clone(),
+                transitions: remaining_transitions,
             });
         }
 
@@ -886,13 +1066,14 @@ pub fn write_kdenlive_file(
             xml_escape(&groups_json)
         ));
 
-        // Guides (sequence markers)
+        // Guides (sequence markers, including ranged duration in frames per MarkerListModel::toJson)
         let guides_json = if options.include_markers {
             let mut marker_entries = Vec::new();
             for m in &seq.markers {
                 marker_entries.push(serde_json::json!({
                     "comment": if !m.comment.is_empty() { &m.comment } else { &m.name },
                     "pos": m.frame.max(0),
+                    "duration": if m.duration_frames > 1 { m.duration_frames } else { 0 },
                     "type": marker_color_to_category_index(&m.color),
                 }));
                 total_markers += 1;
@@ -906,36 +1087,50 @@ pub fn write_kdenlive_file(
             xml_escape(&guides_json)
         ));
 
-        // Subtitles sidecar `.ass` if sequence has subtitle tracks
+        // Subtitles sidecars (`.ass`) — emit ALL non-empty subtitle tracks into `subtitlesList`
         let mut subtitle_filter_filename: Option<String> = None;
-        if let Some(sub_track) = seq.subtitle_tracks.iter().find(|t| !t.cues.is_empty()) {
+        let non_empty_sub_tracks: Vec<&SubtitleTrack> = seq
+            .subtitle_tracks
+            .iter()
+            .filter(|t| !t.cues.is_empty())
+            .collect();
+        if !non_empty_sub_tracks.is_empty() {
             let base_name = output_path
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("project.kdenlive");
-            let ass_filename = if seq_order_idx == 0 {
-                format!("{base_name}.ass")
-            } else {
-                format!("{base_name}.{}.ass", seq_order_idx + 1)
-            };
-            let ass_path = output_path
-                .parent()
-                .map(|p| p.join(&ass_filename))
-                .unwrap_or_else(|| std::path::PathBuf::from(&ass_filename));
-            let ass_content = render_ass_subtitles(sub_track, seq_w, seq_h, seq_fps);
-            companion_subtitle_files.push((ass_path.clone(), ass_content));
-            subtitle_filter_filename = Some(ass_filename.clone());
-
-            let sub_list = serde_json::json!([{
-                "file": ass_path.to_string_lossy(),
-                "id": 0,
-                "name": sub_track.name,
-            }]);
-            let sub_list_str =
-                serde_json::to_string_pretty(&sub_list).unwrap_or_else(|_| "[]".to_string());
+            let mut sub_list_entries = Vec::with_capacity(non_empty_sub_tracks.len());
+            for (sub_idx, sub_track) in non_empty_sub_tracks.iter().enumerate() {
+                let ass_filename = if seq_order_idx == 0 && sub_idx == 0 {
+                    format!("{base_name}.ass")
+                } else if seq_order_idx == 0 {
+                    format!("{base_name}.track{}.ass", sub_idx + 1)
+                } else if sub_idx == 0 {
+                    format!("{base_name}.{}.ass", seq_order_idx + 1)
+                } else {
+                    format!("{base_name}.{}.track{}.ass", seq_order_idx + 1, sub_idx + 1)
+                };
+                let ass_path = output_path
+                    .parent()
+                    .map(|p| p.join(&ass_filename))
+                    .unwrap_or_else(|| std::path::PathBuf::from(&ass_filename));
+                let ass_content = render_ass_subtitles(sub_track, seq_w, seq_h, seq_fps);
+                companion_subtitle_files.push((ass_path.clone(), ass_content));
+                if sub_idx == 0 {
+                    subtitle_filter_filename = Some(ass_filename.clone());
+                }
+                sub_list_entries.push(serde_json::json!({
+                    "file": ass_path.to_string_lossy(),
+                    "id": sub_idx,
+                    "name": sub_track.name,
+                }));
+            }
+            let sub_list_str = serde_json::to_string_pretty(&sub_list_entries)
+                .unwrap_or_else(|_| "[]".to_string());
+            let first_enabled = non_empty_sub_tracks[0].enabled;
             xml.push_str(&format!(
                 "  <property name=\"kdenlive:sequenceproperties.hidesubtitle\">{}</property>\n",
-                if sub_track.enabled { 0 } else { 1 }
+                if first_enabled { 0 } else { 1 }
             ));
             xml.push_str(&format!(
                 "  <property name=\"kdenlive:sequenceproperties.subtitlesList\">{}</property>\n",
@@ -956,30 +1151,37 @@ pub fn write_kdenlive_file(
             }
         }
 
-        // Internal transitions + user transitions
+        // Internal transitions + any unmatched standalone video transitions (e.g. head/tail dissolves)
+        let mut prev_video_track_idx = 0usize;
         for (i, et) in emitted_tracks.iter().enumerate() {
             let b_track = i + 1;
-            // Emit user transitions on this track first
-            for tr in &et.transitions {
-                let start = tr.start_frame.max(0);
-                let end_incl = (tr.end_frame - 1).max(start);
-                let tid = format!("transition{next_transition_idx}");
-                next_transition_idx += 1;
-                let (svc, kid) = if et.kind == TrackKind::Audio {
-                    ("mix", "mix")
-                } else {
-                    ("luma", "dissolve")
-                };
-                xml.push_str(&format!(
-                    "  <transition id=\"{tid}\" in=\"{}\" out=\"{}\">\n\
-                     \x20  <property name=\"a_track\">0</property>\n\
-                     \x20  <property name=\"b_track\">{b_track}</property>\n\
-                     \x20  <property name=\"mlt_service\">{svc}</property>\n\
-                     \x20  <property name=\"kdenlive_id\">{kid}</property>\n\
-                     \x20 </transition>\n",
-                    format_mlt_clock(start, seq_fps),
-                    format_mlt_clock(end_incl, seq_fps),
-                ));
+            let a_track_for_video = if et.kind == TrackKind::Video {
+                let lower = prev_video_track_idx;
+                prev_video_track_idx = b_track;
+                lower
+            } else {
+                0
+            };
+            // Only emit unmatched video transitions on the sequence tractor (audio `mix` is
+            // track-tractor only per Kdenlive's `meltBuilder.cpp:321`).
+            if et.kind == TrackKind::Video {
+                for tr in &et.transitions {
+                    let start = tr.start_frame.max(0);
+                    let end_incl = (tr.end_frame - 1).max(start);
+                    let tid = format!("transition{next_transition_idx}");
+                    next_transition_idx += 1;
+                    let (svc, kid) = map_transition_to_kdenlive_service(tr);
+                    xml.push_str(&format!(
+                        "  <transition id=\"{tid}\" in=\"{}\" out=\"{}\">\n\
+                         \x20  <property name=\"a_track\">{a_track_for_video}</property>\n\
+                         \x20  <property name=\"b_track\">{b_track}</property>\n\
+                         \x20  <property name=\"mlt_service\">{svc}</property>\n\
+                         \x20  <property name=\"kdenlive_id\">{kid}</property>\n\
+                         \x20 </transition>\n",
+                        format_mlt_clock(start, seq_fps),
+                        format_mlt_clock(end_incl, seq_fps),
+                    ));
+                }
             }
 
             // Emit Kdenlive internal track mix / compositing transition
@@ -1111,12 +1313,90 @@ pub fn write_kdenlive_file(
                 xml_escape(&b.source_tc)
             ));
         }
+        if let Some(proxy) = &b.proxy_path
+            && !proxy.is_empty()
+        {
+            xml.push_str(&format!(
+                "  <property name=\"kdenlive:proxy\">{}</property>\n",
+                xml_escape(proxy)
+            ));
+            xml.push_str(&format!(
+                "  <property name=\"kdenlive:originalurl\">{}</property>\n",
+                xml_escape(&b.path)
+            ));
+        }
+        if let Some(desc) = &b.description
+            && !desc.is_empty()
+        {
+            xml.push_str(&format!(
+                "  <property name=\"kdenlive:description\">{}</property>\n",
+                xml_escape(desc)
+            ));
+        }
+        if let Some(rot) = b.rotation_deg
+            && matches!(rot, 90 | 180 | 270)
+        {
+            xml.push_str(&format!("  <property name=\"rotate\">{rot}</property>\n"));
+        }
+        if let Some(tag_col) = &b.tag_color {
+            let hex = label_color_to_hex(tag_col);
+            xml.push_str(&format!(
+                "  <property name=\"kdenlive:tags\">{hex}</property>\n"
+            ));
+        }
+        if !b.markers.is_empty() {
+            let marker_entries: Vec<serde_json::Value> = b
+                .markers
+                .iter()
+                .map(|m| {
+                    total_markers += 1;
+                    serde_json::json!({
+                        "comment": if !m.comment.is_empty() { &m.comment } else { &m.name },
+                        "pos": m.frame.max(0),
+                        "duration": if m.duration_frames > 1 { m.duration_frames } else { 0 },
+                        "type": marker_color_to_category_index(&m.color),
+                    })
+                })
+                .collect();
+            let markers_json = serde_json::to_string(&marker_entries)
+                .unwrap_or_else(|_| "[]".to_string());
+            xml.push_str(&format!(
+                "  <property name=\"kdenlive:markers\">{}</property>\n",
+                xml_escape(&markers_json)
+            ));
+        }
         emit_stream_meta_props(&mut xml, b.media_kind, b.width, b.height, b.audio_channels, b.audio_sample_rate);
         xml.push_str(" </chain>\n");
     }
 
     // ── Emit main_bin ────────────────────────────────────────────────────────
     let primary_uuid = seq_uuid_map[&primary_seq_id].clone();
+    let active_uuid = project
+        .active_sequence_id()
+        .and_then(|aid| seq_uuid_map.get(aid))
+        .cloned()
+        .unwrap_or_else(|| primary_uuid.clone());
+    let open_seq_uuids: Vec<String> = project
+        .open_sequence_ids()
+        .into_iter()
+        .filter_map(|oid| seq_uuid_map.get(&oid).cloned())
+        .collect();
+    let open_sequences_prop = if open_seq_uuids.is_empty() {
+        primary_uuid.clone()
+    } else {
+        open_seq_uuids.join(";")
+    };
+    let doc_audio_channels = ordered_seqs
+        .iter()
+        .flat_map(|s| {
+            s.audio_buses
+                .iter()
+                .map(|b| b.channels)
+                .chain(s.audio_tracks.iter().map(|t| t.audio_channels))
+        })
+        .max()
+        .map(|ch| if ch >= 6 { 6 } else { 2 })
+        .unwrap_or(2);
     xml.push_str(" <playlist id=\"main_bin\">\n");
     xml.push_str("  <property name=\"kdenlive:folder.-1.2\">Sequences</property>\n");
     xml.push_str("  <property name=\"kdenlive:sequenceFolder\">2</property>\n");
@@ -1136,20 +1416,23 @@ pub fn write_kdenlive_file(
             }
         }
     }
-    xml.push_str("  <property name=\"kdenlive:docproperties.audioChannels\">2</property>\n");
-    xml.push_str("  <property name=\"kdenlive:docproperties.kdenliveversion\">24.08.0</property>\n");
+    xml.push_str(&format!(
+        "  <property name=\"kdenlive:docproperties.audioChannels\">{doc_audio_channels}</property>\n"
+    ));
+    xml.push_str("  <property name=\"kdenlive:docproperties.kdenliveversion\">26.08.0</property>\n");
     xml.push_str("  <property name=\"kdenlive:docproperties.version\">1.1</property>\n");
+    xml.push_str("  <property name=\"kdenlive:docproperties.patchversion\">1</property>\n");
     xml.push_str(&format!(
         "  <property name=\"kdenlive:docproperties.uuid\">{}</property>\n",
         xml_escape(&primary_uuid)
     ));
     xml.push_str(&format!(
         "  <property name=\"kdenlive:docproperties.opensequences\">{}</property>\n",
-        xml_escape(&primary_uuid)
+        xml_escape(&open_sequences_prop)
     ));
     xml.push_str(&format!(
         "  <property name=\"kdenlive:docproperties.activetimeline\">{}</property>\n",
-        xml_escape(&primary_uuid)
+        xml_escape(&active_uuid)
     ));
     xml.push_str(&format!(
         "  <property name=\"kdenlive:docproperties.guidesCategories\">{}</property>\n",
@@ -1207,7 +1490,7 @@ pub fn write_kdenlive_file(
         media_assets_linked: bin_assets.len(),
         bins_created,
         markers_written: total_markers,
-        grades_attached: 0,
+        grades_attached: total_grades,
         effect_markers_injected: 0,
         messages,
     })
@@ -1225,6 +1508,7 @@ fn emit_media_chain(
     dur_frames: i64,
     fps: Rational,
     track_kind: TrackKind,
+    clip_enabled: bool,
     audio_channel: u32,
     asset_audio_channels: u32,
     asset_kind: MediaKind,
@@ -1260,19 +1544,38 @@ fn emit_media_chain(
         } else {
             astream + 1
         };
-        xml.push_str(&format!(
-            "  <property name=\"audio_index\">{audio_index}</property>\n"
-        ));
-        xml.push_str(&format!(
-            "  <property name=\"astream\">{astream}</property>\n"
-        ));
-        xml.push_str("  <property name=\"set.test_audio\">0</property>\n");
-        xml.push_str("  <property name=\"set.test_image\">1</property>\n");
-    } else {
+        if clip_enabled {
+            xml.push_str(&format!(
+                "  <property name=\"audio_index\">{audio_index}</property>\n"
+            ));
+            xml.push_str(&format!(
+                "  <property name=\"astream\">{astream}</property>\n"
+            ));
+            xml.push_str("  <property name=\"set.test_audio\">0</property>\n");
+            xml.push_str("  <property name=\"set.test_image\">1</property>\n");
+        } else {
+            // Kdenlive native disabled audio clip (`meltBuilder.cpp:755-763`, `clipmodel.cpp:992-995`)
+            xml.push_str("  <property name=\"audio_index\">-1</property>\n");
+            xml.push_str(&format!(
+                "  <property name=\"kdenlive:audio_index\">{audio_index}</property>\n"
+            ));
+            xml.push_str(&format!(
+                "  <property name=\"astream\">{astream}</property>\n"
+            ));
+            xml.push_str("  <property name=\"set.test_audio\">1</property>\n");
+            xml.push_str("  <property name=\"set.test_image\">1</property>\n");
+        }
+    } else if clip_enabled {
         xml.push_str("  <property name=\"video_index\">0</property>\n");
         xml.push_str("  <property name=\"vstream\">0</property>\n");
         xml.push_str("  <property name=\"set.test_audio\">1</property>\n");
         xml.push_str("  <property name=\"set.test_image\">0</property>\n");
+    } else {
+        // Kdenlive native disabled video clip (`meltBuilder.cpp:755-763`)
+        xml.push_str("  <property name=\"video_index\">-1</property>\n");
+        xml.push_str("  <property name=\"vstream\">0</property>\n");
+        xml.push_str("  <property name=\"set.test_audio\">1</property>\n");
+        xml.push_str("  <property name=\"set.test_image\">1</property>\n");
     }
 
     if let Some(a) = matched_asset {
@@ -1334,6 +1637,7 @@ fn emit_timewarp_producer(
     warped_len: i64,
     fps: Rational,
     track_kind: TrackKind,
+    clip_enabled: bool,
     audio_channel: u32,
     asset_kind: MediaKind,
 ) {
@@ -1374,19 +1678,36 @@ fn emit_timewarp_producer(
         } else {
             astream + 1
         };
-        xml.push_str(&format!(
-            "  <property name=\"audio_index\">{audio_index}</property>\n"
-        ));
-        xml.push_str(&format!(
-            "  <property name=\"astream\">{astream}</property>\n"
-        ));
-        xml.push_str("  <property name=\"set.test_audio\">0</property>\n");
-        xml.push_str("  <property name=\"set.test_image\">1</property>\n");
-    } else {
+        if clip_enabled {
+            xml.push_str(&format!(
+                "  <property name=\"audio_index\">{audio_index}</property>\n"
+            ));
+            xml.push_str(&format!(
+                "  <property name=\"astream\">{astream}</property>\n"
+            ));
+            xml.push_str("  <property name=\"set.test_audio\">0</property>\n");
+            xml.push_str("  <property name=\"set.test_image\">1</property>\n");
+        } else {
+            xml.push_str("  <property name=\"audio_index\">-1</property>\n");
+            xml.push_str(&format!(
+                "  <property name=\"kdenlive:audio_index\">{audio_index}</property>\n"
+            ));
+            xml.push_str(&format!(
+                "  <property name=\"astream\">{astream}</property>\n"
+            ));
+            xml.push_str("  <property name=\"set.test_audio\">1</property>\n");
+            xml.push_str("  <property name=\"set.test_image\">1</property>\n");
+        }
+    } else if clip_enabled {
         xml.push_str("  <property name=\"video_index\">0</property>\n");
         xml.push_str("  <property name=\"vstream\">0</property>\n");
         xml.push_str("  <property name=\"set.test_audio\">1</property>\n");
         xml.push_str("  <property name=\"set.test_image\">0</property>\n");
+    } else {
+        xml.push_str("  <property name=\"video_index\">-1</property>\n");
+        xml.push_str("  <property name=\"vstream\">0</property>\n");
+        xml.push_str("  <property name=\"set.test_audio\">1</property>\n");
+        xml.push_str("  <property name=\"set.test_image\">1</property>\n");
     }
     xml.push_str(" </producer>\n");
 }
@@ -1570,9 +1891,11 @@ fn emit_clip_filters(
     seq_w: u32,
     seq_h: u32,
     seq_fps: Rational,
+    include_grades: bool,
     next_filter_idx: &mut usize,
-) {
+) -> usize {
     let fps_f = seq_fps.as_f64().max(1.0);
+    let mut grades_emitted = 0usize;
 
     if kind == TrackKind::Audio {
         // Audio fade-in
@@ -1675,6 +1998,24 @@ fn emit_clip_filters(
                  \x20  </filter>\n"
             ));
         }
+
+        // Audio pitch shift (`rbpitch` — `data/effects/rbpitchscale.xml`)
+        if clip.pitch_semitones.abs() > 1e-3 {
+            let fid = format!("filter{next_filter_idx}");
+            *next_filter_idx += 1;
+            let pitchscale = 2.0_f64
+                .powf(clip.pitch_semitones.clamp(-24.0, 24.0) / 12.0)
+                .clamp(0.1, 10.0);
+            out.push_str(&format!(
+                "   <filter id=\"{fid}\">\n\
+                 \x20   <property name=\"mlt_service\">rbpitch</property>\n\
+                 \x20   <property name=\"kdenlive_id\">rbpitch</property>\n\
+                 \x20   <property name=\"pitchscale\">{pitchscale:.5}</property>\n\
+                 \x20   <property name=\"stretch\">0</property>\n\
+                 \x20   <property name=\"latency\">0</property>\n\
+                 \x20  </filter>\n"
+            ));
+        }
     } else {
         // Video fade-in (`fade_from_black`)
         if clip.fade_in_frames > 0 {
@@ -1715,12 +2056,16 @@ fn emit_clip_filters(
             ));
         }
 
-        // Video Transform / Opacity / Blend (`qtblend`)
+        // Video Transform / Opacity / Blend / Anchor (`qtblend`)
+        let has_anchor = clip.motion.anchor_x.abs() > 1e-4
+            || clip.motion.anchor_y.abs() > 1e-4
+            || !clip.motion.anchor_keyframes.is_empty();
         let has_transform = (clip.motion.scale - 100.0).abs() > 1e-3
             || clip.motion.scale_y.is_some()
             || clip.motion.position_x.abs() > 1e-4
             || clip.motion.position_y.abs() > 1e-4
             || clip.motion.rotation.abs() > 1e-3
+            || has_anchor
             || clip.motion.has_any_keyframes()
             || (clip.opacity - 100.0).abs() > 1e-3
             || !clip.opacity_keyframes.is_empty()
@@ -1740,10 +2085,16 @@ fn emit_clip_filters(
                  \x20   <property name=\"rotation\">{rot_str}</property>\n\
                  \x20   <property name=\"compositing\">{comp_code}</property>\n\
                  \x20   <property name=\"distort\">{}</property>\n\
-                 \x20   <property name=\"rotate_center\">1</property>\n\
-                 \x20  </filter>\n",
+                 \x20   <property name=\"rotate_center\">1</property>\n",
                 if clip.motion.scale_y.is_some() { 1 } else { 0 }
             ));
+            if has_anchor {
+                let anchor_str = build_qtblend_anchor(clip, entry_in_f, seq_fps);
+                out.push_str(&format!(
+                    "    <property name=\"rotate_anchor\">{anchor_str}</property>\n"
+                ));
+            }
+            out.push_str("   </filter>\n");
         }
 
         // Video Flip H / Flip V
@@ -1768,8 +2119,26 @@ fn emit_clip_filters(
             ));
         }
 
-        // Video Crop
-        if clip.motion.crop_left.abs() > 1e-3
+        // Video Crop: animated -> `qtcrop`, static -> `crop`
+        let has_crop_kfs = clip.motion.crop_left_keyframes.len() > 1
+            || clip.motion.crop_right_keyframes.len() > 1
+            || clip.motion.crop_top_keyframes.len() > 1
+            || clip.motion.crop_bottom_keyframes.len() > 1;
+        if has_crop_kfs {
+            let fid = format!("filter{next_filter_idx}");
+            *next_filter_idx += 1;
+            let rect_str = build_qtcrop_rect(clip, entry_in_f, seq_w as f64, seq_h as f64, seq_fps);
+            out.push_str(&format!(
+                "   <filter id=\"{fid}\">\n\
+                 \x20   <property name=\"mlt_service\">qtcrop</property>\n\
+                 \x20   <property name=\"kdenlive_id\">qtcrop</property>\n\
+                 \x20   <property name=\"rect\">{rect_str}</property>\n\
+                 \x20   <property name=\"radius\">0</property>\n\
+                 \x20   <property name=\"circle\">0</property>\n\
+                 \x20   <property name=\"color\">0x00000000</property>\n\
+                 \x20  </filter>\n"
+            ));
+        } else if clip.motion.crop_left.abs() > 1e-3
             || clip.motion.crop_right.abs() > 1e-3
             || clip.motion.crop_top.abs() > 1e-3
             || clip.motion.crop_bottom.abs() > 1e-3
@@ -1793,44 +2162,362 @@ fn emit_clip_filters(
                 (clip.motion.crop_bottom / 100.0 * sh).round() as i64,
             ));
         }
+
+        // Structured Color Grading (`LumetriData` -> native Kdenlive color filters + optional masks)
+        if include_grades {
+            for grade in &clip.lumetri_effects {
+                if emit_lumetri_as_kdenlive_filters(
+                    out,
+                    grade,
+                    entry_in_f,
+                    entry_out_f,
+                    seq_w as f64,
+                    seq_h as f64,
+                    seq_fps,
+                    next_filter_idx,
+                ) {
+                    grades_emitted += 1;
+                }
+            }
+        }
     }
 
-    // Preserved native MLT / Kdenlive effects (e.g. avfilter.gblur, frei0r.*)
+    // Native MLT / Kdenlive effects + cross-NLE mapped Blur/Mosaic & masked effect pipelines
     for eff in &clip.effects {
         if eff.is_intrinsic {
             continue;
         }
         let mn_lower = eff.match_name.to_ascii_lowercase();
+
+        // Standalone rotoscoping mask effect
+        if mn_lower == "rotoscoping" && !eff.masks.is_empty() && kind == TrackKind::Video {
+            for mask in &eff.masks {
+                if !mask.enabled || mask.is_ai_mask() {
+                    continue;
+                }
+                if let Some(spline_json) = build_rotoscoping_spline_json(
+                    mask,
+                    entry_in_f,
+                    entry_out_f,
+                    seq_w as f64,
+                    seq_h as f64,
+                    seq_fps,
+                ) {
+                    let fid = format!("filter{next_filter_idx}");
+                    *next_filter_idx += 1;
+                    let feather_px = (mask.feather * seq_w as f64).round().clamp(0.0, 500.0) as i64;
+                    out.push_str(&format!(
+                        "   <filter id=\"{fid}\">\n\
+                         \x20   <property name=\"mlt_service\">rotoscoping</property>\n\
+                         \x20   <property name=\"kdenlive_id\">rotoscoping</property>\n\
+                         \x20   <property name=\"spline\">{}</property>\n\
+                         \x20   <property name=\"mode\">alpha</property>\n\
+                         \x20   <property name=\"alpha_operation\">clear</property>\n\
+                         \x20   <property name=\"invert\">{}</property>\n\
+                         \x20   <property name=\"feather\">{feather_px}</property>\n\
+                         \x20   <property name=\"feather_passes\">1</property>\n\
+                         \x20  </filter>\n",
+                        xml_escape(&spline_json),
+                        if mask.inverted { 1 } else { 0 },
+                    ));
+                }
+            }
+            continue;
+        }
+
         let is_mlt_native = mn_lower.starts_with("avfilter.")
             || mn_lower.starts_with("frei0r.")
             || mn_lower.starts_with("ladspa.")
             || mn_lower == "lift_gamma_gain"
             || mn_lower == "vidstab";
-        if !is_mlt_native {
+
+        // Also support cross-NLE native censoring Blur / Mosaic effects (with or without masks)
+        let mapped_cross_nle: Option<(&str, Vec<(&str, String)>)> = if is_mlt_native {
+            None
+        } else if kind == TrackKind::Video
+            && (mn_lower.contains("blur")
+                || mn_lower.contains("gblur")
+                || eff.display_name.to_ascii_lowercase().contains("gaussian blur"))
+        {
+            let sigma = eff
+                .parameters
+                .iter()
+                .find(|p| {
+                    let n = p.name.to_ascii_lowercase();
+                    n.contains("blur") || n.contains("radius") || n.contains("sigma") || n.contains("amount")
+                })
+                .and_then(|p| p.value.trim().parse::<f64>().ok())
+                .map(|v| (v.abs() * 0.5).clamp(1.0, 100.0))
+                .unwrap_or(20.0);
+            Some(("avfilter.gblur", vec![("av.sigma", format!("{sigma:.2}"))]))
+        } else if kind == TrackKind::Video
+            && (mn_lower.contains("mosaic")
+                || mn_lower.contains("pixel")
+                || eff.display_name.to_ascii_lowercase().contains("mosaic")
+                || eff.display_name.to_ascii_lowercase().contains("pixellate"))
+        {
+            Some((
+                "frei0r.pixeliz0r",
+                vec![
+                    ("BlockSizeX", "0.04".to_string()),
+                    ("BlockSizeY", "0.04".to_string()),
+                ],
+            ))
+        } else {
+            None
+        };
+
+        if !is_mlt_native && mapped_cross_nle.is_none() {
             continue;
         }
+
+        let has_vector_masks =
+            kind == TrackKind::Video && eff.masks.iter().any(|m| m.enabled && !m.is_ai_mask());
+        let masked = if has_vector_masks {
+            emit_kdenlive_mask_start_chain(
+                out,
+                &eff.masks,
+                entry_in_f,
+                entry_out_f,
+                seq_w as f64,
+                seq_h as f64,
+                seq_fps,
+                next_filter_idx,
+            )
+        } else {
+            false
+        };
+
         let fid = format!("filter{next_filter_idx}");
         *next_filter_idx += 1;
         out.push_str(&format!("   <filter id=\"{fid}\">\n"));
-        out.push_str(&format!(
-            "    <property name=\"mlt_service\">{}</property>\n",
-            xml_escape(&eff.match_name)
-        ));
-        out.push_str(&format!(
-            "    <property name=\"kdenlive_id\">{}</property>\n",
-            xml_escape(&eff.match_name)
-        ));
-        if !eff.enabled {
-            out.push_str("    <property name=\"disable\">1</property>\n");
-        }
-        for p in &eff.parameters {
+        if let Some((svc_name, params)) = mapped_cross_nle {
             out.push_str(&format!(
-                "    <property name=\"{}\">{}</property>\n",
-                xml_escape(&p.name),
-                xml_escape(&p.value)
+                "    <property name=\"mlt_service\">{svc_name}</property>\n"
             ));
+            out.push_str(&format!(
+                "    <property name=\"kdenlive_id\">{svc_name}</property>\n"
+            ));
+            if !eff.enabled {
+                out.push_str("    <property name=\"disable\">1</property>\n");
+            }
+            for (k, v) in params {
+                out.push_str(&format!(
+                    "    <property name=\"{k}\">{}</property>\n",
+                    xml_escape(&v)
+                ));
+            }
+        } else {
+            out.push_str(&format!(
+                "    <property name=\"mlt_service\">{}</property>\n",
+                xml_escape(&eff.match_name)
+            ));
+            out.push_str(&format!(
+                "    <property name=\"kdenlive_id\">{}</property>\n",
+                xml_escape(&eff.match_name)
+            ));
+            if !eff.enabled {
+                out.push_str("    <property name=\"disable\">1</property>\n");
+            }
+            for p in &eff.parameters {
+                out.push_str(&format!(
+                    "    <property name=\"{}\">{}</property>\n",
+                    xml_escape(&p.name),
+                    xml_escape(&p.value)
+                ));
+            }
         }
         out.push_str("   </filter>\n");
+
+        if masked {
+            emit_kdenlive_mask_apply(out, next_filter_idx);
+        }
+    }
+
+    grades_emitted
+}
+
+fn map_transition_to_kdenlive_service(tr: &Transition) -> (&'static str, &'static str) {
+    let lower = format!(
+        "{} {}",
+        tr.name.to_ascii_lowercase(),
+        tr.effect_id.to_ascii_lowercase()
+    );
+    if lower.contains("wipe") {
+        ("composite", "wipe")
+    } else if lower.contains("slide") || lower.contains("push") {
+        ("affine", "slide")
+    } else {
+        ("luma", "dissolve")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_same_track_mix_transition(
+    xml: &mut String,
+    tr: &Transition,
+    kind: TrackKind,
+    in_frame: i64,
+    out_frame: i64,
+    mix_cut: i64,
+    reverse: bool,
+    seq_fps: Rational,
+    next_transition_idx: &mut usize,
+) {
+    let tid = format!("transition{next_transition_idx}");
+    *next_transition_idx += 1;
+    let in_clock = format_mlt_clock(in_frame, seq_fps);
+    let out_clock = format_mlt_clock(out_frame, seq_fps);
+
+    if kind == TrackKind::Audio {
+        // Kdenlive audio same-track mix (`trackmodel.cpp:2160-2172`)
+        xml.push_str(&format!(
+            "  <transition id=\"{tid}\" in=\"{in_clock}\" out=\"{out_clock}\">\n\
+             \x20  <property name=\"a_track\">0</property>\n\
+             \x20  <property name=\"b_track\">1</property>\n\
+             \x20  <property name=\"start\">-1</property>\n\
+             \x20  <property name=\"accepts_blanks\">1</property>\n\
+             \x20  <property name=\"mlt_service\">mix</property>\n\
+             \x20  <property name=\"kdenlive_id\">mix</property>\n\
+             \x20  <property name=\"kdenlive:mixcut\">{mix_cut}</property>\n"
+        ));
+        if reverse {
+            xml.push_str("   <property name=\"reverse\">1</property>\n");
+        }
+        xml.push_str("  </transition>\n");
+    } else {
+        // Kdenlive video same-track mix (`trackmodel.cpp:2174-2200`)
+        let (a_tr, b_tr) = if reverse { (1, 0) } else { (0, 1) };
+        let (svc, kid) = map_transition_to_kdenlive_service(tr);
+        let mix_kid = if svc == "luma" { "luma" } else { kid };
+        xml.push_str(&format!(
+            "  <transition id=\"{tid}\" in=\"{in_clock}\" out=\"{out_clock}\">\n\
+             \x20  <property name=\"a_track\">{a_tr}</property>\n\
+             \x20  <property name=\"b_track\">{b_tr}</property>\n\
+             \x20  <property name=\"mlt_service\">{svc}</property>\n\
+             \x20  <property name=\"kdenlive_id\">{mix_kid}</property>\n\
+             \x20  <property name=\"kdenlive:mixcut\">{mix_cut}</property>\n"
+        ));
+        if reverse {
+            xml.push_str("   <property name=\"reverse\">1</property>\n");
+        }
+        if svc == "composite" {
+            xml.push_str(
+                "   <property name=\"aligned\">0</property>\n\
+                 \x20  <property name=\"fill\">1</property>\n\
+                 \x20  <property name=\"geometry\">0=0% 0% 100% 100% 0%;-1=0% 0% 100% 100% 100%</property>\n",
+            );
+        } else if svc == "affine" {
+            xml.push_str(
+                "   <property name=\"rect\">0=-100% 0% 100% 100% 100%;-1=0% 0% 100% 100% 100%</property>\n",
+            );
+        }
+        xml.push_str("  </transition>\n");
+    }
+}
+
+fn build_qtblend_anchor(clip: &Clip, entry_in_f: i64, seq_fps: Rational) -> String {
+    let fps_f = seq_fps.as_f64().max(1.0);
+    if clip.motion.anchor_keyframes.len() > 1 {
+        clip.motion
+            .anchor_keyframes
+            .iter()
+            .map(|k| {
+                let abs_f = entry_in_f + (k.time_sec * fps_f).round() as i64;
+                let ax = k.x + 0.5;
+                let ay = 0.5 - k.y;
+                format!("{}={ax:.4} {ay:.4}", format_mlt_clock(abs_f, seq_fps))
+            })
+            .collect::<Vec<_>>()
+            .join(";")
+    } else {
+        let ax = clip.motion.anchor_x + 0.5;
+        let ay = 0.5 - clip.motion.anchor_y;
+        format!("{}={ax:.4} {ay:.4}", format_mlt_clock(entry_in_f, seq_fps))
+    }
+}
+
+fn build_qtcrop_rect(
+    clip: &Clip,
+    entry_in_f: i64,
+    seq_w: f64,
+    seq_h: f64,
+    seq_fps: Rational,
+) -> String {
+    let fps_f = seq_fps.as_f64().max(1.0);
+    let mut times: Vec<f64> = vec![0.0];
+    for list in [
+        &clip.motion.crop_left_keyframes,
+        &clip.motion.crop_right_keyframes,
+        &clip.motion.crop_top_keyframes,
+        &clip.motion.crop_bottom_keyframes,
+    ] {
+        for k in list {
+            if !times.iter().any(|t| (t - k.time_sec).abs() < 1e-4) {
+                times.push(k.time_sec);
+            }
+        }
+    }
+    times.sort_by(|a, b| a.total_cmp(b));
+
+    let eval_scalar = |kfs: &[nle_core::ScalarKeyframe], fallback: f64, t: f64| -> f64 {
+        if kfs.is_empty() {
+            return fallback;
+        }
+        if kfs.len() == 1 || t <= kfs[0].time_sec {
+            return kfs[0].value;
+        }
+        let last = kfs[kfs.len() - 1];
+        if t >= last.time_sec {
+            return last.value;
+        }
+        for w in kfs.windows(2) {
+            if t >= w[0].time_sec && t <= w[1].time_sec {
+                let dt = w[1].time_sec - w[0].time_sec;
+                let a = if dt.abs() > 1e-9 {
+                    (t - w[0].time_sec) / dt
+                } else {
+                    0.0
+                };
+                return w[0].value + (w[1].value - w[0].value) * a;
+            }
+        }
+        last.value
+    };
+
+    times
+        .into_iter()
+        .map(|t| {
+            let cl = eval_scalar(&clip.motion.crop_left_keyframes, clip.motion.crop_left, t);
+            let cr = eval_scalar(&clip.motion.crop_right_keyframes, clip.motion.crop_right, t);
+            let ct = eval_scalar(&clip.motion.crop_top_keyframes, clip.motion.crop_top, t);
+            let cb = eval_scalar(
+                &clip.motion.crop_bottom_keyframes,
+                clip.motion.crop_bottom,
+                t,
+            );
+            let x = (cl / 100.0 * seq_w).round() as i64;
+            let y = (ct / 100.0 * seq_h).round() as i64;
+            let w = ((100.0 - cl - cr).max(0.0) / 100.0 * seq_w).round() as i64;
+            let h = ((100.0 - ct - cb).max(0.0) / 100.0 * seq_h).round() as i64;
+            let abs_f = entry_in_f + (t * fps_f).round() as i64;
+            format!("{}={x} {y} {w} {h}", format_mlt_clock(abs_f, seq_fps))
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+fn label_color_to_hex(color: &str) -> &'static str {
+    match color.trim().to_ascii_lowercase().as_str() {
+        "purple" | "violet" | "lavender" | "magenta" => "#9b59b6",
+        "blue" | "cerulean" | "sky" | "cobalt" => "#3daee9",
+        "cyan" | "teal" | "aqua" => "#1abc9c",
+        "green" | "forest" | "lime" | "mint" => "#1cdc9a",
+        "yellow" | "mango" | "gold" => "#c9ce3b",
+        "orange" | "apricot" => "#fdbc4b",
+        "red" | "rose" | "coral" | "crimson" => "#f39c1f",
+        "pink" | "fuchsia" => "#f47750",
+        _ => "#3daee9",
     }
 }
 

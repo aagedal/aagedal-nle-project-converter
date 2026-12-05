@@ -1,3 +1,4 @@
+pub(crate) mod color_masks;
 pub mod reader;
 pub mod writer;
 
@@ -821,5 +822,657 @@ mod tests {
         let trk = &reread.sequences[0].audio_tracks[0];
         assert!((trk.volume_db - (-4.5)).abs() < 0.01, "got {}", trk.volume_db);
         assert!((trk.pan - (-60.0)).abs() < 0.5, "got {}", trk.pan);
+    }
+
+    #[test]
+    fn roundtrips_dual_playlist_same_track_mixes_video_and_audio() {
+        let dir = std::env::temp_dir().join("aagedal_nle_kdenlive_mix_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let make_clip = |id: &str, start: i64, end: i64, src_in: i64, kind: MediaKind| Clip {
+            id: id.into(),
+            name: format!("{id}.mov"),
+            media_id: "m1".into(),
+            media_path: "/Media/A.mov".into(),
+            media_kind: kind,
+            start_frame: start,
+            end_frame: end,
+            source_in_frame: src_in,
+            source_out_frame: src_in + (end - start),
+            source_fps: Rational::FPS_25,
+            source_width: 1920,
+            source_height: 1080,
+            audio_channel: if kind == MediaKind::Audio { 1 } else { 0 },
+            ..Default::default()
+        };
+
+        let proj = Project {
+            name: "MixTest".into(),
+            source_format: NleFormat::PremierePro,
+            media_assets: vec![MediaAsset {
+                id: "m1".into(),
+                name: "A.mov".into(),
+                path: "/Media/A.mov".into(),
+                proxy_path: None,
+                audio_stream_channels: vec![2],
+                audio_track_mappings: Vec::new(),
+                media_kind: MediaKind::Video,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 1000,
+                source_tc_frame: 0,
+                source_tc_string: "00:00:00:00".into(),
+                audio_channels: 2,
+                audio_sample_rate: 48_000,
+                color_space: None,
+                video_codec: None,
+                audio_codec: None,
+                alpha_mode: AlphaMode::Default,
+                data_levels: DataLevels::Auto,
+                pixel_aspect_ratio: None,
+                rotation_deg: None,
+                metadata: BTreeMap::new(),
+                custom_metadata: BTreeMap::new(),
+            }],
+            sequences: vec![Sequence {
+                id: "s1".into(),
+                name: "MixSeq".into(),
+                kind: SequenceKind::Timeline,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 300,
+                start_tc_frame: 0,
+                mark_in: None,
+                mark_out: None,
+                video_tracks: vec![Track {
+                    index: 1,
+                    kind: TrackKind::Video,
+                    name: "V1".into(),
+                    clips: vec![
+                        make_clip("v1", 0, 100, 50, MediaKind::Video),
+                        make_clip("v2", 100, 200, 50, MediaKind::Video),
+                        make_clip("v3", 200, 300, 50, MediaKind::Video),
+                    ],
+                    transitions: vec![
+                        Transition {
+                            name: "Cross Dissolve".into(),
+                            effect_id: "AE.ADBE Cross Dissolve".into(),
+                            start_frame: 90,
+                            end_frame: 110,
+                            alignment: "center".into(),
+                            ..Default::default()
+                        },
+                        Transition {
+                            name: "Slide".into(),
+                            effect_id: "Slide".into(),
+                            start_frame: 190,
+                            end_frame: 210,
+                            alignment: "center".into(),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }],
+                audio_tracks: vec![Track {
+                    index: 1,
+                    kind: TrackKind::Audio,
+                    name: "A1".into(),
+                    audio_channels: 2,
+                    clips: vec![
+                        make_clip("a1", 0, 100, 50, MediaKind::Audio),
+                        make_clip("a2", 100, 200, 50, MediaKind::Audio),
+                    ],
+                    transitions: vec![Transition {
+                        name: "Constant Power".into(),
+                        effect_id: "Constant Power".into(),
+                        start_frame: 92,
+                        end_frame: 108,
+                        alignment: "center".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                subtitle_tracks: Vec::new(),
+                audio_buses: Vec::new(),
+                markers: Vec::new(),
+                metadata: BTreeMap::new(),
+            }],
+            ..Default::default()
+        };
+
+        let out_path = dir.join("mixes.kdenlive");
+        write_kdenlive_file(&proj, &out_path, &ConversionOptions::default()).expect("write");
+        let xml = std::fs::read_to_string(&out_path).unwrap();
+        // Verify true dual-playlist Kdenlive mixes with `kdenlive:mixcut` and `reverse=1` on the second cut
+        assert!(xml.contains("kdenlive:mixcut\">10</property>"));
+        assert!(xml.contains("kdenlive:mixcut\">8</property>"));
+        assert!(xml.contains("name=\"reverse\">1</property>"));
+        assert!(xml.contains("name=\"kdenlive_id\">slide</property>"));
+        assert!(xml.contains("kdenlive:docproperties.patchversion\">1</property>"));
+
+        let reread = read_kdenlive_file(&out_path).expect("reread");
+        let rseq = &reread.sequences[0];
+        let rv = &rseq.video_tracks[0];
+        assert_eq!(rv.clips.len(), 3);
+        assert_eq!((rv.clips[0].start_frame, rv.clips[0].end_frame), (0, 100));
+        assert_eq!((rv.clips[1].start_frame, rv.clips[1].end_frame), (100, 200));
+        assert_eq!((rv.clips[2].start_frame, rv.clips[2].end_frame), (200, 300));
+        assert_eq!(rv.transitions.len(), 2);
+        assert_eq!((rv.transitions[0].start_frame, rv.transitions[0].end_frame), (90, 110));
+        assert_eq!((rv.transitions[1].start_frame, rv.transitions[1].end_frame), (190, 210));
+        assert_eq!(rv.transitions[1].name, "Slide");
+
+        let ra = &rseq.audio_tracks[0];
+        assert_eq!(ra.clips.len(), 2);
+        assert_eq!((ra.clips[0].start_frame, ra.clips[0].end_frame), (0, 100));
+        assert_eq!((ra.clips[1].start_frame, ra.clips[1].end_frame), (100, 200));
+        assert_eq!(ra.transitions.len(), 1);
+        assert_eq!((ra.transitions[0].start_frame, ra.transitions[0].end_frame), (92, 108));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn roundtrips_color_grading_masks_anchor_qtcrop_pitch_disabled_proxies_and_multitrack_subtitles() {
+        let dir = std::env::temp_dir().join("aagedal_nle_kdenlive_full_fidelity_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut asset_meta = BTreeMap::new();
+        asset_meta.insert("Description".into(), "A-cam hero shot".into());
+
+        let mut proj = Project {
+            name: "FullFidelity".into(),
+            source_format: NleFormat::PremierePro,
+            media_assets: vec![MediaAsset {
+                id: "m1".into(),
+                name: "Hero.mov".into(),
+                path: "/Media/Hero.mov".into(),
+                proxy_path: Some("/Proxies/Hero_proxy.mp4".into()),
+                audio_stream_channels: vec![2],
+                audio_track_mappings: Vec::new(),
+                media_kind: MediaKind::Video,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 500,
+                source_tc_frame: 0,
+                source_tc_string: "00:00:00:00".into(),
+                audio_channels: 2,
+                audio_sample_rate: 48_000,
+                color_space: Some("Rec. 709".into()),
+                video_codec: Some("avc1".into()),
+                audio_codec: Some("Linear PCM".into()),
+                alpha_mode: AlphaMode::Default,
+                data_levels: DataLevels::Video,
+                pixel_aspect_ratio: None,
+                rotation_deg: Some(90),
+                metadata: asset_meta,
+                custom_metadata: BTreeMap::new(),
+            }],
+            sequences: vec![Sequence {
+                id: "{11111111-1111-1111-1111-111111111111}".into(),
+                name: "Master".into(),
+                kind: SequenceKind::Timeline,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 200,
+                start_tc_frame: 0,
+                mark_in: None,
+                mark_out: None,
+                video_tracks: vec![Track {
+                    index: 1,
+                    kind: TrackKind::Video,
+                    name: "V1".into(),
+                    clips: vec![
+                        Clip {
+                            id: "v1".into(),
+                            name: "Hero.mov".into(),
+                            media_id: "m1".into(),
+                            media_path: "/Media/Hero.mov".into(),
+                            media_kind: MediaKind::Video,
+                            start_frame: 0,
+                            end_frame: 100,
+                            source_in_frame: 25,
+                            source_out_frame: 125,
+                            source_fps: Rational::FPS_25,
+                            source_width: 1920,
+                            source_height: 1080,
+                            label_name: Some("Purple".into()),
+                            motion: MotionTransform {
+                                anchor_x: -0.2,
+                                anchor_y: 0.15,
+                                crop_left: 5.0,
+                                crop_left_keyframes: vec![
+                                    ScalarKeyframe { time_sec: 0.0, value: 5.0 },
+                                    ScalarKeyframe { time_sec: 2.0, value: 20.0 },
+                                ],
+                                ..Default::default()
+                            },
+                            lumetri_effects: vec![LumetriData {
+                                order: 0,
+                                display_name: "Primary Grade".into(),
+                                exposure: Some(0.75),
+                                contrast: Some(25.0),
+                                saturation: Some(130.0),
+                                temperature: Some(40.0),
+                                hue: Some(-15.0),
+                                vibrance: Some(30.0),
+                                sharpen: Some(50.0),
+                                blacks: Some(-10.0),
+                                shadows_wheel: Some(ColorWheel {
+                                    hue_deg: 240.0,
+                                    luma: 0.45,
+                                    saturation: 0.25,
+                                }),
+                                highlights_wheel: Some(ColorWheel {
+                                    hue_deg: 30.0,
+                                    luma: 0.58,
+                                    saturation: 0.30,
+                                }),
+                                curves: Some(ColorCurves {
+                                    luma: vec![
+                                        ColorCurvePoint { x: 0.0, y: 0.0 },
+                                        ColorCurvePoint { x: 0.5, y: 0.62 },
+                                        ColorCurvePoint { x: 1.0, y: 1.0 },
+                                    ],
+                                    red: vec![
+                                        ColorCurvePoint { x: 0.0, y: 0.05 },
+                                        ColorCurvePoint { x: 1.0, y: 0.95 },
+                                    ],
+                                    green: Vec::new(),
+                                    blue: Vec::new(),
+                                }),
+                                ..Default::default()
+                            }],
+                            effects: vec![EffectInstance {
+                                id: "e1".into(),
+                                match_name: "AE.Impact_Blur_FX".into(),
+                                display_name: "Gaussian Blur".into(),
+                                category: EffectCategory::Blur,
+                                media_kind: TrackKind::Video,
+                                enabled: true,
+                                is_intrinsic: false,
+                                is_animated: true,
+                                parameters: vec![EffectParameter {
+                                    id: "blur".into(),
+                                    name: "Blurriness".into(),
+                                    value: "40.0".into(),
+                                    is_animated: false,
+                                }],
+                                masks: vec![
+                                    MaskLayer {
+                                        name: "Face Mask".into(),
+                                        blend_mode: MaskBlendMode::Add,
+                                        inverted: false,
+                                        enabled: true,
+                                        opacity: 100.0,
+                                        feather: 0.02,
+                                        expansion: 0.0,
+                                        geometry: MaskGeometry::Ellipse {
+                                            center_x: 0.5,
+                                            center_y: 0.4,
+                                            radius_x: 0.15,
+                                            radius_y: 0.2,
+                                            rotation_deg: 0.0,
+                                        },
+                                        keyframes: vec![
+                                            MaskKeyframe {
+                                                time_sec: 0.0,
+                                                center_x: 0.5,
+                                                center_y: 0.4,
+                                                radius_x: 0.15,
+                                                radius_y: 0.2,
+                                                rotation_deg: 0.0,
+                                                feather: None,
+                                                homography: None,
+                                            },
+                                            MaskKeyframe {
+                                                time_sec: 2.0,
+                                                center_x: 0.65,
+                                                center_y: 0.45,
+                                                radius_x: 0.15,
+                                                radius_y: 0.2,
+                                                rotation_deg: 0.0,
+                                                feather: None,
+                                                homography: None,
+                                            },
+                                        ],
+                                    },
+                                    MaskLayer {
+                                        name: "Foreground Cutout".into(),
+                                        blend_mode: MaskBlendMode::Subtract,
+                                        inverted: false,
+                                        enabled: true,
+                                        opacity: 100.0,
+                                        feather: 0.0,
+                                        expansion: 0.0,
+                                        geometry: MaskGeometry::Quad {
+                                            corners: [
+                                                (0.45, 0.35),
+                                                (0.55, 0.35),
+                                                (0.55, 0.45),
+                                                (0.45, 0.45),
+                                            ],
+                                        },
+                                        keyframes: Vec::new(),
+                                    },
+                                ],
+                            }],
+                            markers: vec![Marker {
+                                frame: 15,
+                                duration_frames: 20,
+                                name: "Clip Beat".into(),
+                                comment: "Clip Beat".into(),
+                                color: "Yellow".into(),
+                                scope: MarkerScope::Clip,
+                            }],
+                            ..Default::default()
+                        },
+                        Clip {
+                            id: "v2_disabled".into(),
+                            name: "Hero.mov".into(),
+                            media_id: "m1".into(),
+                            media_path: "/Media/Hero.mov".into(),
+                            media_kind: MediaKind::Video,
+                            start_frame: 100,
+                            end_frame: 150,
+                            source_in_frame: 0,
+                            source_out_frame: 50,
+                            source_fps: Rational::FPS_25,
+                            enabled: false,
+                            ..Default::default()
+                        },
+                    ],
+                    transitions: Vec::new(),
+                    markers: Vec::new(),
+                    ..Default::default()
+                }],
+                audio_tracks: vec![Track {
+                    index: 1,
+                    kind: TrackKind::Audio,
+                    name: "A1".into(),
+                    audio_channels: 2,
+                    clips: vec![Clip {
+                        id: "a1".into(),
+                        name: "Hero.mov".into(),
+                        media_id: "m1".into(),
+                        media_path: "/Media/Hero.mov".into(),
+                        media_kind: MediaKind::Audio,
+                        start_frame: 0,
+                        end_frame: 100,
+                        source_in_frame: 25,
+                        source_out_frame: 125,
+                        source_fps: Rational::FPS_25,
+                        audio_channel: 1,
+                        pitch_semitones: -4.0,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                subtitle_tracks: vec![
+                    SubtitleTrack {
+                        index: 1,
+                        name: "English".into(),
+                        language: Some("en".into()),
+                        enabled: true,
+                        locked: false,
+                        style: TextStyle::default(),
+                        cues: vec![SubtitleCue {
+                            id: "e1".into(),
+                            start_frame: 10,
+                            end_frame: 50,
+                            text: "Hello".into(),
+                            enabled: true,
+                            style_override: None,
+                        }],
+                    },
+                    SubtitleTrack {
+                        index: 2,
+                        name: "Norwegian".into(),
+                        language: Some("nb".into()),
+                        enabled: true,
+                        locked: false,
+                        style: TextStyle::default(),
+                        cues: vec![SubtitleCue {
+                            id: "n1".into(),
+                            start_frame: 10,
+                            end_frame: 50,
+                            text: "Hei".into(),
+                            enabled: true,
+                            style_override: None,
+                        }],
+                    },
+                ],
+                audio_buses: Vec::new(),
+                markers: vec![Marker {
+                    frame: 30,
+                    duration_frames: 45,
+                    name: "Ranged Guide".into(),
+                    comment: "Ranged Guide".into(),
+                    color: "Red".into(),
+                    scope: MarkerScope::Sequence,
+                }],
+                metadata: BTreeMap::new(),
+            }],
+            ..Default::default()
+        };
+        proj.set_active_sequence_id(Some("{11111111-1111-1111-1111-111111111111}"));
+        proj.set_open_sequence_ids(&["{11111111-1111-1111-1111-111111111111}".into()]);
+
+        let out_path = dir.join("full_fidelity.kdenlive");
+        let rep = write_kdenlive_file(&proj, &out_path, &ConversionOptions::default())
+            .expect("write full fidelity");
+        assert_eq!(rep.grades_attached, 1);
+
+        let reread = read_kdenlive_file(&out_path).expect("reread full fidelity");
+        assert_eq!(
+            reread.active_sequence_id(),
+            Some("{11111111-1111-1111-1111-111111111111}")
+        );
+        assert_eq!(reread.open_sequence_ids().len(), 1);
+
+        // Proxy, rotation, and description metadata on MediaAsset
+        let ra = &reread.media_assets[0];
+        assert_eq!(ra.path, "/Media/Hero.mov");
+        assert_eq!(ra.proxy_path.as_deref(), Some("/Proxies/Hero_proxy.mp4"));
+        assert_eq!(ra.rotation_deg, Some(90));
+        assert_eq!(
+            ra.metadata.get("Description").map(String::as_str),
+            Some("A-cam hero shot")
+        );
+
+        let rseq = &reread.sequences[0];
+        // Ranged sequence guide
+        assert_eq!(rseq.markers.len(), 1);
+        assert_eq!(rseq.markers[0].duration_frames, 45);
+
+        // Multi-track subtitles
+        assert_eq!(rseq.subtitle_tracks.len(), 2);
+        assert_eq!(rseq.subtitle_tracks[0].name, "English");
+        assert_eq!(rseq.subtitle_tracks[1].name, "Norwegian");
+        assert_eq!(rseq.subtitle_tracks[1].cues[0].text, "Hei");
+
+        // Video clip 0: tag color, anchor, keyframed qtcrop, color grade, masked gblur, clip marker
+        let rv0 = &rseq.video_tracks[0].clips[0];
+        assert!(rv0.enabled);
+        assert_eq!(rv0.label_name.as_deref(), Some("Purple"));
+        assert!((rv0.motion.anchor_x - (-0.2)).abs() < 1e-3);
+        assert!((rv0.motion.anchor_y - 0.15).abs() < 1e-3);
+        assert_eq!(rv0.motion.crop_left_keyframes.len(), 2);
+        assert!((rv0.motion.crop_left_keyframes[1].value - 20.0).abs() < 0.5);
+
+        assert_eq!(rv0.lumetri_effects.len(), 1);
+        let rg = &rv0.lumetri_effects[0];
+        assert!((rg.exposure.unwrap() - 0.75).abs() < 1e-3);
+        assert!((rg.contrast.unwrap() - 25.0).abs() < 0.1);
+        assert!((rg.saturation.unwrap() - 130.0).abs() < 0.1);
+        assert!((rg.temperature.unwrap() - 40.0).abs() < 0.5);
+        assert!((rg.hue.unwrap() - (-15.0)).abs() < 0.1);
+        assert!((rg.vibrance.unwrap() - 30.0).abs() < 0.5);
+        assert!((rg.sharpen.unwrap() - 50.0).abs() < 0.5);
+        assert!((rg.blacks.unwrap() - (-10.0)).abs() < 0.5);
+        let sw = rg.shadows_wheel.expect("shadows wheel");
+        assert!((sw.hue_deg - 240.0).abs() < 1.5);
+        assert!((sw.luma - 0.45).abs() < 0.02);
+        assert!((sw.saturation - 0.25).abs() < 0.02);
+        let hw = rg.highlights_wheel.expect("highlights wheel");
+        assert!((hw.hue_deg - 30.0).abs() < 1.5);
+        let rc = rg.curves.as_ref().expect("curves");
+        assert_eq!(rc.luma.len(), 3);
+        assert!((rc.luma[1].y - 0.62).abs() < 0.01);
+        assert_eq!(rc.red.len(), 2);
+
+        // Masked Gaussian Blur with Add (tracked) + Subtract layers
+        assert_eq!(rv0.effects.len(), 1);
+        assert_eq!(rv0.effects[0].match_name, "avfilter.gblur");
+        assert_eq!(rv0.effects[0].masks.len(), 2);
+        assert_eq!(rv0.effects[0].masks[0].blend_mode, MaskBlendMode::Add);
+        assert_eq!(rv0.effects[0].masks[0].keyframes.len(), 2);
+        assert!((rv0.effects[0].masks[0].keyframes[1].center_x - 0.65).abs() < 0.02);
+        assert_eq!(rv0.effects[0].masks[1].blend_mode, MaskBlendMode::Subtract);
+
+        // Clip marker with duration
+        assert_eq!(rv0.markers.len(), 1);
+        assert_eq!(rv0.markers[0].frame, 15);
+        assert_eq!(rv0.markers[0].duration_frames, 20);
+
+        // Native disabled video clip (`set.test_image=1` / `video_index=-1`)
+        let rv1 = &rseq.video_tracks[0].clips[1];
+        assert!(!rv1.enabled);
+
+        // Audio pitch shift (`rbpitch`)
+        let ra0 = &rseq.audio_tracks[0].clips[0];
+        assert!((ra0.pitch_semitones - (-4.0)).abs() < 0.02);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_mlt7_eased_keyframes_alphaspot_mask_bezier_curves_lut_and_native_disabled_clips() {
+        let xml = r#"<?xml version='1.0' encoding='utf-8'?>
+<mlt LC_NUMERIC="C" producer="main_bin" version="7.43.0">
+ <profile frame_rate_den="1" frame_rate_num="25" height="1080" progressive="1" width="1920"/>
+ <producer id="producer0" in="00:00:00.000" out="00:00:10.000">
+  <property name="resource">black</property>
+  <property name="mlt_service">color</property>
+  <property name="kdenlive:playlistid">black_track</property>
+ </producer>
+ <chain id="chain_v_disabled" out="00:00:10.000">
+  <property name="length">250</property>
+  <property name="resource">/Media/clip.mp4</property>
+  <property name="mlt_service">avformat-novalidate</property>
+  <property name="kdenlive:id">4</property>
+  <property name="set.test_image">1</property>
+  <property name="set.test_audio">1</property>
+ </chain>
+ <chain id="chain_v_fx" out="00:00:10.000">
+  <property name="length">250</property>
+  <property name="resource">/Media/clip.mp4</property>
+  <property name="mlt_service">avformat-novalidate</property>
+  <property name="kdenlive:id">4</property>
+  <property name="set.test_image">0</property>
+  <property name="set.test_audio">1</property>
+ </chain>
+ <playlist id="playlist0">
+  <entry in="00:00:00.000" out="00:00:03.960" producer="chain_v_fx">
+   <filter id="f0">
+    <property name="mlt_service">qtblend</property>
+    <property name="kdenlive_id">qtblend</property>
+    <property name="rect">00:00:00.000$=0 0 1920 1080 1;00:00:02.000h=192 108 1536 864 0.5;00:00:03.000C=0 0 1920 1080 1</property>
+   </filter>
+   <filter id="f1">
+    <property name="mlt_service">mask_start</property>
+    <property name="kdenlive_id">mask_start-frei0r.alphaspot</property>
+    <property name="filter">frei0r.alphaspot</property>
+    <property name="filter.Shape">0.38</property>
+    <property name="filter.Position X">00:00:00.000=0.4;00:00:02.000h=0.6</property>
+    <property name="filter.Position Y">0.5</property>
+    <property name="filter.Size X">0.2</property>
+    <property name="filter.Size Y">0.15</property>
+    <property name="filter.Min">1</property>
+    <property name="filter.Max">0</property>
+   </filter>
+   <filter id="f2">
+    <property name="mlt_service">frei0r.pixeliz0r</property>
+    <property name="kdenlive_id">frei0r.pixeliz0r</property>
+   </filter>
+   <filter id="f3">
+    <property name="mlt_service">mask_apply</property>
+    <property name="kdenlive_id">mask_apply</property>
+   </filter>
+   <filter id="f4">
+    <property name="mlt_service">frei0r.curves</property>
+    <property name="kdenlive_id">frei0r.bezier_curves</property>
+    <property name="0">0.5</property>
+    <property name="5">-1;-1#0;0#0.1;0.1|0.4;0.5#0.5;0.65#0.6;0.8|0.9;0.9#1;1#2;2</property>
+   </filter>
+   <filter id="f5">
+    <property name="mlt_service">avfilter.lut3d</property>
+    <property name="kdenlive_id">avfilter.lut3d</property>
+    <property name="av.file">/LUTs/Film2383.cube</property>
+   </filter>
+  </entry>
+  <entry in="00:00:00.000" out="00:00:01.960" producer="chain_v_disabled"/>
+ </playlist>
+ <playlist id="playlist1"/>
+ <tractor id="tractor0" in="00:00:00.000" out="00:00:05.960">
+  <track hide="audio" producer="playlist0"/>
+  <track hide="audio" producer="playlist1"/>
+ </tractor>
+ <tractor id="{seq-eased}" in="00:00:00.000" out="00:00:05.960">
+  <property name="kdenlive:uuid">{seq-eased}</property>
+  <property name="kdenlive:clipname">EasedSeq</property>
+  <property name="kdenlive:producer_type">17</property>
+  <track producer="producer0"/>
+  <track producer="tractor0"/>
+ </tractor>
+ <playlist id="main_bin">
+  <property name="kdenlive:docproperties.version">1.1</property>
+  <property name="kdenlive:docproperties.patchversion">1</property>
+  <entry in="00:00:00.000" out="00:00:00.000" producer="{seq-eased}"/>
+ </playlist>
+ <tractor id="tractor_proj">
+  <property name="kdenlive:projectTractor">1</property>
+  <track producer="{seq-eased}"/>
+ </tractor>
+</mlt>"#;
+
+        let proj = parse_kdenlive_str(xml, "EasedTest").expect("parse");
+        let v1 = &proj.sequences[0].video_tracks[0];
+        assert_eq!(v1.clips.len(), 2);
+
+        // MLT 7 eased keyframes (`$=`, `h=`, `C=`) parsed accurately
+        let c0 = &v1.clips[0];
+        assert!(c0.enabled);
+        assert_eq!(c0.opacity_keyframes.len(), 3);
+        assert!((c0.opacity_keyframes[1].time_sec - 2.0).abs() < 1e-3);
+        assert!((c0.opacity_keyframes[1].value - 50.0).abs() < 0.5);
+        assert!((c0.opacity_keyframes[2].time_sec - 3.0).abs() < 1e-3);
+
+        // Alphaspot ellipse mask with keyframed X + inverted Min > Max attached to pixeliz0r
+        assert_eq!(c0.effects.len(), 1);
+        assert_eq!(c0.effects[0].match_name, "frei0r.pixeliz0r");
+        assert_eq!(c0.effects[0].masks.len(), 1);
+        let am = &c0.effects[0].masks[0];
+        assert!(am.inverted);
+        assert!(matches!(am.geometry, MaskGeometry::Ellipse { .. }));
+        assert_eq!(am.keyframes.len(), 2);
+        assert!((am.keyframes[1].center_x - 0.6).abs() < 1e-3);
+
+        // Bezier curves + 3D LUT parsed into LumetriData
+        assert_eq!(c0.lumetri_effects.len(), 1);
+        let g = &c0.lumetri_effects[0];
+        let curves = g.curves.as_ref().expect("bezier curves");
+        assert_eq!(curves.luma.len(), 3);
+        assert!((curves.luma[1].y - 0.65).abs() < 1e-3);
+        assert!(g.unmapped_controls.iter().any(|s| s.contains("Film2383.cube")));
+
+        // Native Kdenlive disabled clip (`set.test_image=1`) without `kdenlive:disabled`
+        assert!(!v1.clips[1].enabled);
     }
 }

@@ -5383,12 +5383,14 @@ fn extract_ozml_curve_value(xml_bytes: &[u8], param_name: &str) -> Option<f64> {
     None
 }
 
+type BundleTransitionEffect = (String, String);
+
 /// Extract `(video_fx, audio_fx)` as `Option<(display_name, effect_id)>` from an
 /// `FFAnchoredTransition`'s `videoEffects` and `audioEffects` effect stacks.
 fn extract_bundle_transition_effects(
     graph: &EventGraph,
     tr_pk: i64,
-) -> (Option<(String, String)>, Option<(String, String)>) {
+) -> (Option<BundleTransitionEffect>, Option<BundleTransitionEffect>) {
     let find_custom = |rel_name: &str| -> Option<(String, String)> {
         for stack_pk in graph.named_child_items(tr_pk, rel_name) {
             for fx_pk in graph.named_child_items(stack_pk, "customEffect") {

@@ -1253,8 +1253,8 @@ fn write_sequence_element(
             ) {
                 continue;
             }
-            let mut matching_audio: Vec<(usize, usize, &Clip, u32, &str, Option<&str>)> =
-                Vec::new();
+            type MatchedAudioClip<'a> = (usize, usize, &'a Clip, u32, &'a str, Option<&'a str>);
+            let mut matching_audio: Vec<MatchedAudioClip<'_>> = Vec::new();
             let mut claimed_channels: HashSet<u32> = HashSet::new();
             let speed = if vclip.speed_percent.abs() > 1e-3 {
                 vclip.speed_percent / 100.0
@@ -1530,16 +1530,12 @@ fn write_sequence_element(
                 } else {
                     false
                 };
-                write_transition_element(
-                    Some(tr),
-                    include_audio,
-                    tr,
-                    tc_start,
-                    seq.frame_rate,
-                    res,
-                    indent + 4,
-                    xml,
-                );
+                let channels = if include_audio {
+                    TransitionChannels::VideoAndAudio(tr)
+                } else {
+                    TransitionChannels::VideoOnly(tr)
+                };
+                write_transition_element(channels, tc_start, seq.frame_rate, res, indent + 4, xml);
                 emitted_v_tr.insert(tr_idx);
             }
         }
@@ -1552,9 +1548,7 @@ fn write_sequence_element(
             let a_cut = s_idx > 0 && atr.start_frame <= cut_frame && atr.end_frame >= cut_frame;
             if a_head || a_cut {
                 write_transition_element(
-                    None,
-                    true,
-                    atr,
+                    TransitionChannels::AudioOnly(atr),
                     tc_start,
                     seq.frame_rate,
                     res,
@@ -1666,25 +1660,19 @@ fn write_sequence_element(
             } else {
                 false
             };
-            write_transition_element(
-                Some(tr),
-                include_audio,
-                tr,
-                tc_start,
-                seq.frame_rate,
-                res,
-                indent + 4,
-                xml,
-            );
+            let channels = if include_audio {
+                TransitionChannels::VideoAndAudio(tr)
+            } else {
+                TransitionChannels::VideoOnly(tr)
+            };
+            write_transition_element(channels, tc_start, seq.frame_rate, res, indent + 4, xml);
             emitted_v_tr.insert(tr_idx);
         }
     }
     for (a_idx, atr) in a1_transitions.iter().enumerate() {
         if !emitted_a_tr.contains(&a_idx) {
             write_transition_element(
-                None,
-                true,
-                atr,
+                TransitionChannels::AudioOnly(atr),
                 tc_start,
                 seq.frame_rate,
                 res,
@@ -2811,16 +2799,25 @@ fn resolve_fcp_transition_effect(tr: &Transition) -> (&'static str, &'static str
     }
 }
 
+enum TransitionChannels<'a> {
+    VideoOnly(&'a Transition),
+    VideoAndAudio(&'a Transition),
+    AudioOnly(&'a Transition),
+}
+
 fn write_transition_element(
-    video_tr: Option<&Transition>,
-    include_audio: bool,
-    timing_tr: &Transition,
+    channels: TransitionChannels<'_>,
     tc_start: FcpTime,
     fps: Rational,
     res: &ResourceRegistry<'_>,
     indent: usize,
     xml: &mut String,
 ) {
+    let (video_tr, include_audio, timing_tr) = match channels {
+        TransitionChannels::VideoOnly(tr) => (Some(tr), false, tr),
+        TransitionChannels::VideoAndAudio(tr) => (Some(tr), true, tr),
+        TransitionChannels::AudioOnly(tr) => (None, true, tr),
+    };
     let pad = " ".repeat(indent);
     let off = tc_start + FcpTime::from_frames(timing_tr.start_frame.max(0), fps);
     let dur = FcpTime::from_frames((timing_tr.end_frame - timing_tr.start_frame).max(1), fps);

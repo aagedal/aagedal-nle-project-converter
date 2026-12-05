@@ -429,6 +429,8 @@ mod tests {
                         output_bus_id: None,
                         extra_output_bus_ids: Vec::new(),
                         send_bus_ids: Vec::new(),
+                        volume_db: 0.0,
+                        pan: 0.0,
                         clips: vec![
                             Clip {
                                 id: "v1".into(),
@@ -502,6 +504,8 @@ mod tests {
                         output_bus_id: None,
                         extra_output_bus_ids: Vec::new(),
                         send_bus_ids: Vec::new(),
+                        volume_db: 0.0,
+                        pan: 0.0,
                         clips: vec![Clip {
                             id: "t1".into(),
                             name: "Lower Third".into(),
@@ -546,6 +550,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![Clip {
                         id: "a1".into(),
                         name: "ClipA.mov".into(),
@@ -728,6 +734,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![Clip {
                         id: "sc-1".into(),
                         name: "Blue Solid".into(),
@@ -767,5 +775,51 @@ mod tests {
         let c = &reread.sequences[0].video_tracks[0].clips[0];
         assert_eq!(c.source_kind, ClipSourceKind::SolidColor);
         assert_eq!(c.solid_color.as_ref().unwrap().color_rgb, [64, 128, 255]);
+    }
+
+    #[test]
+    fn kdenlive_track_mixer_volume_and_pan_round_trip() {
+        let proj = Project {
+            name: "KdenliveTrackMixer".into(),
+            source_format: NleFormat::Kdenlive,
+            sequences: vec![Sequence {
+                id: "s1".into(),
+                name: "Main".into(),
+                kind: SequenceKind::Timeline,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                start_tc_frame: 0,
+                duration_frames: 75,
+                mark_in: None,
+                mark_out: None,
+                video_tracks: Vec::new(),
+                audio_tracks: vec![Track {
+                    index: 1,
+                    kind: TrackKind::Audio,
+                    name: "A1".into(),
+                    audio_channels: 2,
+                    volume_db: -4.5,
+                    pan: -60.0,
+                    clips: Vec::new(),
+                    ..Default::default()
+                }],
+                subtitle_tracks: Vec::new(),
+                audio_buses: Vec::new(),
+                markers: Vec::new(),
+                metadata: BTreeMap::new(),
+            }],
+            ..Default::default()
+        };
+        let out = std::env::temp_dir().join(format!(
+            "nle_kdenlive_track_mixer_{}.kdenlive",
+            std::process::id()
+        ));
+        write_kdenlive_file(&proj, &out, &ConversionOptions::default()).expect("write kdenlive");
+        let reread = read_kdenlive_file(&out).expect("read kdenlive");
+        let _ = std::fs::remove_file(&out);
+        let trk = &reread.sequences[0].audio_tracks[0];
+        assert!((trk.volume_db - (-4.5)).abs() < 0.01, "got {}", trk.volume_db);
+        assert!((trk.pan - (-60.0)).abs() < 0.5, "got {}", trk.pan);
     }
 }

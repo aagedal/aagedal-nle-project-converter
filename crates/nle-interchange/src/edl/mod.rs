@@ -101,6 +101,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![
                         Clip {
                             id: "c1".into(),
@@ -334,6 +336,8 @@ M2   AX       -024.0          01:00:10:00
                 output_bus_id: None,
                 extra_output_bus_ids: Vec::new(),
                 send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
                 clips: vec![Clip {
                     id: format!("c_{id}"),
                     name: clip_name.into(),

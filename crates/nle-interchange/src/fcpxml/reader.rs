@@ -3,7 +3,7 @@ use super::audio::{
 };
 use super::time::{FcpTime, file_url_to_path, parse_frame_duration_to_fps};
 use nle_core::{
-    AlphaMode, AudioBus, BlendMode, Clip, ClipSourceKind, ColorConfig, DataLevels, EffectCategory,
+    AlphaMode, AudioBus, BlendMode, Clip, ClipSourceKind, ColorConfig, CornerPin, DataLevels, EffectCategory,
     EffectInstance, EffectParameter, LumetriData, Marker, MarkerScope, MaskBlendMode, MaskGeometry,
     MaskKeyframe, MaskLayer, MediaAsset, MediaKind, MotionTransform, NleError, NleFormat,
     NleResult, PointKeyframe, Project, ProjectBin, ProjectReader, Rational, RetimeInterpolation,
@@ -714,6 +714,8 @@ impl ParseContext {
                 output_bus_id: None,
                 extra_output_bus_ids: Vec::new(),
                 send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
                 clips: v_clips,
                 transitions: Vec::new(),
                 markers: Vec::new(),
@@ -1278,6 +1280,8 @@ impl ParseContext {
                 pitch_semitones: 0.0,
                 fade_in_frames: adj.video_fade_in_frames,
                 fade_out_frames: adj.video_fade_out_frames,
+                fade_in_curve: None,
+                fade_out_curve: None,
                 lumetri_effects: adj.lumetri_effects,
                 effects: video_effects,
                 markers: Vec::new(),
@@ -1505,6 +1509,8 @@ impl ParseContext {
                         pitch_semitones: 0.0,
                         fade_in_frames: fade_in,
                         fade_out_frames: fade_out,
+                        fade_in_curve: None,
+                        fade_out_curve: None,
                         lumetri_effects: Vec::new(),
                         effects: comp_fx,
                         markers: Vec::new(),
@@ -1610,6 +1616,8 @@ impl ParseContext {
                     pitch_semitones: 0.0,
                     fade_in_frames: adj.audio_fade_in_frames,
                     fade_out_frames: adj.audio_fade_out_frames,
+                    fade_in_curve: None,
+                    fade_out_curve: None,
                     lumetri_effects: Vec::new(),
                     effects: audio_effects,
                     markers: Vec::new(),
@@ -1826,6 +1834,8 @@ impl ParseContext {
                         blend_mode: adj.blend_mode,
                         fade_in_frames: adj.video_fade_in_frames,
                         fade_out_frames: adj.video_fade_out_frames,
+                        fade_in_curve: None,
+                        fade_out_curve: None,
                         lumetri_effects: adj.lumetri_effects,
                         effects: adj.effects,
                         ..Default::default()
@@ -1887,6 +1897,8 @@ impl ParseContext {
                         blend_mode: adj.blend_mode,
                         fade_in_frames: adj.video_fade_in_frames,
                         fade_out_frames: adj.video_fade_out_frames,
+                        fade_in_curve: None,
+                        fade_out_curve: None,
                         lumetri_effects: adj.lumetri_effects,
                         effects: adj.effects,
                         ..Default::default()
@@ -2132,6 +2144,8 @@ impl ParseContext {
             pitch_semitones: 0.0,
             fade_in_frames,
             fade_out_frames,
+            fade_in_curve: None,
+            fade_out_curve: None,
             lumetri_effects: if is_video {
                 let mut lums = own.lumetri_effects;
                 if let Some(p) = parent_adj {
@@ -2345,6 +2359,8 @@ impl ParseContext {
             pitch_semitones: 0.0,
             fade_in_frames: adj.video_fade_in_frames,
             fade_out_frames: adj.video_fade_out_frames,
+            fade_in_curve: None,
+            fade_out_curve: None,
             lumetri_effects: adj.lumetri_effects,
             effects: adj.effects,
             markers: Vec::new(),
@@ -2395,6 +2411,8 @@ impl ParseContext {
                 pitch_semitones: 0.0,
                 fade_in_frames: adj.audio_fade_in_frames,
                 fade_out_frames: adj.audio_fade_out_frames,
+                fade_in_curve: None,
+                fade_out_curve: None,
                 lumetri_effects: Vec::new(),
                 effects: Vec::new(),
                 markers: Vec::new(),
@@ -2589,6 +2607,8 @@ impl ParseContext {
             pitch_semitones: 0.0,
             fade_in_frames: adj.video_fade_in_frames,
             fade_out_frames: adj.video_fade_out_frames,
+            fade_in_curve: None,
+            fade_out_curve: None,
             lumetri_effects: adj.lumetri_effects,
             effects: adj.effects,
             markers: Vec::new(),
@@ -2639,6 +2659,8 @@ impl ParseContext {
                 pitch_semitones: 0.0,
                 fade_in_frames: adj.audio_fade_in_frames,
                 fade_out_frames: adj.audio_fade_out_frames,
+                fade_in_curve: None,
+                fade_out_curve: None,
                 lumetri_effects: Vec::new(),
                 effects: Vec::new(),
                 markers: Vec::new(),
@@ -3008,6 +3030,33 @@ impl ParseContext {
 
         for child in node.children().filter(|n| n.is_element()) {
             match child.tag_name().name() {
+                "adjust-corners" => {
+                    let tl = child
+                        .attribute("topLeft")
+                        .and_then(parse_f64_pair)
+                        .unwrap_or((0.0, 0.0));
+                    let tr = child
+                        .attribute("topRight")
+                        .and_then(parse_f64_pair)
+                        .unwrap_or((0.0, 0.0));
+                    let bl = child
+                        .attribute("botLeft")
+                        .and_then(parse_f64_pair)
+                        .unwrap_or((0.0, 0.0));
+                    let br = child
+                        .attribute("botRight")
+                        .and_then(parse_f64_pair)
+                        .unwrap_or((0.0, 0.0));
+                    let cp = CornerPin {
+                        top_left: tl,
+                        top_right: tr,
+                        bot_left: bl,
+                        bot_right: br,
+                    };
+                    if !cp.is_identity() {
+                        motion.corner_pin = Some(cp);
+                    }
+                }
                 "adjust-conform" => {
                     explicit_conform = true;
                     conform_mode = match child.attribute("type").unwrap_or("fit") {
@@ -3841,6 +3890,8 @@ impl TrackBuilder {
                 output_bus_id: None,
                 extra_output_bus_ids: Vec::new(),
                 send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
                 clips: Vec::new(),
                 transitions: Vec::new(),
                 markers: Vec::new(),

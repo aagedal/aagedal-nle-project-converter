@@ -2033,6 +2033,21 @@ fn write_clip_element(
             xml.push_str(&format!("{cpad}</adjust-crop>\n"));
         }
 
+        // 2b. Corner Pin (<adjust-corners>)
+        if let Some(cp) = m.corner_pin.filter(|c| !c.is_identity()) {
+            xml.push_str(&format!(
+                "{cpad}<adjust-corners botLeft=\"{:.6} {:.6}\" topLeft=\"{:.6} {:.6}\" topRight=\"{:.6} {:.6}\" botRight=\"{:.6} {:.6}\"/>\n",
+                cp.bot_left.0,
+                cp.bot_left.1,
+                cp.top_left.0,
+                cp.top_left.1,
+                cp.top_right.0,
+                cp.top_right.1,
+                cp.bot_right.0,
+                cp.bot_right.1,
+            ));
+        }
+
         // 3. Transform (<adjust-transform>)
         // Final Cut Pro defaults to Spatial Conform = Fit (scale="1 1" fits source into sequence),
         // whereas canonical MotionTransform.scale uses Premiere pixel-native percent (e.g. 50% fits

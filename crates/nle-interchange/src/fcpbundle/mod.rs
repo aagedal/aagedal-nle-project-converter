@@ -107,7 +107,7 @@ pub fn read_fcpbundle_file(path: &Path) -> NleResult<Project> {
 
         let event_db_path = event_dir.join("CurrentVersion.fcpevent");
         let (event_assets, event_containers) =
-            read_event_assets_and_containers(&event_db_path, event_dir)?;
+            read_event_assets_and_containers(&event_db_path, event_dir, &role_map)?;
         let mut bin_media_paths = Vec::new();
         for a in event_assets {
             if !a.path.is_empty() && !bin_media_paths.contains(&a.path) {
@@ -168,9 +168,12 @@ pub fn read_fcpbundle_file(path: &Path) -> NleResult<Project> {
                 .and_then(|s| s.to_str())
                 .unwrap_or("Untitled");
             let proj_db_path = proj_dir.join("CurrentVersion.fcpevent");
-            if let Ok(extra_defs) =
-                read_standalone_subdir_containers(&proj_db_path, fallback_name, &assets_by_id)
-            {
+            if let Ok(extra_defs) = read_standalone_subdir_containers(
+                &proj_db_path,
+                fallback_name,
+                &assets_by_id,
+                &role_map,
+            ) {
                 for (keys, def) in extra_defs {
                     let sid = def.sequence().id.clone();
                     if !bin_seq_ids.contains(&sid) {
@@ -519,6 +522,7 @@ type EventAssetsAndContainers = (Vec<BundleAsset>, Vec<(Vec<String>, BundleConta
 fn read_event_assets_and_containers(
     event_db_path: &Path,
     event_dir: &Path,
+    role_map: &HashMap<String, String>,
 ) -> NleResult<EventAssetsAndContainers> {
     let graph = EventGraph::load(event_db_path)?;
 
@@ -652,7 +656,7 @@ fn read_event_assets_and_containers(
             .get("audioSourceCount")
             .and_then(PlistValue::as_i64)
             .unwrap_or(if has_audio { 1 } else { 0 })
-            .max(0) as u32;
+            .clamp(0, 64) as u32;
         let audio_sample_rate = pl
             .get("audioSampleRate")
             .and_then(PlistValue::as_f64)
@@ -674,13 +678,13 @@ fn read_event_assets_and_containers(
                         .get("FFMediaAudioSourceChannelCountKey")
                         .and_then(PlistValue::as_i64)
                         .unwrap_or(1)
-                        .clamp(1, 256) as u32;
+                        .clamp(1, 64) as u32;
                     (ord, k.as_str(), ch)
                 })
                 .collect();
             entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
-            for (_, _, ch) in entries {
-                total_audio_ch = total_audio_ch.saturating_add(ch);
+            for (_, _, ch) in entries.into_iter().take(64) {
+                total_audio_ch = total_audio_ch.saturating_add(ch).min(64);
                 audio_stream_channels.push(ch);
             }
         }
@@ -688,17 +692,17 @@ fn read_event_assets_and_containers(
             .get("audioChannelCount")
             .and_then(PlistValue::as_i64)
             .filter(|&c| c > 0)
-            .map(|c| c as u32);
+            .map(|c| c.clamp(1, 64) as u32);
         let audio_channels = if !has_audio {
             0
         } else if total_audio_ch > 0 {
-            total_audio_ch
+            total_audio_ch.min(64)
         } else if let Some(ch) = per_source_ch {
-            let srcs = audio_sources.max(1);
-            audio_stream_channels = vec![ch; srcs.min(32) as usize];
-            ch.saturating_mul(srcs)
+            let srcs = audio_sources.clamp(1, 64);
+            audio_stream_channels = vec![ch; srcs as usize];
+            ch.saturating_mul(srcs).min(64)
         } else {
-            let ch = audio_sources.max(2);
+            let ch = audio_sources.clamp(2, 64);
             audio_stream_channels = vec![ch];
             ch
         };
@@ -806,7 +810,7 @@ fn read_event_assets_and_containers(
 
     let local_assets: HashMap<String, BundleAsset> =
         out.iter().map(|a| (a.id.clone(), a.clone())).collect();
-    let containers = extract_graph_container_defs(&graph, None, &local_assets);
+    let containers = extract_graph_container_defs(&graph, None, &local_assets, role_map);
 
     Ok((out, containers))
 }
@@ -815,6 +819,7 @@ fn read_standalone_subdir_containers(
     db_path: &Path,
     fallback_name: &str,
     assets_by_id: &HashMap<String, BundleAsset>,
+    role_map: &HashMap<String, String>,
 ) -> NleResult<Vec<(Vec<String>, BundleContainerDef)>> {
     let graph = EventGraph::load(db_path)?;
     // Skip regular project timelines (`isProject == true`) here; those are read in pass 2.
@@ -833,6 +838,7 @@ fn read_standalone_subdir_containers(
         &graph,
         Some(fallback_name),
         assets_by_id,
+        role_map,
     ))
 }
 
@@ -842,6 +848,7 @@ fn extract_graph_container_defs(
     graph: &EventGraph,
     fallback_name: Option<&str>,
     assets_by_id: &HashMap<String, BundleAsset>,
+    role_map: &HashMap<String, String>,
 ) -> Vec<(Vec<String>, BundleContainerDef)> {
     let mut defs: Vec<(Vec<String>, BundleContainerDef)> = Vec::new();
     let mut consumed_pks: HashSet<i64> = HashSet::new();
@@ -1100,7 +1107,7 @@ fn extract_graph_container_defs(
             }
 
             let angle_start = rel_off.map(|off| tc_start + off).unwrap_or(tc_start);
-            let mut tb = BundleTrackBuilder::new(width, height, fps, tc_start, HashMap::new());
+            let mut tb = BundleTrackBuilder::new(width, height, fps, tc_start, role_map.clone());
             walk_bundle_spine_items(
                 graph,
                 apk,
@@ -1287,7 +1294,7 @@ fn extract_graph_container_defs(
             })
             .unwrap_or(FcpTime::ZERO);
 
-        let mut tb = BundleTrackBuilder::new(width, height, fps, tc_start, HashMap::new());
+        let mut tb = BundleTrackBuilder::new(width, height, fps, tc_start, role_map.clone());
         let mut markers = Vec::new();
         let mut extra_seqs = Vec::new();
         let mut next_id = 1usize;
@@ -1943,6 +1950,7 @@ fn parse_bundle_item(
             let stacks = graph.named_child_items(pk, "effectStack");
             let mut is_adjustment_clip = false;
             let mut is_solid_color = false;
+            let mut solid_motion_pk: Option<i64> = None;
             let mut title_motion_pk: Option<(i64, String)> = None;
             for &spk in &stacks {
                 for cpk in graph.named_child_items(spk, "customEffect") {
@@ -1967,6 +1975,9 @@ fn parse_bundle_item(
                         || eff_id.contains("Generators.localized/Solids")
                     {
                         is_solid_color = true;
+                        if solid_motion_pk.is_none() {
+                            solid_motion_pk = Some(cpk);
+                        }
                     } else if cnode.ztype == "FFMotionEffect"
                         && (eff_type == "effect.video.title"
                             || eff_id.contains("Titles.localized"))
@@ -2121,6 +2132,9 @@ fn parse_bundle_item(
                     MarkerScope::Clip,
                     &mut clip_markers,
                 );
+                let solid_color = solid_motion_pk
+                    .map(|mpk| extract_bundle_solid_color(graph, mpk))
+                    .unwrap_or_default();
                 let cid = format!("fcpb-solid-{}", *next_id);
                 *next_id += 1;
                 tb.place_video_clip(
@@ -2132,7 +2146,7 @@ fn parse_bundle_item(
                         media_path: String::new(),
                         media_kind: MediaKind::Video,
                         source_kind: ClipSourceKind::SolidColor,
-                        solid_color: Some(SolidColorData::default()),
+                        solid_color: Some(solid_color),
                         start_frame,
                         end_frame,
                         source_in_frame: 0,
@@ -2917,6 +2931,8 @@ fn parse_bundle_item(
             };
             let eff_speed_percent = if (conform_scale - 1.0).abs() > 1e-4
                 && retiming.speed_keyframes.is_empty()
+                && retiming.source_range_sec.is_none()
+                && retiming.freeze_hold_sec.is_none()
             {
                 retiming.speed_percent / conform_scale
             } else {
@@ -3220,8 +3236,9 @@ fn parse_bundle_item(
                     );
                     let (a_vol_db, a_vol_kfs) =
                         slice_db_curve(parent_vol_db, &parent_vol_kfs, a_tl_dur_sec);
+                    let clamped_audio_ch = audio_ch.clamp(1, 64);
                     let src_ch_pairs = map_fcp_src_channels(
-                        &(1..=audio_ch.max(1)).collect::<Vec<_>>(),
+                        &(1..=clamped_audio_ch).collect::<Vec<_>>(),
                         stream_channels,
                     );
                     let cid = format!("fcpb-clip-{}", *next_id);
@@ -3274,7 +3291,7 @@ fn parse_bundle_item(
                             markers: if emit_video { Vec::new() } else { clip_markers },
                             ..Default::default()
                         },
-                        audio_ch,
+                        clamped_audio_ch,
                         Some(clip_base_role.as_str()),
                     );
                 }
@@ -3696,6 +3713,7 @@ fn walk_bundle_anchored_items(
         return;
     }
     tb.walk_steps += 1;
+    let saved_last_video_slot = tb.last_video_slot;
     let anchored = graph.named_child_items(parent_pk, "anchoredItems");
     for child_pk in anchored {
         let Some(child) = graph.nodes.get(&child_pk) else {
@@ -3743,6 +3761,7 @@ fn walk_bundle_anchored_items(
             next_id,
         );
     }
+    tb.last_video_slot = saved_last_video_slot;
     tb.active_pks.remove(&parent_pk);
 }
 
@@ -6026,6 +6045,129 @@ fn extract_bundle_caption_text_and_style(
     (text, style)
 }
 
+fn extract_bundle_solid_color(graph: &EventGraph, motion_pk: i64) -> SolidColorData {
+    if let Some(node) = graph.nodes.get(&motion_pk)
+        && let Some(pl) = node.plist.as_ref()
+        && let Some(bytes) = pl.get("channelData").and_then(PlistValue::as_bytes)
+        && let Some(sc) = parse_ozml_solid_color(bytes)
+    {
+        return sc;
+    }
+    for vpk in graph.named_child_items(motion_pk, "effectValues") {
+        let Some(vnode) = graph.nodes.get(&vpk) else {
+            continue;
+        };
+        if vnode.ztype != "FFMotionEffectValue" {
+            continue;
+        }
+        if let Some(bytes) = vnode
+            .plist
+            .as_ref()
+            .and_then(|p| p.get("data"))
+            .and_then(PlistValue::as_bytes)
+            && let Some(sc) = parse_ozml_solid_color(bytes)
+        {
+            return sc;
+        }
+    }
+    SolidColorData::default()
+}
+
+fn parse_ozml_solid_color(xml_bytes: &[u8]) -> Option<SolidColorData> {
+    let xml = String::from_utf8_lossy(xml_bytes);
+    let cleaned = nle_core::strip_safe_xml_doctype(&xml).ok()?;
+    let doc = Document::parse_with_options(&cleaned, crate::SAFE_XML_OPTIONS).ok()?;
+
+    fn channel_val(p: roxmltree::Node<'_, '_>) -> Option<f64> {
+        let (static_v, kfs) = parse_ozml_curve_value_and_kfs(p);
+        if let Some(v) = static_v {
+            return Some(v);
+        }
+        if let Some(&(_, v)) = kfs.first() {
+            return Some(v);
+        }
+        let curve = p
+            .children()
+            .find(|n| n.is_element() && n.has_tag_name("curve"))?;
+        if let Some(kf_v) = curve
+            .descendants()
+            .find(|n| n.is_element() && n.has_tag_name("keyframe"))
+            .and_then(|kf| {
+                kf.children()
+                    .find(|n| n.is_element() && n.has_tag_name("value"))
+                    .and_then(|v| v.text())
+                    .or_else(|| kf.attribute("value"))
+            })
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+        {
+            return Some(kf_v);
+        }
+        curve
+            .attribute("default")
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+    }
+
+    let to_u8 = |v: f64| -> u8 { (v.clamp(0.0, 1.0) * 255.0).round() as u8 };
+
+    for param in doc
+        .descendants()
+        .filter(|n| n.is_element() && n.has_tag_name("parameter"))
+    {
+        let pname = param.attribute("name").unwrap_or("").trim();
+        if !pname.eq_ignore_ascii_case("Color") {
+            continue;
+        }
+        // 1. Standard Motion OZML Color parameter with Red / Green / Blue (/ Alpha) sub-parameters
+        let mut r: Option<f64> = None;
+        let mut g: Option<f64> = None;
+        let mut b: Option<f64> = None;
+        let mut a: Option<f64> = None;
+        for sub in param
+            .children()
+            .filter(|n| n.is_element() && n.has_tag_name("parameter"))
+        {
+            let sname = sub.attribute("name").unwrap_or("").trim();
+            if sname.eq_ignore_ascii_case("Red") {
+                r = channel_val(sub);
+            } else if sname.eq_ignore_ascii_case("Green") {
+                g = channel_val(sub);
+            } else if sname.eq_ignore_ascii_case("Blue") {
+                b = channel_val(sub);
+            } else if sname.eq_ignore_ascii_case("Alpha") {
+                a = channel_val(sub);
+            }
+        }
+        if let (Some(rv), Some(gv), Some(bv)) = (r, g, b) {
+            return Some(SolidColorData {
+                color_rgb: [to_u8(rv), to_u8(gv), to_u8(bv)],
+                alpha: a.unwrap_or(1.0).clamp(0.0, 1.0),
+            });
+        }
+        // 2. Direct whitespace-separated `"r g b [a]"` attribute on `<curve>` or `<parameter>`
+        let raw_vec = param
+            .children()
+            .find(|n| n.is_element() && n.has_tag_name("curve"))
+            .and_then(|c| c.attribute("value"))
+            .or_else(|| param.attribute("value"));
+        if let Some(raw) = raw_vec {
+            let nums: Vec<f64> = raw
+                .split_whitespace()
+                .filter_map(|s| s.parse::<f64>().ok())
+                .filter(|v| v.is_finite())
+                .collect();
+            if nums.len() >= 3 {
+                return Some(SolidColorData {
+                    color_rgb: [to_u8(nums[0]), to_u8(nums[1]), to_u8(nums[2])],
+                    alpha: nums.get(3).copied().unwrap_or(1.0).clamp(0.0, 1.0),
+                });
+            }
+        }
+    }
+    None
+}
+
 fn extract_bundle_title_data(
     graph: &EventGraph,
     motion_pk: i64,
@@ -7887,5 +8029,70 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fcpbundle_clamps_pathological_audio_channel_counts() {
+        let dir = std::env::temp_dir().join(format!(
+            "nle_fcpbundle_audio_clamp_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let bundle = dir.join("Clamp.fcpbundle");
+        let event_dir = bundle.join("Event1");
+        fs::create_dir_all(&event_dir).unwrap();
+
+        let mut ev = MockFcpEventDb::new();
+        ev.add_node(
+            "FFAsset",
+            "",
+            "asset-huge-ch",
+            Some(pdict(vec![
+                ("mediaIdentifier", PlistValue::String("HUGE_CH".into())),
+                ("displayName", PlistValue::String("HugeAudio".into())),
+                ("mediaRange", PlistValue::String("{(0/25),(100/25)}".into())),
+                ("hasAudio", PlistValue::Bool(true)),
+                ("audioSourceCount", PlistValue::Int(1_i64 << 32)),
+                ("audioChannelCount", PlistValue::Int(i64::MAX)),
+                ("audioSampleRate", PlistValue::Float(48000.0)),
+                ("videoFormatName", PlistValue::String("FFVideoFormat1080p25".into())),
+            ])),
+        );
+        ev.write_to(&event_dir.join("CurrentVersion.fcpevent"));
+
+        let project = read_fcpbundle_file(&bundle).expect("read fcpbundle with huge channel counts");
+        assert_eq!(project.media_assets.len(), 1);
+        let a = &project.media_assets[0];
+        assert!(a.audio_channels <= 64, "audio_channels must be clamped <= 64, got {}", a.audio_channels);
+        assert!(
+            a.audio_stream_channels.len() <= 64,
+            "audio_stream_channels len must be clamped <= 64, got {}",
+            a.audio_stream_channels.len()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_ozml_solid_color_reads_rgb_channels_and_vector_fallback() {
+        let ozml_rgb = br#"<?xml version="1.0" encoding="UTF-8"?>
+<ozml version="5.15">
+  <parameter name="Color" id="1">
+    <parameter name="Red" id="1"><curve type="1" default="0" value="1"/></parameter>
+    <parameter name="Green" id="2"><curve type="1" default="0" value="0.5"/></parameter>
+    <parameter name="Blue" id="3"><curve type="1" default="0" value="0.25"/></parameter>
+    <parameter name="Alpha" id="4"><curve type="1" default="1" value="0.75"/></parameter>
+  </parameter>
+</ozml>"#;
+        let sc = parse_ozml_solid_color(ozml_rgb).expect("parse RGB OZML solid color");
+        assert_eq!(sc.color_rgb, [255, 128, 64]);
+        assert!((sc.alpha - 0.75).abs() < 1e-6);
+
+        let ozml_vec = br#"<?xml version="1.0" encoding="UTF-8"?>
+<ozml version="5.15">
+  <parameter name="Color" id="1"><curve type="1" value="0 1 0.5 0.5"/></parameter>
+</ozml>"#;
+        let sc2 = parse_ozml_solid_color(ozml_vec).expect("parse vector OZML solid color");
+        assert_eq!(sc2.color_rgb, [0, 255, 128]);
+        assert!((sc2.alpha - 0.5).abs() < 1e-6);
     }
 }

@@ -1688,7 +1688,7 @@ fn parse_drx_primary_node(
         }
     }
 
-    if !data.has_primary_adjustments() {
+    if !data.has_primary_adjustments() && data.unmapped_controls.is_empty() {
         return None;
     }
 
@@ -2061,5 +2061,33 @@ mod tests {
             ofx_and_pw.is_empty(),
             "graded node Power Windows should attach to LumetriData without duplicating resolve.color.power_window, got: {ofx_and_pw:?}"
         );
+    }
+
+    #[test]
+    fn drx_rgb_mixer_only_node_preserves_unmapped_control_warning() {
+        let val_bytes = encode_protobuf(&[ProtoField {
+            number: 1,
+            value: ProtoValue::Fixed32(0.25_f32.to_le_bytes()),
+        }]);
+        let entry = encode_protobuf(&[
+            ProtoField::varint(1, DRX_RGB_MIXER_START_ID),
+            ProtoField::bytes(2, val_bytes),
+        ]);
+        let cont = encode_protobuf(&[ProtoField::bytes(3, entry)]);
+        let f6 = encode_protobuf(&[ProtoField::bytes(2, cont)]);
+        let corr = encode_protobuf(&[ProtoField::varint(1, 1), ProtoField::bytes(6, f6)]);
+        let f9 = encode_protobuf(&[ProtoField::bytes(1, corr)]);
+        let node = encode_protobuf(&[
+            ProtoField::varint(2, 1),
+            ProtoField::bytes(6, b"RGB Mixer Only".to_vec()),
+            ProtoField::bytes(9, f9),
+        ]);
+
+        let (idx, data) = parse_drx_primary_node(&node, 0, 25.0, 1920.0, 1080.0)
+            .expect("RGB-Mixer-only node must not be discarded");
+        assert_eq!(idx, 1);
+        assert_eq!(data.display_name, "RGB Mixer Only");
+        assert!(!data.has_primary_adjustments());
+        assert_eq!(data.unmapped_controls, vec!["RGB Mixer".to_string()]);
     }
 }

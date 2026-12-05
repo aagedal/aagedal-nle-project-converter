@@ -3075,57 +3075,6 @@ fn decode_effect_filters(
         out.pitch_semitones = total.clamp(-24.0, 24.0);
     }
 
-    // Bake Resolve Dynamic Zoom (`Filter 118`, Param 60 center + Param 61 rect size) into
-    // canonical Transform scale & position keyframes when the clip has no manual Transform curves.
-    if dz_size_kfs.len() >= 2 && dur_frames > 0 && fps.is_finite() && fps > 0.0 {
-        let s0 = dz_size_kfs[0].1;
-        let s1 = dz_size_kfs[dz_size_kfs.len() - 1].1;
-        if s0.is_finite() && s1.is_finite() && s0 > 0.01 && s1 > 0.01 {
-            let dur_sec = dur_frames as f64 / fps;
-            let scale0 = (100.0 / s0).clamp(1.0, 10000.0);
-            let scale1 = (100.0 / s1).clamp(1.0, 10000.0);
-            if out.motion.scale_keyframes.is_empty() && (scale0 - scale1).abs() > 1e-2 {
-                out.motion.scale = scale0;
-                out.motion.scale_keyframes = vec![
-                    ScalarKeyframe {
-                        time_sec: 0.0,
-                        value: scale0,
-                    },
-                    ScalarKeyframe {
-                        time_sec: dur_sec,
-                        value: scale1,
-                    },
-                ];
-                out.motion.has_keyframes = true;
-            }
-            if dz_center_kfs.len() >= 2 && out.motion.position_keyframes.is_empty() {
-                let (_, rx0, ry0) = dz_center_kfs[0];
-                let (_, rx1, ry1) = dz_center_kfs[dz_center_kfs.len() - 1];
-                let px0 = -rx0 / s0;
-                let py0 = -ry0 / s0;
-                let px1 = -rx1 / s1;
-                let py1 = -ry1 / s1;
-                if px0.abs() > 1e-4 || py0.abs() > 1e-4 || px1.abs() > 1e-4 || py1.abs() > 1e-4 {
-                    out.motion.position_x = px0;
-                    out.motion.position_y = py0;
-                    out.motion.position_keyframes = vec![
-                        PointKeyframe {
-                            time_sec: 0.0,
-                            x: px0,
-                            y: py0,
-                        },
-                        PointKeyframe {
-                            time_sec: dur_sec,
-                            x: px1,
-                            y: py1,
-                        },
-                    ];
-                    out.motion.has_keyframes = true;
-                }
-            }
-        }
-    }
-
     if !clip_eq_params.is_empty() {
         out.edit_ofx_effects.push(EffectInstance {
             id: "resolve-clip-eq".to_string(),
@@ -3200,6 +3149,79 @@ fn decode_effect_filters(
         }
         if merged.len() > 1 {
             out.motion.position_keyframes = merged;
+        }
+    }
+
+    // Bake Resolve Dynamic Zoom (`Filter 118`, Param 60 center + Param 61 rect size) into
+    // canonical Transform scale & position keyframes when the clip has no manual Transform curves.
+    if dz_size_kfs.len() >= 2 && dur_frames > 0 && fps.is_finite() && fps > 0.0 {
+        let s0 = dz_size_kfs[0].1;
+        let s1 = dz_size_kfs[dz_size_kfs.len() - 1].1;
+        if s0.is_finite() && s1.is_finite() && s0 > 0.01 && s1 > 0.01 {
+            let dur_sec = dur_frames as f64 / fps;
+            let scale0 = (100.0 / s0).clamp(1.0, 10000.0);
+            let scale1 = (100.0 / s1).clamp(1.0, 10000.0);
+            if zoom_x.is_none()
+                && zoom_y.is_none()
+                && out.motion.scale_keyframes.is_empty()
+                && out.motion.scale_y_keyframes.is_empty()
+            {
+                if (scale0 - scale1).abs() > 1e-2 {
+                    out.motion.scale = scale0;
+                    out.motion.scale_keyframes = vec![
+                        ScalarKeyframe {
+                            time_sec: 0.0,
+                            value: scale0,
+                        },
+                        ScalarKeyframe {
+                            time_sec: dur_sec,
+                            value: scale1,
+                        },
+                    ];
+                    out.motion.has_keyframes = true;
+                } else if (scale0 - 100.0).abs() > 1e-2 {
+                    out.motion.scale = scale0;
+                }
+            }
+            if dz_center_kfs.len() >= 2
+                && pan_kfs.is_empty()
+                && tilt_kfs.is_empty()
+                && out.motion.position_keyframes.is_empty()
+                && out.motion.position_x.abs() <= 1e-6
+                && out.motion.position_y.abs() <= 1e-6
+            {
+                let (_, rx0, ry0) = dz_center_kfs[0];
+                let (_, rx1, ry1) = dz_center_kfs[dz_center_kfs.len() - 1];
+                let px0 = -rx0 / s0;
+                let py0 = -ry0 / s0;
+                let px1 = -rx1 / s1;
+                let py1 = -ry1 / s1;
+                if px0.is_finite()
+                    && py0.is_finite()
+                    && px1.is_finite()
+                    && py1.is_finite()
+                    && (px0.abs() > 1e-4
+                        || py0.abs() > 1e-4
+                        || px1.abs() > 1e-4
+                        || py1.abs() > 1e-4)
+                {
+                    out.motion.position_x = px0;
+                    out.motion.position_y = py0;
+                    out.motion.position_keyframes = vec![
+                        PointKeyframe {
+                            time_sec: 0.0,
+                            x: px0,
+                            y: py0,
+                        },
+                        PointKeyframe {
+                            time_sec: dur_sec,
+                            x: px1,
+                            y: py1,
+                        },
+                    ];
+                    out.motion.has_keyframes = true;
+                }
+            }
         }
     }
 
@@ -3293,5 +3315,134 @@ mod tests {
         assert_eq!(parsed.volume_keyframes.len(), 2);
         assert!((parsed.volume_keyframes[0].value - (-3.5)).abs() < 1e-6);
         assert!((parsed.volume_keyframes[1].value - (-12.0)).abs() < 1e-6);
+    }
+
+    fn encode_test_f10_scalar(pts: &[(i32, f64)]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for &(frame, val) in pts {
+            body.extend_from_slice(&frame.to_le_bytes());
+            body.extend_from_slice(&0u16.to_le_bytes());
+            body.extend_from_slice(&0x000Cu16.to_le_bytes());
+            body.extend_from_slice(&val.to_le_bytes());
+        }
+        let mut out = (-(body.len() as i32) as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(&body);
+        out
+    }
+
+    fn encode_test_f10_point(pts: &[(i32, f64, f64)]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for &(frame, x, y) in pts {
+            body.extend_from_slice(&frame.to_le_bytes());
+            body.extend_from_slice(&0u16.to_le_bytes());
+            body.extend_from_slice(&0x0034u16.to_le_bytes());
+            body.extend_from_slice(&x.to_le_bytes());
+            body.extend_from_slice(&y.to_le_bytes());
+        }
+        let mut out = (-(body.len() as i32) as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(&body);
+        out
+    }
+
+    fn encode_test_static_f64_param(pid: u64, val: f64) -> Vec<u8> {
+        let kf = encode_protobuf(&[ProtoField {
+            number: 2,
+            value: ProtoValue::Fixed64(val.to_le_bytes()),
+        }]);
+        let curve = encode_protobuf(&[ProtoField::bytes(1, kf)]);
+        encode_protobuf(&[ProtoField::varint(1, pid), ProtoField::bytes(3, curve)])
+    }
+
+    #[test]
+    fn dynamic_zoom_does_not_clobber_manual_filter4_transform() {
+        // Filter 118 (Dynamic Zoom): size 1.0 -> 0.5 (100% -> 200%), center (0,0) -> (0.2, 0.1)
+        let dz_center = encode_protobuf(&[
+            ProtoField::varint(1, 60),
+            ProtoField::bytes(10, encode_test_f10_point(&[(0, 0.0, 0.0), (100, 0.2, 0.1)])),
+        ]);
+        let dz_size = encode_protobuf(&[
+            ProtoField::varint(1, 61),
+            ProtoField::bytes(10, encode_test_f10_scalar(&[(0, 1.0), (100, 0.5)])),
+        ]);
+        let f118 = encode_protobuf(&[
+            ProtoField::varint(1, 118),
+            ProtoField::bytes(9, dz_center),
+            ProtoField::bytes(9, dz_size),
+        ]);
+
+        // Case A: Manual Filter 4 animated ZoomX & Pan
+        let f4_anim = encode_protobuf(&[
+            ProtoField::varint(1, 4),
+            ProtoField::bytes(
+                9,
+                encode_protobuf(&[
+                    ProtoField::varint(1, 42),
+                    ProtoField::bytes(10, encode_test_f10_scalar(&[(0, 1.25), (100, 1.5)])),
+                ]),
+            ),
+            ProtoField::bytes(
+                9,
+                encode_protobuf(&[
+                    ProtoField::varint(1, 40),
+                    ProtoField::bytes(10, encode_test_f10_scalar(&[(0, -0.1), (100, 0.1)])),
+                ]),
+            ),
+        ]);
+        let hex_anim = encode_wrapper_hex(&encode_protobuf(&[
+            ProtoField::bytes(1, f4_anim),
+            ProtoField::bytes(1, f118.clone()),
+        ]));
+        let parsed_anim = decode_effect_filters(&hex_anim, 0, 100, Rational::FPS_25);
+        assert!((parsed_anim.motion.scale - 125.0).abs() < 1e-3);
+        assert_eq!(parsed_anim.motion.scale_keyframes.len(), 2);
+        assert!((parsed_anim.motion.scale_keyframes[1].value - 150.0).abs() < 1e-3);
+        assert_eq!(parsed_anim.motion.position_keyframes.len(), 2);
+        assert!((parsed_anim.motion.position_keyframes[0].x - (-0.1)).abs() < 1e-4);
+        assert!((parsed_anim.motion.position_keyframes[1].x - 0.1).abs() < 1e-4);
+
+        // Case B: Manual Filter 4 static ZoomX (1.4 -> 140%) & Pan (0.25)
+        let f4_static = encode_protobuf(&[
+            ProtoField::varint(1, 4),
+            ProtoField::bytes(9, encode_test_static_f64_param(42, 1.4)),
+            ProtoField::bytes(9, encode_test_static_f64_param(40, 0.25)),
+        ]);
+        let hex_static = encode_wrapper_hex(&encode_protobuf(&[
+            ProtoField::bytes(1, f4_static),
+            ProtoField::bytes(1, f118),
+        ]));
+        let parsed_static = decode_effect_filters(&hex_static, 0, 100, Rational::FPS_25);
+        assert!((parsed_static.motion.scale - 140.0).abs() < 1e-3);
+        assert!(parsed_static.motion.scale_keyframes.is_empty());
+        assert!((parsed_static.motion.position_x - 0.25).abs() < 1e-4);
+        assert!(parsed_static.motion.position_keyframes.is_empty());
+    }
+
+    #[test]
+    fn dynamic_zoom_pan_only_constant_zoom_preserves_scale() {
+        // Pan-only Dynamic Zoom at constant s0 == s1 == 0.5 (200% zoom)
+        let dz_center = encode_protobuf(&[
+            ProtoField::varint(1, 60),
+            ProtoField::bytes(
+                10,
+                encode_test_f10_point(&[(0, -0.1, 0.0), (100, 0.1, 0.0)]),
+            ),
+        ]);
+        let dz_size = encode_protobuf(&[
+            ProtoField::varint(1, 61),
+            ProtoField::bytes(10, encode_test_f10_scalar(&[(0, 0.5), (100, 0.5)])),
+        ]);
+        let f118 = encode_protobuf(&[
+            ProtoField::varint(1, 118),
+            ProtoField::bytes(9, dz_center),
+            ProtoField::bytes(9, dz_size),
+        ]);
+        let hex = encode_wrapper_hex(&encode_protobuf(&[ProtoField::bytes(1, f118)]));
+
+        let parsed = decode_effect_filters(&hex, 0, 100, Rational::FPS_25);
+        assert!((parsed.motion.scale - 200.0).abs() < 1e-3);
+        assert!(parsed.motion.scale_keyframes.is_empty());
+        assert_eq!(parsed.motion.position_keyframes.len(), 2);
+        assert!((parsed.motion.position_keyframes[0].x - 0.2).abs() < 1e-4);
+        assert!((parsed.motion.position_keyframes[1].x - (-0.2)).abs() < 1e-4);
     }
 }

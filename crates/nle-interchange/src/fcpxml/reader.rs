@@ -1098,6 +1098,7 @@ impl ParseContext {
         tb: &mut TrackBuilder,
         markers: &mut Vec<Marker>,
     ) {
+        let saved_last_video_slot = tb.last_video_slot;
         for child in parent.children().filter(|n| n.is_element()) {
             let Some(lane_str) = child.attribute("lane") else {
                 continue;
@@ -1116,6 +1117,7 @@ impl ParseContext {
                 self.parse_timeline_item(child, child_timeline_offset, lane, tb, markers);
             }
         }
+        tb.last_video_slot = saved_last_video_slot;
     }
 
     fn parse_asset_clip(
@@ -1165,6 +1167,9 @@ impl ParseContext {
             .filter(|&s| (s - 1.0).abs() > 1e-4)
             .unwrap_or(1.0);
 
+        let has_time_map = node
+            .children()
+            .any(|n| n.is_element() && n.has_tag_name("timeMap"));
         let (mut speed_percent, reversed, src_in_frame, mut src_out_frame, speed_keyframes) =
             parse_retiming_and_source_range(
                 node,
@@ -1173,7 +1178,7 @@ impl ParseContext {
                 asset.start,
                 asset_fmt.fps,
             );
-        if (conform_scale - 1.0).abs() > 1e-4 && speed_keyframes.is_empty() {
+        if (conform_scale - 1.0).abs() > 1e-4 && !has_time_map && speed_keyframes.is_empty() {
             speed_percent /= conform_scale;
             let conformed_src_dur =
                 ((dur_time.as_seconds() / conform_scale) * asset_fmt.fps.as_f64())
@@ -1314,7 +1319,10 @@ impl ParseContext {
             let audio_env_start_conf_sec = audio_env_start.as_seconds() * conform_scale;
             let audio_env_dur_sec = audio_env_dur.as_seconds().max(0.0);
             let audio_env_end_conf_sec = audio_env_start_conf_sec + audio_env_dur_sec;
-            let retime_speed = if speed_keyframes.is_empty() && (conform_scale - 1.0).abs() > 1e-4 {
+            let retime_speed = if !has_time_map
+                && speed_keyframes.is_empty()
+                && (conform_scale - 1.0).abs() > 1e-4
+            {
                 1.0
             } else if speed_percent.abs() > 1e-3 {
                 speed_percent / 100.0
@@ -3031,6 +3039,9 @@ impl ParseContext {
         for child in node.children().filter(|n| n.is_element()) {
             match child.tag_name().name() {
                 "adjust-corners" => {
+                    if child.attribute("enabled") == Some("0") {
+                        continue;
+                    }
                     let tl = child
                         .attribute("topLeft")
                         .and_then(parse_f64_pair)
@@ -4288,7 +4299,7 @@ where
         }
         raw_kfs.push((t.as_seconds(), v));
     }
-    let origin = resolve_kf_origin_sec(
+    let origin = resolve_unclamped_kf_origin_sec(
         raw_kfs.iter().map(|(t, _)| *t),
         clip_local_start.as_seconds(),
         clip_dur_sec,
@@ -4302,6 +4313,36 @@ where
         .collect();
     out.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
     out
+}
+
+fn resolve_unclamped_kf_origin_sec(
+    times: impl Iterator<Item = f64>,
+    expected_origin: f64,
+    clip_dur_sec: f64,
+) -> f64 {
+    let mut min_t = f64::INFINITY;
+    let mut max_t = f64::NEG_INFINITY;
+    for t in times {
+        min_t = min_t.min(t);
+        max_t = max_t.max(t);
+    }
+    if !min_t.is_finite() {
+        return expected_origin;
+    }
+    // For unclamped audio volume curves (sliced later by `slice_db_curve` /
+    // `compose_fcp_volume_curves`), keyframes slightly outside `[expected_origin,
+    // expected_origin + clip_dur_sec]` are trimmed-off pre/post-roll ramps and must NOT be
+    // shifted into `[0, clip_dur_sec]`. Only rebase when `expected_origin == 0.0` or when
+    // all keyframes live in an entirely different timecode epoch (> 600s away).
+    let outside_epoch =
+        max_t < expected_origin - 600.0 || min_t > expected_origin + clip_dur_sec + 600.0;
+    let missing_origin =
+        expected_origin.abs() < 1e-6 && (max_t < -0.5 || min_t > clip_dur_sec + 0.5);
+    if (outside_epoch || missing_origin) && (max_t - min_t) > 1e-4 {
+        min_t
+    } else {
+        expected_origin
+    }
 }
 
 fn parse_fcpxml_scalar_keyframes<F>(
@@ -4757,6 +4798,7 @@ fn parse_fcpxml_solid_color_data(node: Node<'_, '_>) -> SolidColorData {
             let nums: Vec<f64> = val
                 .split_whitespace()
                 .filter_map(|s| s.parse::<f64>().ok())
+                .filter(|v| v.is_finite())
                 .collect();
             if nums.len() >= 3 {
                 let to_u8 = |v: f64| -> u8 { (v.clamp(0.0, 1.0) * 255.0).round() as u8 };

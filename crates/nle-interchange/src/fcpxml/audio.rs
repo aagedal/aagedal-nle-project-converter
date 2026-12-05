@@ -1,5 +1,7 @@
 use nle_core::{AUDIO_SILENCE_DB, AudioBus, Clip, Rational, ScalarKeyframe, Track, TrackKind, Transition};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+const MAX_AUDIO_TRACKS: usize = 256;
 
 /// Evaluate a piecewise-linear scalar keyframe curve at `t` (clamped at endpoints).
 /// Returns `default_val` when `kfs` is empty.
@@ -493,7 +495,26 @@ impl FcpAudioTrackPool {
             }
         }
 
-        // 3. Allocate a new audio track slot
+        // 3. Enforce hard track cap to avoid unbounded slot growth on pathological inputs
+        if self.slots.len() >= MAX_AUDIO_TRACKS {
+            let target = self
+                .slots
+                .iter()
+                .position(|slot| {
+                    slot.channels == ch
+                        && match (&slot.role, &role) {
+                            (Some(sr), Some(r)) => sr.main_key == r.main_key,
+                            (None, None) => true,
+                            _ => false,
+                        }
+                })
+                .or_else(|| self.slots.iter().position(|slot| slot.channels == ch))
+                .unwrap_or(self.slots.len() - 1);
+            self.slots[target].clips.push(clip);
+            return;
+        }
+
+        // 4. Allocate a new audio track slot
         let role_order = match &role {
             Some(r) => self
                 .slots
@@ -612,6 +633,7 @@ impl FcpAudioTrackPool {
                 if !primary_slots.is_empty() {
                     matched_slots = primary_slots;
                 }
+                let cut_mid = (tr.start_frame + tr.end_frame) / 2;
                 for slot_idx in matched_slots {
                     let mut adj_tr = tr.clone();
                     if adj_tr.alignment == "center" {
@@ -619,27 +641,19 @@ impl FcpAudioTrackPool {
                         // ends at cut on track A, incoming clip starts at tr.start on track B), convert
                         // each track's copy to a clean head fade-in or tail fade-out instead of leaving
                         // a center transition overhanging past the clip boundary.
-                        let has_out = self.slots[slot_idx].clips.iter().any(|c| {
-                            (c.end_frame - (tr.start_frame + tr.end_frame) / 2).abs() <= 2
+                        let out_clip = self.slots[slot_idx].clips.iter().find(|c| {
+                            (c.end_frame - cut_mid).abs() <= 2
                                 || (c.end_frame - tr.end_frame).abs() <= 2
                         });
-                        let has_in = self.slots[slot_idx].clips.iter().any(|c| {
+                        let in_clip = self.slots[slot_idx].clips.iter().find(|c| {
                             (c.start_frame - tr.start_frame).abs() <= 2
-                                || (c.start_frame - (tr.start_frame + tr.end_frame) / 2).abs() <= 2
+                                || (c.start_frame - cut_mid).abs() <= 2
                         });
-                        if has_out && !has_in {
-                            if let Some(c) = self.slots[slot_idx].clips.iter().find(|c| {
-                                c.start_frame < tr.end_frame && tr.start_frame < c.end_frame
-                            }) {
-                                adj_tr.end_frame = c.end_frame.max(adj_tr.start_frame + 1);
-                            }
+                        if let (Some(c), None) = (out_clip, in_clip) {
+                            adj_tr.end_frame = c.end_frame.max(adj_tr.start_frame + 1);
                             adj_tr.alignment = "end".to_string();
-                        } else if has_in && !has_out {
-                            if let Some(c) = self.slots[slot_idx].clips.iter().find(|c| {
-                                c.start_frame < tr.end_frame && tr.start_frame < c.end_frame
-                            }) {
-                                adj_tr.start_frame = c.start_frame.min(adj_tr.end_frame - 1);
-                            }
+                        } else if let (None, Some(c)) = (out_clip, in_clip) {
+                            adj_tr.start_frame = c.start_frame.min(adj_tr.end_frame - 1);
                             adj_tr.alignment = "start".to_string();
                         }
                     }
@@ -709,7 +723,9 @@ impl FcpAudioTrackPool {
             || distinct_main_roles.iter().any(|(k, _, _)| k != "dialogue");
         let mut audio_buses: Vec<AudioBus> = Vec::new();
         let mut bus_id_by_role: HashMap<String, String> = HashMap::new();
+        let mut used_bus_ids: HashSet<String> = HashSet::new();
         if use_role_buses {
+            used_bus_ids.insert("bus-main".to_string());
             audio_buses.push(AudioBus {
                 id: "bus-main".to_string(),
                 name: "Main".to_string(),
@@ -723,7 +739,13 @@ impl FcpAudioTrackPool {
                     .chars()
                     .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
                     .collect();
-                let bid = format!("bus-role-{slug}");
+                let base_bid = format!("bus-role-{slug}");
+                let mut bid = base_bid.clone();
+                let mut suffix = 2usize;
+                while !used_bus_ids.insert(bid.clone()) {
+                    bid = format!("{base_bid}-{suffix}");
+                    suffix += 1;
+                }
                 bus_id_by_role.insert(main_key.clone(), bid.clone());
                 audio_buses.push(AudioBus {
                     id: bid,
@@ -737,6 +759,7 @@ impl FcpAudioTrackPool {
 
         // Generate clean, unique track names
         let mut name_counts: HashMap<String, usize> = HashMap::new();
+        let mut used_track_names: HashSet<String> = HashSet::new();
         let mut tracks: Vec<Track> = Vec::with_capacity(self.slots.len());
         for (i, mut slot) in self.slots.into_iter().enumerate() {
             slot.clips.sort_by_key(|c| c.start_frame);
@@ -750,12 +773,36 @@ impl FcpAudioTrackPool {
                         .unwrap_or_else(|| r.main_display.clone());
                     let count = name_counts.entry(base.clone()).or_insert(0);
                     *count += 1;
-                    if *count == 1 {
-                        base
+                    let candidate = if *count == 1 {
+                        base.clone()
                     } else if slot.channels == 1 {
-                        format!("{base} (Mono)")
+                        let mono_name = format!("{base} (Mono)");
+                        if !used_track_names.contains(&mono_name) {
+                            mono_name
+                        } else {
+                            let mut n = 2usize;
+                            while used_track_names.contains(&format!("{base} (Mono {n})")) {
+                                n += 1;
+                            }
+                            format!("{base} (Mono {n})")
+                        }
                     } else {
-                        format!("{base} ({})", *count)
+                        let mut n = *count;
+                        while used_track_names.contains(&format!("{base} ({n})")) {
+                            n += 1;
+                        }
+                        format!("{base} ({n})")
+                    };
+                    if used_track_names.insert(candidate.clone()) {
+                        candidate
+                    } else {
+                        let mut n = 2usize;
+                        let mut alt = format!("{base} ({n})");
+                        while !used_track_names.insert(alt.clone()) {
+                            n += 1;
+                            alt = format!("{base} ({n})");
+                        }
+                        alt
                     }
                 } else {
                     format!("A{}", i + 1)
@@ -808,6 +855,10 @@ fn main_role_priority(main_key: &str, fallback_order: usize) -> usize {
     }
 }
 
+fn sanitize_fcp_role_component(s: &str) -> String {
+    s.replace('.', "-").trim_matches(['-', ' ']).to_string()
+}
+
 /// Infer an FCPXML `role="..."` string from an IR track's name and optional parent bus name
 /// (e.g. track `"Music 2"` -> `"music.music-2"`, track `"Effects 1"` -> `"effects.effects-1"`,
 /// track `"Dialogue 3"` -> `"dialogue.dialogue-3"`), falling back to `"dialogue"` / `"dialogue.dialogue-{ch}"`.
@@ -826,13 +877,16 @@ pub fn infer_fcp_role_from_track(
         .trim();
     let lower = cleaned.to_ascii_lowercase();
 
-    // Match `"<role> <N>"` (e.g. `"music 4"`, `"dialogue 2"`, `"effects 1"`)
+    // Match `"<role> <N>"` (e.g. `"music 4"`, `"dialogue 2"`, `"effects 1"`, `"ambience 1"`)
     if let Some((head, tail)) = lower.rsplit_once(' ')
         && let Ok(n) = tail.parse::<u32>()
         && !head.is_empty()
-        && !head.starts_with('a')
+        && !matches!(head, "a" | "audio" | "track" | "aud")
     {
-        return format!("{head}.{head}-{n}");
+        let clean_head = sanitize_fcp_role_component(head);
+        if !clean_head.is_empty() {
+            return format!("{clean_head}.{clean_head}-{n}");
+        }
     }
     if matches!(lower.as_str(), "dialogue" | "music" | "effects") {
         return if multi_channel {
@@ -844,16 +898,132 @@ pub fn infer_fcp_role_from_track(
     if let Some(bus) = bus_name.map(str::trim).filter(|s| !s.is_empty()) {
         let bl = bus.to_ascii_lowercase();
         if !matches!(bl.as_str(), "main" | "master" | "main mix" | "bus 1") {
-            return if multi_channel {
-                format!("{bl}.{bl}-{ch_index}")
-            } else {
-                bl
-            };
+            let clean_bl = sanitize_fcp_role_component(&bl);
+            if !clean_bl.is_empty() {
+                return if multi_channel {
+                    format!("{clean_bl}.{clean_bl}-{ch_index}")
+                } else {
+                    clean_bl
+                };
+            }
         }
     }
     if multi_channel {
         format!("dialogue.dialogue-{ch_index}")
     } else {
         "dialogue".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_clip(id: &str, start: i64, end: i64) -> Clip {
+        Clip {
+            id: id.to_string(),
+            name: id.to_string(),
+            start_frame: start,
+            end_frame: end,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn infer_fcp_role_preserves_custom_a_roles_and_sanitizes_dots() {
+        assert_eq!(
+            infer_fcp_role_from_track("Ambience 1", None, 1, true),
+            "ambience.ambience-1"
+        );
+        assert_eq!(
+            infer_fcp_role_from_track("Atmos 2", None, 2, true),
+            "atmos.atmos-2"
+        );
+        assert_eq!(
+            infer_fcp_role_from_track("ADR 1", None, 1, false),
+            "adr.adr-1"
+        );
+        // Generic audio track names still fall back to dialogue
+        assert_eq!(
+            infer_fcp_role_from_track("Audio 1", None, 1, false),
+            "dialogue"
+        );
+        assert_eq!(
+            infer_fcp_role_from_track("A 2", None, 2, true),
+            "dialogue.dialogue-2"
+        );
+        assert_eq!(
+            infer_fcp_role_from_track("Track 1", None, 1, false),
+            "dialogue"
+        );
+        assert_eq!(
+            infer_fcp_role_from_track("Aud 3", None, 3, true),
+            "dialogue.dialogue-3"
+        );
+        // Dots inside track/bus names must not produce multi-dot FCPXML roles
+        assert_eq!(
+            infer_fcp_role_from_track("FX.Foley 2", None, 1, true),
+            "fx-foley.fx-foley-2"
+        );
+        assert_eq!(
+            infer_fcp_role_from_track("A1", Some("Mix.SFX"), 2, true),
+            "mix-sfx.mix-sfx-2"
+        );
+    }
+
+    #[test]
+    fn audio_track_pool_caps_slots_and_deduplicates_buses_and_mono_names() {
+        let mut pool = FcpAudioTrackPool::new();
+        // Overlapping clips exceeding MAX_AUDIO_TRACKS must not grow beyond the cap
+        for i in 0..(MAX_AUDIO_TRACKS + 20) {
+            pool.place_clip(0, dummy_clip(&format!("c{i}"), 0, 100), 1, Some("dialogue"));
+        }
+        let (tracks, _) = pool.finish();
+        assert_eq!(tracks.len(), MAX_AUDIO_TRACKS);
+
+        // Deduplicate colliding AudioBus.id slugs and 3+ mono track names
+        let mut pool2 = FcpAudioTrackPool::new();
+        pool2.place_clip(0, dummy_clip("m1", 0, 100), 1, Some("fx/1"));
+        pool2.place_clip(0, dummy_clip("m2", 0, 100), 1, Some("fx/1"));
+        pool2.place_clip(0, dummy_clip("m3", 0, 100), 1, Some("fx/1"));
+        pool2.place_clip(0, dummy_clip("m4", 0, 100), 1, Some("fx_1"));
+        let (tracks2, buses2) = pool2.finish();
+
+        let bus_ids: HashSet<&str> = buses2.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(bus_ids.len(), buses2.len(), "AudioBus ids must be unique: {buses2:?}");
+        assert!(bus_ids.contains("bus-role-fx-1"));
+        assert!(bus_ids.contains("bus-role-fx-1-2"));
+
+        let track_names: HashSet<&str> = tracks2.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(
+            track_names.len(),
+            tracks2.len(),
+            "Audio track names must be unique: {tracks2:?}"
+        );
+    }
+
+    #[test]
+    fn audio_track_pool_split_center_transition_clamps_matching_boundary_clip() {
+        let mut pool = FcpAudioTrackPool::new();
+        // Place the later clip first so naive overlap search would pick `later` (end=200)
+        // instead of the actual outgoing boundary clip `out` (end=100 = cut_mid).
+        pool.place_clip(0, dummy_clip("later", 105, 200), 2, Some("dialogue"));
+        pool.place_clip(0, dummy_clip("out", 0, 100), 2, Some("dialogue"));
+        pool.add_transition(
+            0,
+            Transition {
+                name: "Audio Crossfade".into(),
+                effect_id: "FFAudioTransition".into(),
+                start_frame: 90,
+                end_frame: 110,
+                alignment: "center".into(),
+                ..Default::default()
+            },
+        );
+        let (tracks, _) = pool.finish();
+        assert_eq!(tracks[0].transitions.len(), 1);
+        let tr = &tracks[0].transitions[0];
+        assert_eq!(tr.alignment, "end");
+        assert_eq!(tr.end_frame, 100);
     }
 }

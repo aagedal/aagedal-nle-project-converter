@@ -953,7 +953,18 @@ pub(crate) fn parse_node_windows(
                 let rx = lx * cos_r - ly * sin_r + pan;
                 let ry = lx * sin_r + ly * cos_r + tilt;
                 let (nx, ny) = px_to_norm(rx, ry, frame_w, frame_h);
-                corners[i] = (nx.clamp(-2.0, 3.0), ny.clamp(-2.0, 3.0));
+                corners[i] = (
+                    if nx.is_finite() {
+                        nx.clamp(-10.0, 10.0)
+                    } else {
+                        0.0
+                    },
+                    if ny.is_finite() {
+                        ny.clamp(-10.0, 10.0)
+                    } else {
+                        0.0
+                    },
+                );
             }
             raw_windows.push(RawResolveWindow {
                 layer: MaskLayer {

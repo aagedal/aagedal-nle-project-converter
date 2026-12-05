@@ -1175,10 +1175,13 @@ fn collect_ozml_params(xml_bytes: &[u8]) -> BTreeMap<String, String> {
         if let Some(v) = curve.attribute("value").filter(|s| !s.trim().is_empty()) {
             return Some(v.trim().to_string());
         }
-        // Keyframed OZML curve: `<curve><keyframe><value>...</value></keyframe></curve>`
+        // Keyframed OZML curve: `<curve><keypoint><value>...</value></keypoint></curve>`
+        // (also accept `<keyframe>` for legacy/synthetic payloads)
         curve
             .descendants()
-            .find(|n| n.is_element() && n.has_tag_name("keyframe"))
+            .find(|n| {
+                n.is_element() && (n.has_tag_name("keypoint") || n.has_tag_name("keyframe"))
+            })
             .and_then(|kf| {
                 kf.children()
                     .find(|n| n.is_element() && n.has_tag_name("value"))
@@ -1190,44 +1193,66 @@ fn collect_ozml_params(xml_bytes: &[u8]) -> BTreeMap<String, String> {
             .map(str::to_string)
     }
 
-    for param in doc
-        .descendants()
-        .filter(|n| n.is_element() && n.has_tag_name("parameter"))
-    {
-        let Some(id) = param.attribute("id").map(str::trim).filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        if let Some(dv) = param
-            .children()
-            .find(|n| n.is_element() && n.has_tag_name("dataValue"))
-            .and_then(|n| n.text())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            map.insert(id.to_string(), dv.to_string());
-            continue;
-        }
-        if let Some(val) = extract_curve_val(param) {
-            map.insert(id.to_string(), val);
-            continue;
-        }
-        // 2D Color Board channel: `<parameter id="2000..2003"><parameter name="X">...</parameter><parameter name="Y">...</parameter></parameter>`
-        let mut x_val: Option<String> = None;
-        let mut y_val: Option<String> = None;
-        for child in param
-            .children()
-            .filter(|n| n.is_element() && n.has_tag_name("parameter"))
-        {
-            match child.attribute("name") {
-                Some("X") => x_val = extract_curve_val(child),
-                Some("Y") => y_val = extract_curve_val(child),
-                _ => {}
+    fn walk_ozml_params(node: Node<'_, '_>, map: &mut BTreeMap<String, String>) {
+        for child in node.children().filter(|n| n.is_element()) {
+            if !child.has_tag_name("parameter") {
+                walk_ozml_params(child, map);
+                continue;
             }
-        }
-        if let (Some(x), Some(y)) = (x_val, y_val) {
-            map.insert(id.to_string(), format!("{x} {y}"));
+            if let Some(id) = child
+                .attribute("id")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(dv) = child
+                    .children()
+                    .find(|n| n.is_element() && n.has_tag_name("dataValue"))
+                    .and_then(|n| n.text())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    map.insert(id.to_string(), dv.to_string());
+                    continue;
+                }
+                if let Some(val) = extract_curve_val(child) {
+                    map.insert(id.to_string(), val);
+                    continue;
+                }
+                // 2D Color Board channel: `<parameter id="2000..2003"><parameter name="X" id="1">...</parameter><parameter name="Y" id="2">...</parameter></parameter>`
+                let mut x_val: Option<String> = None;
+                let mut y_val: Option<String> = None;
+                let mut has_xy_sub = false;
+                for sub in child
+                    .children()
+                    .filter(|n| n.is_element() && n.has_tag_name("parameter"))
+                {
+                    match sub.attribute("name") {
+                        Some("X") => {
+                            has_xy_sub = true;
+                            x_val = extract_curve_val(sub);
+                        }
+                        Some("Y") => {
+                            has_xy_sub = true;
+                            y_val = extract_curve_val(sub);
+                        }
+                        _ => {}
+                    }
+                }
+                if let (Some(x), Some(y)) = (x_val, y_val) {
+                    map.insert(id.to_string(), format!("{x} {y}"));
+                }
+                if has_xy_sub {
+                    // Never recurse into 2D X/Y sub-parameters so their local ids ("1"/"2")
+                    // cannot overwrite top-level parameter ids.
+                    continue;
+                }
+            }
+            // Recurse into legitimate container parameter folders (e.g. "Inside Correction").
+            walk_ozml_params(child, map);
         }
     }
+
+    walk_ozml_params(doc.root(), &mut map);
     map
 }
 
@@ -1442,5 +1467,22 @@ mod tests {
         let luma = &clum.curves.expect("curves").luma;
         assert_eq!(luma.len(), 3);
         assert!((luma[1].y - 0.65).abs() < 1e-4);
+    }
+
+    #[test]
+    fn ozml_parses_keypoint_and_does_not_overwrite_top_level_ids_with_xy_children() {
+        let ozml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<ozml version="5.15">
+  <parameter name="Exposure" id="1"><curve type="1"><keypoint><time>0 1 1 0</time><value>12.5</value></keypoint></curve></parameter>
+  <parameter name="Temp" id="2"><curve type="1" value="5500"/></parameter>
+  <parameter name="Global" id="2000">
+    <parameter name="X" id="1"><curve type="1"><keypoint><time>0 1 1 0</time><value>0.25</value></keypoint></curve></parameter>
+    <parameter name="Y" id="2"><curve type="1" value="-0.5"/></parameter>
+  </parameter>
+</ozml>"#;
+        let params = collect_ozml_params(ozml);
+        assert_eq!(params.get("1").map(String::as_str), Some("12.5"));
+        assert_eq!(params.get("2").map(String::as_str), Some("5500"));
+        assert_eq!(params.get("2000").map(String::as_str), Some("0.25 -0.5"));
     }
 }

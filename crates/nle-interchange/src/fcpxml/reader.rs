@@ -1,6 +1,9 @@
+use super::audio::{
+    FcpAudioTrackPool, compose_fcp_volume_curves, map_fcp_src_channels, slice_db_curve,
+};
 use super::time::{FcpTime, file_url_to_path, parse_frame_duration_to_fps};
 use nle_core::{
-    AlphaMode, BlendMode, Clip, ClipSourceKind, ColorConfig, DataLevels, EffectCategory,
+    AlphaMode, AudioBus, BlendMode, Clip, ClipSourceKind, ColorConfig, DataLevels, EffectCategory,
     EffectInstance, EffectParameter, LumetriData, Marker, MarkerScope, MaskBlendMode, MaskGeometry,
     MaskKeyframe, MaskLayer, MediaAsset, MediaKind, MotionTransform, NleError, NleFormat,
     NleResult, PointKeyframe, Project, ProjectBin, ProjectReader, Rational, RetimeInterpolation,
@@ -279,6 +282,7 @@ struct AssetInfo {
     start: FcpTime,
     duration: FcpTime,
     audio_channels: u32,
+    audio_stream_channels: Vec<u32>,
     audio_sample_rate: u32,
     metadata: BTreeMap<String, String>,
 }
@@ -306,7 +310,7 @@ impl AssetInfo {
             name: self.name.clone(),
             path: self.path.clone(),
             proxy_path: self.proxy_path.clone(),
-            audio_stream_channels: Vec::new(),
+            audio_stream_channels: self.audio_stream_channels.clone(),
             audio_track_mappings: Vec::new(),
             media_kind: self.media_kind,
             width: if self.has_video { fmt.width } else { 0 },
@@ -578,6 +582,11 @@ impl ParseContext {
         } else {
             0
         };
+        let audio_stream_channels = if has_audio {
+            vec![per_source_channels.max(1); audio_sources.min(32) as usize]
+        } else {
+            Vec::new()
+        };
         let audio_sample_rate = node
             .attribute("audioRate")
             .and_then(parse_audio_rate)
@@ -597,6 +606,7 @@ impl ParseContext {
             start,
             duration,
             audio_channels,
+            audio_stream_channels,
             audio_sample_rate,
             metadata,
         };
@@ -685,7 +695,7 @@ impl ParseContext {
 
             let mut tb = TrackBuilder::new(fmt.width, fmt.height, fmt.fps, tc_start);
             self.walk_spine_children(angle_node, tc_start, 0, &mut tb, &mut markers);
-            let (mut v_tracks, mut a_tracks, _) = tb.finish();
+            let (mut v_tracks, mut a_tracks, _, _) = tb.finish();
 
             let v_clips = if !v_tracks.is_empty() {
                 v_tracks.remove(0).clips
@@ -898,7 +908,7 @@ impl ParseContext {
             metadata.insert("interlaced".to_string(), "true".to_string());
         }
 
-        let (video_tracks, audio_tracks, subtitle_tracks) = tb.finish();
+        let (video_tracks, audio_tracks, subtitle_tracks, audio_buses) = tb.finish();
         let mut seq = Sequence {
             id: id.to_string(),
             name: name.to_string(),
@@ -913,7 +923,7 @@ impl ParseContext {
             video_tracks,
             audio_tracks,
             subtitle_tracks,
-            audio_buses: Vec::new(),
+            audio_buses,
             markers,
             metadata,
         };
@@ -937,6 +947,14 @@ impl ParseContext {
             spine_node.children().filter(|n| n.is_element()).collect();
         let is_secondary = spine_lane != 0;
         let mut cursor = spine_origin;
+        // Defer secondary-spine transitions until after the spine's clips have been placed so
+        // video transitions on a negative-lane secondary storyline (e.g. `<spine lane="-1">`
+        // holding an A/V clip whose video bumped to V2) attach to the actual video track!
+        let mut deferred_secondary_transitions: Vec<(Node<'_, '_>, FcpTime, &'static str)> =
+            Vec::new();
+        let prev_last_video_slot = tb.last_video_slot;
+        tb.last_video_slot = None;
+
         for (idx, child) in children.iter().copied().enumerate() {
             let tag = child.tag_name().name();
             if tag == "transition" {
@@ -949,19 +967,20 @@ impl ParseContext {
                     (true, false) => "end",
                     _ => "center",
                 };
-                self.parse_transition(
-                    child,
-                    cursor,
-                    if is_secondary {
-                        Some(spine_origin)
-                    } else {
-                        None
-                    },
-                    spine_lane,
-                    alignment,
-                    tb,
-                    markers,
-                );
+                if is_secondary {
+                    deferred_secondary_transitions.push((child, cursor, alignment));
+                } else {
+                    self.parse_transition(
+                        child,
+                        cursor,
+                        None,
+                        spine_lane,
+                        None,
+                        alignment,
+                        tb,
+                        markers,
+                    );
+                }
                 continue;
             }
             let elem_offset = match child.attribute("offset").and_then(FcpTime::parse) {
@@ -978,6 +997,20 @@ impl ParseContext {
             if elem_dur.num > 0 {
                 cursor = elem_offset + elem_dur;
             }
+        }
+        let spine_video_slot = tb.last_video_slot;
+        tb.last_video_slot = prev_last_video_slot.or(spine_video_slot);
+        for (tr_node, tr_cursor, alignment) in deferred_secondary_transitions {
+            self.parse_transition(
+                tr_node,
+                tr_cursor,
+                Some(spine_origin),
+                spine_lane,
+                spine_video_slot,
+                alignment,
+                tb,
+                markers,
+            );
         }
         tb.depth -= 1;
     }
@@ -1120,7 +1153,17 @@ impl ParseContext {
             .to_string();
         let enabled = node.attribute("enabled").map(|s| s != "0").unwrap_or(true);
 
-        let (speed_percent, reversed, src_in_frame, src_out_frame, speed_keyframes) =
+        let conform_scale = node
+            .children()
+            .find(|n| n.is_element() && n.has_tag_name("conform-rate"))
+            .filter(|cr| cr.attribute("scaleEnabled") != Some("0"))
+            .and_then(|cr| cr.attribute("srcFrameRate").and_then(|s| s.parse::<f64>().ok()))
+            .filter(|&sf| sf > 0.0 && tb.seq_fps.as_f64() > 0.0)
+            .map(|src_fps| src_fps / tb.seq_fps.as_f64())
+            .filter(|&s| (s - 1.0).abs() > 1e-4)
+            .unwrap_or(1.0);
+
+        let (mut speed_percent, reversed, src_in_frame, mut src_out_frame, speed_keyframes) =
             parse_retiming_and_source_range(
                 node,
                 local_start,
@@ -1128,6 +1171,14 @@ impl ParseContext {
                 asset.start,
                 asset_fmt.fps,
             );
+        if (conform_scale - 1.0).abs() > 1e-4 && speed_keyframes.is_empty() {
+            speed_percent /= conform_scale;
+            let conformed_src_dur =
+                ((dur_time.as_seconds() / conform_scale) * asset_fmt.fps.as_f64())
+                    .round()
+                    .max(1.0) as i64;
+            src_out_frame = src_in_frame + conformed_src_dur;
+        }
 
         let adj = self.parse_clip_adjustments_and_effects(
             node,
@@ -1241,6 +1292,7 @@ impl ParseContext {
             } else {
                 0
             };
+            let clip_audio_role = node.attribute("audioRole").or_else(|| node.attribute("role"));
             let audio_env_start = node
                 .attribute("audioStart")
                 .and_then(FcpTime::parse)
@@ -1249,14 +1301,34 @@ impl ParseContext {
                 .attribute("audioDuration")
                 .and_then(FcpTime::parse)
                 .unwrap_or(dur_time);
-            let speed = if speed_percent.abs() > 1e-3 {
+            // When `<conform-rate>` is active (e.g. 24fps in 25fps -> conform_scale = 0.96),
+            // `start` and `audioStart` are in unconformed media seconds while `duration`,
+            // `audioDuration`, `<audio-channel-source start/duration>`, and keyframe timestamps
+            // are in conformed timeline seconds (`media_sec * conform_scale`).
+            let local_start_conf_sec = local_start.as_seconds() * conform_scale;
+            let audio_env_start_conf_sec = audio_env_start.as_seconds() * conform_scale;
+            let audio_env_dur_sec = audio_env_dur.as_seconds().max(0.0);
+            let audio_env_end_conf_sec = audio_env_start_conf_sec + audio_env_dur_sec;
+            let retime_speed = if speed_keyframes.is_empty() && (conform_scale - 1.0).abs() > 1e-4 {
+                1.0
+            } else if speed_percent.abs() > 1e-3 {
                 speed_percent / 100.0
             } else {
                 1.0
             };
+            // Parent volume keyframes from `parse_clip_adjustments_and_effects` are relative to
+            // `local_start_conf_sec`; shift to `audio_env_start_conf_sec` for envelope-local composition.
+            let parent_vol_shift = local_start_conf_sec - audio_env_start_conf_sec;
+            let parent_env_vol_kfs: Vec<ScalarKeyframe> = adj
+                .volume_keyframes
+                .iter()
+                .map(|kf| ScalarKeyframe {
+                    time_sec: kf.time_sec + parent_vol_shift,
+                    value: kf.value,
+                })
+                .collect();
 
             if !audio_channel_sources.is_empty() {
-                let mut parent_audio_fx = Some(audio_effects);
                 for (idx, acs_node) in audio_channel_sources.iter().enumerate() {
                     let channels: Vec<u32> = acs_node
                         .attribute("srcCh")
@@ -1269,6 +1341,14 @@ impl ParseContext {
                         .unwrap_or_default();
                     let first_ch = channels.first().copied().unwrap_or((idx as u32) + 1);
                     let ch_width = (channels.len() as u32).max(1);
+                    let src_ch_pairs = map_fcp_src_channels(
+                        if channels.is_empty() {
+                            std::slice::from_ref(&first_ch)
+                        } else {
+                            &channels
+                        },
+                        &asset.audio_stream_channels,
+                    );
                     let acs_active = acs_node
                         .attribute("active")
                         .map(|s| s != "0")
@@ -1278,18 +1358,27 @@ impl ParseContext {
                         .map(|s| s != "0")
                         .unwrap_or(true);
                     let comp_enabled = enabled && acs_active && acs_enabled;
+                    let comp_role = acs_node.attribute("role").or(clip_audio_role);
 
-                    let comp_start = acs_node
-                        .attribute("start")
-                        .and_then(FcpTime::parse)
-                        .unwrap_or(audio_env_start);
-                    let comp_dur = acs_node
-                        .attribute("duration")
-                        .and_then(FcpTime::parse)
-                        .unwrap_or(audio_env_dur);
+                    let explicit_start = acs_node.attribute("start").and_then(FcpTime::parse);
+                    let explicit_dur = acs_node.attribute("duration").and_then(FcpTime::parse);
+                    let comp_start_conf_sec = explicit_start
+                        .map(FcpTime::as_seconds)
+                        .unwrap_or(audio_env_start_conf_sec);
+                    // In FCPXML, when `<audio-channel-source>` specifies `start` without `duration`,
+                    // the component runs until the parent audio envelope end (not `start + audioDuration`).
+                    let comp_dur_conf_sec = match explicit_dur {
+                        Some(d) => d.as_seconds().max(0.0),
+                        None => (audio_env_end_conf_sec - comp_start_conf_sec).max(0.0),
+                    };
+                    let comp_start_conf =
+                        FcpTime::new((comp_start_conf_sec * 720_000.0).round() as i128, 720_000);
+                    let comp_dur_conf =
+                        FcpTime::new((comp_dur_conf_sec * 720_000.0).round() as i128, 720_000);
+
                     let comp_tl_offset_sec = timeline_offset.as_seconds()
-                        + (comp_start.as_seconds() - local_start.as_seconds()) / speed;
-                    let comp_tl_dur_sec = (comp_dur.as_seconds() / speed).max(0.0);
+                        + (comp_start_conf_sec - local_start_conf_sec) / retime_speed;
+                    let comp_tl_dur_sec = (comp_dur_conf_sec / retime_speed).max(0.0);
                     let comp_start_frame = ((comp_tl_offset_sec - tb.tc_start.as_seconds())
                         * tb.seq_fps.as_f64())
                     .round()
@@ -1300,63 +1389,62 @@ impl ParseContext {
                     .round()
                     .max((comp_start_frame + 1) as f64)
                         as i64;
+
+                    let comp_unconf_start = FcpTime::new(
+                        ((comp_start_conf_sec / conform_scale) * 720_000.0).round() as i128,
+                        720_000,
+                    );
+                    let comp_unconf_dur = FcpTime::new(
+                        ((comp_dur_conf_sec / conform_scale) * 720_000.0).round() as i128,
+                        720_000,
+                    );
                     let (_, _, comp_src_in, comp_src_out, _) = parse_retiming_and_source_range(
                         node,
-                        comp_start,
-                        comp_dur,
+                        comp_unconf_start,
+                        comp_unconf_dur,
                         asset.start,
                         asset_fmt.fps,
                     );
 
                     let comp_adj = self.parse_clip_adjustments_and_effects(
                         *acs_node,
-                        comp_start,
-                        comp_dur,
+                        comp_start_conf,
+                        comp_dur_conf,
                         tb.seq_fps,
                         tb.seq_width,
                         tb.seq_height,
                         TrackKind::Audio,
                     );
-                    let has_own_vol = acs_node
-                        .children()
-                        .any(|n| n.is_element() && n.has_tag_name("adjust-volume"));
                     let has_own_pan = acs_node
                         .children()
                         .any(|n| n.is_element() && n.has_tag_name("adjust-panner"));
 
-                    let (vol_db, vol_kfs, fade_in, fade_out) = if has_own_vol {
-                        (
-                            comp_adj.volume_db,
-                            comp_adj.volume_keyframes,
-                            comp_adj.audio_fade_in_frames,
-                            comp_adj.audio_fade_out_frames,
-                        )
-                    } else {
-                        let shift = (local_start - comp_start).as_seconds();
-                        let kfs = adj
-                            .volume_keyframes
-                            .iter()
-                            .map(|kf| ScalarKeyframe {
-                                time_sec: kf.time_sec + shift,
-                                value: kf.value,
-                            })
-                            .collect();
-                        (
-                            adj.volume_db,
-                            kfs,
-                            adj.audio_fade_in_frames,
-                            adj.audio_fade_out_frames,
-                        )
-                    };
+                    // Compose parent clip `<adjust-volume>` (gain + keyframes + fades) additively
+                    // with this component's `<adjust-volume>`.
+                    let (vol_db, vol_kfs, fade_in, fade_out) = compose_fcp_volume_curves(
+                        adj.volume_db,
+                        &parent_env_vol_kfs,
+                        adj.audio_fade_in_frames,
+                        adj.audio_fade_out_frames,
+                        audio_env_start_conf_sec,
+                        audio_env_dur_sec,
+                        comp_adj.volume_db,
+                        &comp_adj.volume_keyframes,
+                        comp_adj.audio_fade_in_frames,
+                        comp_adj.audio_fade_out_frames,
+                        comp_start_conf_sec,
+                        comp_dur_conf_sec,
+                        tb.seq_fps,
+                    );
                     let (pan, pan_kfs) = if has_own_pan {
                         (comp_adj.pan, comp_adj.pan_keyframes)
                     } else {
-                        let shift = (local_start - comp_start).as_seconds();
+                        let shift = local_start_conf_sec - comp_start_conf_sec;
                         let kfs = adj
                             .pan_keyframes
                             .iter()
                             .map(|kf| ScalarKeyframe {
-                                time_sec: kf.time_sec + shift,
+                                time_sec: (kf.time_sec + shift).clamp(0.0, comp_dur_conf_sec),
                                 value: kf.value,
                             })
                             .collect();
@@ -1364,10 +1452,12 @@ impl ParseContext {
                     };
 
                     let mut comp_fx = comp_adj.effects;
-                    if comp_enabled
-                        && let Some(pf) = parent_audio_fx.take()
-                    {
-                        comp_fx.extend(pf);
+                    if comp_enabled {
+                        for pf in &audio_effects {
+                            if !comp_fx.iter().any(|e| e.match_name == pf.match_name) {
+                                comp_fx.push(pf.clone());
+                            }
+                        }
                     }
 
                     let a_clip = Clip {
@@ -1398,7 +1488,7 @@ impl ParseContext {
                         maintain_audio_pitch: None,
                         enabled: comp_enabled,
                         audio_channel: first_ch,
-                        audio_source_channels: Vec::new(),
+                        audio_source_channels: src_ch_pairs,
                         link_group_id: link_group_id.clone(),
                         label_name: None,
                         label_preset_index: None,
@@ -1418,12 +1508,12 @@ impl ParseContext {
                         markers: Vec::new(),
                         title_data: None,
                     };
-                    tb.place_audio_clip(pref_a + idx, a_clip, ch_width);
+                    tb.place_audio_clip(pref_a + idx, a_clip, ch_width, comp_role);
                 }
             } else {
                 let a_tl_offset_sec = timeline_offset.as_seconds()
-                    + (audio_env_start.as_seconds() - local_start.as_seconds()) / speed;
-                let a_tl_dur_sec = (audio_env_dur.as_seconds() / speed).max(0.0);
+                    + (audio_env_start_conf_sec - local_start_conf_sec) / retime_speed;
+                let a_tl_dur_sec = (audio_env_dur_sec / retime_speed).max(0.0);
                 let a_start_frame = if audio_env_start == local_start {
                     start_frame
                 } else {
@@ -1443,38 +1533,37 @@ impl ParseContext {
                     if audio_env_start == local_start && audio_env_dur == dur_time {
                         (src_in_frame, src_out_frame)
                     } else {
+                        let env_unconf_dur = FcpTime::new(
+                            ((audio_env_dur_sec / conform_scale) * 720_000.0).round() as i128,
+                            720_000,
+                        );
                         let (_, _, si, so, _) = parse_retiming_and_source_range(
                             node,
                             audio_env_start,
-                            audio_env_dur,
+                            env_unconf_dur,
                             asset.start,
                             asset_fmt.fps,
                         );
                         (si, so)
                     };
-                let kf_shift = (local_start - audio_env_start).as_seconds();
-                let vol_kfs = if kf_shift.abs() > 1e-6 {
-                    adj.volume_keyframes
-                        .into_iter()
-                        .map(|kf| ScalarKeyframe {
-                            time_sec: kf.time_sec + kf_shift,
-                            value: kf.value,
-                        })
-                        .collect()
-                } else {
-                    adj.volume_keyframes
-                };
-                let pan_kfs = if kf_shift.abs() > 1e-6 {
+                let (vol_db, vol_kfs) =
+                    slice_db_curve(adj.volume_db, &parent_env_vol_kfs, audio_env_dur_sec);
+                let pan_kfs = if parent_vol_shift.abs() > 1e-6 {
                     adj.pan_keyframes
                         .into_iter()
                         .map(|kf| ScalarKeyframe {
-                            time_sec: kf.time_sec + kf_shift,
+                            time_sec: (kf.time_sec + parent_vol_shift).clamp(0.0, audio_env_dur_sec),
                             value: kf.value,
                         })
                         .collect()
                 } else {
                     adj.pan_keyframes
                 };
+                let ch_width = asset.audio_channels.max(1);
+                let src_ch_pairs = map_fcp_src_channels(
+                    &(1..=ch_width).collect::<Vec<_>>(),
+                    &asset.audio_stream_channels,
+                );
                 let a_clip = Clip {
                     id: self.alloc_id("clip"),
                     name: clip_name,
@@ -1503,7 +1592,7 @@ impl ParseContext {
                     maintain_audio_pitch: None,
                     enabled,
                     audio_channel: 1,
-                    audio_source_channels: Vec::new(),
+                    audio_source_channels: src_ch_pairs,
                     link_group_id,
                     label_name: None,
                     label_preset_index: None,
@@ -1511,7 +1600,7 @@ impl ParseContext {
                     opacity: 100.0,
                     opacity_keyframes: Vec::new(),
                     blend_mode: BlendMode::Normal,
-                    volume_db: adj.volume_db,
+                    volume_db: vol_db,
                     volume_keyframes: vol_kfs,
                     pan: adj.pan,
                     pan_keyframes: pan_kfs,
@@ -1523,7 +1612,7 @@ impl ParseContext {
                     markers: Vec::new(),
                     title_data: None,
                 };
-                tb.place_audio_clip(pref_a, a_clip, asset.audio_channels.max(1));
+                tb.place_audio_clip(pref_a, a_clip, ch_width, clip_audio_role);
             }
         }
 
@@ -2000,7 +2089,33 @@ impl ParseContext {
             } else {
                 0
             };
-            tb.place_audio_clip(pref_a, clip, asset.audio_channels.max(1));
+            let bare_role = node.attribute("role").or_else(|| node.attribute("audioRole"));
+            let mut clip = clip;
+            let dur_sec = ((end_frame - start_frame).max(0) as f64) / tb.seq_fps.as_f64().max(1.0);
+            let (vdb, vkfs) = slice_db_curve(clip.volume_db, &clip.volume_keyframes, dur_sec);
+            clip.volume_db = vdb;
+            clip.volume_keyframes = vkfs;
+            let ch_w = node
+                .attribute("srcCh")
+                .map(|s| {
+                    s.split(',')
+                        .filter_map(|tok| tok.trim().parse::<u32>().ok())
+                        .filter(|&c| c > 0)
+                        .collect::<Vec<_>>()
+                })
+                .filter(|v| !v.is_empty());
+            let width = if let Some(ref chs) = ch_w {
+                clip.audio_channel = chs[0];
+                clip.audio_source_channels =
+                    map_fcp_src_channels(chs, &asset.audio_stream_channels);
+                chs.len() as u32
+            } else {
+                let w = asset.audio_channels.max(1);
+                clip.audio_source_channels =
+                    map_fcp_src_channels(&(1..=w).collect::<Vec<_>>(), &asset.audio_stream_channels);
+                w
+            };
+            tb.place_audio_clip(pref_a, clip, width, bare_role);
         }
 
         // Handle nested <audio> inside <video> (both un-laned and lane="-1" embedded audio in <clip><video><audio .../></video></clip>)
@@ -2172,6 +2287,8 @@ impl ParseContext {
         tb.place_video_clip(lane.max(0) as usize, v_clip);
 
         if has_audio {
+            let (vol_db, vol_kfs) =
+                slice_db_curve(adj.volume_db, &adj.volume_keyframes, dur_time.as_seconds());
             let a_clip = Clip {
                 id: self.alloc_id("clip"),
                 name: clip_name,
@@ -2204,8 +2321,8 @@ impl ParseContext {
                 opacity: 100.0,
                 opacity_keyframes: Vec::new(),
                 blend_mode: BlendMode::Normal,
-                volume_db: adj.volume_db,
-                volume_keyframes: adj.volume_keyframes,
+                volume_db: vol_db,
+                volume_keyframes: vol_kfs,
                 pan: adj.pan,
                 pan_keyframes: adj.pan_keyframes,
                 pitch_semitones: 0.0,
@@ -2216,7 +2333,8 @@ impl ParseContext {
                 markers: Vec::new(),
                 title_data: None,
             };
-            tb.place_audio_clip(0, a_clip, 2);
+            let role = node.attribute("audioRole").or_else(|| node.attribute("role"));
+            tb.place_audio_clip(0, a_clip, 2, role);
         }
 
         self.collect_item_markers(node, timeline_offset, local_start, tb, markers);
@@ -2411,6 +2529,8 @@ impl ParseContext {
         tb.place_video_clip(lane.max(0) as usize, v_clip);
 
         if emit_audio {
+            let (vol_db, vol_kfs) =
+                slice_db_curve(adj.volume_db, &adj.volume_keyframes, dur_time.as_seconds());
             let a_clip = Clip {
                 id: self.alloc_id("clip"),
                 name: clip_name,
@@ -2443,8 +2563,8 @@ impl ParseContext {
                 opacity: 100.0,
                 opacity_keyframes: Vec::new(),
                 blend_mode: BlendMode::Normal,
-                volume_db: adj.volume_db,
-                volume_keyframes: adj.volume_keyframes,
+                volume_db: vol_db,
+                volume_keyframes: vol_kfs,
                 pan: adj.pan,
                 pan_keyframes: adj.pan_keyframes,
                 pitch_semitones: 0.0,
@@ -2455,7 +2575,8 @@ impl ParseContext {
                 markers: Vec::new(),
                 title_data: None,
             };
-            tb.place_audio_clip(0, a_clip, 2);
+            let role = node.attribute("audioRole").or_else(|| node.attribute("role"));
+            tb.place_audio_clip(0, a_clip, 2, role);
         }
 
         self.collect_item_markers(node, timeline_offset, local_start, tb, markers);
@@ -2634,6 +2755,7 @@ impl ParseContext {
         fallback_offset: FcpTime,
         secondary_origin: Option<FcpTime>,
         lane: i32,
+        video_track_override: Option<usize>,
         alignment: &str,
         tb: &mut TrackBuilder,
         markers: &mut Vec<Marker>,
@@ -2669,7 +2791,7 @@ impl ParseContext {
 
         if let Some(vf) = video_filter {
             let (fx_name, fx_id) = self.resolve_effect_ref(vf, &tr_name);
-            let track_idx = lane.max(0) as usize;
+            let track_idx = video_track_override.unwrap_or_else(|| lane.max(0) as usize);
             tb.add_video_transition(
                 track_idx,
                 Transition {
@@ -2682,9 +2804,10 @@ impl ParseContext {
             );
         } else if audio_filter.is_none() {
             // Bare <transition name="Cross Dissolve" .../> without explicit filter child
-            if lane >= 0 {
+            if lane >= 0 || video_track_override.is_some() {
+                let track_idx = video_track_override.unwrap_or_else(|| lane.max(0) as usize);
                 tb.add_video_transition(
-                    lane as usize,
+                    track_idx,
                     Transition {
                         name: tr_name.clone(),
                         effect_id: tr_name.clone(),
@@ -3187,9 +3310,9 @@ impl ParseContext {
                             if pfo > 0 {
                                 audio_fade_out_frames = pfo;
                             }
-                            let kfs = parse_fcpxml_scalar_keyframes(
+                            let kfs = parse_fcpxml_scalar_keyframes_unclamped(
                                 param,
-                                clip_local_start,
+                                kf_local_start,
                                 clip_dur_sec,
                                 parse_fcpxml_db,
                             );
@@ -3286,6 +3409,26 @@ impl ParseContext {
                             id: "amount".to_string(),
                             name: "Amount".to_string(),
                             value: amt.to_string(),
+                            is_animated: false,
+                        }],
+                        masks: Vec::new(),
+                    });
+                }
+                "adjust-EQ" => {
+                    let mode = child.attribute("mode").unwrap_or("flat");
+                    effects.push(EffectInstance {
+                        id: self.alloc_id("fx"),
+                        match_name: "fcp.eq".to_string(),
+                        display_name: "EQ".to_string(),
+                        category: EffectCategory::Audio,
+                        media_kind: TrackKind::Audio,
+                        enabled: child.attribute("enabled").map(|s| s != "0").unwrap_or(true),
+                        is_intrinsic: false,
+                        is_animated: false,
+                        parameters: vec![EffectParameter {
+                            id: "mode".to_string(),
+                            name: "Preset".to_string(),
+                            value: mode.to_string(),
                             is_animated: false,
                         }],
                         masks: Vec::new(),
@@ -3563,8 +3706,9 @@ struct TrackBuilder {
     seq_fps: Rational,
     tc_start: FcpTime,
     video_tracks: Vec<Track>,
-    audio_tracks: Vec<Track>,
+    audio_pool: FcpAudioTrackPool,
     subtitle_tracks: BTreeMap<String, SubtitleTrack>,
+    last_video_slot: Option<usize>,
     depth: usize,
 }
 
@@ -3576,8 +3720,9 @@ impl TrackBuilder {
             seq_fps,
             tc_start,
             video_tracks: Vec::new(),
-            audio_tracks: Vec::new(),
+            audio_pool: FcpAudioTrackPool::new(),
             subtitle_tracks: BTreeMap::new(),
+            last_video_slot: None,
             depth: 0,
         }
     }
@@ -3632,31 +3777,7 @@ impl TrackBuilder {
         clamped
     }
 
-    fn ensure_audio_track(&mut self, idx: usize, channels: u32) -> usize {
-        let clamped = idx.min(256);
-        while self.audio_tracks.len() <= clamped {
-            let n = self.audio_tracks.len() + 1;
-            self.audio_tracks.push(Track {
-                index: n,
-                kind: TrackKind::Audio,
-                name: format!("A{n}"),
-                enabled: true,
-                locked: false,
-                muted: false,
-                solo: false,
-                audio_channels: channels.max(1),
-                output_bus_id: None,
-                extra_output_bus_ids: Vec::new(),
-                send_bus_ids: Vec::new(),
-                clips: Vec::new(),
-                transitions: Vec::new(),
-                markers: Vec::new(),
-            });
-        }
-        clamped
-    }
-
-    fn place_video_clip(&mut self, preferred_idx: usize, clip: Clip) {
+    fn place_video_clip(&mut self, preferred_idx: usize, clip: Clip) -> usize {
         let mut idx = preferred_idx.min(256);
         loop {
             let slot = self.ensure_video_track(idx);
@@ -3666,29 +3787,22 @@ impl TrackBuilder {
                 .any(|c| c.start_frame < clip.end_frame && clip.start_frame < c.end_frame);
             if !overlaps || slot >= 256 {
                 self.video_tracks[slot].clips.push(clip);
-                break;
+                self.last_video_slot = Some(slot);
+                return slot;
             }
             idx = slot + 1;
         }
     }
 
-    fn place_audio_clip(&mut self, preferred_idx: usize, clip: Clip, channels: u32) {
-        let mut idx = preferred_idx.min(256);
-        loop {
-            let slot = self.ensure_audio_track(idx, channels);
-            let overlaps = self.audio_tracks[slot]
-                .clips
-                .iter()
-                .any(|c| c.start_frame < clip.end_frame && clip.start_frame < c.end_frame);
-            if !overlaps || slot >= 256 {
-                if self.audio_tracks[slot].clips.is_empty() {
-                    self.audio_tracks[slot].audio_channels = channels.max(1);
-                }
-                self.audio_tracks[slot].clips.push(clip);
-                break;
-            }
-            idx = slot + 1;
-        }
+    fn place_audio_clip(
+        &mut self,
+        preferred_idx: usize,
+        clip: Clip,
+        channels: u32,
+        role: Option<&str>,
+    ) {
+        self.audio_pool
+            .place_clip(preferred_idx, clip, channels, role);
     }
 
     fn add_video_transition(&mut self, track_idx: usize, tr: Transition) {
@@ -3697,11 +3811,10 @@ impl TrackBuilder {
     }
 
     fn add_audio_transition(&mut self, track_idx: usize, tr: Transition) {
-        let idx = self.ensure_audio_track(track_idx, 2);
-        self.audio_tracks[idx].transitions.push(tr);
+        self.audio_pool.add_transition(track_idx, tr);
     }
 
-    fn finish(mut self) -> (Vec<Track>, Vec<Track>, Vec<SubtitleTrack>) {
+    fn finish(mut self) -> (Vec<Track>, Vec<Track>, Vec<SubtitleTrack>, Vec<AudioBus>) {
         if self.video_tracks.is_empty() {
             self.ensure_video_track(0);
         }
@@ -3711,18 +3824,13 @@ impl TrackBuilder {
             t.clips.sort_by_key(|c| c.start_frame);
             t.transitions.sort_by_key(|tr| tr.start_frame);
         }
-        for (i, t) in self.audio_tracks.iter_mut().enumerate() {
-            t.index = i + 1;
-            t.name = format!("A{}", i + 1);
-            t.clips.sort_by_key(|c| c.start_frame);
-            t.transitions.sort_by_key(|tr| tr.start_frame);
-        }
+        let (audio_tracks, audio_buses) = self.audio_pool.finish();
         let mut subs: Vec<SubtitleTrack> = self.subtitle_tracks.into_values().collect();
         for (i, st) in subs.iter_mut().enumerate() {
             st.index = i + 1;
             st.cues.sort_by_key(|c| c.start_frame);
         }
-        (self.video_tracks, self.audio_tracks, subs)
+        (self.video_tracks, audio_tracks, subs, audio_buses)
     }
 }
 
@@ -4024,6 +4132,53 @@ fn parse_fcpxml_fades(node: Node<'_, '_>, seq_fps: Rational) -> (i64, i64) {
         }
     }
     (fade_in, fade_out)
+}
+
+fn parse_fcpxml_scalar_keyframes_unclamped<F>(
+    param: Node<'_, '_>,
+    clip_local_start: FcpTime,
+    clip_dur_sec: f64,
+    parse_val: F,
+) -> Vec<ScalarKeyframe>
+where
+    F: Fn(&str) -> Option<f64>,
+{
+    let Some(kfa) = param
+        .children()
+        .find(|n| n.is_element() && n.has_tag_name("keyframeAnimation"))
+    else {
+        return Vec::new();
+    };
+    let mut raw_kfs: Vec<(f64, f64)> = Vec::new();
+    for kf in kfa
+        .children()
+        .filter(|n| n.is_element() && n.has_tag_name("keyframe"))
+    {
+        let Some(t) = kf.attribute("time").and_then(FcpTime::parse) else {
+            continue;
+        };
+        let Some(v) = kf.attribute("value").and_then(&parse_val) else {
+            continue;
+        };
+        if !v.is_finite() {
+            continue;
+        }
+        raw_kfs.push((t.as_seconds(), v));
+    }
+    let origin = resolve_kf_origin_sec(
+        raw_kfs.iter().map(|(t, _)| *t),
+        clip_local_start.as_seconds(),
+        clip_dur_sec,
+    );
+    let mut out: Vec<ScalarKeyframe> = raw_kfs
+        .into_iter()
+        .map(|(t, value)| ScalarKeyframe {
+            time_sec: t - origin,
+            value,
+        })
+        .collect();
+    out.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+    out
 }
 
 fn parse_fcpxml_scalar_keyframes<F>(

@@ -62,7 +62,7 @@ Legend: **R/W** = Read & Write · **R** = Read only · **W** = Write only · **P
 | Compound clips | R/W *(nested seq)* | R/W (`Sm2MpCompoundClip`) | R/W (`<ref-clip>`) | — | Flat on W | Flat on W | R (`Stack.1`) / Flat on W | Flat | R/W |
 | Multicam clips & active camera angle cuts | R/W (`IsMulticam`) | R/W (`Sm2MpMulticamClip`) | R/W (`<mc-clip>`) | — | Flat on W | Flat on W | Flat on W | Flat | Flat |
 | Optional flatten pass (`--flatten-nested` / GUI toggle) | Yes | Yes | Yes | Yes | Auto-flat | Auto-flat | Auto-flat | Auto-flat | Optional |
-| Video & audio transitions (Cross Dissolve, Dip, Constant Power/Gain, Exponential Fade) | R/W | R/W | R/W | R (`EFF2_BLEND_DISSOLVE` / `BLEND_AUDIO_DISSOLVE`) | R/W *(track & same-track mix)* | R/W | R/W | R/W | R/W |
+| Video & audio transitions (Cross Dissolve, Dip/Fade To Color, Wipe, Slide, Push, Constant Power/Gain, Exponential Fade, Audio Crossfade) | R/W | R/W | R/W | R (`EFF2_BLEND_DISSOLVE` / `BLEND_AUDIO_DISSOLVE`) | R/W *(track & same-track mix)* | R/W | R/W | R/W | R/W |
 | Video & audio clip fade handles (`fade_in_frames` / `fade_out_frames`) | R/W *(transition synthesis)* | R/W (Filters `72` / `124`) | R/W (`fadeIn`/`fadeOut`) | — | R/W (`fadein`/`fadeout`/`fade_*_black`) | R/W | R (`Resolve_OTIO` faders) | — | R (`Filler`↔`Transition`) |
 | Sequence, track & clip markers (name, comment, duration, color) | R/W (`DVAMarker`) | R/W (`LockableBlob`) | R/W | — | R/W *(guides & clip markers)* | R/W | R/W | R/W (`* LOC:` / Resolve pipe) | R/W (`EventMobSlot`) |
 | Clip label colors | R/W | R/W | — | — | — | R/W | — | R/W (`* RESOLVE COLOR:`) | — |
@@ -107,8 +107,8 @@ Legend: **R/W** = Read & Write · **R** = Read only · **W** = Write only · **P
 
 | Feature | Premiere Pro (`.prproj`) | DaVinci Resolve (`.drp`) | Final Cut Pro (`.fcpbundle` / `.fcpxml`) | Avid Media Composer (`.avp` / `.avb`) | Kdenlive (`.kdenlive`) | FCP7 XML (`.xml`) | OTIO / EDL / AAF |
 |---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
-| Mono, Stereo, 5.1 Surround & expanded per-channel layouts | R/W (`ChannelType`, `LAYOUT_51`, multi-mono MXF) | R/W (`SubType`, `VirtualAudioTracksBA`, `FLStudioModelBA`) | R/W (`audioComponentsLayoutMap` + `<audio-channel-source>`, J/L-cuts, per-ch active/vol/fades) | R (`PCMA` mono `A1..AN`) | R/W (`astream`/`audio_index` multi-mono) | R/W *(incl. multi-mono)* | Partial *(OTIO `Audio Type: Mono`, AAF multi-mono)* |
-| Multi-bus / Submix audio routing (direct outs & sends) | R/W (`AudioTrackGroup` / `SubMixTracks`) | R/W (Fairlight FlexBus Section `7` + sends/multi-outs) | — | — | — | — | — |
+| Mono, Stereo, 5.1 Surround & expanded per-channel layouts | R/W (`ChannelType`, `LAYOUT_51`, multi-mono MXF) | R/W (`SubType`, `VirtualAudioTracksBA`, `FLStudioModelBA`) | R/W (`audioComponentsLayoutMap` + `<audio-channel-source>`, J/L-cuts, role-grouped mono/stereo tracks, composite clip+component vol/fades) | R (`PCMA` mono `A1..AN`) | R/W (`astream`/`audio_index` multi-mono) | R/W *(incl. multi-mono)* | Partial *(OTIO `Audio Type: Mono`, AAF multi-mono)* |
+| Multi-bus / Submix audio routing (direct outs & sends) | R/W (`AudioTrackGroup` / `SubMixTracks`) | R/W (Fairlight FlexBus Section `7` + sends/multi-outs) | R/W *(FCP Audio Roles `Dialogue`/`Music`/`Effects`/custom ↔ Submix Buses)* | — | — | — | — |
 | Clip volume (dB, static & keyframed) | R/W (`Internal Volume Stereo/Mono/5.1`) | R/W (Filter `124` Param `95` incl. `0x020C` tension curves) | R/W (`<adjust-volume>`) | R (`PVOL` + `CTRL` keyframes) | R/W *(keyframed)* | R/W (`Audio Levels`) | R *(OTIO Fairlight volume, AAF `OPDEF_AUDIO_GAIN`)* |
 | Audio pan / balance (static & keyframed) | R/W (`AE.ADBE Panner`) | R/W (Filter `144` Param `96`) | R/W (`<adjust-panner>`) | R (`PVOL` pan) | R/W *(keyframed)* | R (`audiopan`) | — |
 | Audio pitch shift (semitones) | R/W (`AE.ADBE PitchShifter`) | R/W (Filter `134` Param `140`) | — | — | — | — | — |

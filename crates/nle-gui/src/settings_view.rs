@@ -6,11 +6,12 @@ use crate::settings::{AppSettings, AppSettingsGlobal, DefaultEffectPolicy};
 use crate::theme::{self, PillTone};
 use gpui_kit::{
     component::{
-        ActiveTheme as _, Icon, IconName, IndexPath, Sizable as _,
+        ActiveTheme as _, Icon, IconName, IndexPath, Selectable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         h_flex,
-        input::{Input, InputEvent, InputState},
+        input::{Enter, Escape, Input, InputEvent, InputState, MoveDown, MoveUp},
         kbd::Kbd,
+        scroll::ScrollableElement as _,
         select::{Select, SelectEvent, SelectItem, SelectState},
         switch::Switch,
         v_flex,
@@ -19,14 +20,112 @@ use gpui_kit::{
     *,
 };
 use nle_core::NleFormat;
-use nle_effects::{CrossNlePluginSummary, InstalledPluginRegistry};
+use nle_effects::{
+    CrossNlePluginSummary, CustomMappingRule, InstalledPluginRegistry, KnownNleItem, MappingAction,
+    known_items_for_nle,
+};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+static RULE_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_rule_id() -> String {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = RULE_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("rule-{ts}-{seq}")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CustomActionKind {
+    MapToEquivalent,
+    PlaceMarkerOnly,
+    Skip,
+}
+
+const MAPPING_SOURCE_NLES: &[(NleFormat, &str)] = &[
+    (NleFormat::PremierePro, "Adobe Premiere Pro"),
+    (NleFormat::DaVinciResolve, "DaVinci Resolve"),
+    (NleFormat::FinalCutPro, "Final Cut Pro"),
+    (NleFormat::AvidMediaComposer, "Avid Media Composer"),
+    (NleFormat::CapCut, "CapCut"),
+    (NleFormat::Kdenlive, "Kdenlive"),
+];
+
+const MAPPING_TARGET_NLES: &[(NleFormat, &str)] = &[
+    (NleFormat::DaVinciResolve, "DaVinci Resolve"),
+    (NleFormat::PremierePro, "Adobe Premiere Pro"),
+    (NleFormat::FinalCutPro, "Final Cut Pro"),
+];
+
+fn quick_target_transitions(target: NleFormat) -> &'static [&'static str] {
+    match target {
+        NleFormat::DaVinciResolve => &[
+            "Push",
+            "Push (Motion Blur)",
+            "Push Right (Motion Blur)",
+            "Slide",
+            "Slide (Motion Blur)",
+            "Slide Right (Motion Blur)",
+            "Edge Wipe",
+            "Cross Dissolve",
+            "Dip To Color Dissolve",
+            "Smooth Cut",
+            "Cross Fade +3DB",
+            "Cross Fade 0DB",
+        ],
+        NleFormat::PremierePro => &[
+            "Push",
+            "Slide",
+            "Wipe",
+            "Cross Dissolve",
+            "Dip to Black",
+            "Morph Cut",
+            "Constant Power",
+            "Constant Gain",
+        ],
+        NleFormat::FinalCutPro => &["Push", "Slide", "Wipe", "Cross Dissolve", "Fade To Color"],
+        _ => &["Cross Dissolve", "Push", "Slide", "Wipe"],
+    }
+}
+
+fn quick_target_effects(target: NleFormat) -> &'static [&'static str] {
+    match target {
+        NleFormat::DaVinciResolve => &[
+            "Gaussian Blur",
+            "Lens Blur",
+            "Sharpen",
+            "Stabilizer",
+            "Voice Isolation",
+            "Fairlight Track EQ",
+        ],
+        NleFormat::PremierePro => &[
+            "Gaussian Blur",
+            "Sharpen",
+            "Warp Stabilizer",
+            "Parametric Equalizer",
+            "Enhance Speech",
+        ],
+        NleFormat::FinalCutPro => &[
+            "Gaussian Blur",
+            "Sharpen",
+            "Stabilization",
+            "Voice Isolation",
+            "Channel EQ",
+        ],
+        _ => &["Gaussian Blur", "Sharpen", "Parametric EQ"],
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsSection {
     General,
     ConversionDefaults,
+    EffectMappings,
+    TransitionMappings,
     MediaRelinking,
     Plugins,
     Shortcuts,
@@ -45,6 +144,18 @@ impl SettingsSection {
             "Conversion Defaults",
             "Default checkboxes applied when opening projects",
             IconName::LayoutDashboard,
+        ),
+        (
+            Self::EffectMappings,
+            "Effect Mappings",
+            "Custom default mappings for video and audio effects across NLEs",
+            IconName::Settings,
+        ),
+        (
+            Self::TransitionMappings,
+            "Transition Mappings",
+            "Custom default mappings for video and audio transitions across NLEs",
+            IconName::RotateCw,
         ),
         (
             Self::MediaRelinking,
@@ -159,6 +270,23 @@ pub struct SettingsView {
     default_policy_select: Entity<SelectState<Vec<PolicyOption>>>,
     relink_from_input: Entity<InputState>,
     relink_to_input: Entity<InputState>,
+
+    // Custom Effect & Transition Mapping builder state
+    map_source_nle: NleFormat,
+    map_target_nle: NleFormat,
+    map_action_kind: CustomActionKind,
+    map_add_marker: bool,
+    map_source_select: Entity<SelectState<Vec<TargetOption>>>,
+    map_target_select: Entity<SelectState<Vec<TargetOption>>>,
+    map_source_input: Entity<InputState>,
+    map_target_input: Entity<InputState>,
+    map_note_input: Entity<InputState>,
+    map_catalog_search_input: Entity<InputState>,
+    map_source_suggest_idx: usize,
+    map_source_suggest_dismissed: bool,
+    map_target_suggest_idx: usize,
+    map_target_suggest_dismissed: bool,
+
     _subscriptions: Vec<Subscription>,
 }
 
@@ -206,6 +334,109 @@ impl SettingsView {
                 .placeholder("To prefix (e.g. /Volumes/RAID/Media)")
                 .default_value(initial.default_relink_to.clone())
         });
+
+        let map_source_items: Vec<TargetOption> = MAPPING_SOURCE_NLES
+            .iter()
+            .map(|&(format, label)| TargetOption { format, label })
+            .collect();
+        let map_source_select = cx.new(|cx| {
+            SelectState::new(
+                map_source_items,
+                Some(IndexPath::default().row(0)),
+                window,
+                cx,
+            )
+        });
+        let map_target_items: Vec<TargetOption> = MAPPING_TARGET_NLES
+            .iter()
+            .map(|&(format, label)| TargetOption { format, label })
+            .collect();
+        let map_target_select = cx.new(|cx| {
+            SelectState::new(
+                map_target_items,
+                Some(IndexPath::default().row(0)),
+                window,
+                cx,
+            )
+        });
+        let map_source_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Source name or match name (e.g. Whip or AE.Impact_Whip)")
+        });
+        let map_target_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Target transition or effect (e.g. Push, Slide, Smooth Cut)")
+        });
+        let map_note_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Optional reminder note (e.g. Enable Motion Blur in Inspector)")
+        });
+        let map_catalog_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Search known transitions or effects (e.g. whip, blur, wipe, eq)...")
+        });
+        let map_search_sub = cx.subscribe_in(
+            &map_catalog_search_input,
+            window,
+            |_this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
+        let map_source_input_sub = cx.subscribe_in(
+            &map_source_input,
+            window,
+            |this, _, event: &InputEvent, _, cx| match event {
+                InputEvent::Change => {
+                    this.map_source_suggest_idx = 0;
+                    this.map_source_suggest_dismissed = false;
+                    cx.notify();
+                }
+                InputEvent::Focus => {
+                    this.map_source_suggest_dismissed = false;
+                    cx.notify();
+                }
+                _ => {}
+            },
+        );
+        let map_target_input_sub = cx.subscribe_in(
+            &map_target_input,
+            window,
+            |this, _, event: &InputEvent, _, cx| match event {
+                InputEvent::Change => {
+                    this.map_target_suggest_idx = 0;
+                    this.map_target_suggest_dismissed = false;
+                    cx.notify();
+                }
+                InputEvent::Focus => {
+                    this.map_target_suggest_dismissed = false;
+                    cx.notify();
+                }
+                _ => {}
+            },
+        );
+
+        let map_source_sub = cx.subscribe_in(
+            &map_source_select,
+            window,
+            |this, _, event: &SelectEvent<Vec<TargetOption>>, _, cx| {
+                if let SelectEvent::Confirm(Some(fmt)) = event {
+                    this.map_source_nle = *fmt;
+                    cx.notify();
+                }
+            },
+        );
+        let map_target_sub = cx.subscribe_in(
+            &map_target_select,
+            window,
+            |this, _, event: &SelectEvent<Vec<TargetOption>>, _, cx| {
+                if let SelectEvent::Confirm(Some(fmt)) = event {
+                    this.map_target_nle = *fmt;
+                    cx.notify();
+                }
+            },
+        );
 
         let target_sub = cx.subscribe_in(
             &default_target_select,
@@ -274,7 +505,31 @@ impl SettingsView {
             default_policy_select,
             relink_from_input,
             relink_to_input,
-            _subscriptions: vec![target_sub, policy_sub, from_sub, to_sub],
+            map_source_nle: NleFormat::PremierePro,
+            map_target_nle: NleFormat::DaVinciResolve,
+            map_action_kind: CustomActionKind::MapToEquivalent,
+            map_add_marker: true,
+            map_source_select,
+            map_target_select,
+            map_source_input,
+            map_target_input,
+            map_note_input,
+            map_catalog_search_input,
+            map_source_suggest_idx: 0,
+            map_source_suggest_dismissed: false,
+            map_target_suggest_idx: 0,
+            map_target_suggest_dismissed: false,
+            _subscriptions: vec![
+                target_sub,
+                policy_sub,
+                from_sub,
+                to_sub,
+                map_source_sub,
+                map_target_sub,
+                map_search_sub,
+                map_source_input_sub,
+                map_target_input_sub,
+            ],
         }
     }
 
@@ -460,7 +715,7 @@ impl SettingsView {
             .child(div().flex_shrink_0().child(control))
     }
 
-    fn render_card(&self, title: &'static str, subtitle: Option<&'static str>) -> Div {
+    fn render_card(&self, title: impl Into<SharedString>, subtitle: Option<&'static str>) -> Div {
         v_flex()
             .w_full()
             .bg(rgb(theme::SURFACE))
@@ -479,7 +734,7 @@ impl SettingsView {
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(theme::TEXT))
-                            .child(title),
+                            .child(title.into()),
                     )
                     .when_some(subtitle, |col, sub| {
                         col.child(div().text_xs().text_color(rgb(theme::MUTED)).child(sub))
@@ -693,6 +948,1202 @@ impl SettingsView {
                     })),
             )),
         )
+    }
+
+    fn on_add_custom_mapping_rule(
+        &mut self,
+        is_transition: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let kind_word = if is_transition { "transition" } else { "effect" };
+        let source_pattern = self.map_source_input.read(cx).value().trim().to_string();
+        if source_pattern.is_empty() {
+            self.save_error = Some(if is_transition {
+                "Enter a source transition name (e.g. Whip or AE.Impact_Whip).".to_string()
+            } else {
+                "Enter a source effect name (e.g. Essential Sound or AE.ADBE Tint).".to_string()
+            });
+            cx.notify();
+            return;
+        }
+        let target_raw = self.map_target_input.read(cx).value().trim().to_string();
+        let note = self.map_note_input.read(cx).value().trim().to_string();
+        let action = match self.map_action_kind {
+            CustomActionKind::MapToEquivalent => {
+                if target_raw.is_empty() {
+                    self.save_error = Some(format!(
+                        "Enter a target {kind_word} equivalent name or choose Marker Only / Skip."
+                    ));
+                    cx.notify();
+                    return;
+                }
+                let display_name = if note.is_empty() {
+                    target_raw.clone()
+                } else {
+                    format!("{target_raw} ({note})")
+                };
+                MappingAction::MapToEquivalent {
+                    target_effect_id: target_raw.clone(),
+                    target_display_name: display_name,
+                    add_review_marker: self.map_add_marker,
+                }
+            }
+            CustomActionKind::PlaceMarkerOnly => MappingAction::PlaceMarkerOnly,
+            CustomActionKind::Skip => MappingAction::Skip,
+        };
+
+        let rule = CustomMappingRule {
+            id: next_rule_id(),
+            source_nle: self.map_source_nle,
+            target_nle: self.map_target_nle,
+            is_transition,
+            source_pattern: source_pattern.clone(),
+            action,
+            note,
+        };
+        self.save_error = None;
+        self.mutate_settings(cx, |s| s.upsert_custom_mapping_rule(rule));
+        self.map_source_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.map_target_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.map_note_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.save_feedback = Some(format!(
+            "Saved default {kind_word} mapping for '{source_pattern}' ({} → {}).",
+            self.map_source_nle.display_name(),
+            self.map_target_nle.display_name(),
+        ));
+        cx.notify();
+    }
+
+    fn compute_source_suggestions(
+        &self,
+        all_known: &[KnownNleItem],
+        cx: &App,
+    ) -> Vec<KnownNleItem> {
+        if self.map_source_suggest_dismissed {
+            return Vec::new();
+        }
+        let source_typed = self
+            .map_source_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        let source_exact = !source_typed.is_empty()
+            && all_known.iter().any(|item| {
+                item.display_name.eq_ignore_ascii_case(&source_typed)
+                    || item.match_pattern.eq_ignore_ascii_case(&source_typed)
+            });
+        if source_typed.is_empty() || source_exact {
+            return Vec::new();
+        }
+        all_known
+            .iter()
+            .filter(|item| {
+                item.display_name.to_ascii_lowercase().contains(&source_typed)
+                    || item.match_pattern.to_ascii_lowercase().contains(&source_typed)
+                    || item.kind_label.to_ascii_lowercase().contains(&source_typed)
+            })
+            .take(6)
+            .cloned()
+            .collect()
+    }
+
+    fn compute_target_suggestions(
+        &self,
+        is_transition: bool,
+        cx: &App,
+    ) -> Vec<(String, String)> {
+        if self.map_target_suggest_dismissed {
+            return Vec::new();
+        }
+        let quick_targets = if is_transition {
+            quick_target_transitions(self.map_target_nle)
+        } else {
+            quick_target_effects(self.map_target_nle)
+        };
+        let mut target_catalog_names: Vec<(String, String)> = Vec::new();
+        let mut seen_targets: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for &qt in quick_targets {
+            if seen_targets.insert(qt.to_ascii_lowercase()) {
+                target_catalog_names.push((
+                    qt.to_string(),
+                    if is_transition {
+                        "Quick Pick".to_string()
+                    } else {
+                        "Common".to_string()
+                    },
+                ));
+            }
+        }
+        for item in known_items_for_nle(self.map_target_nle, self.map_target_nle, is_transition) {
+            if seen_targets.insert(item.display_name.to_ascii_lowercase()) {
+                target_catalog_names.push((item.display_name, item.kind_label));
+            }
+        }
+        let target_typed = self
+            .map_target_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        let target_exact = !target_typed.is_empty()
+            && target_catalog_names
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case(&target_typed));
+        if target_typed.is_empty() || target_exact {
+            return Vec::new();
+        }
+        target_catalog_names
+            .into_iter()
+            .filter(|(name, kind)| {
+                name.to_ascii_lowercase().contains(&target_typed)
+                    || kind.to_ascii_lowercase().contains(&target_typed)
+            })
+            .take(6)
+            .collect()
+    }
+
+    fn apply_source_suggestion(
+        &mut self,
+        item: &KnownNleItem,
+        is_transition: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let val = if item.match_pattern.contains('.') {
+            item.match_pattern.clone()
+        } else {
+            item.display_name.clone()
+        };
+        self.map_source_input.update(cx, |inp, cx| {
+            inp.set_value(val, window, cx);
+        });
+        let existing_rule = cx
+            .global::<AppSettingsGlobal>()
+            .0
+            .custom_mapping_rules
+            .iter()
+            .rev()
+            .find(|r| {
+                r.source_nle == self.map_source_nle
+                    && r.target_nle == self.map_target_nle
+                    && r.is_transition == is_transition
+                    && r.matches_group(&item.match_pattern, &item.match_pattern, &item.display_name)
+            })
+            .cloned();
+        if let Some(rule) = existing_rule {
+            match rule.action {
+                MappingAction::MapToEquivalent {
+                    target_effect_id,
+                    add_review_marker,
+                    ..
+                } => {
+                    self.map_action_kind = CustomActionKind::MapToEquivalent;
+                    self.map_add_marker = add_review_marker;
+                    self.map_target_input.update(cx, |inp, cx| {
+                        inp.set_value(target_effect_id, window, cx);
+                    });
+                }
+                MappingAction::PlaceMarkerOnly => {
+                    self.map_action_kind = CustomActionKind::PlaceMarkerOnly;
+                }
+                MappingAction::Skip => {
+                    self.map_action_kind = CustomActionKind::Skip;
+                }
+                MappingAction::NativeConvert => {}
+            }
+            self.map_note_input.update(cx, |inp, cx| {
+                inp.set_value(rule.note, window, cx);
+            });
+        }
+        self.map_source_suggest_idx = 0;
+        self.map_source_suggest_dismissed = true;
+        self.save_error = None;
+        cx.notify();
+    }
+
+    fn apply_target_suggestion(
+        &mut self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.map_target_input.update(cx, |inp, cx| {
+            inp.set_value(name, window, cx);
+        });
+        self.map_target_suggest_idx = 0;
+        self.map_target_suggest_dismissed = true;
+        cx.notify();
+    }
+
+    fn render_mappings_section(
+        &self,
+        settings: &AppSettings,
+        is_transition: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let is_map_to = self.map_action_kind == CustomActionKind::MapToEquivalent;
+        let quick_targets = if is_transition {
+            quick_target_transitions(self.map_target_nle)
+        } else {
+            quick_target_effects(self.map_target_nle)
+        };
+        let (card_title, card_desc, source_label, target_kind_label, saved_title, empty_label) =
+            if is_transition {
+                (
+                    "Add Default Transition Mapping",
+                    "Map NLE-specific transitions automatically across conversions — e.g. Premiere \"Whip\" → Resolve \"Push\" with a reminder to enable Motion Blur.",
+                    "Source Transition Name or Match Name (e.g. Whip, AE.Impact_Whip, Zoom Blur)",
+                    "Transition",
+                    "Saved Default Transition Mappings",
+                    "No custom transition mappings yet.",
+                )
+            } else {
+                (
+                    "Add Default Effect Mapping",
+                    "Override built-in effect mappings or define defaults for app-exclusive effects and plugins across conversions.",
+                    "Source Effect Name or Match Name (e.g. Essential Sound, AE.ADBE Tint)",
+                    "Effect",
+                    "Saved Default Effect Mappings",
+                    "No custom effect mappings yet.",
+                )
+            };
+
+        let mono = cx.theme().mono_font_family.clone();
+        let all_known = known_items_for_nle(self.map_source_nle, self.map_target_nle, is_transition);
+        let source_suggestions = self.compute_source_suggestions(&all_known, cx);
+        let source_active_idx = if source_suggestions.is_empty() {
+            0
+        } else {
+            self.map_source_suggest_idx.min(source_suggestions.len() - 1)
+        };
+        let target_suggestions = self.compute_target_suggestions(is_transition, cx);
+        let target_active_idx = if target_suggestions.is_empty() {
+            0
+        } else {
+            self.map_target_suggest_idx.min(target_suggestions.len() - 1)
+        };
+
+        let builder_card = self
+            .render_card(card_title, Some(card_desc))
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap(px(12.))
+                    .pt(px(4.))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(150.))
+                                    .child(Select::new(&self.map_source_select).small()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::MUTED))
+                                    .child("→"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(150.))
+                                    .child(Select::new(&self.map_target_select).small()),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme::MUTED))
+                                    .child(source_label),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .capture_action(cx.listener(
+                                        move |this, _: &MoveDown, _, cx| {
+                                            let known = known_items_for_nle(
+                                                this.map_source_nle,
+                                                this.map_target_nle,
+                                                is_transition,
+                                            );
+                                            let suggestions =
+                                                this.compute_source_suggestions(&known, cx);
+                                            if suggestions.is_empty() {
+                                                return;
+                                            }
+                                            this.map_source_suggest_idx =
+                                                (this.map_source_suggest_idx + 1)
+                                                    % suggestions.len();
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                        },
+                                    ))
+                                    .capture_action(cx.listener(move |this, _: &MoveUp, _, cx| {
+                                        let known = known_items_for_nle(
+                                            this.map_source_nle,
+                                            this.map_target_nle,
+                                            is_transition,
+                                        );
+                                        let suggestions =
+                                            this.compute_source_suggestions(&known, cx);
+                                        if suggestions.is_empty() {
+                                            return;
+                                        }
+                                        this.map_source_suggest_idx =
+                                            if this.map_source_suggest_idx == 0 {
+                                                suggestions.len() - 1
+                                            } else {
+                                                this.map_source_suggest_idx - 1
+                                            };
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }))
+                                    .capture_action(cx.listener(
+                                        move |this, _: &Enter, window, cx| {
+                                            let known = known_items_for_nle(
+                                                this.map_source_nle,
+                                                this.map_target_nle,
+                                                is_transition,
+                                            );
+                                            let suggestions =
+                                                this.compute_source_suggestions(&known, cx);
+                                            if suggestions.is_empty() {
+                                                return;
+                                            }
+                                            let idx = this
+                                                .map_source_suggest_idx
+                                                .min(suggestions.len() - 1);
+                                            let picked = suggestions[idx].clone();
+                                            this.apply_source_suggestion(
+                                                &picked,
+                                                is_transition,
+                                                window,
+                                                cx,
+                                            );
+                                            cx.stop_propagation();
+                                        },
+                                    ))
+                                    .capture_action(cx.listener(
+                                        move |this, _: &Escape, _, cx| {
+                                            let known = known_items_for_nle(
+                                                this.map_source_nle,
+                                                this.map_target_nle,
+                                                is_transition,
+                                            );
+                                            if this
+                                                .compute_source_suggestions(&known, cx)
+                                                .is_empty()
+                                            {
+                                                return;
+                                            }
+                                            this.map_source_suggest_dismissed = true;
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                        },
+                                    ))
+                                    .child(Input::new(&self.map_source_input)),
+                            )
+                            .when(!source_suggestions.is_empty(), |col| {
+                                col.child(
+                                    v_flex()
+                                        .w_full()
+                                        .rounded(px(8.))
+                                        .bg(rgb(theme::SURFACE_2))
+                                        .border_1()
+                                        .border_color(theme::color_alpha(theme::ACCENT, 0.45))
+                                        .overflow_hidden()
+                                        .children(source_suggestions.into_iter().enumerate().map(
+                                            |(i, item)| {
+                                                let is_hi = i == source_active_idx;
+                                                let picked_item = item.clone();
+                                                let show_pat = !item
+                                                    .match_pattern
+                                                    .eq_ignore_ascii_case(&item.display_name);
+                                                let badge_text = item
+                                                    .builtin_target
+                                                    .as_ref()
+                                                    .map(|b| format!("Built-in → {b}"))
+                                                    .unwrap_or_else(|| "Unmapped".to_string());
+                                                let badge_tone = if item.builtin_target.is_some() {
+                                                    PillTone::Neutral
+                                                } else {
+                                                    PillTone::Amber
+                                                };
+                                                h_flex()
+                                                    .id(("src-suggest", i))
+                                                    .w_full()
+                                                    .px(px(10.))
+                                                    .py(px(6.))
+                                                    .gap(px(8.))
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .cursor_pointer()
+                                                    .when(i > 0, |row| {
+                                                        row.border_t_1()
+                                                            .border_color(rgb(theme::BORDER))
+                                                    })
+                                                    .when(is_hi, |row| {
+                                                        row.bg(theme::color_alpha(
+                                                            theme::ACCENT,
+                                                            0.22,
+                                                        ))
+                                                    })
+                                                    .hover(|s| s.bg(rgb(theme::SURFACE_HOVER)))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.apply_source_suggestion(
+                                                                &picked_item,
+                                                                is_transition,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        h_flex()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .items_center()
+                                                            .gap(px(6.))
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_weight(if is_hi {
+                                                                        FontWeight::SEMIBOLD
+                                                                    } else {
+                                                                        FontWeight::MEDIUM
+                                                                    })
+                                                                    .text_color(rgb(theme::TEXT))
+                                                                    .child(
+                                                                        item.display_name.clone(),
+                                                                    ),
+                                                            )
+                                                            .when(show_pat, |row| {
+                                                                row.child(
+                                                                    div()
+                                                                        .font_family(mono.clone())
+                                                                        .text_size(px(10.5))
+                                                                        .text_color(rgb(
+                                                                            theme::MUTED,
+                                                                        ))
+                                                                        .truncate()
+                                                                        .child(
+                                                                            item.match_pattern
+                                                                                .clone(),
+                                                                        ),
+                                                                )
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        h_flex()
+                                                            .flex_shrink_0()
+                                                            .items_center()
+                                                            .gap(px(6.))
+                                                            .child(theme::pill(
+                                                                badge_text, badge_tone,
+                                                            ))
+                                                            .when(is_hi, |row| {
+                                                                row.child(
+                                                                    div()
+                                                                        .text_size(px(10.5))
+                                                                        .text_color(rgb(
+                                                                            theme::ACCENT_TEXT,
+                                                                        ))
+                                                                        .child("↵"),
+                                                                )
+                                                            }),
+                                                    )
+                                            },
+                                        )),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme::MUTED))
+                                    .child("Default Action:"),
+                            )
+                            .child(
+                                Button::new("map-act-equiv")
+                                    .small()
+                                    .selected(
+                                        self.map_action_kind == CustomActionKind::MapToEquivalent,
+                                    )
+                                    .label("Map to Target Equivalent")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.map_action_kind = CustomActionKind::MapToEquivalent;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("map-act-marker")
+                                    .small()
+                                    .selected(
+                                        self.map_action_kind == CustomActionKind::PlaceMarkerOnly,
+                                    )
+                                    .label("Drop + Review Marker")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.map_action_kind = CustomActionKind::PlaceMarkerOnly;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("map-act-skip")
+                                    .small()
+                                    .selected(self.map_action_kind == CustomActionKind::Skip)
+                                    .label("Skip")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.map_action_kind = CustomActionKind::Skip;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .when(is_map_to, |col| {
+                        col.child(
+                            v_flex()
+                                .w_full()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(theme::MUTED))
+                                        .child(format!(
+                                            "Target {} {target_kind_label} Name",
+                                            self.map_target_nle.display_name()
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .capture_action(cx.listener(
+                                            move |this, _: &MoveDown, _, cx| {
+                                                let suggestions = this
+                                                    .compute_target_suggestions(is_transition, cx);
+                                                if suggestions.is_empty() {
+                                                    return;
+                                                }
+                                                this.map_target_suggest_idx =
+                                                    (this.map_target_suggest_idx + 1)
+                                                        % suggestions.len();
+                                                cx.stop_propagation();
+                                                cx.notify();
+                                            },
+                                        ))
+                                        .capture_action(cx.listener(
+                                            move |this, _: &MoveUp, _, cx| {
+                                                let suggestions = this
+                                                    .compute_target_suggestions(is_transition, cx);
+                                                if suggestions.is_empty() {
+                                                    return;
+                                                }
+                                                this.map_target_suggest_idx =
+                                                    if this.map_target_suggest_idx == 0 {
+                                                        suggestions.len() - 1
+                                                    } else {
+                                                        this.map_target_suggest_idx - 1
+                                                    };
+                                                cx.stop_propagation();
+                                                cx.notify();
+                                            },
+                                        ))
+                                        .capture_action(cx.listener(
+                                            move |this, _: &Enter, window, cx| {
+                                                let suggestions = this
+                                                    .compute_target_suggestions(is_transition, cx);
+                                                if suggestions.is_empty() {
+                                                    return;
+                                                }
+                                                let idx = this
+                                                    .map_target_suggest_idx
+                                                    .min(suggestions.len() - 1);
+                                                let picked = suggestions[idx].0.clone();
+                                                this.apply_target_suggestion(picked, window, cx);
+                                                cx.stop_propagation();
+                                            },
+                                        ))
+                                        .capture_action(cx.listener(
+                                            move |this, _: &Escape, _, cx| {
+                                                if this
+                                                    .compute_target_suggestions(is_transition, cx)
+                                                    .is_empty()
+                                                {
+                                                    return;
+                                                }
+                                                this.map_target_suggest_dismissed = true;
+                                                cx.stop_propagation();
+                                                cx.notify();
+                                            },
+                                        ))
+                                        .child(Input::new(&self.map_target_input)),
+                                )
+                                .when(!target_suggestions.is_empty(), |box_el| {
+                                    box_el.child(
+                                        v_flex()
+                                            .w_full()
+                                            .rounded(px(8.))
+                                            .bg(rgb(theme::SURFACE_2))
+                                            .border_1()
+                                            .border_color(theme::color_alpha(theme::ACCENT, 0.45))
+                                            .overflow_hidden()
+                                            .children(
+                                                target_suggestions.into_iter().enumerate().map(
+                                                    |(i, (name, kind))| {
+                                                        let is_hi = i == target_active_idx;
+                                                        let pick = name.clone();
+                                                        h_flex()
+                                                            .id(("tgt-suggest", i))
+                                                            .w_full()
+                                                            .px(px(10.))
+                                                            .py(px(6.))
+                                                            .gap(px(8.))
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .cursor_pointer()
+                                                            .when(i > 0, |row| {
+                                                                row.border_t_1().border_color(rgb(
+                                                                    theme::BORDER,
+                                                                ))
+                                                            })
+                                                            .when(is_hi, |row| {
+                                                                row.bg(theme::color_alpha(
+                                                                    theme::ACCENT,
+                                                                    0.22,
+                                                                ))
+                                                            })
+                                                            .hover(|s| {
+                                                                s.bg(rgb(theme::SURFACE_HOVER))
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.apply_target_suggestion(
+                                                                        pick.clone(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_weight(if is_hi {
+                                                                        FontWeight::SEMIBOLD
+                                                                    } else {
+                                                                        FontWeight::MEDIUM
+                                                                    })
+                                                                    .text_color(rgb(theme::TEXT))
+                                                                    .child(name),
+                                                            )
+                                                            .child(
+                                                                h_flex()
+                                                                    .flex_shrink_0()
+                                                                    .items_center()
+                                                                    .gap(px(6.))
+                                                                    .child(theme::pill(
+                                                                        kind,
+                                                                        PillTone::Neutral,
+                                                                    ))
+                                                                    .when(is_hi, |row| {
+                                                                        row.child(
+                                                                            div()
+                                                                                .text_size(px(10.5))
+                                                                                .text_color(rgb(
+                                                                                    theme::ACCENT_TEXT,
+                                                                                ))
+                                                                                .child("↵"),
+                                                                        )
+                                                                    }),
+                                                            )
+                                                    },
+                                                ),
+                                            ),
+                                    )
+                                })
+                                .when(!quick_targets.is_empty(), |box_el| {
+                                    box_el.child(
+                                        h_flex()
+                                            .w_full()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .text_color(rgb(theme::MUTED))
+                                                    .child("Quick pick:"),
+                                            )
+                                            .children(quick_targets.iter().enumerate().map(
+                                                |(i, &preset)| {
+                                                    Button::new(("quick-target", i))
+                                                        .xsmall()
+                                                        .label(preset)
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.map_target_input.update(
+                                                                    cx,
+                                                                    |inp, cx| {
+                                                                        inp.set_value(
+                                                                            preset, window, cx,
+                                                                        );
+                                                                    },
+                                                                );
+                                                            },
+                                                        ))
+                                                },
+                                            )),
+                                    )
+                                }),
+                        )
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(theme::MUTED))
+                                        .child("Optional Reminder Note (included in review marker)"),
+                                )
+                                .child(Input::new(&self.map_note_input)),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(theme::MUTED))
+                                        .child("Place a purple review marker on the timeline when mapped"),
+                                )
+                                .child(
+                                    Switch::new("map-add-marker")
+                                        .checked(self.map_add_marker)
+                                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                            this.map_add_marker = *checked;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_end()
+                            .pt(px(2.))
+                            .child(
+                                Button::new("map-add-rule-btn")
+                                    .primary()
+                                    .small()
+                                    .label(format!("Save Default {target_kind_label} Mapping"))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.on_add_custom_mapping_rule(is_transition, window, cx);
+                                    })),
+                            ),
+                    ),
+            );
+
+        let filtered_rules: Vec<&CustomMappingRule> = settings
+            .custom_mapping_rules
+            .iter()
+            .filter(|r| r.is_transition == is_transition)
+            .collect();
+
+        // Searchable catalog of known transitions/effects for the chosen Source → Target NLE pair
+        let search_query = self
+            .map_catalog_search_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        let filtered_known: Vec<_> = all_known
+            .iter()
+            .filter(|item| {
+                search_query.is_empty()
+                    || item.display_name.to_ascii_lowercase().contains(&search_query)
+                    || item.match_pattern.to_ascii_lowercase().contains(&search_query)
+                    || item.kind_label.to_ascii_lowercase().contains(&search_query)
+                    || item
+                        .builtin_target
+                        .as_deref()
+                        .is_some_and(|t| t.to_ascii_lowercase().contains(&search_query))
+            })
+            .collect();
+        let catalog_count_label = if search_query.is_empty() {
+            format!("{} known", all_known.len())
+        } else {
+            format!("{} of {} shown", filtered_known.len(), all_known.len())
+        };
+        let browse_title = format!(
+            "Known {} {} ({})",
+            self.map_source_nle.display_name(),
+            if is_transition {
+                "Transitions"
+            } else {
+                "Effects"
+            },
+            catalog_count_label
+        );
+        let browse_card = self
+            .render_card(
+                browse_title,
+                Some(
+                    "Search and click any item to populate the override form above (custom rules already saved appear in green).",
+                ),
+            )
+            .child(Input::new(&self.map_catalog_search_input).small())
+            .child(if filtered_known.is_empty() {
+                div()
+                    .w_full()
+                    .py(px(14.))
+                    .text_center()
+                    .text_xs()
+                    .text_color(rgb(theme::MUTED))
+                    .child("No known items match your search — you can still type any custom name or match name above.")
+                    .into_any_element()
+            } else {
+                div()
+                    .id(if is_transition {
+                        "known-transitions-scroll"
+                    } else {
+                        "known-effects-scroll"
+                    })
+                    .w_full()
+                    .max_h(px(260.))
+                    .overflow_y_scrollbar()
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap(px(6.))
+                            .pr(px(8.))
+                            .children(filtered_known.into_iter().enumerate().map(|(idx, item)| {
+                                let existing_rule = settings.custom_mapping_rules.iter().rev().find(
+                                    |r| {
+                                        r.source_nle == self.map_source_nle
+                                            && r.target_nle == self.map_target_nle
+                                            && r.is_transition == is_transition
+                                            && r.matches_group(
+                                                &item.match_pattern,
+                                                &item.match_pattern,
+                                                &item.display_name,
+                                            )
+                                    },
+                                );
+                                let status_pill = if let Some(rule) = existing_rule {
+                                    let lbl = match &rule.action {
+                                        MappingAction::MapToEquivalent {
+                                            target_display_name,
+                                            ..
+                                        } => format!("Override → {target_display_name}"),
+                                        MappingAction::PlaceMarkerOnly => {
+                                            "Override → Marker Only".to_string()
+                                        }
+                                        MappingAction::Skip => "Override → Skip".to_string(),
+                                        MappingAction::NativeConvert => {
+                                            "Override → Native".to_string()
+                                        }
+                                    };
+                                    theme::pill(lbl, PillTone::Green)
+                                } else if let Some(builtin) = &item.builtin_target {
+                                    theme::pill(format!("Built-in → {builtin}"), PillTone::Neutral)
+                                } else {
+                                    theme::pill("Unmapped", PillTone::Amber)
+                                };
+
+                                let pick_name = item.display_name.clone();
+                                let pick_pat = item.match_pattern.clone();
+                                let existing_action = existing_rule.map(|r| r.action.clone());
+                                let existing_note =
+                                    existing_rule.map(|r| r.note.clone()).unwrap_or_default();
+                                let show_pattern = !item
+                                    .match_pattern
+                                    .eq_ignore_ascii_case(&item.display_name);
+
+                                h_flex()
+                                    .id(("known-catalog-item", idx))
+                                    .w_full()
+                                    .px(px(10.))
+                                    .py(px(8.))
+                                    .rounded(px(8.))
+                                    .bg(rgb(theme::SURFACE_2))
+                                    .border_1()
+                                    .border_color(rgb(theme::BORDER))
+                                    .hover(|s| {
+                                        s.border_color(rgb(theme::BORDER_STRONG))
+                                            .bg(rgb(theme::SURFACE_HOVER))
+                                    })
+                                    .cursor_pointer()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(10.))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let src_val = if pick_pat.contains('.') {
+                                            pick_pat.clone()
+                                        } else {
+                                            pick_name.clone()
+                                        };
+                                        this.map_source_input.update(cx, |inp, cx| {
+                                            inp.set_value(src_val, window, cx);
+                                        });
+                                        if let Some(ref act) = existing_action {
+                                            match act {
+                                                MappingAction::MapToEquivalent {
+                                                    target_effect_id,
+                                                    add_review_marker,
+                                                    ..
+                                                } => {
+                                                    this.map_action_kind =
+                                                        CustomActionKind::MapToEquivalent;
+                                                    this.map_add_marker = *add_review_marker;
+                                                    let tgt = target_effect_id.clone();
+                                                    this.map_target_input.update(cx, |inp, cx| {
+                                                        inp.set_value(tgt, window, cx);
+                                                    });
+                                                }
+                                                MappingAction::PlaceMarkerOnly => {
+                                                    this.map_action_kind =
+                                                        CustomActionKind::PlaceMarkerOnly;
+                                                }
+                                                MappingAction::Skip => {
+                                                    this.map_action_kind = CustomActionKind::Skip;
+                                                }
+                                                MappingAction::NativeConvert => {}
+                                            }
+                                            let note_val = existing_note.clone();
+                                            this.map_note_input.update(cx, |inp, cx| {
+                                                inp.set_value(note_val, window, cx);
+                                            });
+                                        }
+                                        this.save_error = None;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap(px(2.))
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .flex_wrap()
+                                                    .gap(px(6.))
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(rgb(theme::TEXT))
+                                                            .child(item.display_name.clone()),
+                                                    )
+                                                    .child(theme::pill(
+                                                        item.kind_label.clone(),
+                                                        if is_transition {
+                                                            PillTone::Cyan
+                                                        } else {
+                                                            PillTone::Purple
+                                                        },
+                                                    )),
+                                            )
+                                            .when(show_pattern, |col| {
+                                                col.child(
+                                                    div()
+                                                        .font_family(mono.clone())
+                                                        .text_size(px(10.5))
+                                                        .text_color(rgb(theme::MUTED))
+                                                        .truncate()
+                                                        .child(item.match_pattern.clone()),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .flex_shrink_0()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .child(status_pill),
+                                    )
+                            })),
+                    )
+                    .into_any_element()
+            });
+
+        let rules_card = self
+            .render_card(
+                saved_title,
+                Some(
+                    "These rules apply automatically whenever a matching project is opened or converted.",
+                ),
+            )
+            .child(if filtered_rules.is_empty() {
+                v_flex()
+                    .w_full()
+                    .py(px(16.))
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::MUTED))
+                            .child(empty_label),
+                    )
+                    .when(is_transition, |col| {
+                        col.child(
+                            Button::new("map-add-whip-example")
+                                .small()
+                                .label("Add Example: Premiere Whip → Resolve Push Right (Motion Blur)")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let example = CustomMappingRule {
+                                        id: next_rule_id(),
+                                        source_nle: NleFormat::PremierePro,
+                                        target_nle: NleFormat::DaVinciResolve,
+                                        is_transition: true,
+                                        source_pattern: "Whip".to_string(),
+                                        action: MappingAction::MapToEquivalent {
+                                            target_effect_id: "Push Right (Motion Blur)"
+                                                .to_string(),
+                                            target_display_name: "Push Right (Motion Blur)"
+                                                .to_string(),
+                                            add_review_marker: false,
+                                        },
+                                        note: "Native Resolve Push Right with 100% Motion Blur"
+                                            .to_string(),
+                                    };
+                                    this.mutate_settings(cx, |s| {
+                                        s.upsert_custom_mapping_rule(example)
+                                    });
+                                    this.save_feedback = Some(
+                                        "Added default transition mapping: Premiere Whip → Resolve Push Right (Motion Blur)."
+                                            .to_string(),
+                                    );
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .into_any_element()
+            } else {
+                v_flex()
+                    .w_full()
+                    .gap(px(8.))
+                    .pt(px(4.))
+                    .children(filtered_rules.into_iter().enumerate().map(|(idx, rule)| {
+                        let rule_id = rule.id.clone();
+                        let action_desc = match &rule.action {
+                            MappingAction::MapToEquivalent {
+                                target_display_name,
+                                add_review_marker,
+                                ..
+                            } => {
+                                if *add_review_marker {
+                                    format!("→ {target_display_name} · Review Marker")
+                                } else {
+                                    format!("→ {target_display_name}")
+                                }
+                            }
+                            MappingAction::PlaceMarkerOnly => {
+                                "→ Drop + Place Review Marker".to_string()
+                            }
+                            MappingAction::Skip => "→ Skip".to_string(),
+                            MappingAction::NativeConvert => "→ Native Auto-Convert".to_string(),
+                        };
+                        h_flex()
+                            .id(("saved-mapping-rule", idx))
+                            .w_full()
+                            .px(px(12.))
+                            .py(px(10.))
+                            .rounded(px(8.))
+                            .bg(rgb(theme::SURFACE_2))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER))
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(4.))
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .gap(px(6.))
+                                            .child(theme::pill(
+                                                format!(
+                                                    "{} → {}",
+                                                    rule.source_nle.display_name(),
+                                                    rule.target_nle.display_name()
+                                                ),
+                                                PillTone::Neutral,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(theme::TEXT))
+                                                    .child(format!("\"{}\"", rule.source_pattern)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(theme::GREEN_TEXT))
+                                                    .child(action_desc),
+                                            ),
+                                    )
+                                    .when(!rule.note.trim().is_empty(), |col| {
+                                        col.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(theme::MUTED))
+                                                .child(format!("Note: {}", rule.note.trim())),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                Button::new(("remove-mapping-rule", idx))
+                                    .small()
+                                    .label("Remove")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let id = rule_id.clone();
+                                        this.mutate_settings(cx, |s| {
+                                            s.remove_custom_mapping_rule(&id)
+                                        });
+                                    })),
+                            )
+                    }))
+                    .into_any_element()
+            });
+
+        v_flex()
+            .w_full()
+            .gap(px(16.))
+            .child(builder_card)
+            .child(browse_card)
+            .child(rules_card)
     }
 
     fn render_relinking_section(&self, settings: &AppSettings, cx: &mut Context<Self>) -> Div {
@@ -1006,6 +2457,9 @@ impl Render for SettingsView {
                         .child(Icon::new(icon.clone()).small())
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
                                 .text_sm()
                                 .font_weight(if is_active {
                                     FontWeight::SEMIBOLD
@@ -1095,6 +2549,12 @@ impl Render for SettingsView {
             SettingsSection::ConversionDefaults => {
                 self.render_conversion_defaults_section(&settings, cx)
             }
+            SettingsSection::EffectMappings => {
+                self.render_mappings_section(&settings, false, cx)
+            }
+            SettingsSection::TransitionMappings => {
+                self.render_mappings_section(&settings, true, cx)
+            }
             SettingsSection::MediaRelinking => self.render_relinking_section(&settings, cx),
             SettingsSection::Plugins => self.render_plugins_section(cx),
             SettingsSection::Shortcuts => self.render_shortcuts_section(),
@@ -1103,7 +2563,10 @@ impl Render for SettingsView {
         let show_apply_to_project = self.has_loaded_project
             && matches!(
                 self.active_section,
-                SettingsSection::ConversionDefaults | SettingsSection::MediaRelinking
+                SettingsSection::ConversionDefaults
+                    | SettingsSection::EffectMappings
+                    | SettingsSection::TransitionMappings
+                    | SettingsSection::MediaRelinking
             );
 
         let content_header = h_flex()

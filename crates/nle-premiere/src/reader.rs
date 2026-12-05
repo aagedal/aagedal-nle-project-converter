@@ -43,7 +43,7 @@ const SAFE_XML_OPTIONS: ParsingOptions = ParsingOptions {
     allow_dtd: false,
     nodes_limit: 4_000_000,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::path::Path;
 
@@ -317,7 +317,10 @@ pub fn parse_prproj_xml(xml_text: &str, project_name: &str) -> NleResult<Project
         );
     }
 
-    Ok(Project {
+    let valid_seq_ids: HashSet<&str> = sequences.iter().map(|s| s.id.as_str()).collect();
+    let open_seq_ids = extract_open_sequence_guids(root, &valid_seq_ids);
+
+    let mut project = Project {
         name: project_name.to_string(),
         source_format: NleFormat::PremierePro,
         source_path: None,
@@ -328,7 +331,44 @@ pub fn parse_prproj_xml(xml_text: &str, project_name: &str) -> NleResult<Project
         sequences,
         metadata: project_metadata,
         custom_metadata_schema,
-    })
+    };
+    if !open_seq_ids.is_empty() {
+        project.set_active_sequence_id(open_seq_ids.first().map(String::as_str));
+        project.set_open_sequence_ids(&open_seq_ids);
+    }
+    Ok(project)
+}
+
+fn extract_open_sequence_guids(root: Node<'_, '_>, valid_seq_ids: &HashSet<&str>) -> Vec<String> {
+    let mut numbered: Vec<(u32, String)> = Vec::new();
+    for proj_el in root.children().filter(|n| n.has_tag_name("Project")) {
+        let Some(props) = proj_el
+            .children()
+            .find(|n| n.has_tag_name("Node"))
+            .and_then(|n| n.children().find(|c| c.has_tag_name("Properties")))
+        else {
+            continue;
+        };
+        for prop in props.children().filter(|n| n.is_element()) {
+            let tag = prop.tag_name().name();
+            if let Some(suffix) = tag.strip_prefix("MZ.PrefixKey.OpenSequenceGuidList.")
+                && let Ok(idx) = suffix.parse::<u32>()
+                && let Some(uid) = prop.text().map(str::trim).filter(|s| !s.is_empty())
+                && valid_seq_ids.contains(uid)
+            {
+                numbered.push((idx, uid.to_string()));
+            }
+        }
+    }
+    numbered.sort_by_key(|(idx, _)| *idx);
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for (_, uid) in numbered {
+        if seen.insert(uid.clone()) {
+            out.push(uid);
+        }
+    }
+    out
 }
 
 fn extract_color_config(root: Node<'_, '_>) -> ColorConfig {
@@ -1974,16 +2014,16 @@ fn parse_track(
 fn parse_transition(tti: Node<'_, '_>, seq_fps: Rational) -> Option<Transition> {
     let ti_inner = tti.children().find(|n| n.has_tag_name("TrackItem"));
     // Premiere omits <Start> when the transition begins at tick 0.
-    let start_frame = ti_inner
+    let start_ticks = ti_inner
         .and_then(|n| child_text(n, "Start"))
         .and_then(|s| s.trim().parse::<i64>().ok())
-        .map(|t| seq_fps.adobe_ticks_to_frames(t))
         .unwrap_or(0);
-    let end_frame = ti_inner
+    let end_ticks = ti_inner
         .and_then(|n| child_text(n, "End"))
         .and_then(|s| s.trim().parse::<i64>().ok())
-        .map(|t| seq_fps.adobe_ticks_to_frames(t))
-        .unwrap_or(start_frame);
+        .unwrap_or(start_ticks);
+    let start_frame = seq_fps.adobe_ticks_to_frames(start_ticks);
+    let end_frame = seq_fps.adobe_ticks_to_frames(end_ticks);
     if end_frame <= start_frame {
         return None;
     }
@@ -2004,10 +2044,17 @@ fn parse_transition(tti: Node<'_, '_>, seq_fps: Rational) -> Option<Transition> 
     let has_in = child_text(tti, "HasIncomingClip")
         .map(|v| v.eq_ignore_ascii_case("true"))
         .unwrap_or(true);
+    let align_ticks = child_text(tti, "Alignment")
+        .and_then(|s| s.trim().parse::<i64>().ok());
+    let dur_ticks = (end_ticks - start_ticks).max(1);
     let alignment = match (has_out, has_in) {
         (false, true) => "start".to_string(),
         (true, false) => "end".to_string(),
-        _ => "center".to_string(),
+        _ => match align_ticks {
+            Some(a) if a <= dur_ticks / 10 => "start".to_string(),
+            Some(a) if a >= dur_ticks - dur_ticks / 10 => "end".to_string(),
+            _ => "center".to_string(),
+        },
     };
 
     Some(Transition {

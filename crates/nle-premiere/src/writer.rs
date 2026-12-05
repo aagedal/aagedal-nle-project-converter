@@ -269,12 +269,30 @@ impl<'a> PrprojBuilder<'a> {
             );
         }
 
-        // Open main timelines (non-compound / non-multicam first, falling back to first sequence)
-        let mut open_seq_uids: Vec<String> = sequences
-            .iter()
-            .filter(|s| s.kind == SequenceKind::Timeline)
-            .filter_map(|s| self.seq_handles.get(&s.id).map(|h| h.seq_uid.clone()))
-            .collect();
+        // Open sequences: preserve source project's open/active sequence tabs when present,
+        // falling back to all regular timelines (or the first converted sequence).
+        let mut open_seq_uids: Vec<String> = Vec::new();
+        let mut seen_open: HashSet<String> = HashSet::new();
+        if let Some(active_id) = project.active_sequence_id()
+            && let Some(h) = self.seq_handles.get(active_id)
+            && seen_open.insert(h.seq_uid.clone())
+        {
+            open_seq_uids.push(h.seq_uid.clone());
+        }
+        for open_id in project.open_sequence_ids() {
+            if let Some(h) = self.seq_handles.get(&open_id)
+                && seen_open.insert(h.seq_uid.clone())
+            {
+                open_seq_uids.push(h.seq_uid.clone());
+            }
+        }
+        if open_seq_uids.is_empty() {
+            open_seq_uids = sequences
+                .iter()
+                .filter(|s| s.kind == SequenceKind::Timeline)
+                .filter_map(|s| self.seq_handles.get(&s.id).map(|h| h.seq_uid.clone()))
+                .collect();
+        }
         if open_seq_uids.is_empty()
             && let Some(first) = sequences.first().and_then(|s| self.seq_handles.get(&s.id))
         {
@@ -5863,6 +5881,7 @@ fn map_video_transition<'a>(name: &'a str, effect_id: &'a str) -> (&'a str, &'a 
     if lower.contains("dip to black")
         || lower.contains("dip to color")
         || lower.contains("fade to color")
+        || lower.contains("impact_blur_to_color")
     {
         ("Dip to Black", "AE.ADBE Dip to Black")
     } else if lower.contains("dip to white") {
@@ -5878,6 +5897,10 @@ fn map_video_transition<'a>(name: &'a str, effect_id: &'a str) -> (&'a str, &'a 
         ("Film Dissolve", "AE.ADBE Film Dissolve")
     } else if lower.contains("wipe") {
         ("Wipe", "AE.ADBE Wipe")
+    } else if lower.contains("push") {
+        ("Push", "AE.ADBE Push")
+    } else if lower.contains("slide") {
+        ("Slide", "AE.ADBE Slide")
     } else {
         ("Cross Dissolve", "AE.ADBE Cross Dissolve")
     }
@@ -5885,7 +5908,11 @@ fn map_video_transition<'a>(name: &'a str, effect_id: &'a str) -> (&'a str, &'a 
 
 fn map_audio_transition<'a>(name: &'a str, effect_id: &'a str) -> (&'a str, &'a str) {
     let lower = format!("{name} {effect_id}").to_ascii_lowercase();
-    if lower.contains("0db") || lower.contains("0 db") || lower.contains("constant gain") {
+    if lower.contains("0db")
+        || lower.contains("0 db")
+        || lower.contains("constant gain")
+        || lower.contains("custom fade")
+    {
         ("Constant Gain", "Constant Gain")
     } else if lower.contains("-3db") || lower.contains("-3 db") || lower.contains("exponential") {
         ("Exponential Fade", "Exponential Fade")

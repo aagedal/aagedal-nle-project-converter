@@ -1,10 +1,13 @@
 pub mod bplist;
 pub mod sqlite;
 
+use crate::fcpxml::audio::{
+    FcpAudioTrackPool, compose_fcp_volume_curves, map_fcp_src_channels, slice_db_curve,
+};
 use crate::fcpxml::time::FcpTime;
 use bplist::{PlistValue, parse_bplist_nskeyed};
 use nle_core::{
-    AiMaskKind, AlphaMode, BlendMode, Clip, ClipSourceKind, ColorConfig, DataLevels,
+    AiMaskKind, AlphaMode, AudioBus, BlendMode, Clip, ClipSourceKind, ColorConfig, DataLevels,
     EffectCategory, EffectInstance, EffectParameter, Marker, MarkerScope, MaskBlendMode,
     MaskGeometry, MaskKeyframe, MaskLayer, MediaAsset, MediaKind, MotionTransform, NleError,
     NleFormat, NleResult, Project, ProjectBin, ProjectReader, Rational, RetimeInterpolation,
@@ -56,6 +59,7 @@ pub fn read_fcpbundle_file(path: &Path) -> NleResult<Project> {
     let mut bins: Vec<ProjectBin> = Vec::new();
     let mut sequences: Vec<Sequence> = Vec::new();
     let mut primary_color_space: Option<String> = None;
+    let role_map = read_library_role_map(path);
 
     // Discover Event folders inside the .fcpbundle (directories containing `CurrentVersion.fcpevent`,
     // skipping internal `__Trash`, `__Temp`, `.fcpcache`, `Motion Templates.localized`, etc.)
@@ -204,6 +208,7 @@ pub fn read_fcpbundle_file(path: &Path) -> NleResult<Project> {
                 proj_fallback_name,
                 &assets_by_id,
                 &containers_by_id,
+                &role_map,
                 &mut inline_compounds,
             ) {
                 if primary_color_space.is_none() {
@@ -293,6 +298,7 @@ struct BundleAsset {
     start: FcpTime,
     duration: FcpTime,
     audio_channels: u32,
+    audio_stream_channels: Vec<u32>,
     audio_sample_rate: u32,
     color_space: Option<String>,
     pixel_aspect_ratio: Option<f64>,
@@ -356,7 +362,7 @@ impl BundleAsset {
             name: self.name.clone(),
             path: self.path.clone(),
             proxy_path: self.proxy_path.clone(),
-            audio_stream_channels: Vec::new(),
+            audio_stream_channels: self.audio_stream_channels.clone(),
             audio_track_mappings: Vec::new(),
             media_kind: self.media_kind,
             width: if self.has_video { self.width } else { 0 },
@@ -649,24 +655,48 @@ fn read_event_assets_and_containers(
             .map(|r| r.round() as u32)
             .unwrap_or(if has_audio { 48_000 } else { 0 });
 
-        // Count channels across audioSourceDict if present
+        // Count channels and per-stream widths across audioSourceDict if present (a1, a2, ...)
         let mut total_audio_ch = 0u32;
+        let mut audio_stream_channels: Vec<u32> = Vec::new();
         if let Some(asd) = pl.get("audioSourceDict").and_then(PlistValue::as_dict) {
-            for src_val in asd.values() {
-                let ch = src_val
-                    .get("FFMediaAudioSourceChannelCountKey")
-                    .and_then(PlistValue::as_i64)
-                    .unwrap_or(1)
-                    .clamp(1, 256) as u32;
+            let mut entries: Vec<(u32, &str, u32)> = asd
+                .iter()
+                .map(|(k, src_val)| {
+                    let ord = k
+                        .strip_prefix('a')
+                        .and_then(|n| n.parse::<u32>().ok())
+                        .unwrap_or(u32::MAX);
+                    let ch = src_val
+                        .get("FFMediaAudioSourceChannelCountKey")
+                        .and_then(PlistValue::as_i64)
+                        .unwrap_or(1)
+                        .clamp(1, 256) as u32;
+                    (ord, k.as_str(), ch)
+                })
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+            for (_, _, ch) in entries {
                 total_audio_ch = total_audio_ch.saturating_add(ch);
+                audio_stream_channels.push(ch);
             }
         }
+        let per_source_ch = pl
+            .get("audioChannelCount")
+            .and_then(PlistValue::as_i64)
+            .filter(|&c| c > 0)
+            .map(|c| c as u32);
         let audio_channels = if !has_audio {
             0
         } else if total_audio_ch > 0 {
             total_audio_ch
+        } else if let Some(ch) = per_source_ch {
+            let srcs = audio_sources.max(1);
+            audio_stream_channels = vec![ch; srcs.min(32) as usize];
+            ch.saturating_mul(srcs)
         } else {
-            audio_sources.max(2)
+            let ch = audio_sources.max(2);
+            audio_stream_channels = vec![ch];
+            ch
         };
 
         let fmt_name = pl
@@ -762,6 +792,7 @@ fn read_event_assets_and_containers(
             start,
             duration,
             audio_channels,
+            audio_stream_channels,
             audio_sample_rate,
             color_space,
             pixel_aspect_ratio,
@@ -1065,7 +1096,7 @@ fn extract_graph_container_defs(
             }
 
             let angle_start = rel_off.map(|off| tc_start + off).unwrap_or(tc_start);
-            let mut tb = BundleTrackBuilder::new(width, height, fps, tc_start);
+            let mut tb = BundleTrackBuilder::new(width, height, fps, tc_start, HashMap::new());
             walk_bundle_spine_items(
                 graph,
                 apk,
@@ -1078,7 +1109,7 @@ fn extract_graph_container_defs(
                 &mut extra_seqs,
                 &mut next_id,
             );
-            let (mut vt, at, _st) = tb.finish();
+            let (mut vt, at, _st, _buses) = tb.finish();
             let v_clips = if !vt.is_empty() {
                 vt.remove(0).clips
             } else {
@@ -1250,7 +1281,7 @@ fn extract_graph_container_defs(
             })
             .unwrap_or(FcpTime::ZERO);
 
-        let mut tb = BundleTrackBuilder::new(width, height, fps, tc_start);
+        let mut tb = BundleTrackBuilder::new(width, height, fps, tc_start, HashMap::new());
         let mut markers = Vec::new();
         let mut extra_seqs = Vec::new();
         let mut next_id = 1usize;
@@ -1275,7 +1306,7 @@ fn extract_graph_container_defs(
             &mut extra_seqs,
             &mut next_id,
         );
-        let (video_tracks, audio_tracks, subtitle_tracks) = tb.finish();
+        let (video_tracks, audio_tracks, subtitle_tracks, audio_buses) = tb.finish();
         let mut seq = Sequence {
             id: seq_id,
             name,
@@ -1290,7 +1321,7 @@ fn extract_graph_container_defs(
             video_tracks,
             audio_tracks,
             subtitle_tracks,
-            audio_buses: Vec::new(),
+            audio_buses,
             markers,
             metadata: BTreeMap::new(),
         };
@@ -1322,6 +1353,89 @@ fn index_original_media_stems(event_dir: &Path) -> HashMap<String, String> {
     map
 }
 
+// ── Library Role Set Loader (`CurrentVersion.flexolibrary`) ──────────────
+
+/// Parse `FFLibrary.roleSetData` inside `<bundle>/CurrentVersion.flexolibrary` into a
+/// `roleUID -> canonical FCP role string` map (e.g. `"music.music-1"`, `"effects.effects-1"`,
+/// `"dialogue.dialogue-2"`, `"Custom Sound Role"`).
+fn read_library_role_map(bundle_path: &Path) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let lib_db_path = bundle_path.join("CurrentVersion.flexolibrary");
+    if !lib_db_path.is_file() {
+        return map;
+    }
+    let Ok(graph) = EventGraph::load(&lib_db_path) else {
+        return map;
+    };
+    for node in graph.nodes.values() {
+        if node.ztype != "FFLibrary" {
+            continue;
+        }
+        let Some(role_bytes) = node
+            .plist
+            .as_ref()
+            .and_then(|p| p.get("roleSetData"))
+            .and_then(PlistValue::as_bytes)
+        else {
+            continue;
+        };
+        let Some(PlistValue::Array(main_roles)) = parse_bplist_nskeyed(role_bytes) else {
+            continue;
+        };
+        for role_val in main_roles {
+            let Some(main_name) = role_val
+                .get("name")
+                .and_then(PlistValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if let Some(uid) = role_val
+                .get("uuid")
+                .and_then(PlistValue::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                map.insert(uid.to_string(), main_name.to_string());
+            }
+            if let Some(sub_roles) = role_val.get("subRoles").and_then(PlistValue::as_array) {
+                for sub in sub_roles {
+                    let Some(sub_uid) = sub
+                        .get("uuid")
+                        .and_then(PlistValue::as_str)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    let custom_name = sub
+                        .get("name")
+                        .and_then(PlistValue::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let is_sys = sub
+                        .get("isSystemGeneratedSubRole")
+                        .and_then(PlistValue::as_bool)
+                        .unwrap_or(false);
+                    let sys_idx = sub
+                        .get("systemGeneratedSubRoleIndex")
+                        .and_then(PlistValue::as_i64)
+                        .unwrap_or(0)
+                        .max(0);
+                    let resolved = if let Some(cn) = custom_name {
+                        format!("{main_name}.{cn}")
+                    } else if is_sys {
+                        format!("{main_name}.{main_name}-{}", sys_idx + 1)
+                    } else {
+                        main_name.to_string()
+                    };
+                    map.insert(sub_uid.to_string(), resolved);
+                }
+            }
+        }
+    }
+    map
+}
+
 // ── Project Sequence Loader ─────────────────────────────────────────────
 
 fn read_project_sequence(
@@ -1329,6 +1443,7 @@ fn read_project_sequence(
     fallback_name: &str,
     assets_by_id: &HashMap<String, BundleAsset>,
     containers_by_id: &HashMap<String, BundleContainerDef>,
+    role_map: &HashMap<String, String>,
     inline_compounds: &mut Vec<Sequence>,
 ) -> NleResult<Option<(Sequence, Option<String>)>> {
     let graph = EventGraph::load(proj_db_path)?;
@@ -1397,7 +1512,7 @@ fn read_project_sequence(
         })
         .unwrap_or(FcpTime::ZERO);
 
-    let mut builder = BundleTrackBuilder::new(width, height, seq_fps, tc_start);
+    let mut builder = BundleTrackBuilder::new(width, height, seq_fps, tc_start, role_map.clone());
     let mut markers = Vec::new();
     let mut next_id = 1usize;
 
@@ -1443,7 +1558,7 @@ fn read_project_sequence(
         metadata.insert("interlaced".to_string(), "true".to_string());
     }
 
-    let (video_tracks, audio_tracks, subtitle_tracks) = builder.finish();
+    let (video_tracks, audio_tracks, subtitle_tracks, audio_buses) = builder.finish();
     let mut seq = Sequence {
         id: seq_id,
         name: seq_name,
@@ -1458,7 +1573,7 @@ fn read_project_sequence(
         video_tracks,
         audio_tracks,
         subtitle_tracks,
-        audio_buses: Vec::new(),
+        audio_buses,
         markers,
         metadata,
     };
@@ -1488,6 +1603,18 @@ fn walk_bundle_spine_items(
     builder.walk_steps += 1;
     let spine_items = graph.named_child_items(parent_pk, "containedItems");
     let mut cursor = start_offset;
+    let is_secondary = lane != 0;
+    let prev_last_video_slot = builder.last_video_slot;
+    builder.last_video_slot = None;
+
+    struct DeferredBundleTransition {
+        video_tr: Option<Transition>,
+        audio_tr: Option<Transition>,
+        is_primary_spine: bool,
+    }
+    let mut deferred_transitions: Vec<DeferredBundleTransition> = Vec::new();
+    let mut pending_head_expand_for_next: Option<FcpTime> = None;
+
     for (idx, &item_pk) in spine_items.iter().enumerate() {
         let Some(item) = graph.nodes.get(&item_pk) else {
             continue;
@@ -1523,11 +1650,26 @@ fn walk_bundle_spine_items(
                     (false, true) => (cut_frame, cut_frame + dur_frames, "start"),
                     (true, false) => ((cut_frame - dur_frames).max(0), cut_frame, "end"),
                     _ => {
-                        let s = (cut_frame - dur_frames / 2).max(0);
+                        let s = (cut_frame - (dur_frames + 1) / 2).max(0);
                         (s, s + dur_frames, "center")
                     }
                 };
-                let tr_name = item
+                // In FCP CoreData, a head overlap transition (`has_prev == false && has_next == true`
+                // with `transitionOverlapType == 1`) trims the following clip's `clippedRange` by
+                // `ceil(dur_frames / 2)` frames relative to its exported FCPXML head.
+                let overlap_type = item
+                    .plist
+                    .as_ref()
+                    .and_then(|p| p.get("transitionOverlapType"))
+                    .and_then(PlistValue::as_i64)
+                    .unwrap_or(0);
+                if !has_prev && has_next && overlap_type == 1 {
+                    let half_frames = (dur_frames + 1) / 2;
+                    pending_head_expand_for_next =
+                        Some(FcpTime::from_frames(half_frames, builder.seq_fps));
+                }
+
+                let fallback_name = item
                     .plist
                     .as_ref()
                     .and_then(|p| p.get("displayName"))
@@ -1535,21 +1677,100 @@ fn walk_bundle_spine_items(
                     .filter(|s| !s.is_empty())
                     .unwrap_or("Cross Dissolve")
                     .to_string();
-                let tr = Transition {
-                    name: tr_name.clone(),
-                    effect_id: tr_name,
-                    start_frame: tr_start,
-                    end_frame: tr_end.max(tr_start + 1),
-                    alignment: alignment.to_string(),
-                };
-                if lane < 0 {
-                    let a_idx = (lane.unsigned_abs().saturating_sub(1)).min(256) as usize;
-                    builder.add_audio_transition(a_idx, tr);
+                let (video_fx, audio_fx) = extract_bundle_transition_effects(graph, item_pk);
+
+                let video_tr = if let Some((v_name, v_uid)) = video_fx {
+                    let name = if v_name.is_empty() {
+                        fallback_name.clone()
+                    } else {
+                        v_name
+                    };
+                    let effect_id = if v_uid.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{name} ({v_uid})")
+                    };
+                    Some(Transition {
+                        name,
+                        effect_id,
+                        start_frame: tr_start,
+                        end_frame: tr_end.max(tr_start + 1),
+                        alignment: alignment.to_string(),
+                    })
+                } else if audio_fx.is_none() {
+                    Some(Transition {
+                        name: fallback_name.clone(),
+                        effect_id: fallback_name,
+                        start_frame: tr_start,
+                        end_frame: tr_end.max(tr_start + 1),
+                        alignment: alignment.to_string(),
+                    })
                 } else {
-                    builder.add_video_transition((lane as usize).min(256), tr);
-                }
+                    None
+                };
+
+                let audio_tr = audio_fx.map(|(a_name, a_uid)| {
+                    let name = if a_name.is_empty() {
+                        "Audio Crossfade".to_string()
+                    } else {
+                        a_name
+                    };
+                    let effect_id = if a_uid.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{name} ({a_uid})")
+                    };
+                    Transition {
+                        name,
+                        effect_id,
+                        start_frame: tr_start,
+                        end_frame: tr_end.max(tr_start + 1),
+                        alignment: alignment.to_string(),
+                    }
+                });
+
+                deferred_transitions.push(DeferredBundleTransition {
+                    video_tr,
+                    audio_tr,
+                    is_primary_spine: !is_secondary,
+                });
             }
             continue;
+        }
+
+        let head_expand = pending_head_expand_for_next.take();
+        let actual_expand = if let Some(exp) = head_expand {
+            // Clamp head expansion to available pre-roll before `clippedRange.start`
+            let avail = item
+                .plist
+                .as_ref()
+                .and_then(|p| {
+                    let (cs, _) = p
+                        .get("clippedRange")
+                        .and_then(PlistValue::as_str)
+                        .and_then(parse_fcp_range)?;
+                    let us = p
+                        .get("unclippedStart")
+                        .and_then(PlistValue::as_str)
+                        .and_then(FcpTime::parse)?;
+                    let diff = cs - us;
+                    (diff.as_seconds() > 1e-4).then_some(diff)
+                })
+                .unwrap_or(FcpTime::ZERO);
+            if avail.as_seconds() > 1e-4 {
+                if avail.as_seconds() < exp.as_seconds() {
+                    avail
+                } else {
+                    exp
+                }
+            } else {
+                FcpTime::ZERO
+            }
+        } else {
+            FcpTime::ZERO
+        };
+        if actual_expand.as_seconds() > 1e-4 {
+            builder.pending_head_expand = Some(actual_expand);
         }
 
         parse_bundle_item(
@@ -1564,8 +1785,46 @@ fn walk_bundle_spine_items(
             inline_compounds,
             next_id,
         );
+        builder.pending_head_expand = None;
         if item_dur.num > 0 {
-            cursor = cursor + item_dur;
+            cursor = cursor + item_dur + actual_expand;
+        }
+    }
+
+    let spine_video_slot = builder.last_video_slot;
+    builder.last_video_slot = prev_last_video_slot.or(spine_video_slot);
+
+    for dt in deferred_transitions {
+        if let Some(vtr) = dt.video_tr {
+            let v_idx = if is_secondary {
+                spine_video_slot.unwrap_or_else(|| lane.max(0) as usize)
+            } else {
+                (lane.max(0) as usize).min(256)
+            };
+            if !is_secondary || lane >= 0 || spine_video_slot.is_some() {
+                builder.add_video_transition(v_idx, vtr);
+            } else if dt.audio_tr.is_none() {
+                let a_idx = (lane.unsigned_abs().saturating_sub(1)).min(256) as usize;
+                builder.add_audio_transition(a_idx, vtr);
+            }
+        }
+        if let Some(atr) = dt.audio_tr {
+            // Only emit Audio Crossfade on audio-only transitions or on primary spine cuts where
+            // adjacent audio clips actually meet/overlap at the cut without an explicit fade handle.
+            let should_emit = if dt.is_primary_spine {
+                // Verify via audio_pool clips whether audio clips actually crossfade at this cut
+                builder.audio_crossfade_applies(&atr)
+            } else {
+                spine_video_slot.is_none()
+            };
+            if should_emit {
+                let a_idx = if lane < 0 {
+                    (lane.unsigned_abs().saturating_sub(1)).min(256) as usize
+                } else {
+                    0
+                };
+                builder.add_audio_transition(a_idx, atr);
+            }
         }
     }
     builder.active_pks.remove(&parent_pk);
@@ -1591,11 +1850,17 @@ fn parse_bundle_item(
         return;
     };
 
-    let (clipped_start, clipped_dur) = pl
+    let (mut clipped_start, mut clipped_dur) = pl
         .get("clippedRange")
         .and_then(PlistValue::as_str)
         .and_then(parse_fcp_range)
         .unwrap_or((FcpTime::ZERO, FcpTime::ZERO));
+    if let Some(exp) = tb.pending_head_expand.take()
+        && exp.as_seconds() > 1e-4
+    {
+        clipped_start = clipped_start - exp;
+        clipped_dur = clipped_dur + exp;
+    }
 
     match node.ztype.as_str() {
         "FFAnchoredGapGeneratorComponent" => {
@@ -2021,7 +2286,13 @@ fn parse_bundle_item(
                     } else {
                         Uuid::new_v4().to_string()
                     };
-                    let mut inner_tb = BundleTrackBuilder::new(vp_w, vp_h, vp_fps, FcpTime::ZERO);
+                    let mut inner_tb = BundleTrackBuilder::new(
+                        vp_w,
+                        vp_h,
+                        vp_fps,
+                        FcpTime::ZERO,
+                        tb.role_map.clone(),
+                    );
                     let mut inner_markers = Vec::new();
                     walk_bundle_spine_items(
                         graph,
@@ -2035,7 +2306,7 @@ fn parse_bundle_item(
                         inline_compounds,
                         next_id,
                     );
-                    let (v_tracks, a_tracks, inner_subtitles) = inner_tb.finish();
+                    let (v_tracks, a_tracks, inner_subtitles, inner_buses) = inner_tb.finish();
                     let has_inner_audio = a_tracks.iter().any(|t| !t.clips.is_empty());
 
                     let mut stacks = graph.named_child_items(pk, "videoEffects");
@@ -2165,7 +2436,7 @@ fn parse_bundle_item(
                         video_tracks: v_tracks,
                         audio_tracks: a_tracks,
                         subtitle_tracks: inner_subtitles,
-                        audio_buses: Vec::new(),
+                        audio_buses: inner_buses,
                         markers: inner_markers,
                         metadata: BTreeMap::new(),
                     };
@@ -2275,6 +2546,7 @@ fn parse_bundle_item(
                                 ..Default::default()
                             },
                             2,
+                            None,
                         );
                     }
                     walk_bundle_anchored_items(
@@ -2477,6 +2749,7 @@ fn parse_bundle_item(
                             ..Default::default()
                         },
                         2,
+                        None,
                     );
                 }
                 walk_bundle_anchored_items(
@@ -2525,9 +2798,57 @@ fn parse_bundle_item(
                 )
             };
 
+            let has_rate_conform_audio =
+                graph
+                    .named_child_items(pk, "audioEffects")
+                    .into_iter()
+                    .any(|st_pk| {
+                        graph
+                            .named_child_items(st_pk, "intrinsicEffects")
+                            .into_iter()
+                            .any(|fx_pk| {
+                                graph
+                                    .nodes
+                                    .get(&fx_pk)
+                                    .is_some_and(|n| n.ztype == "FFRateConformAudioEffect")
+                            })
+                    });
+            let conform_scale = if has_rate_conform_audio
+                && vp_fps.as_f64() > 0.0
+                && tb.seq_fps.as_f64() > 0.0
+                && ((vp_fps.as_f64() / tb.seq_fps.as_f64()) - 1.0).abs() > 1e-4
+            {
+                vp_fps.as_f64() / tb.seq_fps.as_f64()
+            } else {
+                1.0
+            };
+            let unconf_clipped_start = if (conform_scale - 1.0).abs() > 1e-4 {
+                FcpTime::new(
+                    ((clipped_start.as_seconds() / conform_scale) * 720_000.0).round() as i128,
+                    720_000,
+                )
+            } else {
+                clipped_start
+            };
+            let unconf_clipped_dur = if (conform_scale - 1.0).abs() > 1e-4 {
+                FcpTime::new(
+                    ((clipped_dur.as_seconds() / conform_scale) * 720_000.0).round() as i128,
+                    720_000,
+                )
+            } else {
+                clipped_dur
+            };
+            let eff_speed_percent = if (conform_scale - 1.0).abs() > 1e-4
+                && retiming.speed_keyframes.is_empty()
+            {
+                retiming.speed_percent / conform_scale
+            } else {
+                retiming.speed_percent
+            };
+
             let (src_in_frame, src_out_frame) = resolve_bundle_source_frames(
-                clipped_start,
-                clipped_dur,
+                unconf_clipped_start,
+                unconf_clipped_dur,
                 asset_start,
                 vp_fps,
                 &retiming,
@@ -2583,7 +2904,7 @@ fn parse_bundle_item(
                         source_fps: vp_fps,
                         source_width: vp_w,
                         source_height: vp_h,
-                        speed_percent: retiming.speed_percent,
+                        speed_percent: eff_speed_percent,
                         reversed: retiming.reversed,
                         speed_keyframes: retiming.speed_keyframes.clone(),
                         retime_interpolation: retiming.retime_interpolation,
@@ -2609,6 +2930,31 @@ fn parse_bundle_item(
 
             if emit_audio {
                 let pref_a = if lane < 0 { ((-lane) - 1) as usize } else { 0 };
+                let (env_start, env_dur) = pl
+                    .get("clippedRangeAudio")
+                    .and_then(PlistValue::as_str)
+                    .and_then(parse_fcp_range)
+                    .unwrap_or((clipped_start, clipped_dur));
+                let (parent_vol_db, parent_vol_kfs, parent_fi, parent_fo) =
+                    extract_bundle_clip_audio_level(
+                        graph,
+                        pk,
+                        env_start.as_seconds(),
+                        tb.seq_fps,
+                        volume_db,
+                        fade_in_frames,
+                        fade_out_frames,
+                    );
+                let clip_base_role = pl
+                    .get("mixdownRoleGroupUID")
+                    .or_else(|| pl.get("roleUID"))
+                    .and_then(PlistValue::as_str)
+                    .and_then(|uid| tb.resolve_role(uid))
+                    .unwrap_or_else(|| "dialogue".to_string());
+                let stream_channels: &[u32] = asset
+                    .map(|a| a.audio_stream_channels.as_slice())
+                    .unwrap_or(&[]);
+
                 let audio_components = extract_bundle_audio_components(
                     graph,
                     pk,
@@ -2616,12 +2962,12 @@ fn parse_bundle_item(
                     clipped_start,
                     clipped_dur,
                     tb.seq_fps,
-                    volume_db,
-                    fade_in_frames,
-                    fade_out_frames,
+                    tb.seq_width,
+                    tb.seq_height,
+                    next_id,
                 );
                 if !audio_components.is_empty() {
-                    let mut a_fx_opt = Some(a_fx);
+                    let comp_count = audio_components.len();
                     let mut clip_markers_opt = if emit_video { None } else { Some(clip_markers) };
                     for (idx, comp) in audio_components.into_iter().enumerate() {
                         let comp_dur = comp.end - comp.start;
@@ -2638,20 +2984,75 @@ fn parse_bundle_item(
                         .round()
                         .max((comp_start_frame + 1) as f64)
                             as i64;
+                        let comp_unconf_start = if (conform_scale - 1.0).abs() > 1e-4 {
+                            FcpTime::new(
+                                ((comp.start.as_seconds() / conform_scale) * 720_000.0).round()
+                                    as i128,
+                                720_000,
+                            )
+                        } else {
+                            comp.start
+                        };
+                        let comp_unconf_dur = if (conform_scale - 1.0).abs() > 1e-4 {
+                            FcpTime::new(
+                                ((comp_dur.as_seconds() / conform_scale) * 720_000.0).round()
+                                    as i128,
+                                720_000,
+                            )
+                        } else {
+                            comp_dur
+                        };
                         let (comp_src_in, comp_src_out) = resolve_bundle_source_frames(
-                            comp.start,
-                            comp_dur,
+                            comp_unconf_start,
+                            comp_unconf_dur,
                             asset_start,
                             vp_fps,
                             &retiming,
                         );
+                        let (vol_db, vol_kfs, fi, fo) = compose_fcp_volume_curves(
+                            parent_vol_db,
+                            &parent_vol_kfs,
+                            parent_fi,
+                            parent_fo,
+                            env_start.as_seconds(),
+                            env_dur.as_seconds(),
+                            comp.volume_db,
+                            &comp.volume_keyframes,
+                            comp.fade_in_frames,
+                            comp.fade_out_frames,
+                            comp.start.as_seconds(),
+                            comp_tl_dur_sec,
+                            tb.seq_fps,
+                        );
+                        let comp_role = comp
+                            .role_uid
+                            .as_deref()
+                            .and_then(|uid| tb.resolve_role(uid))
+                            .unwrap_or_else(|| {
+                                if comp_count > 1 {
+                                    format!("{clip_base_role}.{clip_base_role}-{}", idx + 1)
+                                } else {
+                                    clip_base_role.clone()
+                                }
+                            });
+                        let src_ch_pairs = map_fcp_src_channels(
+                            if comp.channel_indices.is_empty() {
+                                std::slice::from_ref(&comp.first_channel)
+                            } else {
+                                &comp.channel_indices
+                            },
+                            stream_channels,
+                        );
                         let cid = format!("fcpb-clip-{}", *next_id);
                         *next_id += 1;
-                        let comp_effects = if comp.enabled {
-                            a_fx_opt.take().unwrap_or_default()
-                        } else {
-                            Vec::new()
-                        };
+                        let mut comp_effects = comp.effects;
+                        if comp.enabled {
+                            for pf in &a_fx {
+                                if !comp_effects.iter().any(|e| e.match_name == pf.match_name) {
+                                    comp_effects.push(pf.clone());
+                                }
+                            }
+                        }
                         let comp_markers = clip_markers_opt.take().unwrap_or_default();
                         tb.place_audio_clip(
                             pref_a + idx,
@@ -2676,41 +3077,37 @@ fn parse_bundle_item(
                                 source_fps: vp_fps,
                                 source_width: vp_w,
                                 source_height: vp_h,
-                                speed_percent: retiming.speed_percent,
+                                speed_percent: eff_speed_percent,
                                 reversed: retiming.reversed,
                                 speed_keyframes: retiming.speed_keyframes.clone(),
                                 retime_interpolation: retiming.retime_interpolation,
                                 maintain_audio_pitch: retiming.maintain_audio_pitch,
                                 enabled: clip_enabled && comp.enabled,
                                 audio_channel: comp.first_channel,
-                                audio_source_channels: Vec::new(),
+                                audio_source_channels: src_ch_pairs,
                                 link_group_id: link_group_id.clone(),
                                 label_name: None,
                                 label_preset_index: None,
                                 motion: MotionTransform::default(),
                                 opacity: 100.0,
                                 blend_mode: BlendMode::Normal,
-                                volume_db: comp.volume_db,
-                                volume_keyframes: comp.volume_keyframes,
-                                fade_in_frames: comp.fade_in_frames,
-                                fade_out_frames: comp.fade_out_frames,
+                                volume_db: vol_db,
+                                volume_keyframes: vol_kfs,
+                                fade_in_frames: fi,
+                                fade_out_frames: fo,
                                 lumetri_effects: Vec::new(),
                                 effects: comp_effects,
                                 markers: comp_markers,
                                 ..Default::default()
                             },
                             comp.channel_width,
+                            Some(comp_role.as_str()),
                         );
                     }
                 } else {
-                    let (a_start, a_dur) = pl
-                        .get("clippedRangeAudio")
-                        .and_then(PlistValue::as_str)
-                        .and_then(parse_fcp_range)
-                        .unwrap_or((clipped_start, clipped_dur));
                     let a_tl_offset_sec = timeline_offset.as_seconds()
-                        + (a_start.as_seconds() - clipped_start.as_seconds());
-                    let a_tl_dur_sec = a_dur.as_seconds().max(0.0);
+                        + (env_start.as_seconds() - clipped_start.as_seconds());
+                    let a_tl_dur_sec = env_dur.as_seconds().max(0.0);
                     let a_start_frame = ((a_tl_offset_sec - tb.tc_start.as_seconds())
                         * tb.seq_fps.as_f64())
                     .round()
@@ -2719,21 +3116,34 @@ fn parse_bundle_item(
                         * tb.seq_fps.as_f64())
                     .round()
                     .max((a_start_frame + 1) as f64) as i64;
+                    let a_unconf_start = if (conform_scale - 1.0).abs() > 1e-4 {
+                        FcpTime::new(
+                            ((env_start.as_seconds() / conform_scale) * 720_000.0).round() as i128,
+                            720_000,
+                        )
+                    } else {
+                        env_start
+                    };
+                    let a_unconf_dur = if (conform_scale - 1.0).abs() > 1e-4 {
+                        FcpTime::new(
+                            ((env_dur.as_seconds() / conform_scale) * 720_000.0).round() as i128,
+                            720_000,
+                        )
+                    } else {
+                        env_dur
+                    };
                     let (a_src_in, a_src_out) = resolve_bundle_source_frames(
-                        a_start,
-                        a_dur,
+                        a_unconf_start,
+                        a_unconf_dur,
                         asset_start,
                         vp_fps,
                         &retiming,
                     );
-                    let (a_vol_db, a_vol_kfs, a_fi, a_fo) = extract_bundle_clip_audio_level(
-                        graph,
-                        pk,
-                        a_start.as_seconds(),
-                        tb.seq_fps,
-                        volume_db,
-                        fade_in_frames,
-                        fade_out_frames,
+                    let (a_vol_db, a_vol_kfs) =
+                        slice_db_curve(parent_vol_db, &parent_vol_kfs, a_tl_dur_sec);
+                    let src_ch_pairs = map_fcp_src_channels(
+                        &(1..=audio_ch.max(1)).collect::<Vec<_>>(),
+                        stream_channels,
                     );
                     let cid = format!("fcpb-clip-{}", *next_id);
                     *next_id += 1;
@@ -2760,14 +3170,14 @@ fn parse_bundle_item(
                             source_fps: vp_fps,
                             source_width: vp_w,
                             source_height: vp_h,
-                            speed_percent: retiming.speed_percent,
+                            speed_percent: eff_speed_percent,
                             reversed: retiming.reversed,
                             speed_keyframes: retiming.speed_keyframes,
                             retime_interpolation: retiming.retime_interpolation,
                             maintain_audio_pitch: retiming.maintain_audio_pitch,
                             enabled: clip_enabled,
                             audio_channel: 1,
-                            audio_source_channels: Vec::new(),
+                            audio_source_channels: src_ch_pairs,
                             link_group_id,
                             label_name: None,
                             label_preset_index: None,
@@ -2776,14 +3186,15 @@ fn parse_bundle_item(
                             blend_mode: BlendMode::Normal,
                             volume_db: a_vol_db,
                             volume_keyframes: a_vol_kfs,
-                            fade_in_frames: a_fi,
-                            fade_out_frames: a_fo,
+                            fade_in_frames: parent_fi,
+                            fade_out_frames: parent_fo,
                             lumetri_effects: Vec::new(),
                             effects: a_fx,
                             markers: if emit_video { Vec::new() } else { clip_markers },
                             ..Default::default()
                         },
                         audio_ch,
+                        Some(clip_base_role.as_str()),
                     );
                 }
             }
@@ -3073,6 +3484,7 @@ fn emit_bundle_multicam_clip(
                     ..Default::default()
                 },
                 2,
+                None,
             );
         }
     }
@@ -4442,13 +4854,90 @@ fn process_bundle_effect_node(
                 }
             }
         }
+        "FFEffectBundleInternalBundle" => {
+            let effect_id = pl
+                .get("effectID")
+                .and_then(PlistValue::as_str)
+                .unwrap_or("");
+            if effect_id.eq_ignore_ascii_case("EQ.audio.effectBundle")
+                || pl
+                    .get("displayName")
+                    .and_then(PlistValue::as_str)
+                    .is_some_and(|n| n.eq_ignore_ascii_case("EQ"))
+            {
+                let preset_name = graph
+                    .named_child_items(fx_pk, "effectBundleParts")
+                    .into_iter()
+                    .find_map(|ppk| {
+                        graph
+                            .nodes
+                            .get(&ppk)
+                            .and_then(|n| n.plist.as_ref())
+                            .and_then(|p| p.get("name"))
+                            .and_then(PlistValue::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_ascii_lowercase().replace(' ', "_"))
+                    })
+                    .unwrap_or_else(|| "flat".to_string());
+                let id = format!("fcpb-fx-{}", *next_id);
+                *next_id += 1;
+                effects.push(EffectInstance {
+                    id,
+                    match_name: "fcp.eq".to_string(),
+                    display_name: "EQ".to_string(),
+                    category: EffectCategory::Audio,
+                    media_kind: TrackKind::Audio,
+                    enabled: true,
+                    is_intrinsic: false,
+                    is_animated: false,
+                    parameters: vec![EffectParameter {
+                        id: "mode".to_string(),
+                        name: "Preset".to_string(),
+                        value: preset_name,
+                        is_animated: false,
+                    }],
+                    masks: Vec::new(),
+                });
+            }
+        }
         "FFMotionEffect" | "FFFxPlugEffect" | "FFAudioUnitEffect" | "FFNoiseReduction" => {
-            let display_name = pl
+            let raw_display_name = pl
                 .get("displayName")
                 .and_then(PlistValue::as_str)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("Effect")
                 .to_string();
+            if node.ztype == "FFAudioUnitEffect"
+                && raw_display_name.eq_ignore_ascii_case("AUSoundIsolation")
+            {
+                let wet_dry = pl
+                    .get("channelData")
+                    .and_then(PlistValue::as_bytes)
+                    .and_then(|b| extract_ozml_curve_value(b, "Wet/Dry Mix"))
+                    .map(|v| format!("{}", v.round() as i64))
+                    .unwrap_or_else(|| "50".to_string());
+                let id = format!("fcpb-fx-{}", *next_id);
+                *next_id += 1;
+                effects.push(EffectInstance {
+                    id,
+                    match_name: "fcp.voice_isolation".to_string(),
+                    display_name: "Voice Isolation".to_string(),
+                    category: EffectCategory::Audio,
+                    media_kind: TrackKind::Audio,
+                    enabled: true,
+                    is_intrinsic: false,
+                    is_animated: false,
+                    parameters: vec![EffectParameter {
+                        id: "amount".to_string(),
+                        name: "Amount".to_string(),
+                        value: wet_dry,
+                        is_animated: false,
+                    }],
+                    masks: Vec::new(),
+                });
+                return;
+            }
+            let display_name = raw_display_name;
             let effect_id = pl
                 .get("effectID")
                 .and_then(PlistValue::as_str)
@@ -4858,14 +5347,71 @@ fn parse_ozml_audio_level_channel(
 
 struct BundleAudioComponent {
     first_channel: u32,
+    channel_indices: Vec<u32>,
     channel_width: u32,
     enabled: bool,
+    role_uid: Option<String>,
     start: FcpTime,
     end: FcpTime,
     volume_db: f64,
     volume_keyframes: Vec<ScalarKeyframe>,
     fade_in_frames: i64,
     fade_out_frames: i64,
+    effects: Vec<EffectInstance>,
+}
+
+fn extract_ozml_curve_value(xml_bytes: &[u8], param_name: &str) -> Option<f64> {
+    let xml = String::from_utf8_lossy(xml_bytes);
+    let cleaned = nle_core::strip_safe_xml_doctype(&xml).ok()?;
+    let doc = Document::parse_with_options(&cleaned, crate::SAFE_XML_OPTIONS).ok()?;
+    for p in doc
+        .descendants()
+        .filter(|n| n.is_element() && n.has_tag_name("parameter"))
+    {
+        if p.attribute("name")
+            .is_some_and(|n| n.eq_ignore_ascii_case(param_name))
+            && let Some(val) = p
+                .children()
+                .find(|c| c.is_element() && c.has_tag_name("curve"))
+                .and_then(|c| c.attribute("value"))
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| v.is_finite())
+        {
+            return Some(val);
+        }
+    }
+    None
+}
+
+/// Extract `(video_fx, audio_fx)` as `Option<(display_name, effect_id)>` from an
+/// `FFAnchoredTransition`'s `videoEffects` and `audioEffects` effect stacks.
+fn extract_bundle_transition_effects(
+    graph: &EventGraph,
+    tr_pk: i64,
+) -> (Option<(String, String)>, Option<(String, String)>) {
+    let find_custom = |rel_name: &str| -> Option<(String, String)> {
+        for stack_pk in graph.named_child_items(tr_pk, rel_name) {
+            for fx_pk in graph.named_child_items(stack_pk, "customEffect") {
+                if let Some(pl) = graph.nodes.get(&fx_pk).and_then(|n| n.plist.as_ref()) {
+                    let dn = pl
+                        .get("displayName")
+                        .and_then(PlistValue::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let eid = pl
+                        .get("effectID")
+                        .and_then(PlistValue::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    if !dn.is_empty() || !eid.is_empty() {
+                        return Some((dn, eid));
+                    }
+                }
+            }
+        }
+        None
+    };
+    (find_custom("videoEffects"), find_custom("audioEffects"))
 }
 
 fn extract_bundle_clip_audio_level(
@@ -4912,9 +5458,9 @@ fn extract_bundle_audio_components(
     clipped_start: FcpTime,
     clipped_dur: FcpTime,
     seq_fps: Rational,
-    fallback_vol_db: f64,
-    fallback_fade_in: i64,
-    fallback_fade_out: i64,
+    seq_width: u32,
+    seq_height: u32,
+    next_id: &mut usize,
 ) -> Vec<BundleAudioComponent> {
     let (env_start, env_dur) = clip_pl
         .get("clippedRangeAudio")
@@ -4955,6 +5501,11 @@ fn extract_bundle_audio_components(
                         .get("enabled")
                         .and_then(PlistValue::as_bool)
                         .unwrap_or(true);
+                let role_uid = item_pl
+                    .get("roleUID")
+                    .and_then(PlistValue::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string());
 
                 let (scope_start, scope_end) = item_pl
                     .get("scopeStartEndTimes")
@@ -4968,11 +5519,12 @@ fn extract_bundle_audio_components(
                     comp_end = env_end;
                 }
 
-                let mut vol_db = fallback_vol_db;
+                let mut vol_db = 0.0;
                 let mut vol_kfs = Vec::new();
-                let mut fi = fallback_fade_in;
-                let mut fo = fallback_fade_out;
-                for stack_pk in graph.named_child_items(item_pk, "effectStack") {
+                let mut fi = 0i64;
+                let mut fo = 0i64;
+                let stack_pks = graph.named_child_items(item_pk, "effectStack");
+                for &stack_pk in &stack_pks {
                     if let Some(bytes) = graph
                         .nodes
                         .get(&stack_pk)
@@ -4990,17 +5542,38 @@ fn extract_bundle_audio_components(
                         break;
                     }
                 }
+                let (_, _, _, _, comp_effects) = if stack_pks.is_empty() {
+                    (
+                        MotionTransform::default(),
+                        100.0,
+                        BlendMode::Normal,
+                        0.0,
+                        Vec::new(),
+                    )
+                } else {
+                    extract_bundle_effects(
+                        graph,
+                        &stack_pks,
+                        seq_width,
+                        seq_height,
+                        comp_start.as_seconds(),
+                        next_id,
+                    )
+                };
 
                 components.push(BundleAudioComponent {
                     first_channel,
+                    channel_indices: ch_indices,
                     channel_width,
                     enabled: item_enabled,
+                    role_uid,
                     start: comp_start,
                     end: comp_end,
                     volume_db: vol_db,
                     volume_keyframes: vol_kfs,
                     fade_in_frames: fi,
                     fade_out_frames: fo,
+                    effects: comp_effects,
                 });
             }
         }
@@ -5427,25 +6000,45 @@ struct BundleTrackBuilder {
     seq_fps: Rational,
     tc_start: FcpTime,
     video_tracks: Vec<Track>,
-    audio_tracks: Vec<Track>,
+    audio_pool: FcpAudioTrackPool,
     subtitle_tracks: Vec<(String, SubtitleTrack)>,
+    role_map: HashMap<String, String>,
+    last_video_slot: Option<usize>,
+    pending_head_expand: Option<FcpTime>,
     active_pks: HashSet<i64>,
     walk_steps: usize,
 }
 
 impl BundleTrackBuilder {
-    fn new(seq_width: u32, seq_height: u32, seq_fps: Rational, tc_start: FcpTime) -> Self {
+    fn new(
+        seq_width: u32,
+        seq_height: u32,
+        seq_fps: Rational,
+        tc_start: FcpTime,
+        role_map: HashMap<String, String>,
+    ) -> Self {
         Self {
             seq_width,
             seq_height,
             seq_fps,
             tc_start,
             video_tracks: Vec::new(),
-            audio_tracks: Vec::new(),
+            audio_pool: FcpAudioTrackPool::new(),
             subtitle_tracks: Vec::new(),
+            role_map,
+            last_video_slot: None,
+            pending_head_expand: None,
             active_pks: HashSet::new(),
             walk_steps: 0,
         }
+    }
+
+    fn resolve_role(&self, role_uid: &str) -> Option<String> {
+        self.role_map.get(role_uid).cloned()
+    }
+
+    fn audio_crossfade_applies(&self, tr: &Transition) -> bool {
+        self.audio_pool.has_audio_crossfade_match(tr)
     }
 
     fn add_subtitle_cue(&mut self, role_key: &str, cue: SubtitleCue, style: Option<TextStyle>) {
@@ -5501,41 +6094,16 @@ impl BundleTrackBuilder {
         clamped
     }
 
-    fn ensure_audio_track(&mut self, idx: usize, channels: u32) -> usize {
-        let clamped = idx.min(256);
-        while self.audio_tracks.len() <= clamped {
-            let n = self.audio_tracks.len() + 1;
-            self.audio_tracks.push(Track {
-                index: n,
-                kind: TrackKind::Audio,
-                name: format!("A{n}"),
-                enabled: true,
-                locked: false,
-                muted: false,
-                solo: false,
-                audio_channels: channels.max(1),
-                output_bus_id: None,
-                extra_output_bus_ids: Vec::new(),
-                send_bus_ids: Vec::new(),
-                clips: Vec::new(),
-                transitions: Vec::new(),
-                markers: Vec::new(),
-            });
-        }
-        clamped
-    }
-
     fn add_video_transition(&mut self, track_idx: usize, tr: Transition) {
         let idx = self.ensure_video_track(track_idx);
         self.video_tracks[idx].transitions.push(tr);
     }
 
     fn add_audio_transition(&mut self, track_idx: usize, tr: Transition) {
-        let idx = self.ensure_audio_track(track_idx, 2);
-        self.audio_tracks[idx].transitions.push(tr);
+        self.audio_pool.add_transition(track_idx, tr);
     }
 
-    fn place_video_clip(&mut self, preferred_idx: usize, clip: Clip) {
+    fn place_video_clip(&mut self, preferred_idx: usize, clip: Clip) -> usize {
         let mut idx = preferred_idx.min(256);
         loop {
             let slot = self.ensure_video_track(idx);
@@ -5545,32 +6113,25 @@ impl BundleTrackBuilder {
                 .any(|c| c.start_frame < clip.end_frame && clip.start_frame < c.end_frame);
             if !overlaps || slot >= 256 {
                 self.video_tracks[slot].clips.push(clip);
-                break;
+                self.last_video_slot = Some(slot);
+                return slot;
             }
             idx = slot + 1;
         }
     }
 
-    fn place_audio_clip(&mut self, preferred_idx: usize, clip: Clip, channels: u32) {
-        let mut idx = preferred_idx.min(256);
-        loop {
-            let slot = self.ensure_audio_track(idx, channels);
-            let overlaps = self.audio_tracks[slot]
-                .clips
-                .iter()
-                .any(|c| c.start_frame < clip.end_frame && clip.start_frame < c.end_frame);
-            if !overlaps || slot >= 256 {
-                if self.audio_tracks[slot].clips.is_empty() {
-                    self.audio_tracks[slot].audio_channels = channels.max(1);
-                }
-                self.audio_tracks[slot].clips.push(clip);
-                break;
-            }
-            idx = slot + 1;
-        }
+    fn place_audio_clip(
+        &mut self,
+        preferred_idx: usize,
+        clip: Clip,
+        channels: u32,
+        role: Option<&str>,
+    ) {
+        self.audio_pool
+            .place_clip(preferred_idx, clip, channels, role);
     }
 
-    fn finish(mut self) -> (Vec<Track>, Vec<Track>, Vec<SubtitleTrack>) {
+    fn finish(mut self) -> (Vec<Track>, Vec<Track>, Vec<SubtitleTrack>, Vec<AudioBus>) {
         if self.video_tracks.is_empty() {
             self.ensure_video_track(0);
         }
@@ -5580,12 +6141,7 @@ impl BundleTrackBuilder {
             t.clips.sort_by_key(|c| c.start_frame);
             t.transitions.sort_by_key(|tr| tr.start_frame);
         }
-        for (i, t) in self.audio_tracks.iter_mut().enumerate() {
-            t.index = i + 1;
-            t.name = format!("A{}", i + 1);
-            t.clips.sort_by_key(|c| c.start_frame);
-            t.transitions.sort_by_key(|tr| tr.start_frame);
-        }
+        let (audio_tracks, audio_buses) = self.audio_pool.finish();
         let mut subtitle_tracks: Vec<SubtitleTrack> = self
             .subtitle_tracks
             .into_iter()
@@ -5597,7 +6153,12 @@ impl BundleTrackBuilder {
             })
             .collect();
         subtitle_tracks.retain(|st| !st.cues.is_empty());
-        (self.video_tracks, self.audio_tracks, subtitle_tracks)
+        (
+            self.video_tracks,
+            audio_tracks,
+            subtitle_tracks,
+            audio_buses,
+        )
     }
 }
 

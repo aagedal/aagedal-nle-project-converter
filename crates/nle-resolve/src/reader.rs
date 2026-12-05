@@ -118,11 +118,26 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
     let mut clip_markers_by_id: HashMap<String, Vec<Marker>> = HashMap::new();
     let mut clip_color_by_id: HashMap<String, u32> = HashMap::new();
     let mut media_meta_by_info_id: HashMap<String, MediaMetadataPair> = HashMap::new();
+    let mut timeline_handles: Vec<String> = Vec::new();
+    let mut current_timeline_index: Option<i64> = None;
     if let Some(proj_xml) = members.get("project.xml")
         && let Some(sanitized) = prepare_resolve_xml_safe(proj_xml)
         && let Some(doc) = parse_resolve_xml_safe(&sanitized)
     {
-            for node in doc.root_element().descendants().filter(|n| n.is_element()) {
+        let root_el = doc.root_element();
+        if let Some(th_vec) = root_el
+            .children()
+            .find(|n| n.has_tag_name("TimelineHandleVec"))
+        {
+            for el in th_vec.children().filter(|n| n.has_tag_name("Element")) {
+                if let Some(id) = el.text().map(str::trim).filter(|s| !s.is_empty()) {
+                    timeline_handles.push(id.to_string());
+                }
+            }
+        }
+        current_timeline_index = child_text(root_el, "CurrentTimelineIndex")
+            .and_then(|s| s.trim().parse::<i64>().ok());
+        for node in root_el.descendants().filter(|n| n.is_element()) {
                 match node.tag_name().name() {
                     "Sm2SequenceLockableBlob" => {
                         if let (Some(owner), Some(hex)) = (
@@ -199,6 +214,8 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
     }
 
     let mut seq_meta_by_id: HashMap<String, SeqMeta> = HashMap::new();
+    // Maps Sm2Timeline DbId (in project.xml TimelineHandleVec) -> Sm2Sequence DbId (Sequence.id).
+    let mut timeline_handle_to_seq_id: HashMap<String, String> = HashMap::new();
     // Maps MediaPoolItem DbId -> (ClipSourceKind, inner Sm2Sequence DbId) for nested timelines,
     // compound clips, and multicam clips.
     let mut mp_container_by_id: HashMap<String, (ClipSourceKind, String)> = HashMap::new();
@@ -272,6 +289,15 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
                             .and_then(|h| hex_decode(&h).ok())
                             .and_then(|b| decode_fairlight_mixer(&b));
                         if !seq_id.is_empty() {
+                            if let Some(tl_id) = node
+                                .descendants()
+                                .find(|n| n.has_tag_name("Sm2Timeline"))
+                                .and_then(|n| n.attribute("DbId"))
+                                .filter(|s| !s.is_empty())
+                            {
+                                timeline_handle_to_seq_id
+                                    .insert(tl_id.to_string(), seq_id.clone());
+                            }
                             if !mp_db_id.is_empty() {
                                 mp_container_by_id
                                     .insert(mp_db_id, (clip_source_kind, seq_id.clone()));
@@ -659,7 +685,7 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
         }
     }
 
-    Ok(Project {
+    let mut project = Project {
         name: project_name,
         source_format: NleFormat::DaVinciResolve,
         source_path: Some(path.to_string_lossy().into_owned()),
@@ -670,7 +696,17 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
         sequences,
         metadata: BTreeMap::new(),
         custom_metadata_schema,
-    })
+    };
+    if let Some(idx) = current_timeline_index
+        && idx >= 0
+        && let Some(handle_id) = timeline_handles.get(idx as usize)
+        && let Some(active_seq_id) = timeline_handle_to_seq_id.get(handle_id)
+        && project.sequences.iter().any(|s| &s.id == active_seq_id)
+    {
+        project.set_active_sequence_id(Some(active_seq_id));
+        project.set_open_sequence_ids(std::slice::from_ref(active_seq_id));
+    }
+    Ok(project)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -742,6 +778,50 @@ fn parse_resolve_tracks(
                             .filter(|s| !s.is_empty())
                             .or_else(|| child_text(tnode, "Name").filter(|s| !s.is_empty()))
                             .unwrap_or_else(|| "Transition".to_string());
+                        let (name, effect_id) = if ptype.eq_ignore_ascii_case("Fusion Transition") {
+                            let template_id = child_text(tnode, "FieldsBlob")
+                                .as_deref()
+                                .and_then(decode_transition_template_id);
+                            let raw_name = child_text(tnode, "Name")
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("Transition"));
+                            let resolved_name = raw_name
+                                .or_else(|| {
+                                    template_id
+                                        .as_deref()
+                                        .and_then(|t| t.rsplit('/').next())
+                                        .map(|s| s.trim().to_string())
+                                        .filter(|s| !s.is_empty())
+                                })
+                                .unwrap_or_else(|| ptype.clone());
+                            let resolved_id =
+                                template_id.unwrap_or_else(|| resolved_name.clone());
+                            (resolved_name, resolved_id)
+                        } else if ptype.eq_ignore_ascii_case("Push")
+                            || ptype.eq_ignore_ascii_case("Slide")
+                        {
+                            let (dir_enum, motion_blur) = child_text(tnode, "EffectFiltersBA")
+                                .as_deref()
+                                .map(decode_push_slide_transition_params)
+                                .unwrap_or((None, None));
+                            let mut label = ptype.clone();
+                            if dir_enum == Some(1) {
+                                label.push_str(" Right");
+                            }
+                            if let Some(mb) = motion_blur
+                                && mb > 0.0
+                            {
+                                let pct = (mb * 100.0).round() as u32;
+                                if pct >= 100 {
+                                    label.push_str(" (Motion Blur)");
+                                } else {
+                                    label.push_str(&format!(" (Motion Blur {pct}%)"));
+                                }
+                            }
+                            (label.clone(), label)
+                        } else {
+                            (ptype.clone(), ptype)
+                        };
                         let align_code = child_text(tnode, "AlignmentType")
                             .and_then(|s| s.trim().parse::<u32>().ok())
                             .unwrap_or(2);
@@ -751,8 +831,8 @@ fn parse_resolve_tracks(
                             _ => "center".to_string(),
                         };
                         transitions.push(Transition {
-                            name: ptype.clone(),
-                            effect_id: ptype,
+                            name,
+                            effect_id,
                             start_frame: start,
                             end_frame: start.saturating_add(dur),
                             alignment,
@@ -1792,6 +1872,114 @@ fn decode_mp_clip_fields_blob(hex: &str, is_audio: bool) -> (Option<String>, Opt
     }
 
     (display_name, proxy_path)
+}
+
+/// Decode Resolve 21.2 `Push` (`Filter 100`) / `Slide` (`Filter 98`) direction (`Param 85`/`86`)
+/// and Motion Blur (`Param 150`, `0.0..=1.0`) from `<Sm2TiTransition><EffectFiltersBA>`.
+fn decode_push_slide_transition_params(hex: &str) -> (Option<u64>, Option<f64>) {
+    let Ok(raw) = decode_wrapper_hex(hex) else {
+        return (None, None);
+    };
+    let Ok(outer) = decode_protobuf(&raw) else {
+        return (None, None);
+    };
+    let mut direction: Option<u64> = None;
+    let mut motion_blur: Option<f64> = None;
+    for f in outer {
+        if f.number != 1 {
+            continue;
+        }
+        let ProtoValue::Bytes(filter_bytes) = f.value else {
+            continue;
+        };
+        let Ok(filter_fields) = decode_protobuf(&filter_bytes) else {
+            continue;
+        };
+        for pf in filter_fields {
+            if pf.number != 9 {
+                continue;
+            }
+            let ProtoValue::Bytes(param_bytes) = pf.value else {
+                continue;
+            };
+            if param_bytes.is_empty() {
+                continue;
+            }
+            let Ok(param_fields) = decode_protobuf(&param_bytes) else {
+                continue;
+            };
+            let param_id = param_fields.iter().find_map(|x| match (x.number, &x.value) {
+                (1, ProtoValue::Varint(id)) => Some(*id),
+                _ => None,
+            });
+            let f3_bytes = param_fields.iter().find_map(|x| match (x.number, &x.value) {
+                (3, ProtoValue::Bytes(b)) => Some(b.as_slice()),
+                _ => None,
+            });
+            let (Some(pid), Some(f3)) = (param_id, f3_bytes) else {
+                continue;
+            };
+            if let Ok(f3_msg) = decode_protobuf(f3)
+                && let Some(ProtoValue::Bytes(f31)) = f3_msg
+                    .iter()
+                    .find(|x| x.number == 1)
+                    .map(|x| &x.value)
+                && let Ok(val_msg) = decode_protobuf(f31)
+            {
+                match pid {
+                    85 | 86 => {
+                        if let Some(ProtoValue::Varint(v)) = val_msg
+                            .iter()
+                            .find(|x| x.number == 4)
+                            .map(|x| &x.value)
+                        {
+                            direction = Some(*v);
+                        }
+                    }
+                    150 => {
+                        if let Some(ProtoValue::Fixed64(bytes)) = val_msg
+                            .iter()
+                            .find(|x| x.number == 2)
+                            .map(|x| &x.value)
+                        {
+                            let v = f64::from_le_bytes(*bytes);
+                            if v.is_finite() {
+                                motion_blur = Some(v);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    (direction, motion_blur)
+}
+
+/// Decode Fusion Transition template path from `<Sm2TiTransition><FieldsBlob>`
+/// (`f1.f4`, e.g. `"Templates/Edit/Transitions/Slide Right"`).
+fn decode_transition_template_id(hex: &str) -> Option<String> {
+    let raw = decode_wrapper_hex(hex).ok()?;
+    let outer = decode_protobuf(&raw).ok()?;
+    for f in outer {
+        if f.number == 1
+            && let ProtoValue::Bytes(f1_bytes) = f.value
+            && let Ok(inner) = decode_protobuf(&f1_bytes)
+        {
+            for sf in inner {
+                if sf.number == 4
+                    && let ProtoValue::Bytes(path_bytes) = sf.value
+                    && let Ok(s) = String::from_utf8(path_bytes)
+                {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Decode Resolve 21.2 clip `<FieldsBlob>` (supports `0x80` and `0x81` zstd) for:

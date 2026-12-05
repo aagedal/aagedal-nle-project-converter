@@ -4,15 +4,19 @@ pub mod sqlite;
 use crate::fcpxml::audio::{
     FcpAudioTrackPool, compose_fcp_volume_curves, map_fcp_src_channels, slice_db_curve,
 };
+use crate::fcpxml::color::{
+    FCP_COLOR_CORRECTION_UID, invert_masks_for_outside_grade, is_fcp_color_effect_uid,
+    parse_ozml_color_effect,
+};
 use crate::fcpxml::time::FcpTime;
 use bplist::{PlistValue, parse_bplist_nskeyed};
 use nle_core::{
     AiMaskKind, AlphaMode, AudioBus, BlendMode, Clip, ClipSourceKind, ColorConfig, DataLevels,
-    EffectCategory, EffectInstance, EffectParameter, Marker, MarkerScope, MaskBlendMode,
-    MaskGeometry, MaskKeyframe, MaskLayer, MediaAsset, MediaKind, MotionTransform, NleError,
-    NleFormat, NleResult, Project, ProjectBin, ProjectReader, Rational, RetimeInterpolation,
-    ScalarKeyframe, Sequence, SequenceKind, SpeedKeyframe, SubtitleCue, SubtitleTrack,
-    TextAlignment, TextStyle, TitleData, TitleKind, Track, TrackKind, Transition,
+    EffectCategory, EffectInstance, EffectParameter, LumetriData, Marker, MarkerScope,
+    MaskBlendMode, MaskGeometry, MaskKeyframe, MaskLayer, MediaAsset, MediaKind, MotionTransform,
+    NleError, NleFormat, NleResult, Project, ProjectBin, ProjectReader, Rational,
+    RetimeInterpolation, ScalarKeyframe, Sequence, SequenceKind, SpeedKeyframe, SubtitleCue,
+    SubtitleTrack, TextAlignment, TextStyle, TitleData, TitleKind, Track, TrackKind, Transition,
     eval_speed_curve, frames_to_timecode, linear_to_db, slice_speed_curve,
 };
 use roxmltree::Document;
@@ -1968,14 +1972,15 @@ fn parse_bundle_item(
             }
 
             if is_adjustment_clip {
-                let (motion, opacity, blend_mode, _vol, effects) = extract_bundle_effects(
-                    graph,
-                    &stacks,
-                    tb.seq_width,
-                    tb.seq_height,
-                    clipped_start.as_seconds(),
-                    next_id,
-                );
+                let (motion, opacity, blend_mode, _vol, effects, lumetri_effects) =
+                    extract_bundle_effects(
+                        graph,
+                        &stacks,
+                        tb.seq_width,
+                        tb.seq_height,
+                        clipped_start.as_seconds(),
+                        next_id,
+                    );
                 let (fade_in_frames, fade_out_frames) = extract_bundle_fades(pl, tb.seq_fps);
                 let mut clip_markers = Vec::new();
                 extract_bundle_markers(
@@ -2012,6 +2017,7 @@ fn parse_bundle_item(
                         blend_mode,
                         fade_in_frames,
                         fade_out_frames,
+                        lumetri_effects,
                         effects,
                         markers: clip_markers,
                         ..Default::default()
@@ -2024,14 +2030,15 @@ fn parse_bundle_item(
                     &display_name,
                     &tpl_name,
                 );
-                let (motion, opacity, blend_mode, _vol, effects) = extract_bundle_effects(
-                    graph,
-                    &stacks,
-                    tb.seq_width,
-                    tb.seq_height,
-                    clipped_start.as_seconds(),
-                    next_id,
-                );
+                let (motion, opacity, blend_mode, _vol, effects, lumetri_effects) =
+                    extract_bundle_effects(
+                        graph,
+                        &stacks,
+                        tb.seq_width,
+                        tb.seq_height,
+                        clipped_start.as_seconds(),
+                        next_id,
+                    );
                 let (fade_in_frames, fade_out_frames) = extract_bundle_fades(pl, tb.seq_fps);
                 let mut clip_markers = Vec::new();
                 extract_bundle_markers(
@@ -2077,6 +2084,7 @@ fn parse_bundle_item(
                         blend_mode,
                         fade_in_frames,
                         fade_out_frames,
+                        lumetri_effects,
                         effects,
                         markers: clip_markers,
                         ..Default::default()
@@ -2311,14 +2319,15 @@ fn parse_bundle_item(
 
                     let mut stacks = graph.named_child_items(pk, "videoEffects");
                     stacks.extend(graph.named_child_items(pk, "audioEffects"));
-                    let (motion, opacity, blend_mode, volume_db, effects) = extract_bundle_effects(
-                        graph,
-                        &stacks,
-                        tb.seq_width,
-                        tb.seq_height,
-                        clipped_start.as_seconds(),
-                        next_id,
-                    );
+                    let (motion, opacity, blend_mode, volume_db, effects, lumetri_effects) =
+                        extract_bundle_effects(
+                            graph,
+                            &stacks,
+                            tb.seq_width,
+                            tb.seq_height,
+                            clipped_start.as_seconds(),
+                            next_id,
+                        );
                     let (fade_in_frames, fade_out_frames) = extract_bundle_fades(pl, tb.seq_fps);
                     let clip_enabled = !pl
                         .get("disabled")
@@ -2366,6 +2375,8 @@ fn parse_bundle_item(
                         *next_id += 1;
                         let mut merged_effects = inner_clip.effects.clone();
                         merged_effects.extend(effects);
+                        let mut merged_lumetri = inner_clip.lumetri_effects.clone();
+                        merged_lumetri.extend(lumetri_effects);
                         tb.place_video_clip(
                             lane.max(0) as usize,
                             Clip {
@@ -2401,7 +2412,7 @@ fn parse_bundle_item(
                                 blend_mode,
                                 fade_in_frames,
                                 fade_out_frames,
-                                lumetri_effects: Vec::new(),
+                                lumetri_effects: merged_lumetri,
                                 effects: merged_effects,
                                 markers: Vec::new(),
                                 ..Default::default()
@@ -2494,7 +2505,7 @@ fn parse_bundle_item(
                             blend_mode,
                             fade_in_frames,
                             fade_out_frames,
-                            lumetri_effects: Vec::new(),
+                            lumetri_effects,
                             effects,
                             markers: Vec::new(),
                             ..Default::default()
@@ -2585,14 +2596,15 @@ fn parse_bundle_item(
             stacks.extend(graph.named_child_items(pk, "audioEffects"));
             stacks.extend(extra_effect_stacks);
 
-            let (motion, opacity, blend_mode, volume_db, effects) = extract_bundle_effects(
-                graph,
-                &stacks,
-                tb.seq_width,
-                tb.seq_height,
-                clipped_start.as_seconds(),
-                next_id,
-            );
+            let (motion, opacity, blend_mode, volume_db, effects, lumetri_effects) =
+                extract_bundle_effects(
+                    graph,
+                    &stacks,
+                    tb.seq_width,
+                    tb.seq_height,
+                    clipped_start.as_seconds(),
+                    next_id,
+                );
             let (fade_in_frames, fade_out_frames) = extract_bundle_fades(pl, tb.seq_fps);
 
             let clip_enabled = !pl
@@ -2686,7 +2698,7 @@ fn parse_bundle_item(
                             blend_mode,
                             fade_in_frames,
                             fade_out_frames,
-                            lumetri_effects: Vec::new(),
+                            lumetri_effects,
                             effects: effects.clone(),
                             markers: clip_markers.clone(),
                             ..Default::default()
@@ -2920,7 +2932,7 @@ fn parse_bundle_item(
                         blend_mode,
                         fade_in_frames,
                         fade_out_frames,
-                        lumetri_effects: Vec::new(),
+                        lumetri_effects,
                         effects: v_fx,
                         markers: clip_markers.clone(),
                         ..Default::default()
@@ -3335,7 +3347,7 @@ fn emit_bundle_multicam_clip(
     }
     stacks.extend(graph.named_child_items(owner_pk, "audioEffects"));
     stacks.extend(graph.named_child_items(mc_comp_pk, "effectStack"));
-    let (motion, opacity, blend_mode, volume_db, effects) = extract_bundle_effects(
+    let (motion, opacity, blend_mode, volume_db, effects, lumetri_effects) = extract_bundle_effects(
         graph,
         &stacks,
         tb.seq_width,
@@ -3417,7 +3429,7 @@ fn emit_bundle_multicam_clip(
                 blend_mode,
                 fade_in_frames,
                 fade_out_frames,
-                lumetri_effects: Vec::new(),
+                lumetri_effects,
                 effects: effects.clone(),
                 markers: clip_markers.clone(),
                 ..Default::default()
@@ -4670,12 +4682,20 @@ fn extract_bundle_effects(
     seq_height: u32,
     clip_start_sec: f64,
     next_id: &mut usize,
-) -> (MotionTransform, f64, BlendMode, f64, Vec<EffectInstance>) {
+) -> (
+    MotionTransform,
+    f64,
+    BlendMode,
+    f64,
+    Vec<EffectInstance>,
+    Vec<LumetriData>,
+) {
     let mut motion = MotionTransform::default();
     let mut opacity = 100.0_f64;
     let mut blend_mode = BlendMode::Normal;
     let mut volume_db = 0.0_f64;
     let mut effects = Vec::new();
+    let mut lumetri_effects = Vec::new();
     let mut visited = HashSet::new();
     let trackers = collect_bundle_trackers(graph, stack_pks, seq_width, seq_height, clip_start_sec);
 
@@ -4699,6 +4719,7 @@ fn extract_bundle_effects(
                 &mut blend_mode,
                 &mut volume_db,
                 &mut effects,
+                &mut lumetri_effects,
                 next_id,
                 &mut visited,
                 0,
@@ -4706,7 +4727,11 @@ fn extract_bundle_effects(
         }
     }
 
-    (motion, opacity, blend_mode, volume_db, effects)
+    for (idx, lum) in lumetri_effects.iter_mut().enumerate() {
+        lum.order = idx;
+    }
+
+    (motion, opacity, blend_mode, volume_db, effects, lumetri_effects)
 }
 
 const MAX_BUNDLE_EFFECT_DEPTH: usize = 64;
@@ -4724,6 +4749,7 @@ fn process_bundle_effect_node(
     blend_mode: &mut BlendMode,
     volume_db: &mut f64,
     effects: &mut Vec<EffectInstance>,
+    lumetri_effects: &mut Vec<LumetriData>,
     next_id: &mut usize,
     visited: &mut HashSet<i64>,
     depth: usize,
@@ -4803,6 +4829,7 @@ fn process_bundle_effect_node(
                 }
             }
             let start_idx = effects.len();
+            let lum_start_idx = lumetri_effects.len();
             for wrapped_pk in graph.named_child_items(fx_pk, "wrappedEffect") {
                 if visited.insert(wrapped_pk) {
                     process_bundle_effect_node(
@@ -4817,6 +4844,7 @@ fn process_bundle_effect_node(
                         blend_mode,
                         volume_db,
                         effects,
+                        lumetri_effects,
                         next_id,
                         visited,
                         depth + 1,
@@ -4830,9 +4858,30 @@ fn process_bundle_effect_node(
                     }
                     fx.masks.extend(parsed_masks.iter().cloned());
                 }
+                for lum in &mut lumetri_effects[lum_start_idx..] {
+                    if parsed_masks.iter().any(|m| m.is_tracked()) {
+                        lum.is_animated = true;
+                    }
+                    lum.masks.extend(parsed_masks.iter().cloned());
+                }
             }
         }
-        "FFInnerOuterCorrectionBaseEffect" => {
+        "FFInnerOuterCorrectionBaseEffect" | "FFInnerOuterCorrectionEffect" => {
+            let mut parsed_masks = Vec::new();
+            for mask_pk in graph.named_child_items(fx_pk, "masks") {
+                if let Some(m) = parse_bundle_mask_node(
+                    graph,
+                    mask_pk,
+                    trackers,
+                    seq_width,
+                    seq_height,
+                    clip_start_sec,
+                ) {
+                    parsed_masks.push(m);
+                }
+            }
+            let inner_fx_start = effects.len();
+            let inner_lum_start = lumetri_effects.len();
             for inner_pk in graph.named_child_items(fx_pk, "innerCorrection") {
                 if visited.insert(inner_pk) {
                     process_bundle_effect_node(
@@ -4847,10 +4896,77 @@ fn process_bundle_effect_node(
                         blend_mode,
                         volume_db,
                         effects,
+                        lumetri_effects,
                         next_id,
                         visited,
                         depth + 1,
                     );
+                }
+            }
+            if !parsed_masks.is_empty() {
+                for fx in &mut effects[inner_fx_start..] {
+                    if parsed_masks.iter().any(|m| m.is_tracked()) {
+                        fx.is_animated = true;
+                    }
+                    fx.masks.extend(parsed_masks.iter().cloned());
+                }
+                for lum in &mut lumetri_effects[inner_lum_start..] {
+                    if parsed_masks.iter().any(|m| m.is_tracked()) {
+                        lum.is_animated = true;
+                    }
+                    lum.masks.extend(parsed_masks.iter().cloned());
+                }
+            }
+            let outer_fx_start = effects.len();
+            let outer_lum_start = lumetri_effects.len();
+            for outer_pk in graph.named_child_items(fx_pk, "outerCorrection") {
+                if visited.insert(outer_pk) {
+                    process_bundle_effect_node(
+                        graph,
+                        outer_pk,
+                        trackers,
+                        seq_width,
+                        seq_height,
+                        clip_start_sec,
+                        motion,
+                        opacity,
+                        blend_mode,
+                        volume_db,
+                        effects,
+                        lumetri_effects,
+                        next_id,
+                        visited,
+                        depth + 1,
+                    );
+                }
+            }
+            if !parsed_masks.is_empty() {
+                let outer_masks = invert_masks_for_outside_grade(&parsed_masks);
+                for fx in &mut effects[outer_fx_start..] {
+                    if outer_masks.iter().any(|m| m.is_tracked()) {
+                        fx.is_animated = true;
+                    }
+                    fx.masks.extend(outer_masks.iter().cloned());
+                }
+                for lum in &mut lumetri_effects[outer_lum_start..] {
+                    if outer_masks.iter().any(|m| m.is_tracked()) {
+                        lum.is_animated = true;
+                    }
+                    lum.masks.extend(outer_masks.iter().cloned());
+                }
+            }
+        }
+        "FFColorCorrectionHDREffect" => {
+            if let Some(xml_bytes) = pl.get("channelData").and_then(PlistValue::as_bytes) {
+                let display_name = pl
+                    .get("displayName")
+                    .and_then(PlistValue::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Color Correction");
+                if let Some(lum) =
+                    parse_ozml_color_effect(FCP_COLOR_CORRECTION_UID, display_name, xml_bytes, &[])
+                {
+                    lumetri_effects.push(lum);
                 }
             }
         }
@@ -4942,6 +5058,15 @@ fn process_bundle_effect_node(
                 .get("effectID")
                 .and_then(PlistValue::as_str)
                 .unwrap_or("");
+            if node.ztype == "FFFxPlugEffect" && is_fcp_color_effect_uid(effect_id) {
+                if let Some(xml_bytes) = pl.get("channelData").and_then(PlistValue::as_bytes)
+                    && let Some(lum) =
+                        parse_ozml_color_effect(effect_id, &display_name, xml_bytes, &[])
+                {
+                    lumetri_effects.push(lum);
+                }
+                return;
+            }
             let is_audio = node.ztype == "FFAudioUnitEffect"
                 || pl
                     .get("effectType")
@@ -5544,12 +5669,13 @@ fn extract_bundle_audio_components(
                         break;
                     }
                 }
-                let (_, _, _, _, comp_effects) = if stack_pks.is_empty() {
+                let (_, _, _, _, comp_effects, _) = if stack_pks.is_empty() {
                     (
                         MotionTransform::default(),
                         100.0,
                         BlendMode::Normal,
                         0.0,
+                        Vec::new(),
                         Vec::new(),
                     )
                 } else {

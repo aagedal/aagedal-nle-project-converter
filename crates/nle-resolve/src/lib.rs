@@ -4999,4 +4999,117 @@ mod tests {
         assert_eq!(tr.name, "Push Right (Motion Blur)");
         assert_eq!(tr.effect_id, "Push Right (Motion Blur)");
     }
+
+    #[test]
+    fn roundtrips_resolve_pitch_varint_cents_and_project_color_config() {
+        let mut proj = Project {
+            name: "PitchAndColorConfig".into(),
+            source_format: NleFormat::DaVinciResolve,
+            color_config: ColorConfig {
+                working_space: Some("ACEScct".into()),
+                output_space: Some("Rec. 709".into()),
+            },
+            media_assets: vec![MediaAsset {
+                id: "a1".into(),
+                name: "Voice.wav".into(),
+                path: "/Volumes/Media/Voice.wav".into(),
+                proxy_path: None,
+                media_kind: MediaKind::Audio,
+                width: 0,
+                height: 0,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 250,
+                source_tc_frame: 0,
+                source_tc_string: "00:00:00:00".into(),
+                audio_channels: 2,
+                audio_sample_rate: 48000,
+                audio_stream_channels: vec![2],
+                audio_track_mappings: Vec::new(),
+                color_space: None,
+                video_codec: None,
+                audio_codec: Some("Linear PCM".into()),
+                alpha_mode: AlphaMode::Default,
+                data_levels: DataLevels::Auto,
+                pixel_aspect_ratio: None,
+                rotation_deg: None,
+                metadata: BTreeMap::new(),
+                custom_metadata: BTreeMap::new(),
+            }],
+            sequences: vec![Sequence {
+                id: "s1".into(),
+                name: "Main".into(),
+                kind: SequenceKind::Timeline,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 100,
+                start_tc_frame: 0,
+                mark_in: None,
+                mark_out: None,
+                video_tracks: Vec::new(),
+                audio_tracks: vec![Track {
+                    index: 1,
+                    kind: TrackKind::Audio,
+                    name: "A1".into(),
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 2,
+                    output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
+                    clips: vec![Clip {
+                        id: "c1".into(),
+                        name: "Voice.wav".into(),
+                        media_id: "a1".into(),
+                        media_path: "/Volumes/Media/Voice.wav".into(),
+                        media_kind: MediaKind::Audio,
+                        start_frame: 0,
+                        end_frame: 100,
+                        source_in_frame: 0,
+                        source_out_frame: 100,
+                        source_fps: Rational::FPS_25,
+                        audio_channel: 1,
+                        pitch_semitones: 3.26,
+                        ..Clip::default()
+                    }],
+                    transitions: Vec::new(),
+                    markers: Vec::new(),
+                }],
+                subtitle_tracks: Vec::new(),
+                audio_buses: Vec::new(),
+                markers: Vec::new(),
+                metadata: BTreeMap::new(),
+            }],
+            ..Project::default()
+        };
+
+        let out = std::env::temp_dir().join(format!(
+            "nle_resolve_pitch_color_{}.drp",
+            std::process::id()
+        ));
+        write_drp_file(&proj, &out, &ConversionOptions::default()).expect("write acescct drp");
+        let reread = read_drp_file(&out).expect("read acescct drp");
+        let _ = std::fs::remove_file(&out);
+        assert_eq!(reread.color_config.working_space.as_deref(), Some("ACEScct"));
+        assert!((reread.sequences[0].audio_tracks[0].clips[0].pitch_semitones - 3.26).abs() < 1e-3);
+
+        // Also verify HLG preset round-trips cleanly
+        proj.color_config = ColorConfig {
+            working_space: Some("BT.2100 HLG".into()),
+            output_space: Some("BT.2100 HLG".into()),
+        };
+        let out_hlg = std::env::temp_dir().join(format!(
+            "nle_resolve_hlg_color_{}.drp",
+            std::process::id()
+        ));
+        write_drp_file(&proj, &out_hlg, &ConversionOptions::default()).expect("write hlg drp");
+        let reread_hlg = read_drp_file(&out_hlg).expect("read hlg drp");
+        let _ = std::fs::remove_file(&out_hlg);
+        assert_eq!(
+            reread_hlg.color_config.working_space.as_deref(),
+            Some("BT.2100 HLG")
+        );
+    }
 }

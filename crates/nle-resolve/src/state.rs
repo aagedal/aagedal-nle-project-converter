@@ -777,7 +777,11 @@ pub fn read_project_color_config(project_xml: &str) -> ColorConfig {
     let Ok(keyed) = crate::binary::decode_keyed_fields(&fields) else {
         return ColorConfig::default();
     };
-    let Some(setup_ba) = keyed.get("SetupBA") else {
+    let Some(setup_ba) = keyed
+        .iter()
+        .find(|(k, _, _)| k == "SetupBA")
+        .map(|(_, _, v)| v.as_slice())
+    else {
         return ColorConfig::default();
     };
     let Ok(raw_payload) = decode_wrapper_bytes(setup_ba) else {

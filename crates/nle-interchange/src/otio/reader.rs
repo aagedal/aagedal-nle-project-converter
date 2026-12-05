@@ -778,12 +778,28 @@ impl<'a> OtioParseCtx<'a> {
                                 .get("transition_type")
                                 .and_then(Value::as_str)
                                 .unwrap_or("SMPTE_Dissolve");
+                            let resolve_tr_type = child
+                                .pointer("/metadata/Resolve_OTIO/Transition Type")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
                             let raw_name = child
                                 .get("name")
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
                                 .trim();
-                            let (tr_name, effect_id) = map_otio_transition(raw_name, tr_type, kind);
+                            let eff_raw_name = if !raw_name.is_empty() {
+                                raw_name
+                            } else {
+                                resolve_tr_type.unwrap_or("")
+                            };
+                            let eff_tr_type = if tr_type.eq_ignore_ascii_case("Custom_Transition") {
+                                resolve_tr_type.unwrap_or(tr_type)
+                            } else {
+                                tr_type
+                            };
+                            let (tr_name, effect_id) =
+                                map_otio_transition(eff_raw_name, eff_tr_type, kind);
                             transitions.push(Transition {
                                 name: tr_name,
                                 effect_id,
@@ -1183,7 +1199,7 @@ impl<'a> OtioParseCtx<'a> {
             speed_percent,
             reversed,
             speed_keyframes: Vec::new(),
-            retime_interpolation: RetimeInterpolation::Default,
+            retime_interpolation: clip_meta.retime_interpolation,
             maintain_audio_pitch: None,
             enabled: node.get("enabled").and_then(Value::as_bool).unwrap_or(true),
             audio_channel,
@@ -1197,9 +1213,9 @@ impl<'a> OtioParseCtx<'a> {
             blend_mode: clip_meta.blend_mode,
             volume_db: clip_meta.volume_db,
             volume_keyframes: clip_meta.volume_keyframes,
-            pan: 0.0,
-            pan_keyframes: Vec::new(),
-            pitch_semitones: 0.0,
+            pan: clip_meta.pan,
+            pan_keyframes: clip_meta.pan_keyframes,
+            pitch_semitones: clip_meta.pitch_semitones,
             fade_in_frames: clip_meta.fade_in_frames,
             fade_out_frames: clip_meta.fade_out_frames,
             lumetri_effects: Vec::new(),
@@ -1624,6 +1640,12 @@ fn parse_marker(
     let comment = node
         .get("comment")
         .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            node.pointer("/metadata/Resolve_OTIO/Note")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })
         .unwrap_or("")
         .to_string();
     let color = normalize_otio_color(node.get("color").and_then(Value::as_str).unwrap_or("BLUE"));
@@ -1670,6 +1692,10 @@ struct OtioClipMeta {
     blend_mode: BlendMode,
     volume_db: f64,
     volume_keyframes: Vec<nle_core::ScalarKeyframe>,
+    pan: f64,
+    pan_keyframes: Vec<nle_core::ScalarKeyframe>,
+    pitch_semitones: f64,
+    retime_interpolation: RetimeInterpolation,
     fade_in_frames: i64,
     fade_out_frames: i64,
     label_name: Option<String>,
@@ -1878,6 +1904,10 @@ fn parse_clip_metadata(node: &Value) -> OtioClipMeta {
         blend_mode,
         volume_db,
         volume_keyframes,
+        pan: 0.0,
+        pan_keyframes: Vec::new(),
+        pitch_semitones: 0.0,
+        retime_interpolation: RetimeInterpolation::Default,
         fade_in_frames,
         fade_out_frames,
         label_name,
@@ -2066,6 +2096,70 @@ fn apply_resolve_otio_effect(
                             }
                             _ => {}
                         }
+                    }
+                }
+            }
+            return true;
+        }
+        // Type 22: Retime and Scaling
+        22 => {
+            if let Some(arr) = params {
+                for p in arr {
+                    let pid = p
+                        .get("Parameter ID")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if pid == "retime process"
+                        && let Some(code) = p.get("Parameter Value").and_then(Value::as_u64)
+                    {
+                        clip_meta.retime_interpolation = match code {
+                            1 => RetimeInterpolation::FrameSampling,
+                            2 => RetimeInterpolation::FrameBlending,
+                            3 => RetimeInterpolation::OpticalFlow,
+                            _ => RetimeInterpolation::Default,
+                        };
+                    }
+                }
+            }
+            return true;
+        }
+        // Type 67: Fairlight Clip Pitch
+        67 => {
+            if let Some(arr) = params {
+                let mut semi = 0.0_f64;
+                let mut cents = 0.0_f64;
+                for p in arr {
+                    let pid = p
+                        .get("Parameter ID")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if let Some(v) = p.get("Parameter Value").and_then(Value::as_f64) {
+                        match pid {
+                            "semitones" | "pitch" | "audioPitchSemitones" => semi = v,
+                            "cents" | "audioPitchCents" => cents = v,
+                            _ => {}
+                        }
+                    }
+                }
+                let total = semi + cents / 100.0;
+                if total.abs() > 1e-4 {
+                    clip_meta.pitch_semitones = total.clamp(-24.0, 24.0);
+                }
+            }
+            return true;
+        }
+        // Type 72: Fairlight Clip Pan
+        72 => {
+            if let Some(arr) = params {
+                for p in arr {
+                    let pid = p
+                        .get("Parameter ID")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if pid == "pan"
+                        && let Some(v) = p.get("Parameter Value").and_then(Value::as_f64)
+                    {
+                        clip_meta.pan = v.clamp(-100.0, 100.0);
                     }
                 }
             }

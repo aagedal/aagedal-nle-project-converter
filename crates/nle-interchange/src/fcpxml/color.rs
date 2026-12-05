@@ -153,17 +153,10 @@ fn encode_apple_ozml_b64(bytes: &[u8]) -> String {
     out
 }
 
-/// Decode a base64-encoded OZML `<param value="...">` into its resolved `NSKeyedArchiver` `PlistValue`.
-pub fn decode_ozml_channel_plist(b64_ozml: &str) -> Option<PlistValue> {
-    let ozml_bytes = base64::engine::general_purpose::STANDARD
-        .decode(b64_ozml.trim())
-        .ok()?;
-    let ozml_str = std::str::from_utf8(&ozml_bytes).ok()?;
-    let start_tag = "<dataValue>";
-    let end_tag = "</dataValue>";
-    let s = ozml_str.find(start_tag)? + start_tag.len();
-    let e = ozml_str[s..].find(end_tag)? + s;
-    let raw = decode_apple_ozml_b64(&ozml_str[s..e])?;
+/// Decode an Apple OZML custom-base64 `<dataValue>` payload (`[u64be len]['*'][bplist00]`)
+/// into its resolved `NSKeyedArchiver` `PlistValue`.
+fn decode_ozml_data_value_plist(apple_b64: &str) -> Option<PlistValue> {
+    let raw = decode_apple_ozml_b64(apple_b64.trim())?;
     if raw.len() < 17 {
         return None;
     }
@@ -171,6 +164,22 @@ pub fn decode_ozml_channel_plist(b64_ozml: &str) -> Option<PlistValue> {
     let end = 9usize.checked_add(plen)?;
     let bp = raw.get(9..end)?;
     parse_bplist_nskeyed(bp)
+}
+
+/// Decode either a base64-encoded OZML `<param value="...">` (from `.fcpxml`) or a raw
+/// Apple OZML `<dataValue>` payload (from `.fcpbundle`) into its resolved `NSKeyedArchiver` `PlistValue`.
+pub fn decode_ozml_channel_plist(b64_ozml: &str) -> Option<PlistValue> {
+    let trimmed = b64_ozml.trim();
+    if let Ok(ozml_bytes) = base64::engine::general_purpose::STANDARD.decode(trimmed)
+        && let Ok(ozml_str) = std::str::from_utf8(&ozml_bytes)
+        && let Some(s_pos) = ozml_str.find("<dataValue>")
+    {
+        let s = s_pos + "<dataValue>".len();
+        if let Some(e_rel) = ozml_str[s..].find("</dataValue>") {
+            return decode_ozml_data_value_plist(&ozml_str[s..s + e_rel]);
+        }
+    }
+    decode_ozml_data_value_plist(trimmed)
 }
 
 fn wrap_bplist_in_ozml_b64(
@@ -878,22 +887,24 @@ fn opt_nonzero(v: f64) -> Option<f64> {
     (v.abs() > 1e-4).then_some(v)
 }
 
-fn parse_color_adjustments_node(node: Node<'_, '_>, display_name: &str) -> Option<LumetriData> {
-    let params = collect_params(node);
-    let exposure_fcp = parse_f64_param(&params, "3", 0.0);
-    let contrast = parse_f64_param(&params, "17", 0.0);
-    let brightness = parse_f64_param(&params, "2", 0.0);
-    let highlights = parse_f64_param(&params, "7", 0.0);
-    let black_point = parse_f64_param(&params, "1", 0.0);
-    let shadows = parse_f64_param(&params, "4", 0.0);
-    let super_highlights = parse_f64_param(&params, "25", 0.0);
-    let sat_delta = parse_f64_param(&params, "16", 0.0);
-    let w_hi = parse_f64_param(&params, "10", 0.0);
-    let t_hi = parse_f64_param(&params, "11", 0.0);
-    let w_mid = parse_f64_param(&params, "12", 0.0);
-    let t_mid = parse_f64_param(&params, "13", 0.0);
-    let w_sh = parse_f64_param(&params, "14", 0.0);
-    let t_sh = parse_f64_param(&params, "15", 0.0);
+fn parse_color_adjustments_params(
+    params: &BTreeMap<String, String>,
+    display_name: &str,
+) -> Option<LumetriData> {
+    let exposure_fcp = parse_f64_param(params, "3", 0.0);
+    let contrast = parse_f64_param(params, "17", 0.0);
+    let brightness = parse_f64_param(params, "2", 0.0);
+    let highlights = parse_f64_param(params, "7", 0.0);
+    let black_point = parse_f64_param(params, "1", 0.0);
+    let shadows = parse_f64_param(params, "4", 0.0);
+    let super_highlights = parse_f64_param(params, "25", 0.0);
+    let sat_delta = parse_f64_param(params, "16", 0.0);
+    let w_hi = parse_f64_param(params, "10", 0.0);
+    let t_hi = parse_f64_param(params, "11", 0.0);
+    let w_mid = parse_f64_param(params, "12", 0.0);
+    let t_mid = parse_f64_param(params, "13", 0.0);
+    let w_sh = parse_f64_param(params, "14", 0.0);
+    let t_sh = parse_f64_param(params, "15", 0.0);
 
     let exposure = (exposure_fcp / 25.0) + (brightness / 66.67);
     let temperature = (w_hi + w_mid + w_sh) / 3.0;
@@ -920,13 +931,15 @@ fn parse_color_adjustments_node(node: Node<'_, '_>, display_name: &str) -> Optio
     }
 }
 
-fn parse_color_correction_board_node(node: Node<'_, '_>, display_name: &str) -> Option<LumetriData> {
-    let params = collect_params(node);
-    let sat_g = parse_f64_param(&params, "2004", 0.5);
-    let exp_g = parse_f64_param(&params, "2008", 0.5);
-    let exp_hi = parse_f64_param(&params, "2009", 0.5);
-    let exp_mid = parse_f64_param(&params, "2010", 0.5);
-    let exp_sh = parse_f64_param(&params, "2011", 0.5);
+fn parse_color_correction_board_params(
+    params: &BTreeMap<String, String>,
+    display_name: &str,
+) -> Option<LumetriData> {
+    let sat_g = parse_f64_param(params, "2004", 0.5);
+    let exp_g = parse_f64_param(params, "2008", 0.5);
+    let exp_hi = parse_f64_param(params, "2009", 0.5);
+    let exp_mid = parse_f64_param(params, "2010", 0.5);
+    let exp_sh = parse_f64_param(params, "2011", 0.5);
 
     let board_wheel = |color_key: &str, luma_raw: f64| -> Option<ColorWheel> {
         let mut hue_deg = 0.0;
@@ -970,11 +983,19 @@ fn parse_color_correction_board_node(node: Node<'_, '_>, display_name: &str) -> 
     }
 }
 
-fn parse_color_wheels_node(node: Node<'_, '_>, display_name: &str) -> Option<LumetriData> {
-    let params = collect_params(node);
-    let temp_k = parse_f64_param(&params, "8890", 5000.0);
-    let tint = parse_f64_param(&params, "8891", 0.0);
-    let hue = parse_f64_param(&params, "8892", 0.0);
+fn parse_color_wheels_params(
+    params: &BTreeMap<String, String>,
+    display_name: &str,
+    hue_in_radians: bool,
+) -> Option<LumetriData> {
+    let temp_k = parse_f64_param(params, "8890", 5000.0);
+    let tint = parse_f64_param(params, "8891", 0.0);
+    let raw_hue = parse_f64_param(params, "8892", 0.0);
+    let hue = if hue_in_radians {
+        raw_hue.to_degrees()
+    } else {
+        raw_hue
+    };
 
     let decode_wheel = |key: &str| -> (f64, f64, f64, f64) {
         let Some(b64) = params.get(key) else {
@@ -1049,8 +1070,10 @@ fn parse_color_wheels_node(node: Node<'_, '_>, display_name: &str) -> Option<Lum
     }
 }
 
-fn parse_color_curves_node(node: Node<'_, '_>, display_name: &str) -> Option<LumetriData> {
-    let params = collect_params(node);
+fn parse_color_curves_params(
+    params: &BTreeMap<String, String>,
+    display_name: &str,
+) -> Option<LumetriData> {
     let decode_curve = |key: &str| -> Vec<ColorCurvePoint> {
         let Some(b64) = params.get(key) else {
             return Vec::new();
@@ -1089,8 +1112,10 @@ fn parse_color_curves_node(node: Node<'_, '_>, display_name: &str) -> Option<Lum
     })
 }
 
-fn parse_hue_sat_curves_node(node: Node<'_, '_>, display_name: &str) -> Option<LumetriData> {
-    let params = collect_params(node);
+fn parse_hue_sat_curves_params(
+    params: &BTreeMap<String, String>,
+    display_name: &str,
+) -> Option<LumetriData> {
     let decode_curve = |key: &str| -> Vec<ColorCurvePoint> {
         let Some(b64) = params.get(key) else {
             return Vec::new();
@@ -1130,6 +1155,118 @@ fn parse_hue_sat_curves_node(node: Node<'_, '_>, display_name: &str) -> Option<L
     })
 }
 
+/// Collect OZML `<parameter id="...">` scalar `<curve value="..."/>`, `<dataValue>...</dataValue>`,
+/// and 2D `<parameter name="X/Y">` sub-parameters from a `.fcpbundle` `channelData` XML payload.
+fn collect_ozml_params(xml_bytes: &[u8]) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    let xml = String::from_utf8_lossy(xml_bytes);
+    let Ok(cleaned) = nle_core::strip_safe_xml_doctype(&xml) else {
+        return map;
+    };
+    let Ok(doc) = roxmltree::Document::parse_with_options(&cleaned, crate::SAFE_XML_OPTIONS) else {
+        return map;
+    };
+
+    fn extract_curve_val(param: Node<'_, '_>) -> Option<String> {
+        let curve = param
+            .children()
+            .find(|n| n.is_element() && n.has_tag_name("curve"))?;
+        if let Some(v) = curve.attribute("value").filter(|s| !s.trim().is_empty()) {
+            return Some(v.trim().to_string());
+        }
+        // Keyframed OZML curve: `<curve><keyframe><value>...</value></keyframe></curve>`
+        curve
+            .descendants()
+            .find(|n| n.is_element() && n.has_tag_name("keyframe"))
+            .and_then(|kf| {
+                kf.children()
+                    .find(|n| n.is_element() && n.has_tag_name("value"))
+                    .and_then(|v| v.text())
+                    .or_else(|| kf.attribute("value"))
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
+
+    for param in doc
+        .descendants()
+        .filter(|n| n.is_element() && n.has_tag_name("parameter"))
+    {
+        let Some(id) = param.attribute("id").map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if let Some(dv) = param
+            .children()
+            .find(|n| n.is_element() && n.has_tag_name("dataValue"))
+            .and_then(|n| n.text())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            map.insert(id.to_string(), dv.to_string());
+            continue;
+        }
+        if let Some(val) = extract_curve_val(param) {
+            map.insert(id.to_string(), val);
+            continue;
+        }
+        // 2D Color Board channel: `<parameter id="2000..2003"><parameter name="X">...</parameter><parameter name="Y">...</parameter></parameter>`
+        let mut x_val: Option<String> = None;
+        let mut y_val: Option<String> = None;
+        for child in param
+            .children()
+            .filter(|n| n.is_element() && n.has_tag_name("parameter"))
+        {
+            match child.attribute("name") {
+                Some("X") => x_val = extract_curve_val(child),
+                Some("Y") => y_val = extract_curve_val(child),
+                _ => {}
+            }
+        }
+        if let (Some(x), Some(y)) = (x_val, y_val) {
+            map.insert(id.to_string(), format!("{x} {y}"));
+        }
+    }
+    map
+}
+
+/// Parse a native `.fcpbundle` OZML `channelData` payload for Final Cut Pro's built-in color
+/// effects (`Color Adjustments`, `Match Color`, `Color Correction`, `Color Wheels`,
+/// `Color Curves`, `Hue/Saturation Curves`) into canonical `LumetriData`.
+pub fn parse_ozml_color_effect(
+    uid: &str,
+    display_name: &str,
+    xml_bytes: &[u8],
+    masks: &[MaskLayer],
+) -> Option<LumetriData> {
+    let params = collect_ozml_params(xml_bytes);
+    if params.is_empty() {
+        return None;
+    }
+    let label = if display_name.trim().is_empty() {
+        "Color Adjustments"
+    } else {
+        display_name.trim()
+    };
+    let mut lum = match uid {
+        FCP_COLOR_ADJUSTMENTS_UID | FCP_MATCH_COLOR_UID => {
+            parse_color_adjustments_params(&params, label)?
+        }
+        FCP_COLOR_CORRECTION_UID => parse_color_correction_board_params(&params, label)?,
+        FCP_COLOR_WHEELS_UID => parse_color_wheels_params(&params, label, true)?,
+        FCP_COLOR_CURVES_UID => parse_color_curves_params(&params, label)?,
+        FCP_HUE_SAT_CURVES_UID => parse_hue_sat_curves_params(&params, label)?,
+        _ => return None,
+    };
+    if !masks.is_empty() {
+        if masks.iter().any(|m| m.is_tracked()) {
+            lum.is_animated = true;
+        }
+        lum.masks = masks.to_vec();
+    }
+    Some(lum)
+}
+
 /// Parse a `<filter-video>` color effect node into a `LumetriData`, if its UID matches
 /// one of Final Cut Pro's native color effects and it is enabled with non-neutral adjustments.
 pub fn parse_fcpxml_color_filter(
@@ -1144,14 +1281,15 @@ pub fn parse_fcpxml_color_filter(
         .attribute("name")
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("Color Adjustments");
+    let params = collect_params(node);
     let mut lum = match uid {
         FCP_COLOR_ADJUSTMENTS_UID | FCP_MATCH_COLOR_UID => {
-            parse_color_adjustments_node(node, display_name)?
+            parse_color_adjustments_params(&params, display_name)?
         }
-        FCP_COLOR_CORRECTION_UID => parse_color_correction_board_node(node, display_name)?,
-        FCP_COLOR_WHEELS_UID => parse_color_wheels_node(node, display_name)?,
-        FCP_COLOR_CURVES_UID => parse_color_curves_node(node, display_name)?,
-        FCP_HUE_SAT_CURVES_UID => parse_hue_sat_curves_node(node, display_name)?,
+        FCP_COLOR_CORRECTION_UID => parse_color_correction_board_params(&params, display_name)?,
+        FCP_COLOR_WHEELS_UID => parse_color_wheels_params(&params, display_name, false)?,
+        FCP_COLOR_CURVES_UID => parse_color_curves_params(&params, display_name)?,
+        FCP_HUE_SAT_CURVES_UID => parse_hue_sat_curves_params(&params, display_name)?,
         _ => return None,
     };
     if !masks.is_empty() {
@@ -1238,10 +1376,70 @@ mod tests {
             </filter-video>
         "#;
         let doc = roxmltree::Document::parse(xml).unwrap();
-        let lum = parse_color_correction_board_node(doc.root_element(), "Color Board")
+        let lum = parse_color_correction_board_params(
+            &collect_params(doc.root_element()),
+            "Color Board",
+        )
             .expect("valid exposure produces LumetriData");
         // Non-finite shadows wheel must be ignored rather than producing NaN hue
         assert!(lum.shadows_wheel.is_none());
         assert!(lum.exposure.is_some_and(|e| e.is_finite()));
+    }
+
+    #[test]
+    fn parses_fcpbundle_ozml_color_adjustments_and_raw_data_value_curves() {
+        let adj_ozml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE ozxmlscene>
+<ozml version="5.15">
+  <parameter name="Inside Correction" id="100">
+    <parameter name="Exposure" id="3"><curve type="1" value="-25"/></parameter>
+    <parameter name="Contrast" id="17"><curve type="1" value="15"/></parameter>
+    <parameter name="Saturation" id="16"><curve type="1" value="10"/></parameter>
+  </parameter>
+</ozml>"#;
+        let lum = parse_ozml_color_effect(
+            FCP_COLOR_ADJUSTMENTS_UID,
+            "Color Adjustments",
+            adj_ozml,
+            &[],
+        )
+        .expect("decode OZML Color Adjustments");
+        assert!((lum.exposure.unwrap() - (-1.0)).abs() < 1e-4);
+        assert!((lum.contrast.unwrap() - 15.0).abs() < 1e-4);
+        assert!((lum.saturation.unwrap() - 110.0).abs() < 1e-4);
+
+        // Extract raw <dataValue> payload from an encoded RGB curve and feed directly as OZML
+        let enc_b64 = encode_color_curve_param(
+            "Luma",
+            4,
+            &[
+                ColorCurvePoint { x: 0.0, y: 0.0 },
+                ColorCurvePoint { x: 0.5, y: 0.65 },
+                ColorCurvePoint { x: 1.0, y: 1.0 },
+            ],
+            (true, true, true),
+        );
+        let decoded_inner = String::from_utf8(
+            base64::engine::general_purpose::STANDARD
+                .decode(enc_b64)
+                .unwrap(),
+        )
+        .unwrap();
+        let s = decoded_inner.find("<dataValue>").unwrap() + "<dataValue>".len();
+        let e = decoded_inner[s..].find("</dataValue>").unwrap() + s;
+        let raw_dv = &decoded_inner[s..e];
+        let curves_ozml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><ozml version="5.15"><parameter name="Luma" id="4"><dataValue>{raw_dv}</dataValue></parameter></ozml>"#
+        );
+        let clum = parse_ozml_color_effect(
+            FCP_COLOR_CURVES_UID,
+            "Color Curves",
+            curves_ozml.as_bytes(),
+            &[],
+        )
+        .expect("decode OZML Color Curves");
+        let luma = &clum.curves.expect("curves").luma;
+        assert_eq!(luma.len(), 3);
+        assert!((luma[1].y - 0.65).abs() < 1e-4);
     }
 }

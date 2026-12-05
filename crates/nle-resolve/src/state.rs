@@ -716,9 +716,14 @@ fn find_sm_config_fields_blob_range(project_xml: &str) -> Option<(usize, usize)>
     if !matches!(next_byte, b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n') {
         return None;
     }
-    let open_rel = project_xml[after_sm..].find("<FieldsBlob>")?;
+    let sm_end = project_xml[after_sm..]
+        .find("</SM_Config>")
+        .map(|rel| after_sm + rel)
+        .unwrap_or(project_xml.len());
+    let sm_slice = &project_xml[after_sm..sm_end];
+    let open_rel = sm_slice.find("<FieldsBlob>")?;
     let val_start = after_sm + open_rel + "<FieldsBlob>".len();
-    let close_rel = project_xml[val_start..].find("</FieldsBlob>")?;
+    let close_rel = project_xml[val_start..sm_end].find("</FieldsBlob>")?;
     let val_end = val_start + close_rel;
     if !project_xml[val_start..val_end]
         .bytes()

@@ -367,13 +367,13 @@ fn encode_drx_hdr_zones_val(zones: &[HdrZoneData]) -> Vec<u8> {
         if z.exposure.is_finite() && z.exposure.abs() > 1e-6 {
             fields.push(ProtoField::f32_le(2, z.exposure as f32));
         }
-        if let Some(temp) = z.temp {
+        if let Some(temp) = z.temp.filter(|v| v.is_finite()) {
             fields.push(ProtoField::f32_le(5, temp as f32));
         }
-        if let Some(tint) = z.tint {
+        if let Some(tint) = z.tint.filter(|v| v.is_finite()) {
             fields.push(ProtoField::f32_le(6, tint as f32));
         }
-        if let Some(sat) = z.saturation {
+        if let Some(sat) = z.saturation.filter(|v| v.is_finite()) {
             fields.push(ProtoField::f32_le(7, sat as f32));
         }
         zfields.push(ProtoField::bytes(1, encode_protobuf(&fields)));
@@ -888,13 +888,13 @@ fn primary_corrector(lumetri: &LumetriData) -> Vec<u8> {
     if let Some(ref hdr) = lumetri.hdr_grade
         && !hdr.is_empty()
     {
-        if let Some(c) = hdr.contrast {
+        if let Some(c) = hdr.contrast.filter(|v| v.is_finite()) {
             params.insert(DRX_HDR_CONTRAST_ID, f32_val_msg(c as f32));
         }
-        if let Some(p) = hdr.pivot {
+        if let Some(p) = hdr.pivot.filter(|v| v.is_finite()) {
             params.insert(DRX_HDR_PIVOT_ID, f32_val_msg(p as f32));
         }
-        if let Some(s) = hdr.saturation {
+        if let Some(s) = hdr.saturation.filter(|v| v.is_finite()) {
             params.insert(DRX_HDR_SAT_ID, f32_val_msg(s as f32));
         }
         if !hdr.zones.is_empty() {

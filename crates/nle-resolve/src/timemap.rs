@@ -415,7 +415,8 @@ pub fn retimed_source_in(
         1.0
     };
 
-    let effective_src_frames = if reversed {
+    let is_reversed = reversed || (speed_percent.is_finite() && speed_percent < 0.0);
+    let effective_src_frames = if is_reversed {
         (asset_frames - source_out).max(0) as f64
     } else {
         source_in.max(0) as f64

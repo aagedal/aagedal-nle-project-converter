@@ -7,14 +7,15 @@ use std::collections::HashMap;
 use std::io::Write;
 
 /// Map Resolve Fairlight FlexBus format enum (`Sec0 0xBA` / `Sec7 0x1B4`) to channel count.
-/// Verified on DaVinci Resolve Studio 21.2: `1` = Mono, `2` = Stereo, `13` = 5.1 Surround.
+/// Verified on DaVinci Resolve Studio 21.2: `1` = Mono, `2` = Stereo, `13`/`14` = 5.1 Surround,
+/// `19`/`20` = 7.1 Surround. Unverified enum IDs fall back to Stereo (`2`) rather than treating
+/// enum IDs as literal channel counts.
 pub fn fairlight_format_to_channels(fmt: u32) -> u32 {
     match fmt {
         1 => 1,
         2 => 2,
         13 | 14 => 6,
         19 | 20 => 8,
-        other if (1..=16).contains(&other) => other,
         _ => 2,
     }
 }

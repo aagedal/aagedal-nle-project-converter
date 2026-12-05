@@ -3560,6 +3560,12 @@ fn encode_static_bool_param(pid: u64, val: bool) -> Vec<u8> {
     encode_protobuf(&[ProtoField::varint(1, pid), ProtoField::bytes(3, curve)])
 }
 
+fn encode_static_int_param(pid: u64, val: i64) -> Vec<u8> {
+    let kf = encode_protobuf(&[ProtoField::varint(1, val as u64)]);
+    let curve = encode_protobuf(&[ProtoField::bytes(1, kf)]);
+    encode_protobuf(&[ProtoField::varint(1, pid), ProtoField::bytes(3, curve)])
+}
+
 fn encode_keyframed_scalar_param(pid: u64, points: &[(i64, f64)]) -> Vec<u8> {
     encode_protobuf(&[
         ProtoField::varint(1, pid),
@@ -3970,12 +3976,28 @@ fn build_audio_effects_payload(clip: &Clip, in_frame: i64, seq_fps: f64) -> Opti
     }
 
     if has_pitch {
-        let slot0 = encode_static_f64_param(140, clip.pitch_semitones.clamp(-24.0, 24.0));
-        let pitch_fields = vec![
-            ProtoField::varint(1, 134),
-            ProtoField::varint(7, 0),
-            ProtoField::bytes(9, slot0),
-        ];
+        let clamped = clip.pitch_semitones.clamp(-24.0, 24.0);
+        let mut semitones = clamped.trunc() as i64;
+        let mut cents = ((clamped - semitones as f64) * 100.0).round() as i64;
+        if cents >= 100 {
+            semitones += 1;
+            cents -= 100;
+        } else if cents <= -100 {
+            semitones -= 1;
+            cents += 100;
+        }
+        let mut pitch_fields = vec![ProtoField::varint(1, 134), ProtoField::varint(7, 4)];
+        if semitones != 0 || cents == 0 {
+            pitch_fields.push(ProtoField::bytes(
+                9,
+                encode_static_int_param(140, semitones),
+            ));
+        } else {
+            pitch_fields.push(ProtoField::bytes(9, Vec::new()));
+        }
+        if cents != 0 {
+            pitch_fields.push(ProtoField::bytes(9, encode_static_int_param(141, cents)));
+        }
         outer_fields.push(ProtoField::bytes(1, encode_protobuf(&pitch_fields)));
     }
 

@@ -685,11 +685,16 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
         }
     }
 
+    let color_config = members
+        .get("project.xml")
+        .map(|xml| crate::state::read_project_color_config(xml))
+        .unwrap_or_default();
+
     let mut project = Project {
         name: project_name,
         source_format: NleFormat::DaVinciResolve,
         source_path: Some(path.to_string_lossy().into_owned()),
-        color_config: ColorConfig::default(),
+        color_config,
         scale_to_frame_size: true,
         bins,
         media_assets: media_assets.into_values().collect(),
@@ -2394,6 +2399,8 @@ fn decode_effect_filters(
     let mut zoom_y_kfs: Vec<(i64, f64)> = Vec::new();
     let mut pan_kfs: Vec<(i64, f64)> = Vec::new();
     let mut tilt_kfs: Vec<(i64, f64)> = Vec::new();
+    let mut pitch_semitones_int: Option<f64> = None;
+    let mut pitch_cents_int: Option<f64> = None;
 
     for f in outer {
         if f.number != 1 {
@@ -2748,6 +2755,37 @@ fn decode_effect_filters(
                 continue;
             }
 
+            // Handle Filter 134: Audio Pitch (Param 140 = integer semitones, Param 141 = integer cents).
+            // Native Resolve 21.2 stores both as signed two's-complement varint in `k.f1`, while
+            // older generated files may store `k.f2` f64le on Param 140.
+            if filter_id == 134 && (pid == 140 || pid == 141) {
+                let first_pitch = curve_fields.iter().find_map(|cf| {
+                    if cf.number != 1 {
+                        return None;
+                    }
+                    let ProtoValue::Bytes(kf_bytes) = &cf.value else {
+                        return None;
+                    };
+                    let kf_sub = decode_protobuf(kf_bytes).ok()?;
+                    kf_sub.iter().find_map(|k| match (k.number, &k.value) {
+                        (1, ProtoValue::Varint(v)) => Some((*v as i64) as f64),
+                        (2, ProtoValue::Fixed64(arr)) => {
+                            let val = f64::from_le_bytes(*arr);
+                            val.is_finite().then_some(val)
+                        }
+                        _ => None,
+                    })
+                });
+                if let Some(val) = first_pitch {
+                    if pid == 140 {
+                        pitch_semitones_int = Some(val);
+                    } else {
+                        pitch_cents_int = Some(val);
+                    }
+                }
+                continue;
+            }
+
             let first_val = curve_fields.iter().find_map(|cf| {
                 if cf.number != 1 {
                     return None;
@@ -2784,11 +2822,14 @@ fn decode_effect_filters(
                 (124, 98) => out.audio_fade_out_frames = val.round().max(0.0) as i64,
                 // Filter 144: Audio Pan (-100..=100)
                 (144, 96) => out.pan = val.clamp(-100.0, 100.0),
-                // Filter 134: Audio Pitch (semitones)
-                (134, 140) => out.pitch_semitones = val.clamp(-24.0, 24.0),
                 _ => {}
             }
         }
+    }
+
+    if pitch_semitones_int.is_some() || pitch_cents_int.is_some() {
+        let total = pitch_semitones_int.unwrap_or(0.0) + pitch_cents_int.unwrap_or(0.0) / 100.0;
+        out.pitch_semitones = total.clamp(-24.0, 24.0);
     }
 
     // Finalize ZoomX / ZoomY static & animated scale curves (handle ZoomY-only overrides when ZoomX is default 1.0)

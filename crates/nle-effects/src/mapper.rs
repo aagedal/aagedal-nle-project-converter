@@ -82,6 +82,115 @@ pub struct EffectMappingPreset {
     pub decisions: UserEffectDecisions,
 }
 
+/// Persistent user-defined default mapping rule for an effect or transition
+/// (e.g. Premiere Pro "Whip" → DaVinci Resolve "Push" with a note to enable Motion Blur).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomMappingRule {
+    pub id: String,
+    pub source_nle: NleFormat,
+    pub target_nle: NleFormat,
+    #[serde(default)]
+    pub is_transition: bool,
+    /// Effect/transition display name or match name pattern (case-insensitive).
+    pub source_pattern: String,
+    pub action: MappingAction,
+    #[serde(default)]
+    pub note: String,
+}
+
+impl CustomMappingRule {
+    /// Returns true if this rule applies to a detected group with the given keys/names.
+    pub fn matches_group(&self, key: &str, match_name: &str, display_name: &str) -> bool {
+        let pat = self.source_pattern.trim().to_ascii_lowercase();
+        if pat.is_empty() {
+            return false;
+        }
+        let k = key.trim().to_ascii_lowercase();
+        let m = match_name.trim().to_ascii_lowercase();
+        let d = display_name.trim().to_ascii_lowercase();
+        if k == pat || m == pat || d == pat {
+            return true;
+        }
+        pat.len() >= 3 && (k.contains(&pat) || m.contains(&pat) || d.contains(&pat))
+    }
+}
+
+/// Overlay user-defined persistent default mapping rules onto an analyzed `EffectMappingPlan`.
+///
+/// Matching rules promote unmapped items to `AskUserSuggested`, insert custom target equivalents
+/// into `available_targets` so they appear in UI selectors, and update `default_action`.
+/// Returns the set of matched `DetectedEffectGroup.key` strings.
+pub fn apply_custom_mapping_rules(
+    plan: &mut EffectMappingPlan,
+    rules: &[CustomMappingRule],
+) -> std::collections::HashSet<String> {
+    let mut matched_keys = std::collections::HashSet::new();
+    if rules.is_empty() {
+        return matched_keys;
+    }
+
+    for group in &mut plan.effects {
+        let group_is_tr = group.category == EffectCategory::Transition;
+        // Last matching rule wins so newer overrides take precedence.
+        let Some(rule) = rules.iter().rev().find(|r| {
+            r.source_nle == plan.source_format
+                && r.target_nle == plan.target_format
+                && r.is_transition == group_is_tr
+                && r.matches_group(&group.key, &group.match_name, &group.display_name)
+        }) else {
+            continue;
+        };
+
+        matched_keys.insert(group.key.clone());
+
+        if let MappingAction::MapToEquivalent {
+            target_effect_id,
+            target_display_name,
+            ..
+        } = &rule.action
+        {
+            if !group
+                .available_targets
+                .iter()
+                .any(|t| t.id == *target_effect_id && t.display_name == *target_display_name)
+            {
+                group.available_targets.insert(
+                    0,
+                    TargetEffectOption {
+                        id: target_effect_id.clone(),
+                        display_name: target_display_name.clone(),
+                        target_nle: plan.target_format,
+                        category: group.category,
+                        studio_only: false,
+                        notes: if rule.note.trim().is_empty() {
+                            "Custom default mapping from Settings.".to_string()
+                        } else {
+                            rule.note.trim().to_string()
+                        },
+                    },
+                );
+            }
+            if group.fidelity == MappingFidelity::Unmapped {
+                group.fidelity = MappingFidelity::AskUserSuggested;
+                plan.unmapped_count = plan.unmapped_count.saturating_sub(1);
+                plan.needs_user_review_count += 1;
+            }
+        }
+
+        group.default_action = rule.action.clone();
+        if !rule.note.trim().is_empty() {
+            let note = format!("Default mapping note: {}", rule.note.trim());
+            if group.notes.trim().is_empty() {
+                group.notes = note;
+            } else if !group.notes.contains(rule.note.trim()) {
+                group.notes = format!("{note} · {}", group.notes);
+            }
+        }
+    }
+
+    matched_keys
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct EffectApplicationSummary {
     pub markers_injected: usize,
@@ -1053,15 +1162,16 @@ pub fn apply_effect_decisions(
             }
 
             // Apply decisions to non-standard / third-party / app-exclusive transitions
-            track.transitions.retain(|tr| {
+            track.transitions.retain_mut(|tr| {
                 if is_standard_native_transition(&tr.effect_id, &tr.name) {
                     return true;
                 }
                 let match_name = if tr.effect_id.is_empty() {
-                    tr.name.as_str()
+                    tr.name.clone()
                 } else {
-                    tr.effect_id.as_str()
+                    tr.effect_id.clone()
                 };
+                let orig_name = tr.name.clone();
                 let key = match_name.trim().to_ascii_lowercase();
                 let action = resolved
                     .get(&key)
@@ -1072,10 +1182,14 @@ pub fn apply_effect_decisions(
                 match action {
                     MappingAction::NativeConvert => true,
                     MappingAction::MapToEquivalent {
+                        target_effect_id,
                         target_display_name,
                         add_review_marker,
-                        ..
                     } => {
+                        // Rewrite the transition's target identity so downstream NLE writers
+                        // emit the chosen native equivalent (e.g. Premiere Whip → Resolve Push).
+                        tr.name = target_display_name.clone();
+                        tr.effect_id = target_effect_id;
                         if inject_markers && add_review_marker {
                             new_markers.push(Marker {
                                 frame: tr.start_frame,
@@ -1083,7 +1197,7 @@ pub fn apply_effect_decisions(
                                 name: format!("Transition → {}", target_display_name),
                                 comment: format!(
                                     "[{track_prefix}] Mapped transition '{}' ({}) → {}",
-                                    tr.name, match_name, target_display_name
+                                    orig_name, match_name, target_display_name
                                 ),
                                 color: "Purple".to_string(),
                                 scope: MarkerScope::Sequence,
@@ -1097,7 +1211,7 @@ pub fn apply_effect_decisions(
                             clip: None,
                             message: format!(
                                 "Transition '{}' → {} (review marker {})",
-                                tr.name,
+                                orig_name,
                                 target_display_name,
                                 if inject_markers && add_review_marker {
                                     "placed"
@@ -1113,10 +1227,10 @@ pub fn apply_effect_decisions(
                             new_markers.push(Marker {
                                 frame: tr.start_frame,
                                 duration_frames: dur,
-                                name: format!("Unmapped Transition: {}", tr.name),
+                                name: format!("Unmapped Transition: {}", orig_name),
                                 comment: format!(
                                     "[{track_prefix}] Unmapped transition '{}' ({})",
-                                    tr.name, match_name
+                                    orig_name, match_name
                                 ),
                                 color: "Red".to_string(),
                                 scope: MarkerScope::Sequence,
@@ -1130,7 +1244,7 @@ pub fn apply_effect_decisions(
                             clip: None,
                             message: format!(
                                 "Unmapped transition '{}' ({}) flagged via timeline marker",
-                                tr.name, match_name
+                                orig_name, match_name
                             ),
                         });
                         true
@@ -1141,7 +1255,7 @@ pub fn apply_effect_decisions(
                             code: "TR_SKIPPED".into(),
                             sequence: Some(seq.name.clone()),
                             clip: None,
-                            message: format!("Skipped transition '{}' per user choice", tr.name),
+                            message: format!("Skipped transition '{}' per user choice", orig_name),
                         });
                         false
                     }
@@ -1236,6 +1350,13 @@ pub fn is_standard_native_transition(effect_id: &str, name: &str) -> bool {
         "exponential fade",
         "custom fade",
         "cross fade",
+        "audio crossfade",
+        "ffaudiotransition",
+        "wipe",
+        "push",
+        "slide",
+        "impact_dissolve",
+        "impact_blur_to_color",
         "smpte_dissolve",
         "kgaudiotranscrossfade",
     ];
@@ -2010,5 +2131,82 @@ mod tests {
         assert!(rule.targets.iter().any(|t| {
             t.target_nle == NleFormat::PremierePro && t.id == "premiere.gaussian_blur"
         }));
+    }
+
+    #[test]
+    fn custom_mapping_rule_maps_premiere_whip_to_resolve_push_and_rewrites_transition() {
+        let mut project = Project {
+            source_format: NleFormat::PremierePro,
+            ..Default::default()
+        };
+        project.sequences.push(Sequence {
+            id: "s1".into(),
+            name: "Edit".into(),
+            kind: SequenceKind::Timeline,
+            width: 1920,
+            height: 1080,
+            frame_rate: Rational::FPS_25,
+            duration_frames: 200,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![Track {
+                index: 1,
+                kind: TrackKind::Video,
+                name: "V1".into(),
+                enabled: true,
+                locked: false,
+                muted: false,
+                solo: false,
+                audio_channels: 0,
+                output_bus_id: None,
+                extra_output_bus_ids: Vec::new(),
+                send_bus_ids: Vec::new(),
+                clips: vec![],
+                transitions: vec![Transition {
+                    name: "Whip".into(),
+                    effect_id: "AE.Impact_Whip".into(),
+                    start_frame: 90,
+                    end_frame: 110,
+                    alignment: "center".into(),
+                }],
+                markers: vec![],
+            }],
+            audio_tracks: vec![],
+            subtitle_tracks: vec![],
+            audio_buses: vec![],
+            markers: vec![],
+            metadata: BTreeMap::new(),
+        });
+
+        let mut plan = analyze_project_effects(&project, &[], NleFormat::DaVinciResolve);
+        assert_eq!(plan.unmapped_count, 1);
+
+        let rules = vec![CustomMappingRule {
+            id: "r1".into(),
+            source_nle: NleFormat::PremierePro,
+            target_nle: NleFormat::DaVinciResolve,
+            is_transition: true,
+            source_pattern: "Whip".into(),
+            action: MappingAction::MapToEquivalent {
+                target_effect_id: "Push".into(),
+                target_display_name: "Push (Enable Motion Blur)".into(),
+                add_review_marker: true,
+            },
+            note: "Enable Motion Blur in Resolve Inspector".into(),
+        }];
+
+        let matched = apply_custom_mapping_rules(&mut plan, &rules);
+        assert!(matched.contains("ae.impact_whip"));
+        assert_eq!(plan.unmapped_count, 0);
+        assert_eq!(plan.needs_user_review_count, 1);
+
+        let summary =
+            apply_effect_decisions(&mut project, &plan, &UserEffectDecisions::default(), true);
+        let tr = &project.sequences[0].video_tracks[0].transitions[0];
+        assert_eq!(tr.effect_id, "Push");
+        assert_eq!(tr.name, "Push (Enable Motion Blur)");
+        assert_eq!(summary.markers_injected, 1);
+        assert!(summary.messages.iter().any(|m| m.code == "TR_MAPPED"));
     }
 }

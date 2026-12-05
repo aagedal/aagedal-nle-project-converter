@@ -1,5 +1,6 @@
 use gpui_kit::Global;
 use nle_core::NleFormat;
+use nle_effects::CustomMappingRule;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -52,6 +53,10 @@ pub struct AppSettings {
     pub auto_fill_relink: bool,
     pub default_relink_from: String,
     pub default_relink_to: String,
+
+    // Persistent default effect & transition mappings (e.g. Premiere Whip -> Resolve Push)
+    #[serde(default)]
+    pub custom_mapping_rules: Vec<CustomMappingRule>,
 }
 
 impl Default for AppSettings {
@@ -75,6 +80,7 @@ impl Default for AppSettings {
             auto_fill_relink: true,
             default_relink_from: String::new(),
             default_relink_to: String::new(),
+            custom_mapping_rules: Vec::new(),
         }
     }
 }
@@ -132,6 +138,29 @@ impl AppSettings {
         self.recent_projects.insert(0, path_str);
         self.recent_projects.truncate(MAX_RECENT_PROJECTS);
         true
+    }
+
+    /// Add or replace a persistent default mapping rule for the same
+    /// `(source_nle, target_nle, is_transition, source_pattern)`.
+    pub fn upsert_custom_mapping_rule(&mut self, rule: CustomMappingRule) {
+        let pat_lower = rule.source_pattern.trim().to_ascii_lowercase();
+        if pat_lower.is_empty() {
+            return;
+        }
+        if let Some(existing) = self.custom_mapping_rules.iter_mut().find(|r| {
+            r.source_nle == rule.source_nle
+                && r.target_nle == rule.target_nle
+                && r.is_transition == rule.is_transition
+                && r.source_pattern.trim().eq_ignore_ascii_case(&pat_lower)
+        }) {
+            *existing = rule;
+        } else {
+            self.custom_mapping_rules.push(rule);
+        }
+    }
+
+    pub fn remove_custom_mapping_rule(&mut self, rule_id: &str) {
+        self.custom_mapping_rules.retain(|r| r.id != rule_id);
     }
 }
 
@@ -279,6 +308,57 @@ mod tests {
 
         let loaded = AppSettings::load_from_path(&path).unwrap();
         assert_eq!(loaded, s2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_mapping_rules_upsert_remove_and_roundtrip() {
+        use nle_effects::MappingAction;
+
+        let dir = std::env::temp_dir().join(format!(
+            "aagedal_nle_custom_rules_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("settings.json");
+
+        let mut s = AppSettings::default();
+        s.upsert_custom_mapping_rule(CustomMappingRule {
+            id: "r1".into(),
+            source_nle: NleFormat::PremierePro,
+            target_nle: NleFormat::DaVinciResolve,
+            is_transition: true,
+            source_pattern: "Whip".into(),
+            action: MappingAction::MapToEquivalent {
+                target_effect_id: "Push".into(),
+                target_display_name: "Push (Enable Motion Blur)".into(),
+                add_review_marker: true,
+            },
+            note: "Enable Motion Blur".into(),
+        });
+        // Upserting same pattern (case-insensitive) replaces in place instead of duplicating
+        s.upsert_custom_mapping_rule(CustomMappingRule {
+            id: "r2".into(),
+            source_nle: NleFormat::PremierePro,
+            target_nle: NleFormat::DaVinciResolve,
+            is_transition: true,
+            source_pattern: "whip".into(),
+            action: MappingAction::MapToEquivalent {
+                target_effect_id: "Push".into(),
+                target_display_name: "Push (Motion Blur 0.6)".into(),
+                add_review_marker: true,
+            },
+            note: "Motion Blur 0.6".into(),
+        });
+        assert_eq!(s.custom_mapping_rules.len(), 1);
+        assert_eq!(s.custom_mapping_rules[0].id, "r2");
+
+        s.save_to_path(&path).unwrap();
+        let loaded = AppSettings::load_from_path(&path).unwrap();
+        assert_eq!(loaded.custom_mapping_rules, s.custom_mapping_rules);
+
+        s.remove_custom_mapping_rule("r2");
+        assert!(s.custom_mapping_rules.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

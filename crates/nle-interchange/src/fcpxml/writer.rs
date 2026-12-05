@@ -1,3 +1,4 @@
+use super::audio::infer_fcp_role_from_track;
 use super::time::{FcpTime, path_to_file_url, xml_escape};
 use nle_core::{
     Clip, ClipSourceKind, ConversionMessage, ConversionOptions, ConversionReport, Marker,
@@ -10,7 +11,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 const FCP_CROSS_DISSOLVE_UID: &str = "FxPlug:4731E73A-8DAC-4113-9A30-AE85B1761265";
-const FCP_FADE_TO_COLOR_UID: &str = "FxPlug:641A7C1D-3932-4989-9997-2854B4445779";
+const FCP_FADE_TO_COLOR_UID: &str = "FxPlug:F779C565-486D-4633-8035-0374B4DB8F5C";
+const FCP_WIPE_UID: &str = "FxPlug:857E2FBA-98DB-411B-A88C-CE6ABC1F65D8";
+const FCP_SLIDE_UID: &str = "FxPlug:6AAB0D54-FCD8-4EBD-A62D-D352A5ED1648";
+const FCP_PUSH_UID: &str = ".../Transitions.localized/Movements.localized/Push.localized/Push.motr";
 const FCP_AUDIO_CROSSFADE_UID: &str = "FFAudioTransition";
 const FCP_BASIC_TITLE_UID: &str =
     ".../Titles.localized/Bumper:Opener.localized/Basic Title.localized/Basic Title.moti";
@@ -702,15 +706,7 @@ impl<'a> ResourceRegistry<'a> {
     }
 
     fn ensure_transition_effect(&mut self, tr: &Transition) -> String {
-        let lower = tr.name.to_ascii_lowercase();
-        let (canonical_name, uid) = if lower.contains("dip") || lower.contains("fade") {
-            (tr.name.clone(), FCP_FADE_TO_COLOR_UID.to_string())
-        } else {
-            (
-                "Cross Dissolve".to_string(),
-                FCP_CROSS_DISSOLVE_UID.to_string(),
-            )
-        };
+        let (canonical_name, uid) = resolve_fcp_transition_effect(tr);
         let key = format!("{canonical_name}|{uid}");
         if let Some(e) = self.effects.get(&key) {
             return e.res_id.clone();
@@ -720,8 +716,8 @@ impl<'a> ResourceRegistry<'a> {
             key,
             RegisteredEffect {
                 res_id: rid.clone(),
-                name: canonical_name,
-                uid,
+                name: canonical_name.to_string(),
+                uid: uid.to_string(),
             },
         );
         rid
@@ -913,12 +909,7 @@ impl<'a> ResourceRegistry<'a> {
     }
 
     fn transition_effect_id(&self, tr: &Transition) -> Option<(&str, &str)> {
-        let lower = tr.name.to_ascii_lowercase();
-        let (canonical_name, uid) = if lower.contains("dip") || lower.contains("fade") {
-            (tr.name.as_str(), FCP_FADE_TO_COLOR_UID)
-        } else {
-            ("Cross Dissolve", FCP_CROSS_DISSOLVE_UID)
-        };
+        let (canonical_name, uid) = resolve_fcp_transition_effect(tr);
         let key = format!("{canonical_name}|{uid}");
         self.effects
             .get(&key)
@@ -1131,6 +1122,8 @@ struct ConnectedCaption<'a> {
 struct EmbeddedAudioChannel<'a> {
     clip: &'a Clip,
     track_channels: u32,
+    track_name: &'a str,
+    bus_name: Option<&'a str>,
 }
 
 enum SpineSlotKind<'a> {
@@ -1260,7 +1253,8 @@ fn write_sequence_element(
             ) {
                 continue;
             }
-            let mut matching_audio: Vec<(usize, usize, &Clip, u32)> = Vec::new();
+            type MatchedAudioClip<'a> = (usize, usize, &'a Clip, u32, &'a str, Option<&'a str>);
+            let mut matching_audio: Vec<MatchedAudioClip<'_>> = Vec::new();
             let mut claimed_channels: HashSet<u32> = HashSet::new();
             let speed = if vclip.speed_percent.abs() > 1e-3 {
                 vclip.speed_percent / 100.0
@@ -1269,8 +1263,17 @@ fn write_sequence_element(
             };
             let sync_tol_sec = (2.0 / seq.frame_rate.as_f64().max(1.0))
                 .max(2.0 / vclip.source_fps.as_f64().max(1.0));
+            let bus_names: HashMap<&str, &str> = seq
+                .audio_buses
+                .iter()
+                .map(|b| (b.id.as_str(), b.name.as_str()))
+                .collect();
 
             for (at_idx, atrack) in seq.audio_tracks.iter().enumerate() {
+                let tr_bus_name = atrack
+                    .output_bus_id
+                    .as_deref()
+                    .and_then(|id| bus_names.get(id).copied());
                 for (ac_idx, aclip) in atrack.clips.iter().enumerate() {
                     if embedded_audio_ids.contains(&(at_idx, ac_idx)) {
                         continue;
@@ -1328,20 +1331,25 @@ fn write_sequence_element(
                                 ac_idx,
                                 aclip,
                                 atrack.audio_channels.max(1),
+                                atrack.name.as_str(),
+                                tr_bus_name,
                             ));
                         }
                     }
                 }
             }
             if !matching_audio.is_empty() {
-                matching_audio.sort_by_key(|(_, _, c, _)| c.audio_channel.max(1));
+                matching_audio.sort_by_key(|(_, _, c, _, _, _)| c.audio_channel.max(1));
                 let mut channels = Vec::with_capacity(matching_audio.len());
-                for (at_idx, ac_idx, aclip, track_channels) in matching_audio {
+                for (at_idx, ac_idx, aclip, track_channels, track_name, bus_name) in matching_audio
+                {
                     embedded_audio_ids.insert((at_idx, ac_idx));
                     stats.audio_clips_converted += 1;
                     channels.push(EmbeddedAudioChannel {
                         clip: aclip,
                         track_channels,
+                        track_name,
+                        bus_name,
                     });
                 }
                 video_embedded_audio.insert((vt_idx, vc_idx), channels);
@@ -1522,16 +1530,12 @@ fn write_sequence_element(
                 } else {
                     false
                 };
-                write_transition_element(
-                    Some(tr),
-                    include_audio,
-                    tr,
-                    tc_start,
-                    seq.frame_rate,
-                    res,
-                    indent + 4,
-                    xml,
-                );
+                let channels = if include_audio {
+                    TransitionChannels::VideoAndAudio(tr)
+                } else {
+                    TransitionChannels::VideoOnly(tr)
+                };
+                write_transition_element(channels, tc_start, seq.frame_rate, res, indent + 4, xml);
                 emitted_v_tr.insert(tr_idx);
             }
         }
@@ -1544,9 +1548,7 @@ fn write_sequence_element(
             let a_cut = s_idx > 0 && atr.start_frame <= cut_frame && atr.end_frame >= cut_frame;
             if a_head || a_cut {
                 write_transition_element(
-                    None,
-                    true,
-                    atr,
+                    TransitionChannels::AudioOnly(atr),
                     tc_start,
                     seq.frame_rate,
                     res,
@@ -1658,25 +1660,19 @@ fn write_sequence_element(
             } else {
                 false
             };
-            write_transition_element(
-                Some(tr),
-                include_audio,
-                tr,
-                tc_start,
-                seq.frame_rate,
-                res,
-                indent + 4,
-                xml,
-            );
+            let channels = if include_audio {
+                TransitionChannels::VideoAndAudio(tr)
+            } else {
+                TransitionChannels::VideoOnly(tr)
+            };
+            write_transition_element(channels, tc_start, seq.frame_rate, res, indent + 4, xml);
             emitted_v_tr.insert(tr_idx);
         }
     }
     for (a_idx, atr) in a1_transitions.iter().enumerate() {
         if !emitted_a_tr.contains(&a_idx) {
             write_transition_element(
-                None,
-                true,
-                atr,
+                TransitionChannels::AudioOnly(atr),
                 tc_start,
                 seq.frame_rate,
                 res,
@@ -2380,7 +2376,9 @@ fn write_clip_element(
         let inner_pad = format!("{cpad}  ");
         let mut ch = 1u32;
         while ch <= total_asset_ch {
-            let role = if total_asset_ch > 1 {
+            let role = if let Some(&(emb, _, _)) = by_ch.get(&ch) {
+                infer_fcp_role_from_track(emb.track_name, emb.bus_name, ch, total_asset_ch > 1)
+            } else if total_asset_ch > 1 {
                 format!("dialogue.dialogue-{ch}")
             } else {
                 "dialogue".to_string()
@@ -2782,16 +2780,44 @@ fn write_timemap_element(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn resolve_fcp_transition_effect(tr: &Transition) -> (&'static str, &'static str) {
+    let lower = format!("{} {}", tr.name, tr.effect_id).to_ascii_lowercase();
+    if lower.contains("dip")
+        || lower.contains("fade to color")
+        || lower.contains("fade to black")
+        || lower.contains("impact_blur_to_color")
+    {
+        ("Fade To Color", FCP_FADE_TO_COLOR_UID)
+    } else if lower.contains("wipe") {
+        ("Wipe", FCP_WIPE_UID)
+    } else if lower.contains("slide") {
+        ("Slide", FCP_SLIDE_UID)
+    } else if lower.contains("push") {
+        ("Push", FCP_PUSH_UID)
+    } else {
+        ("Cross Dissolve", FCP_CROSS_DISSOLVE_UID)
+    }
+}
+
+enum TransitionChannels<'a> {
+    VideoOnly(&'a Transition),
+    VideoAndAudio(&'a Transition),
+    AudioOnly(&'a Transition),
+}
+
 fn write_transition_element(
-    video_tr: Option<&Transition>,
-    include_audio: bool,
-    timing_tr: &Transition,
+    channels: TransitionChannels<'_>,
     tc_start: FcpTime,
     fps: Rational,
     res: &ResourceRegistry<'_>,
     indent: usize,
     xml: &mut String,
 ) {
+    let (video_tr, include_audio, timing_tr) = match channels {
+        TransitionChannels::VideoOnly(tr) => (Some(tr), false, tr),
+        TransitionChannels::VideoAndAudio(tr) => (Some(tr), true, tr),
+        TransitionChannels::AudioOnly(tr) => (None, true, tr),
+    };
     let pad = " ".repeat(indent);
     let off = tc_start + FcpTime::from_frames(timing_tr.start_frame.max(0), fps);
     let dur = FcpTime::from_frames((timing_tr.end_frame - timing_tr.start_frame).max(1), fps);

@@ -3535,4 +3535,161 @@ mod tests {
         assert_eq!(clips[2].audio_source_channels, vec![(1, 1)]);
         assert_eq!(clips[2].audio_channel, 1);
     }
+
+    #[test]
+    fn roundtrips_open_sequences_and_cut_transition_alignments() {
+        use nle_core::*;
+        use std::collections::BTreeMap;
+
+        let make_seq = |id: &str, name: &str, transitions: Vec<Transition>| Sequence {
+            id: id.into(),
+            name: name.into(),
+            kind: SequenceKind::Timeline,
+            width: 1920,
+            height: 1080,
+            frame_rate: Rational::FPS_25,
+            duration_frames: 200,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![Track {
+                index: 1,
+                kind: TrackKind::Video,
+                name: "V1".into(),
+                enabled: true,
+                locked: false,
+                muted: false,
+                solo: false,
+                audio_channels: 0,
+                output_bus_id: None,
+                extra_output_bus_ids: Vec::new(),
+                send_bus_ids: Vec::new(),
+                clips: vec![
+                    Clip {
+                        id: format!("{id}-c1"),
+                        name: "A.mov".into(),
+                        media_id: "m1".into(),
+                        media_path: "/tmp/A.mov".into(),
+                        media_kind: MediaKind::Video,
+                        start_frame: 0,
+                        end_frame: 100,
+                        source_in_frame: 0,
+                        source_out_frame: 100,
+                        source_fps: Rational::FPS_25,
+                        source_width: 1920,
+                        source_height: 1080,
+                        ..Default::default()
+                    },
+                    Clip {
+                        id: format!("{id}-c2"),
+                        name: "A.mov".into(),
+                        media_id: "m1".into(),
+                        media_path: "/tmp/A.mov".into(),
+                        media_kind: MediaKind::Video,
+                        start_frame: 100,
+                        end_frame: 200,
+                        source_in_frame: 100,
+                        source_out_frame: 200,
+                        source_fps: Rational::FPS_25,
+                        source_width: 1920,
+                        source_height: 1080,
+                        ..Default::default()
+                    },
+                ],
+                transitions,
+                markers: vec![],
+            }],
+            audio_tracks: vec![],
+            subtitle_tracks: vec![],
+            audio_buses: vec![],
+            markers: vec![],
+            metadata: BTreeMap::new(),
+        };
+
+        let mut proj = Project {
+            name: "OpenSeqAlign".into(),
+            source_format: NleFormat::PremierePro,
+            media_assets: vec![MediaAsset {
+                id: "m1".into(),
+                name: "A.mov".into(),
+                path: "/tmp/A.mov".into(),
+                proxy_path: None,
+                audio_stream_channels: vec![],
+                audio_track_mappings: vec![],
+                media_kind: MediaKind::Video,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 300,
+                source_tc_frame: 0,
+                source_tc_string: "00:00:00:00".into(),
+                audio_channels: 0,
+                audio_sample_rate: 48_000,
+                color_space: None,
+                video_codec: None,
+                audio_codec: None,
+                alpha_mode: AlphaMode::Default,
+                data_levels: DataLevels::Auto,
+                pixel_aspect_ratio: None,
+                rotation_deg: None,
+                metadata: BTreeMap::new(),
+                custom_metadata: BTreeMap::new(),
+            }],
+            sequences: vec![
+                make_seq(
+                    "seq-closed",
+                    "Archive Cut",
+                    vec![Transition {
+                        name: "Linear Wipe".into(),
+                        effect_id: "AE.AE_Impact_Linear_Wipe".into(),
+                        start_frame: 100,
+                        end_frame: 125,
+                        alignment: "start".into(),
+                    }],
+                ),
+                make_seq(
+                    "seq-open",
+                    "Active Edit",
+                    vec![Transition {
+                        name: "Push".into(),
+                        effect_id: "AE.AE_Impact_Push".into(),
+                        start_frame: 75,
+                        end_frame: 100,
+                        alignment: "end".into(),
+                    }],
+                ),
+            ],
+            ..Default::default()
+        };
+        proj.set_active_sequence_id(Some("seq-open"));
+        proj.set_open_sequence_ids(&["seq-open".to_string()]);
+
+        let out = std::env::temp_dir().join(format!(
+            "nle_pr_open_seq_align_{}.prproj",
+            std::process::id()
+        ));
+        write_prproj_file(&proj, &out, &ConversionOptions::default()).expect("write prproj");
+        let back = read_prproj_file(&out).expect("read prproj");
+        let _ = std::fs::remove_file(&out);
+
+        let open_ids = back.open_sequence_ids();
+        assert_eq!(open_ids.len(), 1);
+        let active_seq = back
+            .sequences
+            .iter()
+            .find(|s| Some(s.id.as_str()) == back.active_sequence_id())
+            .expect("active sequence restored");
+        assert_eq!(active_seq.name, "Active Edit");
+        assert_eq!(active_seq.video_tracks[0].transitions[0].alignment, "end");
+
+        let closed_seq = back
+            .sequences
+            .iter()
+            .find(|s| s.name == "Archive Cut")
+            .expect("archive sequence");
+        assert_eq!(
+            closed_seq.video_tracks[0].transitions[0].alignment,
+            "start"
+        );
+    }
 }

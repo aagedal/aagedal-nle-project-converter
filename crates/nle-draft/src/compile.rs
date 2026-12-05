@@ -934,6 +934,8 @@ fn compile_multicam(
                 output_bus_id: None,
                 extra_output_bus_ids: Vec::new(),
                 send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
                 clips: v_clips,
                 transitions: Vec::new(),
                 markers: Vec::new(),
@@ -961,6 +963,8 @@ fn compile_multicam(
                 output_bus_id: None,
                 extra_output_bus_ids: Vec::new(),
                 send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
                 clips: a_clips,
                 transitions: Vec::new(),
                 markers: Vec::new(),
@@ -3797,6 +3801,7 @@ fn attach_transition_if_present(
         start_frame: start_f,
         end_frame: end_f,
         alignment: align,
+        ..Default::default()
     });
 }
 
@@ -3995,6 +4000,8 @@ fn ensure_track<'a>(
         output_bus_id: None,
         extra_output_bus_ids: Vec::new(),
         send_bus_ids: Vec::new(),
+        volume_db: 0.0,
+        pan: 0.0,
         clips: Vec::new(),
         transitions: Vec::new(),
         markers: Vec::new(),

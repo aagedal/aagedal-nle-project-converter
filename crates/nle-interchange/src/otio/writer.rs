@@ -1,6 +1,6 @@
 use crate::fcpxml::time::path_to_file_url;
 use nle_core::{
-    BlendMode, Clip, ConversionMessage, ConversionOptions, ConversionReport,
+    BlendMode, Clip, ClipSourceKind, ConversionMessage, ConversionOptions, ConversionReport,
     MediaAsset, NleError, NleFormat, NleResult, Project, ProjectWriter, Sequence, SequenceKind,
     Severity, Track, TrackKind, flatten_nested_and_multicam_clips,
 };
@@ -415,7 +415,22 @@ fn serialize_track(
         let asset_tc = asset.map(|a| a.source_tc_frame.max(0)).unwrap_or(0);
         let asset_dur = asset.map(|a| a.duration_frames.max(0)).unwrap_or(0);
 
-        let media_ref = if clip.media_path.is_empty() {
+        let media_ref = if clip.source_kind == ClipSourceKind::SolidColor {
+            let sc = clip.solid_color.unwrap_or_default();
+            json!({
+                "OTIO_SCHEMA": "GeneratorReference.1",
+                "name": clip.name,
+                "generator_kind": "SolidColor",
+                "parameters": {
+                    "color": [
+                        sc.color_rgb[0] as f64 / 255.0,
+                        sc.color_rgb[1] as f64 / 255.0,
+                        sc.color_rgb[2] as f64 / 255.0,
+                        sc.alpha
+                    ]
+                }
+            })
+        } else if clip.media_path.is_empty() {
             json!({
                 "OTIO_SCHEMA": "MissingReference.1",
                 "name": clip.name

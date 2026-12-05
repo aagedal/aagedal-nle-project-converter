@@ -273,6 +273,8 @@ mod tests {
                             output_bus_id: None,
                             extra_output_bus_ids: Vec::new(),
                             send_bus_ids: Vec::new(),
+                            volume_db: 0.0,
+                            pan: 0.0,
                             clips: vec![make_clip(
                                 "mc-a",
                                 "CamA.mov",
@@ -298,6 +300,8 @@ mod tests {
                             output_bus_id: None,
                             extra_output_bus_ids: Vec::new(),
                             send_bus_ids: Vec::new(),
+                            volume_db: 0.0,
+                            pan: 0.0,
                             clips: vec![make_clip(
                                 "mc-b",
                                 "CamB.mov",
@@ -342,6 +346,8 @@ mod tests {
                             output_bus_id: None,
                             extra_output_bus_ids: Vec::new(),
                             send_bus_ids: Vec::new(),
+                            volume_db: 0.0,
+                            pan: 0.0,
                             clips: vec![
                                 {
                                     let mut c = make_clip(
@@ -400,6 +406,7 @@ mod tests {
                                 start_frame: 88,
                                 end_frame: 112,
                                 alignment: "center".into(),
+                                ..Default::default()
                             }],
                             markers: vec![],
                         },
@@ -415,6 +422,8 @@ mod tests {
                             output_bus_id: None,
                             extra_output_bus_ids: Vec::new(),
                             send_bus_ids: Vec::new(),
+                            volume_db: 0.0,
+                            pan: 0.0,
                             clips: vec![make_clip(
                                 "c-overlay",
                                 "CamB.mov",
@@ -442,6 +451,8 @@ mod tests {
                             output_bus_id: None,
                             extra_output_bus_ids: Vec::new(),
                             send_bus_ids: Vec::new(),
+                            volume_db: 0.0,
+                            pan: 0.0,
                             clips: vec![{
                                 let mut a = make_clip(
                                     "a1",
@@ -472,6 +483,8 @@ mod tests {
                             output_bus_id: None,
                             extra_output_bus_ids: Vec::new(),
                             send_bus_ids: Vec::new(),
+                            volume_db: 0.0,
+                            pan: 0.0,
                             clips: vec![{
                                 let mut a = make_clip(
                                     "a-music",
@@ -718,6 +731,8 @@ mod tests {
                         output_bus_id: None,
                         extra_output_bus_ids: Vec::new(),
                         send_bus_ids: Vec::new(),
+                        volume_db: 0.0,
+                        pan: 0.0,
                         clips: vec![make_clip(
                             "sub-1",
                             "UhdClip.mov",
@@ -761,6 +776,8 @@ mod tests {
                             output_bus_id: None,
                             extra_output_bus_ids: Vec::new(),
                             send_bus_ids: Vec::new(),
+                            volume_db: 0.0,
+                            pan: 0.0,
                             clips: vec![c1, nested_ref],
                             transitions: vec![],
                             markers: vec![],
@@ -777,6 +794,8 @@ mod tests {
                             output_bus_id: None,
                             extra_output_bus_ids: Vec::new(),
                             send_bus_ids: Vec::new(),
+                            volume_db: 0.0,
+                            pan: 0.0,
                             clips: vec![make_clip(
                                 "v2-1",
                                 "UhdClip.mov",
@@ -915,6 +934,8 @@ mod tests {
             output_bus_id: None,
             extra_output_bus_ids: Vec::new(),
             send_bus_ids: Vec::new(),
+            volume_db: 0.0,
+            pan: 0.0,
             clips: vec![clip],
             transitions: vec![],
             markers: vec![],
@@ -976,6 +997,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![v1],
                     transitions: vec![],
                     markers: vec![],
@@ -1188,6 +1211,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![Clip {
                         id: "v1".into(),
                         name: "Cam1.MXF".into(),
@@ -1218,6 +1243,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![Clip {
                         id: "v2".into(),
                         name: "Cam2.MP4".into(),
@@ -1249,6 +1276,8 @@ mod tests {
                 output_bus_id: None,
                 extra_output_bus_ids: Vec::new(),
                 send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
                 clips: vec![Clip {
                     id: "a1".into(),
                     name: "Cam1.MXF".into(),
@@ -1329,6 +1358,8 @@ mod tests {
                 output_bus_id: None,
                 extra_output_bus_ids: Vec::new(),
                 send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
                 clips: vec![cut],
                 transitions: Vec::new(),
                 markers: Vec::new(),
@@ -1345,6 +1376,8 @@ mod tests {
                 output_bus_id: None,
                 extra_output_bus_ids: Vec::new(),
                 send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
                 clips: vec![cut_a],
                 transitions: Vec::new(),
                 markers: Vec::new(),
@@ -1523,6 +1556,7 @@ mod tests {
                 ColorCurvePoint { x: 0.5, y: 0.18 },
                 ColorCurvePoint { x: 1.0, y: 0.0 },
             ],
+            sat_vs_luma: Vec::new(),
             sat_vs_sat: Vec::new(),
         };
 
@@ -1579,6 +1613,8 @@ mod tests {
                         output_bus_id: None,
                         extra_output_bus_ids: Vec::new(),
                         send_bus_ids: Vec::new(),
+                        volume_db: 0.0,
+                        pan: 0.0,
                         clips: vec![Clip {
                             id: "c1".into(),
                             name: "Shot1".into(),
@@ -1631,6 +1667,8 @@ mod tests {
                         output_bus_id: None,
                         extra_output_bus_ids: Vec::new(),
                         send_bus_ids: Vec::new(),
+                        volume_db: 0.0,
+                        pan: 0.0,
                         clips: vec![Clip {
                             id: "adj1".into(),
                             name: "Adjustment Clip".into(),
@@ -2109,5 +2147,148 @@ mod tests {
         assert!(written.contains("Push.motr")); // Push
         assert!(written.contains("FxPlug:857E2FBA-98DB-411B-A88C-CE6ABC1F65D8")); // Wipe
         assert!(written.contains("FxPlug:F779C565-486D-4633-8035-0374B4DB8F5C")); // Fade To Color
+    }
+
+    #[test]
+    fn fcpxml_solid_color_and_transition_params_round_trip() {
+        let proj = Project {
+            name: "SolidColorTest".into(),
+            source_format: NleFormat::FinalCutPro,
+            sequences: vec![Sequence {
+                id: "s1".into(),
+                name: "Main".into(),
+                kind: SequenceKind::Timeline,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                start_tc_frame: 0,
+                duration_frames: 100,
+                mark_in: None,
+                mark_out: None,
+                video_tracks: vec![Track {
+                    index: 1,
+                    kind: TrackKind::Video,
+                    name: "V1".into(),
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 0,
+                    output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
+                    clips: vec![Clip {
+                        id: "solid-1".into(),
+                        name: "Orange Matte".into(),
+                        media_kind: MediaKind::Video,
+                        source_kind: ClipSourceKind::SolidColor,
+                        solid_color: Some(SolidColorData {
+                            color_rgb: [255, 128, 0],
+                            alpha: 1.0,
+                        }),
+                        start_frame: 0,
+                        end_frame: 100,
+                        source_in_frame: 0,
+                        source_out_frame: 100,
+                        source_fps: Rational::FPS_25,
+                        source_width: 1920,
+                        source_height: 1080,
+                        ..Default::default()
+                    }],
+                    transitions: Vec::new(),
+                    markers: Vec::new(),
+                }],
+                audio_tracks: Vec::new(),
+                subtitle_tracks: Vec::new(),
+                audio_buses: Vec::new(),
+                markers: Vec::new(),
+                metadata: BTreeMap::new(),
+            }],
+            ..Default::default()
+        };
+        let out = std::env::temp_dir().join(format!(
+            "nle_fcpxml_solid_{}.fcpxml",
+            std::process::id()
+        ));
+        write_fcpxml_file(&proj, &out, &ConversionOptions::default()).expect("write solid fcpxml");
+        let reread = read_fcpxml_file(&out).expect("read solid fcpxml");
+        let _ = std::fs::remove_file(&out);
+        let c = &reread.sequences[0].video_tracks[0].clips[0];
+        assert_eq!(c.source_kind, ClipSourceKind::SolidColor);
+        let sc = c.solid_color.as_ref().expect("solid_color preserved");
+        assert_eq!(sc.color_rgb, [255, 128, 0]);
+    }
+
+    #[test]
+    fn fcpxml_corner_pin_adjust_corners_round_trip() {
+        let cp = CornerPin {
+            top_left: (0.71, 0.55),
+            top_right: (0.37, 0.0),
+            bot_left: (-0.16, 0.69),
+            bot_right: (0.35, 0.16),
+        };
+        let proj = Project {
+            name: "CornerPinTest".into(),
+            source_format: NleFormat::FinalCutPro,
+            sequences: vec![Sequence {
+                id: "s1".into(),
+                name: "Main".into(),
+                kind: SequenceKind::Timeline,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                start_tc_frame: 0,
+                duration_frames: 100,
+                mark_in: None,
+                mark_out: None,
+                video_tracks: vec![Track {
+                    index: 1,
+                    kind: TrackKind::Video,
+                    name: "V1".into(),
+                    clips: vec![Clip {
+                        id: "adj-1".into(),
+                        name: "Adjustment Clip".into(),
+                        media_kind: MediaKind::Video,
+                        source_kind: ClipSourceKind::AdjustmentLayer,
+                        start_frame: 0,
+                        end_frame: 100,
+                        source_in_frame: 0,
+                        source_out_frame: 100,
+                        source_fps: Rational::FPS_25,
+                        source_width: 1920,
+                        source_height: 1080,
+                        motion: MotionTransform {
+                            corner_pin: Some(cp),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                audio_tracks: Vec::new(),
+                subtitle_tracks: Vec::new(),
+                audio_buses: Vec::new(),
+                markers: Vec::new(),
+                metadata: BTreeMap::new(),
+            }],
+            ..Default::default()
+        };
+        let out = std::env::temp_dir().join(format!(
+            "nle_fcpxml_corners_{}.fcpxml",
+            std::process::id()
+        ));
+        write_fcpxml_file(&proj, &out, &ConversionOptions::default()).expect("write fcpxml");
+        let reread = read_fcpxml_file(&out).expect("read fcpxml");
+        let _ = std::fs::remove_file(&out);
+        let got = reread.sequences[0].video_tracks[0].clips[0]
+            .motion
+            .corner_pin
+            .expect("corner_pin preserved");
+        assert!((got.top_left.0 - 0.71).abs() < 1e-4 && (got.top_left.1 - 0.55).abs() < 1e-4);
+        assert!((got.bot_left.0 - (-0.16)).abs() < 1e-4 && (got.bot_left.1 - 0.69).abs() < 1e-4);
+        assert!((got.top_right.0 - 0.37).abs() < 1e-4);
+        assert!((got.bot_right.0 - 0.35).abs() < 1e-4 && (got.bot_right.1 - 0.16).abs() < 1e-4);
     }
 }

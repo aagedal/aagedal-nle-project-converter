@@ -3,12 +3,12 @@ use super::audio::{
 };
 use super::time::{FcpTime, file_url_to_path, parse_frame_duration_to_fps};
 use nle_core::{
-    AlphaMode, AudioBus, BlendMode, Clip, ClipSourceKind, ColorConfig, DataLevels, EffectCategory,
+    AlphaMode, AudioBus, BlendMode, Clip, ClipSourceKind, ColorConfig, CornerPin, DataLevels, EffectCategory,
     EffectInstance, EffectParameter, LumetriData, Marker, MarkerScope, MaskBlendMode, MaskGeometry,
     MaskKeyframe, MaskLayer, MediaAsset, MediaKind, MotionTransform, NleError, NleFormat,
     NleResult, PointKeyframe, Project, ProjectBin, ProjectReader, Rational, RetimeInterpolation,
-    ScalarKeyframe, Sequence, SequenceKind, SpeedKeyframe, SubtitleCue, SubtitleTrack,
-    TextAlignment, TextStyle, TitleData, TitleKind, Track, TrackKind, Transition,
+    ScalarKeyframe, Sequence, SequenceKind, SolidColorData, SpeedKeyframe, SubtitleCue,
+    SubtitleTrack, TextAlignment, TextStyle, TitleData, TitleKind, Track, TrackKind, Transition,
     frames_to_timecode,
 };
 use roxmltree::{Document, Node};
@@ -714,6 +714,8 @@ impl ParseContext {
                 output_bus_id: None,
                 extra_output_bus_ids: Vec::new(),
                 send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
                 clips: v_clips,
                 transitions: Vec::new(),
                 markers: Vec::new(),
@@ -1245,6 +1247,7 @@ impl ParseContext {
                 media_path: asset.path.clone(),
                 media_kind: asset.media_kind,
                 source_kind: ClipSourceKind::Media,
+                solid_color: None,
                 active_angle: None,
                 start_frame,
                 end_frame,
@@ -1277,6 +1280,8 @@ impl ParseContext {
                 pitch_semitones: 0.0,
                 fade_in_frames: adj.video_fade_in_frames,
                 fade_out_frames: adj.video_fade_out_frames,
+                fade_in_curve: None,
+                fade_out_curve: None,
                 lumetri_effects: adj.lumetri_effects,
                 effects: video_effects,
                 markers: Vec::new(),
@@ -1471,6 +1476,7 @@ impl ParseContext {
                             MediaKind::Audio
                         },
                         source_kind: ClipSourceKind::Media,
+                        solid_color: None,
                         active_angle: None,
                         start_frame: comp_start_frame,
                         end_frame: comp_end_frame,
@@ -1503,6 +1509,8 @@ impl ParseContext {
                         pitch_semitones: 0.0,
                         fade_in_frames: fade_in,
                         fade_out_frames: fade_out,
+                        fade_in_curve: None,
+                        fade_out_curve: None,
                         lumetri_effects: Vec::new(),
                         effects: comp_fx,
                         markers: Vec::new(),
@@ -1575,6 +1583,7 @@ impl ParseContext {
                         MediaKind::Audio
                     },
                     source_kind: ClipSourceKind::Media,
+                    solid_color: None,
                     active_angle: None,
                     start_frame: a_start_frame,
                     end_frame: a_end_frame,
@@ -1607,6 +1616,8 @@ impl ParseContext {
                     pitch_semitones: 0.0,
                     fade_in_frames: adj.audio_fade_in_frames,
                     fade_out_frames: adj.audio_fade_out_frames,
+                    fade_in_curve: None,
+                    fade_out_curve: None,
                     lumetri_effects: Vec::new(),
                     effects: audio_effects,
                     markers: Vec::new(),
@@ -1823,6 +1834,71 @@ impl ParseContext {
                         blend_mode: adj.blend_mode,
                         fade_in_frames: adj.video_fade_in_frames,
                         fade_out_frames: adj.video_fade_out_frames,
+                        fade_in_curve: None,
+                        fade_out_curve: None,
+                        lumetri_effects: adj.lumetri_effects,
+                        effects: adj.effects,
+                        ..Default::default()
+                    },
+                );
+                self.collect_item_markers(node, timeline_offset, local_start, tb, markers);
+                self.walk_connected_children(node, timeline_offset, local_start, tb, markers);
+                return;
+            }
+            if is_video
+                && let Some(eff) = self.effects.get(ref_id).cloned()
+                && (eff.uid.contains("Solids.localized")
+                    || eff.uid.contains("Generators.localized/Solids"))
+            {
+                let dur = node
+                    .attribute("duration")
+                    .and_then(FcpTime::parse)
+                    .unwrap_or(FcpTime::ZERO);
+                let start_frame = (timeline_offset - tb.tc_start).to_frames(tb.seq_fps).max(0);
+                let dur_frames = dur.to_frames(tb.seq_fps).max(1);
+                let clip_name = node
+                    .attribute("name")
+                    .filter(|s| !s.trim().is_empty())
+                    .or(fallback_name)
+                    .unwrap_or(&eff.name)
+                    .to_string();
+                let enabled =
+                    parent_enabled && node.attribute("enabled").map(|s| s != "0").unwrap_or(true);
+                let solid = parse_fcpxml_solid_color_data(node);
+                let adj = self.parse_clip_adjustments_and_effects(
+                    node,
+                    local_start,
+                    dur,
+                    tb.seq_fps,
+                    tb.seq_width,
+                    tb.seq_height,
+                    TrackKind::Video,
+                );
+                let preferred_track = if lane > 0 { lane as usize } else { 0 };
+                tb.place_video_clip(
+                    preferred_track,
+                    Clip {
+                        id: self.alloc_id("solid"),
+                        name: clip_name,
+                        media_kind: MediaKind::Video,
+                        source_kind: ClipSourceKind::SolidColor,
+                        solid_color: Some(solid),
+                        start_frame,
+                        end_frame: start_frame + dur_frames,
+                        source_in_frame: 0,
+                        source_out_frame: dur_frames,
+                        source_fps: tb.seq_fps,
+                        source_width: tb.seq_width,
+                        source_height: tb.seq_height,
+                        enabled,
+                        motion: adj.motion,
+                        opacity: adj.opacity,
+                        opacity_keyframes: adj.opacity_keyframes,
+                        blend_mode: adj.blend_mode,
+                        fade_in_frames: adj.video_fade_in_frames,
+                        fade_out_frames: adj.video_fade_out_frames,
+                        fade_in_curve: None,
+                        fade_out_curve: None,
                         lumetri_effects: adj.lumetri_effects,
                         effects: adj.effects,
                         ..Default::default()
@@ -2035,6 +2111,7 @@ impl ParseContext {
                 MediaKind::Audio
             },
             source_kind: ClipSourceKind::Media,
+            solid_color: None,
             active_angle: None,
             start_frame,
             end_frame,
@@ -2067,6 +2144,8 @@ impl ParseContext {
             pitch_semitones: 0.0,
             fade_in_frames,
             fade_out_frames,
+            fade_in_curve: None,
+            fade_out_curve: None,
             lumetri_effects: if is_video {
                 let mut lums = own.lumetri_effects;
                 if let Some(p) = parent_adj {
@@ -2247,6 +2326,7 @@ impl ParseContext {
             media_path: String::new(),
             media_kind: MediaKind::Video,
             source_kind: ClipSourceKind::CompoundClip,
+            solid_color: None,
             active_angle: None,
             start_frame,
             end_frame,
@@ -2279,6 +2359,8 @@ impl ParseContext {
             pitch_semitones: 0.0,
             fade_in_frames: adj.video_fade_in_frames,
             fade_out_frames: adj.video_fade_out_frames,
+            fade_in_curve: None,
+            fade_out_curve: None,
             lumetri_effects: adj.lumetri_effects,
             effects: adj.effects,
             markers: Vec::new(),
@@ -2296,6 +2378,7 @@ impl ParseContext {
                 media_path: String::new(),
                 media_kind: MediaKind::Audio,
                 source_kind: ClipSourceKind::CompoundClip,
+                solid_color: None,
                 active_angle: None,
                 start_frame,
                 end_frame,
@@ -2328,6 +2411,8 @@ impl ParseContext {
                 pitch_semitones: 0.0,
                 fade_in_frames: adj.audio_fade_in_frames,
                 fade_out_frames: adj.audio_fade_out_frames,
+                fade_in_curve: None,
+                fade_out_curve: None,
                 lumetri_effects: Vec::new(),
                 effects: Vec::new(),
                 markers: Vec::new(),
@@ -2489,6 +2574,7 @@ impl ParseContext {
             media_path: String::new(),
             media_kind: MediaKind::Video,
             source_kind: ClipSourceKind::MulticamClip,
+            solid_color: None,
             active_angle: video_angle,
             start_frame,
             end_frame,
@@ -2521,6 +2607,8 @@ impl ParseContext {
             pitch_semitones: 0.0,
             fade_in_frames: adj.video_fade_in_frames,
             fade_out_frames: adj.video_fade_out_frames,
+            fade_in_curve: None,
+            fade_out_curve: None,
             lumetri_effects: adj.lumetri_effects,
             effects: adj.effects,
             markers: Vec::new(),
@@ -2538,6 +2626,7 @@ impl ParseContext {
                 media_path: String::new(),
                 media_kind: MediaKind::Audio,
                 source_kind: ClipSourceKind::MulticamClip,
+                solid_color: None,
                 active_angle: audio_angle,
                 start_frame,
                 end_frame,
@@ -2570,6 +2659,8 @@ impl ParseContext {
                 pitch_semitones: 0.0,
                 fade_in_frames: adj.audio_fade_in_frames,
                 fade_out_frames: adj.audio_fade_out_frames,
+                fade_in_curve: None,
+                fade_out_curve: None,
                 lumetri_effects: Vec::new(),
                 effects: Vec::new(),
                 markers: Vec::new(),
@@ -2800,6 +2891,7 @@ impl ParseContext {
                     start_frame,
                     end_frame,
                     alignment: alignment.to_string(),
+                    parameters: extract_fcpxml_transition_params(vf),
                 },
             );
         } else if audio_filter.is_none() {
@@ -2814,6 +2906,7 @@ impl ParseContext {
                         start_frame,
                         end_frame,
                         alignment: alignment.to_string(),
+                        parameters: BTreeMap::new(),
                     },
                 );
             }
@@ -2834,6 +2927,7 @@ impl ParseContext {
                     start_frame,
                     end_frame,
                     alignment: alignment.to_string(),
+                    parameters: extract_fcpxml_transition_params(af),
                 },
             );
         }
@@ -2936,6 +3030,33 @@ impl ParseContext {
 
         for child in node.children().filter(|n| n.is_element()) {
             match child.tag_name().name() {
+                "adjust-corners" => {
+                    let tl = child
+                        .attribute("topLeft")
+                        .and_then(parse_f64_pair)
+                        .unwrap_or((0.0, 0.0));
+                    let tr = child
+                        .attribute("topRight")
+                        .and_then(parse_f64_pair)
+                        .unwrap_or((0.0, 0.0));
+                    let bl = child
+                        .attribute("botLeft")
+                        .and_then(parse_f64_pair)
+                        .unwrap_or((0.0, 0.0));
+                    let br = child
+                        .attribute("botRight")
+                        .and_then(parse_f64_pair)
+                        .unwrap_or((0.0, 0.0));
+                    let cp = CornerPin {
+                        top_left: tl,
+                        top_right: tr,
+                        bot_left: bl,
+                        bot_right: br,
+                    };
+                    if !cp.is_identity() {
+                        motion.corner_pin = Some(cp);
+                    }
+                }
                 "adjust-conform" => {
                     explicit_conform = true;
                     conform_mode = match child.attribute("type").unwrap_or("fit") {
@@ -3769,6 +3890,8 @@ impl TrackBuilder {
                 output_bus_id: None,
                 extra_output_bus_ids: Vec::new(),
                 send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
                 clips: Vec::new(),
                 transitions: Vec::new(),
                 markers: Vec::new(),
@@ -4621,4 +4744,79 @@ fn parse_fcpxml_mask_shape(
         geometry,
         keyframes,
     })
+}
+
+/// Extract Solid Color generator `<param name="Color" value="r g b [a]"/>` (0..=1 floats),
+/// defaulting to opaque black `[0, 0, 0]`.
+fn parse_fcpxml_solid_color_data(node: Node<'_, '_>) -> SolidColorData {
+    for child in node.children().filter(|n| n.is_element() && n.has_tag_name("param")) {
+        let name = child.attribute("name").unwrap_or("");
+        if name.eq_ignore_ascii_case("Color")
+            && let Some(val) = child.attribute("value")
+        {
+            let nums: Vec<f64> = val
+                .split_whitespace()
+                .filter_map(|s| s.parse::<f64>().ok())
+                .collect();
+            if nums.len() >= 3 {
+                let to_u8 = |v: f64| -> u8 { (v.clamp(0.0, 1.0) * 255.0).round() as u8 };
+                let alpha = nums.get(3).copied().unwrap_or(1.0).clamp(0.0, 1.0);
+                return SolidColorData {
+                    color_rgb: [to_u8(nums[0]), to_u8(nums[1]), to_u8(nums[2])],
+                    alpha,
+                };
+            }
+        }
+    }
+    SolidColorData {
+        color_rgb: [0, 0, 0],
+        alpha: 1.0,
+    }
+}
+
+/// Extract `<param name="..." value="..."/>` entries from an FCPXML `<filter-video>` or
+/// `<filter-audio>` transition child, normalizing `"Direction"` into `"direction"` (`left`/`right`/`up`/`down`).
+fn extract_fcpxml_transition_params(filter_node: Node<'_, '_>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for p in filter_node
+        .children()
+        .filter(|n| n.is_element() && n.has_tag_name("param"))
+    {
+        let Some(name) = p.attribute("name").map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(val) = p.attribute("value").map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case("Graphics HDR Level") {
+            continue;
+        }
+        out.insert(name.to_string(), val.to_string());
+        if name.eq_ignore_ascii_case("Direction") {
+            let lower = val.to_ascii_lowercase();
+            let dir = if lower.contains("left to right") {
+                Some("right")
+            } else if lower.contains("right to left") {
+                Some("left")
+            } else if lower.contains("bottom to top") {
+                Some("up")
+            } else if lower.contains("top to bottom") {
+                Some("down")
+            } else if lower.contains("right") {
+                Some("right")
+            } else if lower.contains("left") {
+                Some("left")
+            } else if lower.contains("up") || lower.contains("top") {
+                Some("up")
+            } else if lower.contains("down") || lower.contains("bottom") {
+                Some("down")
+            } else {
+                None
+            };
+            if let Some(d) = dir {
+                out.insert("direction".to_string(), d.to_string());
+            }
+        }
+    }
+    out
 }

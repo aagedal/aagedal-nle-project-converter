@@ -781,6 +781,8 @@ impl FcpAudioTrackPool {
                 output_bus_id,
                 extra_output_bus_ids: Vec::new(),
                 send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
                 clips: slot.clips,
                 transitions: slot.transitions,
                 markers: slot.markers,

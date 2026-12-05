@@ -423,6 +423,8 @@ mod tests {
                         output_bus_id: None,
                         extra_output_bus_ids: Vec::new(),
                         send_bus_ids: Vec::new(),
+                        volume_db: 0.0,
+                        pan: 0.0,
                         clips: vec![Clip {
                             id: "ang1".into(),
                             name: "ÖgonKrålærepø.mov".into(),
@@ -489,6 +491,8 @@ mod tests {
                         output_bus_id: None,
                         extra_output_bus_ids: Vec::new(),
                         send_bus_ids: Vec::new(),
+                        volume_db: 0.0,
+                        pan: 0.0,
                         clips: vec![
                             Clip {
                                 id: "c-v1".into(),
@@ -579,6 +583,7 @@ mod tests {
                             start_frame: 90,
                             end_frame: 110,
                             alignment: "center".into(),
+                            ..Default::default()
                         }],
                         markers: vec![],
                     }],
@@ -594,6 +599,8 @@ mod tests {
                         output_bus_id: Some("bus-1".into()),
                         extra_output_bus_ids: Vec::new(),
                         send_bus_ids: Vec::new(),
+                        volume_db: 0.0,
+                        pan: 0.0,
                         clips: vec![Clip {
                             id: "c-a1".into(),
                             name: "ÖgonKrålærepø.mov".into(),
@@ -634,6 +641,7 @@ mod tests {
                             start_frame: 0,
                             end_frame: 12,
                             alignment: "start".into(),
+                            ..Default::default()
                         }],
                         markers: vec![],
                     }],
@@ -864,6 +872,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![Clip {
                         id: "c1".into(),
                         name: "CamA.mov".into(),
@@ -1004,6 +1014,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![Clip {
                         id: "c1".into(),
                         name: "Shot.mov".into(),
@@ -1188,6 +1200,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![Clip {
                         id: "v1".into(),
                         name: "Interview.mov".into(),
@@ -1294,6 +1308,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![
                         Clip {
                             id: "a1".into(),
@@ -1519,6 +1535,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![
                         Clip {
                             id: "v1".into(),
@@ -1581,6 +1599,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![
                         Clip {
                             id: "a1".into(),
@@ -2048,6 +2068,8 @@ mod tests {
                 output_bus_id: None,
                 extra_output_bus_ids: Vec::new(),
                 send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
                 transitions: Vec::new(),
                 markers: Vec::new(),
             });
@@ -2078,6 +2100,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     transitions: Vec::new(),
                     markers: Vec::new(),
                 },
@@ -2094,6 +2118,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     transitions: Vec::new(),
                     markers: Vec::new(),
                 },
@@ -2327,6 +2353,8 @@ mod tests {
                 output_bus_id: None,
                 extra_output_bus_ids: Vec::new(),
                 send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
                 transitions: Vec::new(),
                 markers: Vec::new(),
             }],
@@ -2443,6 +2471,8 @@ mod tests {
                 output_bus_id: None,
                 extra_output_bus_ids: Vec::new(),
                 send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
                 clips: vec![Clip {
                     id: "v1".into(),
                     name: "SurroundClip.mkv".into(),
@@ -2474,6 +2504,8 @@ mod tests {
                 output_bus_id: Some("bus-51".into()),
                 extra_output_bus_ids: Vec::new(),
                 send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
                 clips: vec![Clip {
                     id: "a1".into(),
                     name: "SurroundClip.mkv".into(),
@@ -2744,6 +2776,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![
                         Clip {
                             id: "v1".into(),
@@ -2791,6 +2825,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![Clip {
                         id: "a1".into(),
                         name: "FaceTrack_Sample.MOV".into(),
@@ -2939,6 +2975,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![Clip {
                         id: "c1".into(),
                         name: "Clip.mov".into(),
@@ -3060,6 +3098,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![Clip {
                         id: "v1".into(),
                         name: "Overlay".into(),
@@ -3129,6 +3169,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![Clip {
                         id: "a1".into(),
                         name: "Overlay Ch3-4".into(),
@@ -3564,6 +3606,8 @@ mod tests {
                 output_bus_id: None,
                 extra_output_bus_ids: Vec::new(),
                 send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
                 clips: vec![
                     Clip {
                         id: format!("{id}-c1"),
@@ -3645,6 +3689,7 @@ mod tests {
                         start_frame: 100,
                         end_frame: 125,
                         alignment: "start".into(),
+                        ..Default::default()
                     }],
                 ),
                 make_seq(
@@ -3656,6 +3701,7 @@ mod tests {
                         start_frame: 75,
                         end_frame: 100,
                         alignment: "end".into(),
+                        ..Default::default()
                     }],
                 ),
             ],
@@ -3691,5 +3737,281 @@ mod tests {
             closed_seq.video_tracks[0].transitions[0].alignment,
             "start"
         );
+    }
+
+    #[test]
+    fn parses_ae_adbe_aecrop_into_motion_crop_without_unmapped_effect() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<PremiereData Version="3">
+  <Project ObjectRef="1"/>
+  <Project ObjectID="1" Version="45"><RootProjectItem ObjectURef="root"/></Project>
+  <RootProjectItem ObjectUID="root"><ProjectItem><Name>CropTest</Name></ProjectItem></RootProjectItem>
+  <Sequence ObjectUID="seq-1" ObjectID="10">
+    <Name>Main</Name>
+    <TrackGroups>
+      <TrackGroup Index="0"><Second ObjectRef="11"/></TrackGroup>
+    </TrackGroups>
+  </Sequence>
+  <VideoTrackGroup ObjectID="11">
+    <FrameRect>0,0,1920,1080</FrameRect>
+    <TrackGroup><FrameRate>10160640000</FrameRate><Tracks><Track ObjectRef="12"/></Tracks></TrackGroup>
+  </VideoTrackGroup>
+  <VideoClipTrack ObjectID="12">
+    <ClipTrack><ClipItems><TrackItems><TrackItem ObjectRef="20"/></TrackItems></ClipItems></ClipTrack>
+  </VideoClipTrack>
+  <VideoClipTrackItem ObjectID="20">
+    <ClipTrackItem>
+      <TrackItem><Start>0</Start><End>508032000000</End></TrackItem>
+      <SubClip ObjectRef="21"/>
+      <ComponentOwner><Components ObjectRef="30"/></ComponentOwner>
+    </ClipTrackItem>
+  </VideoClipTrackItem>
+  <SubClip ObjectID="21"><Name>Cropped.mov</Name><Clip ObjectRef="22"/></SubClip>
+  <VideoClip ObjectID="22"><Clip><Source ObjectRef="23"/><InPoint>0</InPoint><OutPoint>508032000000</OutPoint></Clip></VideoClip>
+  <VideoMediaSource ObjectID="23"><MediaSource><Media ObjectURef="m1"/></MediaSource></VideoMediaSource>
+  <Media ObjectUID="m1"><Title>Cropped.mov</Title><FilePath>/Media/Cropped.mov</FilePath></Media>
+  <VideoComponentChain ObjectID="30">
+    <ComponentChain><Components><Component ObjectRef="31"/></Components></ComponentChain>
+  </VideoComponentChain>
+  <VideoFilterComponent ObjectID="31">
+    <Component>
+      <DisplayName>Crop</DisplayName>
+      <Params>
+        <Param ObjectRef="41"/>
+        <Param ObjectRef="42"/>
+        <Param ObjectRef="43"/>
+        <Param ObjectRef="44"/>
+        <Param ObjectRef="45"/>
+        <Param ObjectRef="46"/>
+      </Params>
+    </Component>
+    <MatchName>AE.ADBE AECrop</MatchName>
+  </VideoFilterComponent>
+  <VideoComponentParam ObjectID="41"><ParameterID>1</ParameterID><Name>Left</Name><StartKeyframe>-91445760000000000,4.5,0,0,0,0,0,0</StartKeyframe></VideoComponentParam>
+  <VideoComponentParam ObjectID="42"><ParameterID>2</ParameterID><Name>Top</Name><StartKeyframe>-91445760000000000,2.0,0,0,0,0,0,0</StartKeyframe></VideoComponentParam>
+  <VideoComponentParam ObjectID="43"><ParameterID>3</ParameterID><Name>Right</Name><StartKeyframe>-91445760000000000,6.0,0,0,0,0,0,0</StartKeyframe></VideoComponentParam>
+  <VideoComponentParam ObjectID="44"><ParameterID>4</ParameterID><Name>Bottom</Name><StartKeyframe>-91445760000000000,1.5,0,0,0,0,0,0</StartKeyframe></VideoComponentParam>
+  <VideoComponentParam ObjectID="45"><ParameterID>5</ParameterID><Name>Zoom</Name><StartKeyframe>-91445760000000000,false,0,0,0,0,0,0</StartKeyframe></VideoComponentParam>
+  <VideoComponentParam ObjectID="46"><ParameterID>6</ParameterID><Name>Edge Feather</Name><StartKeyframe>-91445760000000000,12.5,0,0,0,0,0,0</StartKeyframe></VideoComponentParam>
+</PremiereData>"#;
+        let path = std::env::temp_dir().join(format!(
+            "nle_pr_aecrop_{}.prproj",
+            std::process::id()
+        ));
+        std::fs::write(&path, xml).unwrap();
+        let proj = read_prproj_file(&path).expect("read aecrop prproj");
+        let _ = std::fs::remove_file(&path);
+        let clip = &proj.sequences[0].video_tracks[0].clips[0];
+        assert!((clip.motion.crop_left - 4.5).abs() < 1e-4);
+        assert!((clip.motion.crop_top - 2.0).abs() < 1e-4);
+        assert!((clip.motion.crop_right - 6.0).abs() < 1e-4);
+        assert!((clip.motion.crop_bottom - 1.5).abs() < 1e-4);
+        assert!((clip.motion.crop_softness - 12.5).abs() < 1e-4);
+        assert!(clip.effects.is_empty(), "AECrop should not leak as unmapped effect");
+    }
+
+    #[test]
+    fn premiere_lumetri_extra_controls_and_transition_params_parsed() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8" ?>
+<PremiereData Version="3">
+  <Project ObjectID="1" Version="45"><RootProjectItem ObjectURef="root"/></Project>
+  <RootProjectItem ObjectUID="root"><ProjectItem><Name>S2Extras</Name></ProjectItem></RootProjectItem>
+  <Sequence ObjectUID="seq-1" ObjectID="2">
+    <Name>Main</Name>
+    <TrackGroups>
+      <TrackGroup Index="0"><Second ObjectRef="10"/></TrackGroup>
+      <TrackGroup Index="1"><Second ObjectRef="11"/></TrackGroup>
+    </TrackGroups>
+  </Sequence>
+  <VideoTrackGroup ObjectID="10">
+    <FrameRect>0,0,1920,1080</FrameRect>
+    <TrackGroup><FrameRate>10160640000</FrameRate><Tracks><Track Index="0" ObjectRef="20"/></Tracks></TrackGroup>
+  </VideoTrackGroup>
+  <AudioTrackGroup ObjectID="11">
+    <TrackGroup><FrameRate>10160640000</FrameRate><Tracks><Track Index="0" ObjectRef="21"/></Tracks></TrackGroup>
+  </AudioTrackGroup>
+  <VideoClipTrack ObjectID="20">
+    <ClipTrack>
+      <ClipItems><TrackItems><TrackItem Index="0" ObjectRef="30"/></TrackItems></ClipItems>
+      <TransitionItems><TrackItems><TrackItem Index="0" ObjectRef="32"/></TrackItems></TransitionItems>
+    </ClipTrack>
+  </VideoClipTrack>
+  <AudioClipTrack ObjectID="21">
+    <ClipTrack>
+      <TransitionItems><TrackItems><TrackItem Index="0" ObjectRef="33"/></TrackItems></TransitionItems>
+    </ClipTrack>
+  </AudioClipTrack>
+  <VideoClipTrackItem ObjectID="30">
+    <ClipTrackItem>
+      <TrackItem><Start>0</Start><End>1016064000000</End></TrackItem>
+      <SubClip ObjectRef="31"/>
+      <ComponentOwner><Components ObjectRef="35"/></ComponentOwner>
+    </ClipTrackItem>
+  </VideoClipTrackItem>
+  <SubClip ObjectID="31"><Name>Graded.mov</Name><Clip ObjectRef="34"/></SubClip>
+  <VideoClip ObjectID="34"><Clip><Source ObjectRef="36"/><InPoint>0</InPoint><OutPoint>1016064000000</OutPoint></Clip></VideoClip>
+  <VideoMediaSource ObjectID="36"><MediaSource><Media ObjectURef="m1"/></MediaSource></VideoMediaSource>
+  <Media ObjectUID="m1"><Title>Graded.mov</Title><FilePath>/Media/Graded.mov</FilePath></Media>
+  <VideoTransitionTrackItem ObjectID="32">
+    <TransitionTrackItem>
+      <TrackItem><Start>914457600000</Start><End>1117670400000</End></TrackItem>
+      <MatchName>AE.Impact_Whip</MatchName>
+      <DisplayName>Whip</DisplayName>
+    </TransitionTrackItem>
+    <BorderWidth>4</BorderWidth>
+    <VideoFilterComponent ObjectRef="60"/>
+  </VideoTransitionTrackItem>
+  <AudioTransitionTrackItem ObjectID="33">
+    <TransitionTrackItem>
+      <TrackItem><Start>914457600000</Start><End>1117670400000</End></TrackItem>
+      <MatchName>Custom Fade</MatchName>
+      <DisplayName>Custom Fade</DisplayName>
+    </TransitionTrackItem>
+    <FadeShapeValue>-31</FadeShapeValue>
+  </AudioTransitionTrackItem>
+  <VideoComponentChain ObjectID="35">
+    <ComponentChain><Components><Component Index="0" ObjectRef="40"/></Components></ComponentChain>
+  </VideoComponentChain>
+  <VideoFilterComponent ObjectID="40">
+    <Component>
+      <DisplayName>Lumetri Color</DisplayName>
+      <Params>
+        <Param ObjectRef="41"/>
+        <Param ObjectRef="42"/>
+        <Param ObjectRef="43"/>
+        <Param ObjectRef="44"/>
+        <Param ObjectRef="45"/>
+        <Param ObjectRef="46"/>
+        <Param ObjectRef="47"/>
+      </Params>
+    </Component>
+    <MatchName>AE.ADBE Lumetri</MatchName>
+  </VideoFilterComponent>
+  <VideoComponentParam ObjectID="41"><ParameterID>23</ParameterID><Name> </Name><StartKeyframe>-91445760000000000,true,0,0,0,0,0,0</StartKeyframe></VideoComponentParam>
+  <VideoComponentParam ObjectID="42"><ParameterID>28</ParameterID><Name>Faded Film</Name><StartKeyframe>-91445760000000000,15.,0,0,0,0,0,0</StartKeyframe></VideoComponentParam>
+  <VideoComponentParam ObjectID="43"><ParameterID>31</ParameterID><Name>Saturation</Name><StartKeyframe>-91445760000000000,120.,0,0,0,0,0,0</StartKeyframe></VideoComponentParam>
+  <VideoComponentParam ObjectID="44"><ParameterID>50</ParameterID><Name> </Name><StartKeyframe>-91445760000000000,true,0,0,0,0,0,0</StartKeyframe></VideoComponentParam>
+  <VideoComponentParam ObjectID="45"><ParameterID>51</ParameterID><Name>Amount</Name><StartKeyframe>-91445760000000000,-1.5,0,0,0,0,0,0</StartKeyframe></VideoComponentParam>
+  <VideoComponentParam ObjectID="46"><ParameterID>68</ParameterID><Name> </Name><StartKeyframe>-91445760000000000,true,0,0,0,0,0,0</StartKeyframe></VideoComponentParam>
+  <VideoComponentParam ObjectID="47"><ParameterID>81</ParameterID><Name>Denoise</Name><StartKeyframe>-91445760000000000,3.,0,0,0,0,0,0</StartKeyframe></VideoComponentParam>
+  <VideoFilterComponent ObjectID="60">
+    <Component>
+      <Params>
+        <Param ObjectRef="61"/>
+      </Params>
+    </Component>
+    <MatchName>AE.Impact_Whip</MatchName>
+  </VideoFilterComponent>
+  <VideoComponentParam ObjectID="61"><ParameterID>10</ParameterID><Name>Direction</Name><StartKeyframe>-91445760000000000,2,0,0,0,0,0,0</StartKeyframe></VideoComponentParam>
+</PremiereData>"#;
+        let path = std::env::temp_dir().join(format!(
+            "nle_pr_s2_extras_{}.prproj",
+            std::process::id()
+        ));
+        std::fs::write(&path, xml).unwrap();
+        let proj = read_prproj_file(&path).expect("read s2 prproj");
+        let _ = std::fs::remove_file(&path);
+        let seq = &proj.sequences[0];
+        let lum = &seq.video_tracks[0].clips[0].lumetri_effects[0];
+        assert_eq!(lum.saturation, Some(120.0));
+        assert!(lum.unmapped_controls.iter().any(|s| s == "Creative Faded Film"));
+        assert!(lum.unmapped_controls.iter().any(|s| s == "Vignette"));
+        assert!(lum.unmapped_controls.iter().any(|s| s == "HSL Secondary"));
+
+        let vtr = &seq.video_tracks[0].transitions[0];
+        assert_eq!(vtr.parameters.get("border_width").map(String::as_str), Some("4"));
+        assert_eq!(vtr.parameters.get("Direction").map(String::as_str), Some("2"));
+
+        let atr = &seq.audio_tracks[0].transitions[0];
+        assert_eq!(atr.parameters.get("fade_shape").map(String::as_str), Some("-31"));
+    }
+
+    #[test]
+    fn premiere_track_mixer_volume_and_pan_round_trip() {
+        use nle_core::{
+            AlphaMode, Clip, ConversionOptions, DataLevels, MediaAsset, MediaKind, NleFormat,
+            Project, Sequence, SequenceKind, Track, TrackKind,
+        };
+        use std::collections::BTreeMap;
+        let proj = Project {
+            name: "TrackMixerTest".into(),
+            source_format: NleFormat::PremierePro,
+            media_assets: vec![MediaAsset {
+                id: "a1".into(),
+                name: "voice.wav".into(),
+                path: "/tmp/voice.wav".into(),
+                proxy_path: None,
+                media_kind: MediaKind::Audio,
+                width: 0,
+                height: 0,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 250,
+                source_tc_frame: 0,
+                source_tc_string: "00:00:00:00".into(),
+                audio_channels: 2,
+                audio_sample_rate: 48000,
+                audio_stream_channels: vec![2],
+                audio_track_mappings: Vec::new(),
+                color_space: None,
+                video_codec: None,
+                audio_codec: None,
+                alpha_mode: AlphaMode::Default,
+                data_levels: DataLevels::Auto,
+                pixel_aspect_ratio: None,
+                rotation_deg: None,
+                metadata: BTreeMap::new(),
+                custom_metadata: BTreeMap::new(),
+            }],
+            sequences: vec![Sequence {
+                id: "s1".into(),
+                name: "Main".into(),
+                kind: SequenceKind::Timeline,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                start_tc_frame: 0,
+                duration_frames: 100,
+                mark_in: None,
+                mark_out: None,
+                video_tracks: Vec::new(),
+                audio_tracks: vec![Track {
+                    index: 1,
+                    kind: TrackKind::Audio,
+                    name: "A1".into(),
+                    audio_channels: 2,
+                    volume_db: -6.0,
+                    pan: 40.0,
+                    clips: vec![Clip {
+                        id: "c1".into(),
+                        name: "voice.wav".into(),
+                        media_id: "a1".into(),
+                        media_path: "/tmp/voice.wav".into(),
+                        media_kind: MediaKind::Audio,
+                        start_frame: 0,
+                        end_frame: 100,
+                        source_in_frame: 0,
+                        source_out_frame: 100,
+                        source_fps: Rational::FPS_25,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                subtitle_tracks: Vec::new(),
+                audio_buses: Vec::new(),
+                markers: Vec::new(),
+                metadata: BTreeMap::new(),
+            }],
+            ..Default::default()
+        };
+        let out = std::env::temp_dir().join(format!(
+            "nle_pr_track_mixer_{}.prproj",
+            std::process::id()
+        ));
+        write_prproj_file(&proj, &out, &ConversionOptions::default()).expect("write prproj");
+        let reread = read_prproj_file(&out).expect("read prproj");
+        let _ = std::fs::remove_file(&out);
+        let trk = &reread.sequences[0].audio_tracks[0];
+        assert!((trk.volume_db - (-6.0)).abs() < 0.05, "got {}", trk.volume_db);
+        assert!((trk.pan - 40.0).abs() < 0.5, "got {}", trk.pan);
     }
 }

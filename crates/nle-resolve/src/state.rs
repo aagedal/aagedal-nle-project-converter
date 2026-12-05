@@ -762,6 +762,67 @@ pub fn append_lockable_blobs(project_xml: &str, blobs: &[String]) -> NleResult<S
     Ok(out)
 }
 
+/// Decode Resolve 21 `SM_Config` `SetupBA` color management fields (`f7` Color Science,
+/// `f183` / `f268` Timeline / Output color space enum) into canonical `ColorConfig`.
+pub fn read_project_color_config(project_xml: &str) -> ColorConfig {
+    let Some((blob_start, blob_end)) = find_sm_config_fields_blob_range(project_xml) else {
+        return ColorConfig::default();
+    };
+    if blob_start == blob_end {
+        return ColorConfig::default();
+    }
+    let Ok(fields) = hex_decode(&project_xml[blob_start..blob_end]) else {
+        return ColorConfig::default();
+    };
+    let Ok(keyed) = crate::binary::decode_keyed_fields(&fields) else {
+        return ColorConfig::default();
+    };
+    let Some(setup_ba) = keyed
+        .iter()
+        .find(|(k, _, _)| k == "SetupBA")
+        .map(|(_, _, v)| v.as_slice())
+    else {
+        return ColorConfig::default();
+    };
+    let Ok(raw_payload) = decode_wrapper_bytes(setup_ba) else {
+        return ColorConfig::default();
+    };
+    let Ok(proto) = crate::binary::decode_protobuf(&raw_payload) else {
+        return ColorConfig::default();
+    };
+    let mut f7_science: Option<u64> = None;
+    let mut f183_space: Option<u64> = None;
+    let mut f268_out: Option<u64> = None;
+    for field in proto {
+        if let crate::binary::ProtoValue::Varint(v) = field.value {
+            match field.number {
+                7 => f7_science = Some(v),
+                183 => f183_space = Some(v),
+                268 => f268_out = Some(v),
+                _ => {}
+            }
+        }
+    }
+    match f7_science {
+        Some(8) => ColorConfig {
+            working_space: Some("ACEScct".to_string()),
+            output_space: Some("Rec. 709".to_string()),
+        },
+        Some(2) if f183_space == Some(118) || f268_out == Some(118) => ColorConfig {
+            working_space: Some("BT.2100 HLG".to_string()),
+            output_space: Some("BT.2100 HLG".to_string()),
+        },
+        Some(10) => ColorConfig {
+            working_space: Some("Rec. 709".to_string()),
+            output_space: Some("Rec. 709".to_string()),
+        },
+        _ => ColorConfig {
+            working_space: Some("Rec. 709".to_string()),
+            output_space: Some("Rec. 709".to_string()),
+        },
+    }
+}
+
 /// Apply Resolve 21 color science preset blob (`default`, `acescct`, `hlg`) into `project.xml`.
 pub fn configure_project_color_blob(
     members: &mut BTreeMap<String, Vec<u8>>,

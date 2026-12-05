@@ -46,6 +46,12 @@ pub fn parse_lumetri_component_with_hashes(
     let mut lvs_enabled = true;
     let mut svs_enabled = true;
     let mut wheels_enabled = true;
+    let mut vignette_enabled = true;
+    let mut hsl_secondary_enabled = true;
+    let mut creative_saturation: Option<f64> = None;
+    let mut creative_unmapped: Vec<&'static str> = Vec::new();
+    let mut vignette_active = false;
+    let mut hsl_secondary_active = false;
     let mut hue_sat = HueSatCurves::default();
 
     for param_ref in params_node.children().filter(|n| n.has_tag_name("Param")) {
@@ -181,6 +187,16 @@ pub fn parse_lumetri_component_with_hashes(
                     wheels_enabled = b;
                 }
             }
+            "50" => {
+                if let Some(b) = bool_val {
+                    vignette_enabled = b;
+                }
+            }
+            "68" => {
+                if let Some(b) = bool_val {
+                    hsl_secondary_enabled = b;
+                }
+            }
             // Basic Correction (all natively mapped to Resolve Primaries - Color Wheels)
             "7" => {
                 if let Some(v) = scalar.filter(|v| v.abs() > 1e-6) {
@@ -228,6 +244,20 @@ pub fn parse_lumetri_component_with_hashes(
                 }
             }
             // Creative adjustments that map directly to Resolve Primary bars
+            "26" => {
+                if scalar.is_some_and(|v| (v - 100.0).abs() > 1e-4)
+                    && !creative_unmapped.contains(&"Creative Look Intensity")
+                {
+                    creative_unmapped.push("Creative Look Intensity");
+                }
+            }
+            "28" => {
+                if scalar.is_some_and(|v| v.abs() > 1e-4)
+                    && !creative_unmapped.contains(&"Creative Faded Film")
+                {
+                    creative_unmapped.push("Creative Faded Film");
+                }
+            }
             "29" => {
                 if let Some(v) = scalar.filter(|v| v.abs() > 1e-6) {
                     data.sharpen = Some(v);
@@ -236,6 +266,45 @@ pub fn parse_lumetri_component_with_hashes(
             "30" => {
                 if let Some(v) = scalar.filter(|v| v.abs() > 1e-6) {
                     data.vibrance = Some(v);
+                }
+            }
+            "31" => {
+                if let Some(v) = scalar.filter(|v| (v - 100.0).abs() > 1e-6) {
+                    creative_saturation = Some(v);
+                }
+            }
+            "33" => {
+                if scalar.is_some_and(|v| v.abs() > 1e-4)
+                    && !creative_unmapped.contains(&"Creative Tint Balance")
+                {
+                    creative_unmapped.push("Creative Tint Balance");
+                }
+            }
+            // Vignette controls (Amount default 0, Midpoint 50, Roundness 0, Feather 50)
+            "51" => {
+                if scalar.is_some_and(|v| v.abs() > 1e-4) {
+                    vignette_active = true;
+                }
+            }
+            "52" | "54" => {
+                if scalar.is_some_and(|v| (v - 50.0).abs() > 1e-4) {
+                    vignette_active = true;
+                }
+            }
+            "53" => {
+                if scalar.is_some_and(|v| v.abs() > 1e-4) {
+                    vignette_active = true;
+                }
+            }
+            // HSL Secondary refinement & correction sliders
+            "81" | "82" | "86" | "87" | "88" | "89" => {
+                if scalar.is_some_and(|v| v.abs() > 1e-4) {
+                    hsl_secondary_active = true;
+                }
+            }
+            "90" => {
+                if scalar.is_some_and(|v| (v - 100.0).abs() > 1e-4) {
+                    hsl_secondary_active = true;
                 }
             }
             _ => {
@@ -260,6 +329,30 @@ pub fn parse_lumetri_component_with_hashes(
     if !creative_enabled {
         data.sharpen = None;
         data.vibrance = None;
+    } else {
+        if let Some(csat) = creative_saturation {
+            data.saturation = Some(match data.saturation {
+                Some(bsat) => (bsat * csat / 100.0).clamp(0.0, 200.0),
+                None => csat.clamp(0.0, 200.0),
+            });
+        }
+        for label in creative_unmapped {
+            if !data.unmapped_controls.iter().any(|s| s == label) {
+                data.unmapped_controls.push(label.to_string());
+            }
+        }
+    }
+    if vignette_enabled
+        && vignette_active
+        && !data.unmapped_controls.iter().any(|s| s == "Vignette")
+    {
+        data.unmapped_controls.push("Vignette".to_string());
+    }
+    if hsl_secondary_enabled
+        && hsl_secondary_active
+        && !data.unmapped_controls.iter().any(|s| s == "HSL Secondary")
+    {
+        data.unmapped_controls.push("HSL Secondary".to_string());
     }
     if !curves_enabled || !rgb_curves_enabled {
         data.curves = None;

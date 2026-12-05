@@ -483,6 +483,21 @@ pub fn write_kdenlive_file(
                             });
                             (pid, 0, dur - 1, kid)
                         }
+                        ClipSourceKind::SolidColor => {
+                            let pid = format!("producer{next_producer_idx}");
+                            next_producer_idx += 1;
+                            let kid = next_kid;
+                            next_kid += 1;
+                            let sc = clip.solid_color.unwrap_or_default();
+                            let a = (sc.alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+                            let hex = format!(
+                                "0x{:02x}{:02x}{:02x}{:02x}",
+                                sc.color_rgb[0], sc.color_rgb[1], sc.color_rgb[2], a
+                            );
+                            emit_color_producer(&mut xml, &pid, kid, &clip.name, &hex, dur, seq_fps);
+                            extra_bin_producers.push((pid.clone(), dur));
+                            (pid, 0, dur - 1, kid)
+                        }
                         ClipSourceKind::Media if clip.media_path.is_empty() => {
                             let pid = format!("producer{next_producer_idx}");
                             next_producer_idx += 1;
@@ -757,21 +772,35 @@ pub fn write_kdenlive_file(
                 next_filter_idx += 1;
                 let f_lvl = format!("filter{next_filter_idx}");
                 next_filter_idx += 1;
+                let vol_has_gain = track.volume_db.is_finite() && track.volume_db.abs() > 1e-3;
+                let vol_level_prop = if vol_has_gain {
+                    format!(
+                        "   <property name=\"level\">{:.6}</property>\n",
+                        track.volume_db.clamp(nle_core::AUDIO_SILENCE_DB, 24.0)
+                    )
+                } else {
+                    String::new()
+                };
+                let vol_disable = if vol_has_gain { 0 } else { 1 };
+                let pan_active = track.pan.is_finite() && track.pan.abs() > 1e-3;
+                let pan_start = ((track.pan.clamp(-100.0, 100.0) + 100.0) / 200.0).clamp(0.0, 1.0);
+                let pan_disable = if pan_active { 0 } else { 1 };
                 xml.push_str(&format!(
                     "  <filter id=\"{f_vol}\">\n\
                      \x20  <property name=\"window\">75</property>\n\
                      \x20  <property name=\"max_gain\">20dB</property>\n\
+                     {vol_level_prop}\
                      \x20  <property name=\"channel_mask\">-1</property>\n\
                      \x20  <property name=\"mlt_service\">volume</property>\n\
                      \x20  <property name=\"internal_added\">237</property>\n\
-                     \x20  <property name=\"disable\">1</property>\n\
+                     \x20  <property name=\"disable\">{vol_disable}</property>\n\
                      \x20 </filter>\n\
                      \x20 <filter id=\"{f_pan}\">\n\
                      \x20  <property name=\"channel\">-1</property>\n\
                      \x20  <property name=\"mlt_service\">panner</property>\n\
                      \x20  <property name=\"internal_added\">237</property>\n\
-                     \x20  <property name=\"start\">0.5</property>\n\
-                     \x20  <property name=\"disable\">1</property>\n\
+                     \x20  <property name=\"start\">{pan_start:.6}</property>\n\
+                     \x20  <property name=\"disable\">{pan_disable}</property>\n\
                      \x20 </filter>\n\
                      \x20 <filter id=\"{f_lvl}\">\n\
                      \x20  <property name=\"iec_scale\">0</property>\n\

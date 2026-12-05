@@ -1870,8 +1870,12 @@ impl<'a> PrprojBuilder<'a> {
         } else {
             2
         };
-        let (track_chain_id, panner_id) =
-            self.emit_audio_track_mixer_components(false, effective_track_channels);
+        let (track_chain_id, panner_id) = self.emit_audio_track_mixer_components(
+            false,
+            effective_track_channels,
+            track.volume_db,
+            track.pan,
+        );
 
         let mut clips_xml = String::new();
         for (i, id) in item_ids.iter().enumerate() {
@@ -1993,7 +1997,8 @@ impl<'a> PrprojBuilder<'a> {
         sources: &[(bool, String)],
     ) {
         let (ch_type, layout) = premiere_channel_type_and_layout(channels);
-        let (chain_id, panner_id) = self.emit_audio_track_mixer_components(is_master, channels);
+        let (chain_id, panner_id) =
+            self.emit_audio_track_mixer_components(is_master, channels, 0.0, 0.0);
         let inlet_id = self.alloc_id();
         let mut sources_xml = String::new();
         for (i, (is_uref, id)) in sources.iter().enumerate() {
@@ -2063,11 +2068,27 @@ impl<'a> PrprojBuilder<'a> {
         ));
     }
 
-    fn emit_audio_track_mixer_components(&mut self, is_master: bool, channels: u32) -> (u64, u64) {
+    fn emit_audio_track_mixer_components(
+        &mut self,
+        is_master: bool,
+        channels: u32,
+        volume_db: f64,
+        pan: f64,
+    ) -> (u64, u64) {
         let (ch_type, layout) = premiere_channel_type_and_layout(channels);
         let vol_param = self.alloc_id();
+        let vol_val_xml = if volume_db.is_finite() && volume_db.abs() > 1e-3 {
+            let lin = nle_core::db_to_linear(volume_db.clamp(nle_core::AUDIO_SILENCE_DB, 15.0));
+            format!(
+                "\t\t<StartKeyframe>{START_KF_SENTINEL},{lin:.9},0,0,0,0,0,0</StartKeyframe>\n\
+                 \t\t<CurrentValue>{lin:.9}</CurrentValue>\n"
+            )
+        } else {
+            String::new()
+        };
         self.push(format!(
             "\t<AudioComponentParam ObjectID=\"{vol_param}\" ClassID=\"a714635e-a628-4b27-9d59-77eba47dbc1a\" Version=\"10\">\n\
+             {vol_val_xml}\
              \t\t<Name>Volume</Name>\n\
              \t\t<RangeLocked>false</RangeLocked>\n\
              \t\t<UnitsString>dB</UnitsString>\n\
@@ -2125,8 +2146,13 @@ impl<'a> PrprojBuilder<'a> {
              \t</AudioComponentChain>"
         ));
 
+        let pan_norm = if pan.is_finite() && pan.abs() > 1e-3 {
+            ((pan.clamp(-100.0, 100.0) + 100.0) / 200.0).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
         let panner_id = self.alloc_id();
-        if is_master || ch_type != 1 {
+        if is_master || (ch_type != 1 && (pan_norm - 0.5).abs() < 1e-6) {
             let out_ch_type = if is_master || ch_type == 2 { ch_type } else { 1 };
             self.push(format!(
                 "\t<DefaultPanProcessor ObjectID=\"{panner_id}\" ClassID=\"33a94282-ee2c-11d5-abc4-c1cd7f9e3c10\" Version=\"2\">\n\
@@ -2147,8 +2173,8 @@ impl<'a> PrprojBuilder<'a> {
             let bal_param = self.alloc_id();
             self.push(format!(
                 "\t<AudioComponentParam ObjectID=\"{bal_param}\" ClassID=\"a714635e-a628-4b27-9d59-77eba47dbc1a\" Version=\"10\">\n\
-                 \t\t<StartKeyframe>{START_KF_SENTINEL},0.5,0,0,0,0,0,0</StartKeyframe>\n\
-                 \t\t<CurrentValue>0.5</CurrentValue>\n\
+                 \t\t<StartKeyframe>{START_KF_SENTINEL},{pan_norm:.6},0,0,0,0,0,0</StartKeyframe>\n\
+                 \t\t<CurrentValue>{pan_norm:.6}</CurrentValue>\n\
                  \t\t<Name>Balance</Name>\n\
                  \t\t<IsInverted>true</IsInverted>\n\
                  \t</AudioComponentParam>"
@@ -2211,6 +2237,7 @@ impl<'a> PrprojBuilder<'a> {
                         start_frame: clip.start_frame,
                         end_frame: clip.start_frame + dur,
                         alignment: "start".into(),
+                        ..Default::default()
                     });
                 }
             }
@@ -2231,6 +2258,7 @@ impl<'a> PrprojBuilder<'a> {
                         start_frame: clip.end_frame - dur,
                         end_frame: clip.end_frame,
                         alignment: "end".into(),
+                        ..Default::default()
                     });
                 }
             }
@@ -2448,10 +2476,7 @@ impl<'a> PrprojBuilder<'a> {
         let native_tr =
             self.emit_native_time_remapping(&clip.speed_keyframes, clip_dur_sec, asset_dur_ticks);
 
-        let is_synthetic = matches!(
-            clip.source_kind,
-            ClipSourceKind::AdjustmentLayer | ClipSourceKind::Title
-        );
+        let is_synthetic = clip.source_kind.is_synthetic();
         let (in_ticks, out_ticks, speed_xml, reverse_xml, time_remap_xml) =
             if is_synthetic {
                 // Premiere Pro 2026 places infinite synthetic video clips (Adjustment Layers &
@@ -5824,6 +5849,8 @@ fn empty_track(index: usize, kind: TrackKind, name: &str) -> Track {
         output_bus_id: None,
         extra_output_bus_ids: Vec::new(),
         send_bus_ids: Vec::new(),
+        volume_db: 0.0,
+        pan: 0.0,
         clips: Vec::new(),
         transitions: Vec::new(),
         markers: Vec::new(),

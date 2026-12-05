@@ -3560,6 +3560,21 @@ fn encode_static_bool_param(pid: u64, val: bool) -> Vec<u8> {
     encode_protobuf(&[ProtoField::varint(1, pid), ProtoField::bytes(3, curve)])
 }
 
+fn encode_static_int_param(pid: u64, val: i64) -> Vec<u8> {
+    let kf = encode_protobuf(&[ProtoField::varint(1, val as u64)]);
+    let curve = encode_protobuf(&[ProtoField::bytes(1, kf)]);
+    encode_protobuf(&[ProtoField::varint(1, pid), ProtoField::bytes(3, curve)])
+}
+
+fn encode_static_f64be_pair_param(pid: u64, x: f64, y: f64) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(16);
+    payload.extend_from_slice(&x.to_be_bytes());
+    payload.extend_from_slice(&y.to_be_bytes());
+    let kf = encode_protobuf(&[ProtoField::bytes(7, payload)]);
+    let curve = encode_protobuf(&[ProtoField::bytes(1, kf)]);
+    encode_protobuf(&[ProtoField::varint(1, pid), ProtoField::bytes(3, curve)])
+}
+
 fn encode_keyframed_scalar_param(pid: u64, points: &[(i64, f64)]) -> Vec<u8> {
     encode_protobuf(&[
         ProtoField::varint(1, pid),
@@ -3619,6 +3634,8 @@ fn build_video_effects_payload(
         || motion.position_x.abs() > 1e-6
         || motion.position_y.abs() > 1e-6
         || motion.rotation.abs() > 1e-6
+        || motion.pitch.abs() > 1e-6
+        || motion.yaw.abs() > 1e-6
         || motion.anchor_x.abs() > 1e-6
         || motion.anchor_y.abs() > 1e-6
         || motion.flip_h
@@ -3631,7 +3648,8 @@ fn build_video_effects_payload(
         || motion.crop_left.abs() > 1e-6
         || motion.crop_right.abs() > 1e-6
         || motion.crop_top.abs() > 1e-6
-        || motion.crop_bottom.abs() > 1e-6;
+        || motion.crop_bottom.abs() > 1e-6
+        || motion.crop_softness.abs() > 1e-6;
     let has_opacity_kfs = clip.opacity_keyframes.len() > 1;
     let has_opacity = has_opacity_kfs || (opacity.is_finite() && (opacity - 100.0).abs() > 1e-3);
     let has_blend = !blend_mode.is_normal();
@@ -3742,6 +3760,12 @@ fn build_video_effects_payload(
                 encode_keyframed_point_param(48, &[(in_frame, motion.anchor_x, -motion.anchor_y)]);
         }
 
+        if motion.pitch.abs() > 1e-6 {
+            slots[7] = encode_static_f64_param(45, motion.pitch);
+        }
+        if motion.yaw.abs() > 1e-6 {
+            slots[8] = encode_static_f64_param(46, motion.yaw);
+        }
         if motion.flip_h {
             slots[9] = encode_static_bool_param(50, true);
         }
@@ -3803,6 +3827,12 @@ fn build_video_effects_payload(
             } else {
                 crop_fields.push(ProtoField::bytes(9, Vec::new()));
             }
+        }
+        if motion.crop_softness.is_finite() && motion.crop_softness.abs() > 1e-6 {
+            crop_fields.push(ProtoField::bytes(
+                9,
+                encode_static_f64_param(58, motion.crop_softness),
+            ));
         }
         outer_fields.push(ProtoField::bytes(1, encode_protobuf(&crop_fields)));
     }
@@ -3937,6 +3967,24 @@ fn build_audio_effects_payload(clip: &Clip, in_frame: i64, seq_fps: f64) -> Opti
         } else {
             Vec::new()
         };
+        let slot3 = if has_fade_in
+            && let Some([x, y]) = clip.fade_in_curve
+            && x.is_finite()
+            && y.is_finite()
+        {
+            encode_static_f64be_pair_param(99, x, y)
+        } else {
+            Vec::new()
+        };
+        let slot4 = if has_fade_out
+            && let Some([x, y]) = clip.fade_out_curve
+            && x.is_finite()
+            && y.is_finite()
+        {
+            encode_static_f64be_pair_param(100, x, y)
+        } else {
+            Vec::new()
+        };
 
         let vol_fields = vec![
             ProtoField::varint(1, 124),
@@ -3944,8 +3992,8 @@ fn build_audio_effects_payload(clip: &Clip, in_frame: i64, seq_fps: f64) -> Opti
             ProtoField::bytes(9, slot0),
             ProtoField::bytes(9, slot1),
             ProtoField::bytes(9, slot2),
-            ProtoField::bytes(9, Vec::new()),
-            ProtoField::bytes(9, Vec::new()),
+            ProtoField::bytes(9, slot3),
+            ProtoField::bytes(9, slot4),
         ];
         outer_fields.push(ProtoField::bytes(1, encode_protobuf(&vol_fields)));
     }
@@ -3970,12 +4018,28 @@ fn build_audio_effects_payload(clip: &Clip, in_frame: i64, seq_fps: f64) -> Opti
     }
 
     if has_pitch {
-        let slot0 = encode_static_f64_param(140, clip.pitch_semitones.clamp(-24.0, 24.0));
-        let pitch_fields = vec![
-            ProtoField::varint(1, 134),
-            ProtoField::varint(7, 0),
-            ProtoField::bytes(9, slot0),
-        ];
+        let clamped = clip.pitch_semitones.clamp(-24.0, 24.0);
+        let mut semitones = clamped.trunc() as i64;
+        let mut cents = ((clamped - semitones as f64) * 100.0).round() as i64;
+        if cents >= 100 {
+            semitones += 1;
+            cents -= 100;
+        } else if cents <= -100 {
+            semitones -= 1;
+            cents += 100;
+        }
+        let mut pitch_fields = vec![ProtoField::varint(1, 134), ProtoField::varint(7, 4)];
+        if semitones != 0 || cents == 0 {
+            pitch_fields.push(ProtoField::bytes(
+                9,
+                encode_static_int_param(140, semitones),
+            ));
+        } else {
+            pitch_fields.push(ProtoField::bytes(9, Vec::new()));
+        }
+        if cents != 0 {
+            pitch_fields.push(ProtoField::bytes(9, encode_static_int_param(141, cents)));
+        }
         outer_fields.push(ProtoField::bytes(1, encode_protobuf(&pitch_fields)));
     }
 
@@ -4281,8 +4345,24 @@ fn build_resolve_transition_xml(
 
     let ef_xml = if !is_audio && matches!(pretty_type, "Push" | "Slide") {
         let combined = format!("{nm_lower} {id_lower}");
-        let direction_enum = combined.contains("right").then_some(1u64);
-        let motion_blur = parse_transition_motion_blur(&combined);
+        let direction_enum = tr
+            .parameters
+            .get("direction")
+            .and_then(|d| match d.to_ascii_lowercase().as_str() {
+                "left" => Some(0u64),
+                "right" => Some(1u64),
+                "up" => Some(2u64),
+                "down" => Some(3u64),
+                other => other.parse::<u64>().ok(),
+            })
+            .filter(|&d| d > 0)
+            .or_else(|| combined.contains("right").then_some(1u64));
+        let motion_blur = tr
+            .parameters
+            .get("motion_blur")
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .or_else(|| parse_transition_motion_blur(&combined));
         if direction_enum.is_some() || motion_blur.is_some() {
             let ef_hex = build_resolve_push_slide_effect_filters_hex(
                 pretty_type == "Slide",
@@ -4484,6 +4564,8 @@ fn consolidate_multicam_audio_tracks(seq: &Sequence) -> Vec<nle_core::Track> {
                 output_bus_id: None,
                 extra_output_bus_ids: Vec::new(),
                 send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
                 clips,
                 transitions: Vec::new(),
                 markers: Vec::new(),

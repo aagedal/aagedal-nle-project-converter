@@ -240,6 +240,7 @@ fn parse_bpoint_list(val: &Value) -> Vec<BezierVertex> {
 }
 
 /// Parse a Kdenlive `rotoscoping` or `mask_start-rotoscoping` filter into a canonical `MaskLayer`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn parse_rotoscoping_mask(
     props: &BTreeMap<String, String>,
     prefix: &str,

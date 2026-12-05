@@ -422,14 +422,16 @@ where
                 let native_supported = matches!(
                     target_format,
                     NleFormat::DaVinciResolve | NleFormat::PremierePro
-                ) || (target_format == NleFormat::FinalCutPro
-                    && matches!(
-                        rule.category,
-                        EffectCategory::Transform | EffectCategory::Color
-                    ))
+                ) || (matches!(
+                    target_format,
+                    NleFormat::FinalCutPro | NleFormat::Kdenlive
+                ) && matches!(
+                    rule.category,
+                    EffectCategory::Transform | EffectCategory::Color
+                ))
                     || (matches!(
                         target_format,
-                        NleFormat::Fcp7Xml | NleFormat::OpenTimelineIo | NleFormat::Kdenlive
+                        NleFormat::Fcp7Xml | NleFormat::OpenTimelineIo
                     ) && rule.category == EffectCategory::Transform);
 
                 let same_nle_roundtrip =

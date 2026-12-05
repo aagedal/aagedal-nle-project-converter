@@ -2246,16 +2246,25 @@ fn parse_otio_solid_color(mref: &Value) -> SolidColorData {
         .and_then(Value::as_array)
         .filter(|a| a.len() >= 3)
     {
-        let nums: Vec<f64> = arr.iter().filter_map(Value::as_f64).collect();
+        let nums: Vec<f64> = arr
+            .iter()
+            .filter_map(Value::as_f64)
+            .filter(|v| v.is_finite())
+            .collect();
         if nums.len() >= 3 {
+            let is_byte_scale = nums.iter().any(|&v| v > 1.0);
             let to_u8 = |v: f64| -> u8 {
-                if v > 1.0 {
+                if is_byte_scale {
                     v.clamp(0.0, 255.0).round() as u8
                 } else {
                     (v.clamp(0.0, 1.0) * 255.0).round() as u8
                 }
             };
-            let alpha = nums.get(3).copied().unwrap_or(1.0).clamp(0.0, 1.0);
+            let alpha = match nums.get(3).copied() {
+                Some(a) if is_byte_scale => (a / 255.0).clamp(0.0, 1.0),
+                Some(a) => a.clamp(0.0, 1.0),
+                None => 1.0,
+            };
             return SolidColorData {
                 color_rgb: [to_u8(nums[0]), to_u8(nums[1]), to_u8(nums[2])],
                 alpha,
@@ -2586,6 +2595,30 @@ mod tests {
             convert_frames(50, Rational::new(-25, 1), Rational::FPS_25),
             50
         );
+    }
+
+    #[test]
+    fn parse_otio_solid_color_uses_consistent_byte_vs_unit_scale() {
+        let byte_ref = serde_json::json!({
+            "parameters": { "color": [1, 128, 0] }
+        });
+        let sc = parse_otio_solid_color(&byte_ref);
+        assert_eq!(sc.color_rgb, [1, 128, 0]);
+        assert!((sc.alpha - 1.0).abs() < 1e-6);
+
+        let byte_rgba = serde_json::json!({
+            "parameters": { "color": [1, 128, 255, 128] }
+        });
+        let sc_rgba = parse_otio_solid_color(&byte_rgba);
+        assert_eq!(sc_rgba.color_rgb, [1, 128, 255]);
+        assert!((sc_rgba.alpha - (128.0 / 255.0)).abs() < 1e-4);
+
+        let unit_ref = serde_json::json!({
+            "parameters": { "color": [1.0, 0.5, 0.0, 0.5] }
+        });
+        let sc_unit = parse_otio_solid_color(&unit_ref);
+        assert_eq!(sc_unit.color_rgb, [255, 128, 0]);
+        assert!((sc_unit.alpha - 0.5).abs() < 1e-6);
     }
 
     #[cfg(unix)]

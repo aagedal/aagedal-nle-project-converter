@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0-beta.1] - 2026-12-05
+
+### Added
+- **Kdenlive Spec-Upgraded Reader & Writer (`docproperties.version=1.1`)** ([#45](https://github.com/aagedal/aagedal-nle-project-converter/pull/45)):
+  - Upgraded pure-Rust MLT 7 / Kdenlive reader and writer with native nested sequences, dual-playlist same-track video/audio mixes, structured color grading (`lift_gamma_gain`, `avfilter.eq`, `exposure`, `colortemperature`, `huesaturation`, `vibrance`, `unsharp`, `curves`, `frei0r.bezier_curves`), `rotoscoping` / `frei0r.alphaspot` vector masks inside `mask_start`–`mask_apply` blocks, `qtblend` `rotate_anchor`, `qtcrop` keyframed crop, `rbpitch` audio pitch, native disabled clips, linked proxies, clip label tags, ranged guides, multi-track `.ass`/`.srt` subtitles, and track mixer volume/pan.
+- **Final Cut Pro Audio Lanes & Roles, Cross-NLE Transitions, Active Sequence & Custom Mapping Defaults** ([#42](https://github.com/aagedal/aagedal-nle-project-converter/pull/42)):
+  - Full FCPXML / `.fcpbundle` role-grouped audio lane & bus routing (`FcpAudioTrackPool`) with bidirectional audio role preservation and cross-NLE transition mapping (Wipe, Push, Slide, Blur Dissolve, Zoom Blur, Flow, Dip/Fade to Color, audio crossfades).
+  - Active & open sequence transfer across Premiere Pro, DaVinci Resolve (`CurrentTimelineIndex`), and Kdenlive (`activetimeline` / `opensequences`).
+  - Persistent user **Custom Default Mappings** in Desktop GUI Settings (with searchable known-effects/transitions catalog and one-click **Save Default**) plus an in-app **NLE Terminology Glossary** window.
+- **Extended Canonical IR & Deep Format Audit Upgrades** ([#44](https://github.com/aagedal/aagedal-nle-project-converter/pull/44)):
+  - Added track mixer `volume_db` & `pan`, clip `fade_in_curve` / `fade_out_curve`, `SolidColorData` generators, `MotionTransform` `crop_softness`, `pitch`, `yaw`, and `corner_pin` (FCPXML `<adjust-corners>`), `HueSatCurves.sat_vs_luma`, and `Transition.parameters` across the canonical IR and `.nleproject` schema (including `"cap_cut"` format enum).
+  - Added DaVinci Resolve Dynamic Zoom (`Filter 118`) baking, Fairlight Clip EQ (`Filter 126`), `RGB Mixer` & Lumetri Vignette / HSL Secondary unmapped-control reporting, Premiere `ESP.SoundEffectsSection` & `AE.ADBE AECrop` parsing, `.fcpbundle` OZML Color Adjustments / Wheels / Board grading, `Resolve_OTIO` solid/effect parity, and expanded effect catalog rules.
+
+### Fixed
+- **Desktop GUI Persistence, Settings Sync & Keyboard Handling**:
+  - Fixed **Save Default** mutating a local clone instead of `AppSettingsGlobal` (which previously caused saved rules to disappear or overwrite each other).
+  - Fixed `add_review_marker: false` custom rules desyncing from `SelectState` dropdowns, ensured all Settings exit paths (topbar, `Cmd+,`, `Escape`) reanalyze loaded projects, allowed custom rules to override built-in/Skip defaults (and cleanly revert on deletion), resolved canonical `target_effect_id`s from Settings quick-picks, and captured `DismissOverlay` so `Escape` closes autocomplete popovers instead of exiting Settings.
+- **Core, Effects & Transition Mapping**:
+  - Prevented transition catalog rules (`pr_lens_blur_transition`, `pr_zoom_blur_transition`) from hijacking clip video effects (`Camera Lens Blur`, Resolve `Lens Blur` / `Zoom Blur`).
+  - Narrowed `is_standard_native_transition` so third-party/Fusion transitions aren't swallowed, allowed custom overrides on standard transitions, translated synthetic catalog transition IDs into native writer IDs (stripping UI `'→'` breadcrumbs), tightened `CustomMappingRule` token-boundary matching, allowlisted Premiere 2026 built-in prefixes (`AE.ADBE_`, `AE.Impact_`, `AE.AE_Impact_`), synced `EffectMappingPlan` counters, and propagated new track/motion/fade-curve fields in `flatten_nested_and_multicam_clips`.
+- **Premiere Pro & DaVinci Resolve Fidelity**:
+  - Fixed Premiere track writer emitting `StereoToStereoPanProcessor` on Mono/5.1/Adaptive tracks, fixed `<IsInverted>` left/right track pan sign inversion and signed `[-1, 1]` / `%` pan decoding in `parse_audio_track_mixer_state`, and aligned `AE.ADBE AECrop` `Edge Feather` sign with canonical inward `crop_softness`.
+  - Fixed Resolve Dynamic Zoom baking order relative to Filter 4 Transform finalization (and constant-zoom pan scale), preserved `RGB Mixer`-only node warnings, validated Push/Slide transition direction enums & `0%` motion blur, fixed `resolve_transition_position` on short clips and 1-frame gaps, fixed Gradient Power Window corner clamping skew, and fixed Resolve color config & pitch varint/cents round-tripping.
+- **Final Cut Pro, Kdenlive & OTIO Fidelity**:
+  - Escaped FCPXML `<audio-channel-source role="...">` attributes, preserved custom FCP audio roles starting with `'a'` (`Ambience`, `Atmos`, `ADR`), fixed OZML `<keypoint>` & nested `X`/`Y` sub-parameter parsing, guarded `<conform-rate>` with constant-speed `<timeMap>` / freeze frames, preserved secondary storyline `last_video_slot` across connected video clips, honored `<adjust-corners enabled="0">`, threaded `role_map` and OZML Solid Color parsing in `.fcpbundle`, and fixed OTIO per-vector `0..255` vs `0..1` solid color detection.
+  - Fixed Kdenlive `avfilter.colortemperature` sign & removed invalid `av.saturation`, fixed `avfilter.huesaturation` (`av.saturation` & default `av.colors`), preserved masked color grades co-located with other effects, fixed double-reversed alternating video same-track mixes & inclusive `out` framing, fixed mix left-extension keyframe origin / retimed exclusion / A/V link group matching, excluded `frei0r.bezier_curves` alpha channel `0.3`, fixed standalone `rotoscoping` / `frei0r.alphaspot` export, rotoscoping key padding/pre-in ordering, isotropic mask rotation, label colors, and `activetimeline` consistency.
+
+### Security & Hardening
+- Guarded Kdenlive `parse_mlt_color_resource` hex slicing with `is_ascii()` to prevent UTF-8 panics on untrusted XML.
+- Bounded `.fcpbundle` `audioChannelCount` / `audioSourceCount` allocations (clamped to 64 channels) and re-enforced the 256-track cap in `FcpAudioTrackPool` against OOM / `O(N²)` DoS.
+- Added non-finite (`NaN`/`±Inf`) and saturating integer arithmetic guards across `nle-core` (`is_zero_f64`), Resolve video effects, FCPXML solid/corner-pin, OTIO solid color, and Kdenlive mask/color writers.
+
 ## [0.6.0-beta.1] - 2026-12-05
 
 ### Added

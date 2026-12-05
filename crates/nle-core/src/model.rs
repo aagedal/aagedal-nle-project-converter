@@ -1284,7 +1284,7 @@ impl Default for Track {
 }
 
 fn is_zero_f64(v: &f64) -> bool {
-    v.abs() < 1e-9
+    !v.is_finite() || v.abs() < 1e-9
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1472,7 +1472,8 @@ pub struct MotionTransform {
     pub crop_right: f64,
     pub crop_top: f64,
     pub crop_bottom: f64,
-    /// Crop edge softness / feather (Resolve `Filter 6 Param 58`, Premiere `AECrop` Edge Feather).
+    /// Crop edge softness / feather in `-100.0..=100.0` (`0.0` = sharp edge, negative = inward
+    /// softness, positive = outward softness; Resolve `Filter 6 Param 58`, Premiere `AECrop` Edge Feather).
     #[serde(default, skip_serializing_if = "is_zero_f64")]
     pub crop_softness: f64,
     /// 3D perspective X-axis pitch tilt (Resolve `Filter 4 Param 45`).
@@ -1873,4 +1874,32 @@ pub struct Marker {
     pub comment: String,
     pub color: String,
     pub scope: MarkerScope,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_zero_f64_treats_non_finite_and_tiny_values_as_zero() {
+        assert!(is_zero_f64(&0.0));
+        assert!(is_zero_f64(&-0.0));
+        assert!(is_zero_f64(&1e-12));
+        assert!(is_zero_f64(&f64::NAN));
+        assert!(is_zero_f64(&f64::INFINITY));
+        assert!(is_zero_f64(&f64::NEG_INFINITY));
+        assert!(!is_zero_f64(&1.0));
+        assert!(!is_zero_f64(&-15.5));
+
+        let motion = MotionTransform {
+            crop_softness: f64::NAN,
+            pitch: f64::INFINITY,
+            yaw: f64::NEG_INFINITY,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&motion).expect("serialize motion with non-finite fields");
+        assert!(!json.contains("crop_softness"));
+        assert!(!json.contains("pitch"));
+        assert!(!json.contains("yaw"));
+    }
 }

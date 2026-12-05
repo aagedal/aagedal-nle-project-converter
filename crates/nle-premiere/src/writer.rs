@@ -2147,12 +2147,12 @@ impl<'a> PrprojBuilder<'a> {
         ));
 
         let pan_norm = if pan.is_finite() && pan.abs() > 1e-3 {
-            ((pan.clamp(-100.0, 100.0) + 100.0) / 200.0).clamp(0.0, 1.0)
+            ((100.0 - pan.clamp(-100.0, 100.0)) / 200.0).clamp(0.0, 1.0)
         } else {
             0.5
         };
         let panner_id = self.alloc_id();
-        if is_master || (ch_type != 1 && (pan_norm - 0.5).abs() < 1e-6) {
+        if is_master || ch_type != 1 {
             let out_ch_type = if is_master || ch_type == 2 { ch_type } else { 1 };
             self.push(format!(
                 "\t<DefaultPanProcessor ObjectID=\"{panner_id}\" ClassID=\"33a94282-ee2c-11d5-abc4-c1cd7f9e3c10\" Version=\"2\">\n\

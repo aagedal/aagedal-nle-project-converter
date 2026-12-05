@@ -1,5 +1,5 @@
 use crate::about::open_about_window;
-use crate::actions::SHORTCUT_CATALOG;
+use crate::actions::{DismissOverlay, SHORTCUT_CATALOG};
 use crate::assets;
 use crate::backend::SUPPORTED_TARGETS;
 use crate::settings::{AppSettings, AppSettingsGlobal, DefaultEffectPolicy};
@@ -19,10 +19,10 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
-use nle_core::NleFormat;
+use nle_core::{EffectCategory, NleFormat};
 use nle_effects::{
     CrossNlePluginSummary, CustomMappingRule, InstalledPluginRegistry, KnownNleItem, MappingAction,
-    known_items_for_nle,
+    builtin_effect_catalog_ref, known_items_for_nle,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -37,6 +37,83 @@ fn next_rule_id() -> String {
         .unwrap_or(0);
     let seq = RULE_ID_SEQ.fetch_add(1, Ordering::Relaxed);
     format!("rule-{ts}-{seq}")
+}
+
+fn resolve_target_effect_id(
+    target_nle: NleFormat,
+    is_transition: bool,
+    target_raw: &str,
+) -> (String, String) {
+    let trimmed = target_raw.trim();
+    if trimmed.is_empty() {
+        return (String::new(), String::new());
+    }
+
+    let mut best_leaf_match: Option<(&str, &str)> = None;
+    for rule in builtin_effect_catalog_ref() {
+        for target in &rule.targets {
+            if target.target_nle != target_nle {
+                continue;
+            }
+            if (target.category == EffectCategory::Transition) != is_transition {
+                continue;
+            }
+            if target.id.eq_ignore_ascii_case(trimmed)
+                || target.display_name.eq_ignore_ascii_case(trimmed)
+            {
+                return (target.id.clone(), target.display_name.clone());
+            }
+            if best_leaf_match.is_none() {
+                let leaf = target
+                    .display_name
+                    .rsplit('→')
+                    .next()
+                    .map_or("", str::trim);
+                if !leaf.is_empty() && leaf.eq_ignore_ascii_case(trimmed) {
+                    best_leaf_match = Some((&target.id, &target.display_name));
+                }
+            }
+        }
+    }
+    if let Some((id, display_name)) = best_leaf_match {
+        return (id.to_string(), display_name.to_string());
+    }
+
+    if is_transition {
+        for item in known_items_for_nle(target_nle, target_nle, true) {
+            if item.display_name.eq_ignore_ascii_case(trimmed)
+                || item.match_pattern.eq_ignore_ascii_case(trimmed)
+            {
+                let id = if !item.match_pattern.trim().is_empty() {
+                    item.match_pattern
+                } else {
+                    item.display_name.clone()
+                };
+                return (id, item.display_name);
+            }
+        }
+    }
+
+    (trimmed.to_string(), trimmed.to_string())
+}
+
+fn target_input_value_for_rule(
+    target_effect_id: &str,
+    target_display_name: &str,
+    note: &str,
+) -> String {
+    let trimmed_display = target_display_name.trim();
+    if trimmed_display.is_empty() {
+        return target_effect_id.to_string();
+    }
+    let trimmed_note = note.trim();
+    if !trimmed_note.is_empty() {
+        let suffix = format!(" ({trimmed_note})");
+        if let Some(stripped) = trimmed_display.strip_suffix(&suffix) {
+            return stripped.to_string();
+        }
+    }
+    trimmed_display.to_string()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -978,13 +1055,15 @@ impl SettingsView {
                     cx.notify();
                     return;
                 }
+                let (resolved_id, base_display) =
+                    resolve_target_effect_id(self.map_target_nle, is_transition, &target_raw);
                 let display_name = if note.is_empty() {
-                    target_raw.clone()
+                    base_display
                 } else {
-                    format!("{target_raw} ({note})")
+                    format!("{base_display} ({note})")
                 };
                 MappingAction::MapToEquivalent {
-                    target_effect_id: target_raw.clone(),
+                    target_effect_id: resolved_id,
                     target_display_name: display_name,
                     add_review_marker: self.map_add_marker,
                 }
@@ -1114,14 +1193,6 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let val = if item.match_pattern.contains('.') {
-            item.match_pattern.clone()
-        } else {
-            item.display_name.clone()
-        };
-        self.map_source_input.update(cx, |inp, cx| {
-            inp.set_value(val, window, cx);
-        });
         let existing_rule = cx
             .global::<AppSettingsGlobal>()
             .0
@@ -1135,17 +1206,32 @@ impl SettingsView {
                     && r.matches_group(&item.match_pattern, &item.match_pattern, &item.display_name)
             })
             .cloned();
+        let val = if let Some(rule) = existing_rule.as_ref() {
+            rule.source_pattern.clone()
+        } else if !item.match_pattern.trim().is_empty() {
+            item.match_pattern.clone()
+        } else {
+            item.display_name.clone()
+        };
+        self.map_source_input.update(cx, |inp, cx| {
+            inp.set_value(val, window, cx);
+        });
         if let Some(rule) = existing_rule {
             match rule.action {
                 MappingAction::MapToEquivalent {
                     target_effect_id,
+                    target_display_name,
                     add_review_marker,
-                    ..
                 } => {
                     self.map_action_kind = CustomActionKind::MapToEquivalent;
                     self.map_add_marker = add_review_marker;
+                    let tgt = target_input_value_for_rule(
+                        &target_effect_id,
+                        &target_display_name,
+                        &rule.note,
+                    );
                     self.map_target_input.update(cx, |inp, cx| {
-                        inp.set_value(target_effect_id, window, cx);
+                        inp.set_value(tgt, window, cx);
                     });
                 }
                 MappingAction::PlaceMarkerOnly => {
@@ -1340,6 +1426,24 @@ impl SettingsView {
                                     ))
                                     .capture_action(cx.listener(
                                         move |this, _: &Escape, _, cx| {
+                                            let known = known_items_for_nle(
+                                                this.map_source_nle,
+                                                this.map_target_nle,
+                                                is_transition,
+                                            );
+                                            if this
+                                                .compute_source_suggestions(&known, cx)
+                                                .is_empty()
+                                            {
+                                                return;
+                                            }
+                                            this.map_source_suggest_dismissed = true;
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                        },
+                                    ))
+                                    .capture_action(cx.listener(
+                                        move |this, _: &DismissOverlay, _, cx| {
                                             let known = known_items_for_nle(
                                                 this.map_source_nle,
                                                 this.map_target_nle,
@@ -1587,6 +1691,19 @@ impl SettingsView {
                                         ))
                                         .capture_action(cx.listener(
                                             move |this, _: &Escape, _, cx| {
+                                                if this
+                                                    .compute_target_suggestions(is_transition, cx)
+                                                    .is_empty()
+                                                {
+                                                    return;
+                                                }
+                                                this.map_target_suggest_dismissed = true;
+                                                cx.stop_propagation();
+                                                cx.notify();
+                                            },
+                                        ))
+                                        .capture_action(cx.listener(
+                                            move |this, _: &DismissOverlay, _, cx| {
                                                 if this
                                                     .compute_target_suggestions(is_transition, cx)
                                                     .is_empty()
@@ -1877,6 +1994,8 @@ impl SettingsView {
 
                                 let pick_name = item.display_name.clone();
                                 let pick_pat = item.match_pattern.clone();
+                                let existing_source_pattern =
+                                    existing_rule.map(|r| r.source_pattern.clone());
                                 let existing_action = existing_rule.map(|r| r.action.clone());
                                 let existing_note =
                                     existing_rule.map(|r| r.note.clone()).unwrap_or_default();
@@ -1902,7 +2021,11 @@ impl SettingsView {
                                     .justify_between()
                                     .gap(px(10.))
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        let src_val = if pick_pat.contains('.') {
+                                        let src_val = if let Some(pat) =
+                                            existing_source_pattern.as_ref()
+                                        {
+                                            pat.clone()
+                                        } else if !pick_pat.trim().is_empty() {
                                             pick_pat.clone()
                                         } else {
                                             pick_name.clone()
@@ -1914,13 +2037,17 @@ impl SettingsView {
                                             match act {
                                                 MappingAction::MapToEquivalent {
                                                     target_effect_id,
+                                                    target_display_name,
                                                     add_review_marker,
-                                                    ..
                                                 } => {
                                                     this.map_action_kind =
                                                         CustomActionKind::MapToEquivalent;
                                                     this.map_add_marker = *add_review_marker;
-                                                    let tgt = target_effect_id.clone();
+                                                    let tgt = target_input_value_for_rule(
+                                                        target_effect_id,
+                                                        target_display_name,
+                                                        &existing_note,
+                                                    );
                                                     this.map_target_input.update(cx, |inp, cx| {
                                                         inp.set_value(tgt, window, cx);
                                                     });
@@ -2021,7 +2148,7 @@ impl SettingsView {
                                         source_nle: NleFormat::PremierePro,
                                         target_nle: NleFormat::DaVinciResolve,
                                         is_transition: true,
-                                        source_pattern: "Whip".to_string(),
+                                        source_pattern: "AE.Impact_Whip".to_string(),
                                         action: MappingAction::MapToEquivalent {
                                             target_effect_id: "Push Right (Motion Blur)"
                                                 .to_string(),
@@ -2696,5 +2823,72 @@ impl Render for SettingsView {
                     })
                     .child(section_body),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{resolve_target_effect_id, target_input_value_for_rule};
+    use nle_core::NleFormat;
+
+    #[test]
+    fn resolve_target_effect_id_maps_display_names_and_leaf_names_to_canonical_ids() {
+        let (id, display) =
+            resolve_target_effect_id(NleFormat::DaVinciResolve, false, "Gaussian Blur");
+        assert_eq!(id, "resolve.ofx.gaussian_blur");
+        assert_eq!(display, "Resolve FX Blur → Gaussian Blur");
+
+        let (id_full, display_full) = resolve_target_effect_id(
+            NleFormat::DaVinciResolve,
+            false,
+            "Resolve FX Blur → Gaussian Blur",
+        );
+        assert_eq!(id_full, "resolve.ofx.gaussian_blur");
+        assert_eq!(display_full, "Resolve FX Blur → Gaussian Blur");
+
+        let (id_by_id, display_by_id) = resolve_target_effect_id(
+            NleFormat::DaVinciResolve,
+            false,
+            "resolve.ofx.gaussian_blur",
+        );
+        assert_eq!(id_by_id, "resolve.ofx.gaussian_blur");
+        assert_eq!(display_by_id, "Resolve FX Blur → Gaussian Blur");
+
+        // Transitions check catalog and known_items_for_nle
+        let (tr_id, tr_display) =
+            resolve_target_effect_id(NleFormat::DaVinciResolve, true, "Smooth Cut");
+        assert_eq!(tr_id, "resolve.transition.smooth_cut");
+        assert_eq!(tr_display, "Video Transitions → Smooth Cut");
+
+        let (tr_slide_id, tr_slide_display) =
+            resolve_target_effect_id(NleFormat::DaVinciResolve, true, "Slide Right");
+        assert_eq!(tr_slide_id, "Templates/Edit/Transitions/Slide Right");
+        assert_eq!(tr_slide_display, "Slide Right");
+
+        // Truly custom names fall back verbatim
+        let (custom_id, custom_display) =
+            resolve_target_effect_id(NleFormat::DaVinciResolve, false, "My Custom Vendor FX");
+        assert_eq!(custom_id, "My Custom Vendor FX");
+        assert_eq!(custom_display, "My Custom Vendor FX");
+    }
+
+    #[test]
+    fn target_input_value_strips_appended_note_without_clobbering_builtin_parens() {
+        assert_eq!(
+            target_input_value_for_rule(
+                "resolve.ofx.gaussian_blur",
+                "Resolve FX Blur → Gaussian Blur (Strength 0.5)",
+                "Strength 0.5"
+            ),
+            "Resolve FX Blur → Gaussian Blur"
+        );
+        assert_eq!(
+            target_input_value_for_rule(
+                "Push Right (Motion Blur)",
+                "Push Right (Motion Blur)",
+                "Native Resolve Push Right with 100% Motion Blur"
+            ),
+            "Push Right (Motion Blur)"
+        );
     }
 }

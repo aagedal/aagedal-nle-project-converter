@@ -435,11 +435,23 @@ fn effect_action_items(fx: &DetectedEffectGroup) -> Vec<EffectActionItem> {
     }
     for target in &fx.available_targets {
         let studio = if target.studio_only { " [Studio]" } else { "" };
+        let add_review_marker = match &fx.default_action {
+            MappingAction::MapToEquivalent {
+                target_effect_id,
+                target_display_name,
+                add_review_marker,
+            } if target_effect_id.eq_ignore_ascii_case(&target.id)
+                && target_display_name.eq_ignore_ascii_case(&target.display_name) =>
+            {
+                *add_review_marker
+            }
+            _ => true,
+        };
         items.push(EffectActionItem {
             action: MappingAction::MapToEquivalent {
                 target_effect_id: target.id.clone(),
                 target_display_name: target.display_name.clone(),
-                add_review_marker: true,
+                add_review_marker,
             },
             label: format!("Map → {}{studio}", target.display_name).into(),
         });
@@ -455,6 +467,87 @@ fn effect_action_items(fx: &DetectedEffectGroup) -> Vec<EffectActionItem> {
     items
 }
 
+fn find_matching_effect_action_index(
+    items: &[EffectActionItem],
+    action: &MappingAction,
+) -> Option<usize> {
+    items
+        .iter()
+        .position(|item| &item.action == action)
+        .or_else(|| {
+            if let MappingAction::MapToEquivalent {
+                target_effect_id,
+                target_display_name,
+                ..
+            } = action
+            {
+                items.iter().position(|item| {
+                    matches!(
+                        &item.action,
+                        MappingAction::MapToEquivalent {
+                            target_effect_id: tid,
+                            target_display_name: tname,
+                            ..
+                        } if tid.eq_ignore_ascii_case(target_effect_id)
+                            && tname.eq_ignore_ascii_case(target_display_name)
+                    )
+                })
+            } else {
+                None
+            }
+        })
+}
+
+fn resolve_reanalyzed_effect_decisions(
+    new_plan: &nle_effects::EffectMappingPlan,
+    custom_matched: &HashSet<String>,
+    policy: DefaultEffectPolicy,
+    prev_decisions: &BTreeMap<String, MappingAction>,
+    prev_defaults: &BTreeMap<String, MappingAction>,
+    prev_custom_matched: &HashSet<String>,
+) -> (BTreeMap<String, MappingAction>, BTreeMap<String, MappingAction>) {
+    let mut next_actions = BTreeMap::new();
+    let mut next_defaults = BTreeMap::new();
+    for fx in &new_plan.effects {
+        let valid_items = effect_action_items(fx);
+        let is_custom = custom_matched.contains(&fx.key);
+        let was_custom = prev_custom_matched.contains(&fx.key);
+        let default_for_policy = if fx.fidelity == MappingFidelity::NativeAutomatic || is_custom {
+            fx.default_action.clone()
+        } else {
+            match policy {
+                DefaultEffectPolicy::Recommended => fx.default_action.clone(),
+                DefaultEffectPolicy::MarkerOnly => MappingAction::PlaceMarkerOnly,
+                DefaultEffectPolicy::SkipAll => MappingAction::Skip,
+            }
+        };
+        let prev_decision = prev_decisions.get(&fx.key);
+        let prev_default = prev_defaults.get(&fx.key);
+        let matches_prev_default = matches!(
+            (prev_decision, prev_default),
+            (Some(dec), Some(def)) if dec == def
+        );
+        let adopt_new_default = (is_custom
+            && (prev_decision.is_none()
+                || matches!(prev_decision, Some(MappingAction::PlaceMarkerOnly))
+                || matches_prev_default))
+            || (!is_custom && was_custom && matches_prev_default);
+        let chosen = if adopt_new_default {
+            default_for_policy.clone()
+        } else {
+            prev_decision
+                .and_then(|prev| {
+                    find_matching_effect_action_index(&valid_items, prev)
+                        .map(|idx| valid_items[idx].action.clone())
+                })
+                .unwrap_or_else(|| default_for_policy.clone())
+        };
+        next_actions.insert(fx.key.clone(), chosen);
+        next_defaults.insert(fx.key.clone(), default_for_policy);
+    }
+    (next_actions, next_defaults)
+}
+
 pub struct ConverterApp {
     focus_handle: FocusHandle,
     active_page: ActivePage,
@@ -467,6 +560,9 @@ pub struct ConverterApp {
     production_target_version: u32,
     selected_seq_ids: HashSet<String>,
     decisions: BTreeMap<String, MappingAction>,
+    effect_plan_defaults: BTreeMap<String, MappingAction>,
+    last_custom_matched: HashSet<String>,
+    needs_reanalyze_on_render: bool,
 
     // Conversion options
     include_bins: bool,
@@ -748,6 +844,8 @@ impl ConverterApp {
                     this.apply_defaults_from_settings(&s, window, cx);
                     if this.loaded.is_some() {
                         this.decisions.clear();
+                        this.effect_plan_defaults.clear();
+                        this.last_custom_matched.clear();
                         this.reanalyze_effects(window, cx);
                     }
                     this.set_toast("Applied default settings to current project.", cx);
@@ -761,12 +859,7 @@ impl ConverterApp {
                     cx.notify();
                 }
                 SettingsViewEvent::BackToConverter => {
-                    this.active_page = ActivePage::Converter;
-                    if this.loaded.is_some() {
-                        this.reanalyze_effects(window, cx);
-                    }
-                    window.focus(&this.focus_handle, cx);
-                    cx.notify();
+                    this.close_settings(window, cx);
                 }
             },
         );
@@ -798,6 +891,9 @@ impl ConverterApp {
             production_target_version: default_prod_ver,
             selected_seq_ids: HashSet::new(),
             decisions: BTreeMap::new(),
+            effect_plan_defaults: BTreeMap::new(),
+            last_custom_matched: HashSet::new(),
+            needs_reanalyze_on_render: false,
             include_bins: initial_settings.default_include_bins,
             include_unused_media: initial_settings.default_include_unused_media,
             include_markers: initial_settings.default_include_markers,
@@ -1865,18 +1961,42 @@ impl ConverterApp {
             .update(cx, |view, cx| view.enqueue_pending_settings_sync(cx));
     }
 
+    fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_view
+            .update(cx, |view, cx| view.flush_pending_settings(cx));
+        self.active_page = ActivePage::Converter;
+        self.needs_reanalyze_on_render = false;
+        if self.loaded.is_some() {
+            self.reanalyze_effects(window, cx);
+        }
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn toggle_settings_in_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_page == ActivePage::Settings {
+            self.close_settings(window, cx);
+        } else {
+            self.show_media_link_overlay = false;
+            self.show_capcut_overlay = false;
+            self.active_page = ActivePage::Settings;
+            cx.notify();
+        }
+    }
+
     pub fn toggle_settings(&mut self, cx: &mut Context<Self>) {
         if self.active_page == ActivePage::Settings {
             self.settings_view
                 .update(cx, |view, cx| view.flush_pending_settings(cx));
+            self.active_page = ActivePage::Converter;
+            if self.loaded.is_some() {
+                self.needs_reanalyze_on_render = true;
+            }
         } else {
             self.show_media_link_overlay = false;
             self.show_capcut_overlay = false;
+            self.active_page = ActivePage::Settings;
         }
-        self.active_page = match self.active_page {
-            ActivePage::Converter => ActivePage::Settings,
-            ActivePage::Settings => ActivePage::Converter,
-        };
         cx.notify();
     }
 
@@ -2042,6 +2162,8 @@ impl ConverterApp {
         self.loaded_production = None;
         self.selected_seq_ids.clear();
         self.decisions.clear();
+        self.effect_plan_defaults.clear();
+        self.last_custom_matched.clear();
         self.effect_selects.clear();
         self.effect_subscriptions.clear();
         self.effect_filter = EffectFilter::All;
@@ -2202,6 +2324,8 @@ impl ConverterApp {
         self.target_format = target_fmt;
         self.loaded_production = None;
         self.selected_seq_ids = seq_set;
+        self.effect_plan_defaults = default_actions.clone();
+        self.last_custom_matched = custom_matched;
         self.decisions = default_actions;
         self.include_bins = settings.default_include_bins;
         self.include_unused_media = settings.default_include_unused_media;
@@ -2289,6 +2413,8 @@ impl ConverterApp {
         self.loaded = None;
         self.selected_seq_ids.clear();
         self.decisions.clear();
+        self.effect_plan_defaults.clear();
+        self.last_custom_matched.clear();
         self.effect_selects.clear();
         self.effect_subscriptions.clear();
         self.report = None;
@@ -2601,45 +2727,28 @@ impl ConverterApp {
         let settings = self.current_settings(cx);
         let custom_matched =
             apply_custom_mapping_rules(&mut new_plan, &settings.custom_mapping_rules);
-        let Some(loaded) = self.loaded.as_mut() else {
+        if self.loaded.is_none() {
             return;
-        };
-
-        // Preserve existing user decisions whenever the saved action is still valid for the new plan
-        // (e.g. toggling a sequence checkbox no longer wipes customized mappings).
-        let mut next_actions = BTreeMap::new();
-        for fx in &new_plan.effects {
-            let valid_items = effect_action_items(fx);
-            let default_for_policy = if fx.fidelity == MappingFidelity::NativeAutomatic
-                || custom_matched.contains(&fx.key)
-            {
-                fx.default_action.clone()
-            } else {
-                match settings.default_effect_policy {
-                    DefaultEffectPolicy::Recommended => fx.default_action.clone(),
-                    DefaultEffectPolicy::MarkerOnly => MappingAction::PlaceMarkerOnly,
-                    DefaultEffectPolicy::SkipAll => MappingAction::Skip,
-                }
-            };
-            let chosen = if custom_matched.contains(&fx.key)
-                && matches!(
-                    self.decisions.get(&fx.key),
-                    None | Some(MappingAction::PlaceMarkerOnly)
-                )
-            {
-                default_for_policy
-            } else {
-                self.decisions
-                    .get(&fx.key)
-                    .filter(|prev| valid_items.iter().any(|item| &item.action == *prev))
-                    .cloned()
-                    .unwrap_or(default_for_policy)
-            };
-            next_actions.insert(fx.key.clone(), chosen);
         }
 
+        // Preserve existing user decisions whenever the saved action is still valid for the new plan
+        // (e.g. toggling a sequence checkbox no longer wipes customized mappings), while adopting
+        // newly added, edited, or removed custom rules for effects still at their previous default.
+        let (next_actions, next_defaults) = resolve_reanalyzed_effect_decisions(
+            &new_plan,
+            &custom_matched,
+            settings.default_effect_policy,
+            &self.decisions,
+            &self.effect_plan_defaults,
+            &self.last_custom_matched,
+        );
+
         self.decisions = next_actions;
-        loaded.effect_plan = new_plan;
+        self.effect_plan_defaults = next_defaults;
+        self.last_custom_matched = custom_matched;
+        if let Some(loaded) = self.loaded.as_mut() {
+            loaded.effect_plan = new_plan;
+        }
         self.rebuild_effect_selects(window, cx);
         cx.notify();
     }
@@ -2666,12 +2775,16 @@ impl ConverterApp {
                     BulkEffectMode::SkipAll => MappingAction::Skip,
                 }
             };
+            let items = effect_action_items(fx);
+            let resolved_action = find_matching_effect_action_index(&items, &action)
+                .map(|idx| items[idx].action.clone())
+                .unwrap_or(action);
             if let Some(sel) = self.effect_selects.get(&fx.key) {
                 sel.update(cx, |state, cx| {
-                    state.set_selected_value(&action, window, cx);
+                    state.set_selected_value(&resolved_action, window, cx);
                 });
             }
-            self.decisions.insert(fx.key.clone(), action);
+            self.decisions.insert(fx.key.clone(), resolved_action);
         }
         cx.notify();
     }
@@ -2687,10 +2800,7 @@ impl ConverterApp {
         for fx in &loaded.effect_plan.effects {
             let items = effect_action_items(fx);
             let current = self.decisions.get(&fx.key).unwrap_or(&fx.default_action);
-            let selected_row = items
-                .iter()
-                .position(|item| &item.action == current)
-                .unwrap_or(0);
+            let selected_row = find_matching_effect_action_index(&items, current).unwrap_or(0);
 
             let select_entity = cx.new(|cx| {
                 SelectState::new(
@@ -3798,11 +3908,7 @@ impl ConverterApp {
                                 .icon(IconName::ArrowLeft)
                                 .label("Back to Converter")
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.settings_view
-                                        .update(cx, |view, cx| view.flush_pending_settings(cx));
-                                    this.active_page = ActivePage::Converter;
-                                    window.focus(&this.focus_handle, cx);
-                                    cx.notify();
+                                    this.close_settings(window, cx);
                                 })),
                         )
                     })
@@ -3819,10 +3925,7 @@ impl ConverterApp {
                                 )
                             })
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_settings(cx);
-                                if this.active_page == ActivePage::Converter {
-                                    window.focus(&this.focus_handle, cx);
-                                }
+                                this.toggle_settings_in_window(window, cx);
                             })),
                     )
                     .child(
@@ -5651,6 +5754,8 @@ impl ConverterApp {
                                                                         )
                                                                         .map(|d| d.as_millis())
                                                                         .unwrap_or(0);
+                                                                    let action_for_defaults =
+                                                                        action.clone();
                                                                     let rule = CustomMappingRule {
                                                                         id: format!(
                                                                             "rule-{ts}-{}",
@@ -5663,14 +5768,23 @@ impl ConverterApp {
                                                                         action,
                                                                         note: String::new(),
                                                                     };
-                                                                    let mut s =
-                                                                        this.current_settings(cx);
-                                                                    s.upsert_custom_mapping_rule(
-                                                                        rule,
-                                                                    );
-                                                                    Self::persist_settings_coalesced(
-                                                                        s, cx,
-                                                                    );
+                                                                    if cx.has_global::<AppSettingsGlobal>() {
+                                                                        let updated = {
+                                                                            let g = cx.global_mut::<AppSettingsGlobal>();
+                                                                            g.0.upsert_custom_mapping_rule(rule);
+                                                                            g.0.clone()
+                                                                        };
+                                                                        Self::persist_settings_coalesced(
+                                                                            updated, cx,
+                                                                        );
+                                                                    }
+                                                                    this.effect_plan_defaults
+                                                                        .insert(
+                                                                            save_fx_key.clone(),
+                                                                            action_for_defaults,
+                                                                        );
+                                                                    this.last_custom_matched
+                                                                        .insert(save_fx_key.clone());
                                                                     this.set_toast(
                                                                         format!(
                                                                             "Saved default mapping for '{}'",
@@ -8252,6 +8366,17 @@ impl ConverterApp {
 
 impl Render for ConverterApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.needs_reanalyze_on_render {
+            self.needs_reanalyze_on_render = false;
+            if self.loaded.is_some() {
+                cx.spawn_in(window, async move |this, cx| {
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.reanalyze_effects(window, cx);
+                    });
+                })
+                .detach();
+            }
+        }
         let media_link_active = self.show_media_link_overlay
             && self.active_page == ActivePage::Converter
             && self.loaded.is_some();
@@ -8327,10 +8452,7 @@ impl Render for ConverterApp {
             .bg(rgb(theme::BG))
             .text_color(rgb(theme::TEXT))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
-                this.toggle_settings(cx);
-                if this.active_page == ActivePage::Converter {
-                    window.focus(&this.focus_handle, cx);
-                }
+                this.toggle_settings_in_window(window, cx);
             }))
             .on_action(cx.listener(|this, _: &OpenShortcuts, _, cx| {
                 this.open_settings_section(SettingsSection::Shortcuts, cx);
@@ -8431,11 +8553,7 @@ impl Render for ConverterApp {
                     window.focus(&this.focus_handle, cx);
                     cx.notify();
                 } else if this.active_page == ActivePage::Settings {
-                    this.settings_view
-                        .update(cx, |view, cx| view.flush_pending_settings(cx));
-                    this.active_page = ActivePage::Converter;
-                    window.focus(&this.focus_handle, cx);
-                    cx.notify();
+                    this.close_settings(window, cx);
                 } else if this.error_msg.is_some() || this.status_toast.is_some() {
                     this.error_msg = None;
                     this.status_toast = None;
@@ -8538,10 +8656,15 @@ fn ensure_file_extension(path: PathBuf, expected_exts: &[&str], default_ext: &st
 #[cfg(test)]
 mod tests {
     use super::{
-        compact_color_space_label, ensure_file_extension, format_capcut_duration_us,
-        format_capcut_modified_us, format_timeline_spec,
+        DefaultEffectPolicy, compact_color_space_label, effect_action_items, ensure_file_extension,
+        find_matching_effect_action_index, format_capcut_duration_us, format_capcut_modified_us,
+        format_timeline_spec, resolve_reanalyzed_effect_decisions,
     };
-    use nle_core::{SequenceKind, SequenceSummary};
+    use nle_core::{EffectCategory, NleFormat, SequenceKind, SequenceSummary, TrackKind};
+    use nle_effects::{
+        DetectedEffectGroup, EffectMappingPlan, MappingAction, MappingFidelity, TargetEffectOption,
+    };
+    use std::collections::{BTreeMap, HashSet};
     use std::path::PathBuf;
 
     #[test]
@@ -8632,5 +8755,170 @@ mod tests {
 
         assert_eq!(compact_color_space_label("9-16-9 (Rec. 2020 PQ)"), "Rec.2020 PQ");
         assert_eq!(compact_color_space_label("ACEScct"), "ACEScct");
+    }
+
+    fn sample_effect_group(
+        key: &str,
+        default_action: MappingAction,
+        targets: Vec<TargetEffectOption>,
+    ) -> DetectedEffectGroup {
+        DetectedEffectGroup {
+            key: key.to_string(),
+            match_name: key.to_string(),
+            display_name: key.to_string(),
+            category: EffectCategory::Transition,
+            media_kind: TrackKind::Video,
+            clip_count: 1,
+            sample_clips: Vec::new(),
+            has_keyframes: false,
+            fidelity: MappingFidelity::AskUserSuggested,
+            notes: String::new(),
+            available_targets: targets,
+            default_action,
+        }
+    }
+
+    #[test]
+    fn effect_action_items_inherits_add_review_marker_false_from_default_action() {
+        let custom_action = MappingAction::MapToEquivalent {
+            target_effect_id: "Push Right (Motion Blur)".into(),
+            target_display_name: "Push Right (Motion Blur)".into(),
+            add_review_marker: false,
+        };
+        let fx = sample_effect_group(
+            "AE.Impact_Whip",
+            custom_action.clone(),
+            vec![TargetEffectOption {
+                id: "Push Right (Motion Blur)".into(),
+                display_name: "Push Right (Motion Blur)".into(),
+                target_nle: NleFormat::DaVinciResolve,
+                category: EffectCategory::Transition,
+                studio_only: false,
+                notes: String::new(),
+            }],
+        );
+        let items = effect_action_items(&fx);
+        assert_eq!(items[0].action, custom_action);
+        assert_eq!(find_matching_effect_action_index(&items, &custom_action), Some(0));
+
+        // Even if queried with add_review_marker: true, matching by (id, display_name) finds index 0.
+        let marker_true = MappingAction::MapToEquivalent {
+            target_effect_id: "Push Right (Motion Blur)".into(),
+            target_display_name: "Push Right (Motion Blur)".into(),
+            add_review_marker: true,
+        };
+        assert_eq!(find_matching_effect_action_index(&items, &marker_true), Some(0));
+    }
+
+    #[test]
+    fn reanalyzed_decisions_adopt_added_and_removed_custom_rules_but_keep_manual_overrides() {
+        let builtin_action = MappingAction::MapToEquivalent {
+            target_effect_id: "resolve.ofx.gaussian_blur".into(),
+            target_display_name: "Resolve FX Blur → Gaussian Blur".into(),
+            add_review_marker: true,
+        };
+        let custom_action = MappingAction::MapToEquivalent {
+            target_effect_id: "resolve.ofx.lens_blur".into(),
+            target_display_name: "Resolve FX Blur → Lens Blur".into(),
+            add_review_marker: false,
+        };
+        let targets = vec![
+            TargetEffectOption {
+                id: "resolve.ofx.lens_blur".into(),
+                display_name: "Resolve FX Blur → Lens Blur".into(),
+                target_nle: NleFormat::DaVinciResolve,
+                category: EffectCategory::Blur,
+                studio_only: false,
+                notes: String::new(),
+            },
+            TargetEffectOption {
+                id: "resolve.ofx.gaussian_blur".into(),
+                display_name: "Resolve FX Blur → Gaussian Blur".into(),
+                target_nle: NleFormat::DaVinciResolve,
+                category: EffectCategory::Blur,
+                studio_only: false,
+                notes: String::new(),
+            },
+        ];
+
+        // 1. Custom rule overrides an untouched built-in equivalent default
+        let plan_with_custom = EffectMappingPlan {
+            source_format: NleFormat::PremierePro,
+            target_format: NleFormat::DaVinciResolve,
+            selected_sequence_ids: vec!["s1".into()],
+            effects: vec![sample_effect_group("blur", custom_action.clone(), targets.clone())],
+            native_auto_count: 0,
+            needs_user_review_count: 1,
+            unmapped_count: 0,
+        };
+        let mut prev_decisions = BTreeMap::from([("blur".to_string(), builtin_action.clone())]);
+        let mut prev_defaults = BTreeMap::from([("blur".to_string(), builtin_action.clone())]);
+        let mut custom_matched = HashSet::from(["blur".to_string()]);
+        let (next_actions, next_defaults) = resolve_reanalyzed_effect_decisions(
+            &plan_with_custom,
+            &custom_matched,
+            DefaultEffectPolicy::Recommended,
+            &prev_decisions,
+            &prev_defaults,
+            &HashSet::new(),
+        );
+        assert_eq!(next_actions.get("blur"), Some(&custom_action));
+        assert_eq!(next_defaults.get("blur"), Some(&custom_action));
+
+        // 2. Custom rule overrides an untouched SkipAll policy default
+        let skip_prev = BTreeMap::from([("blur".to_string(), MappingAction::Skip)]);
+        let (next_skip_actions, _) = resolve_reanalyzed_effect_decisions(
+            &plan_with_custom,
+            &custom_matched,
+            DefaultEffectPolicy::SkipAll,
+            &skip_prev,
+            &skip_prev,
+            &HashSet::new(),
+        );
+        assert_eq!(next_skip_actions.get("blur"), Some(&custom_action));
+
+        // 3. Deleting the custom rule resets an untouched custom decision back to built-in default
+        let plan_without_custom = EffectMappingPlan {
+            source_format: NleFormat::PremierePro,
+            target_format: NleFormat::DaVinciResolve,
+            selected_sequence_ids: vec!["s1".into()],
+            effects: vec![sample_effect_group("blur", builtin_action.clone(), targets)],
+            native_auto_count: 0,
+            needs_user_review_count: 1,
+            unmapped_count: 0,
+        };
+        prev_decisions = next_actions;
+        prev_defaults = next_defaults;
+        let (after_delete, _) = resolve_reanalyzed_effect_decisions(
+            &plan_without_custom,
+            &HashSet::new(),
+            DefaultEffectPolicy::Recommended,
+            &prev_decisions,
+            &prev_defaults,
+            &custom_matched,
+        );
+        assert_eq!(after_delete.get("blur"), Some(&builtin_action));
+
+        // 4. Manual user override (Skip while default was custom_action) is preserved
+        let manual_decisions = BTreeMap::from([("blur".to_string(), MappingAction::Skip)]);
+        let (after_manual, _) = resolve_reanalyzed_effect_decisions(
+            &plan_with_custom,
+            &custom_matched,
+            DefaultEffectPolicy::Recommended,
+            &manual_decisions,
+            &prev_defaults,
+            &custom_matched,
+        );
+        assert_eq!(after_manual.get("blur"), Some(&MappingAction::Skip));
+        custom_matched.clear();
+        let (after_manual_delete, _) = resolve_reanalyzed_effect_decisions(
+            &plan_without_custom,
+            &custom_matched,
+            DefaultEffectPolicy::Recommended,
+            &manual_decisions,
+            &prev_defaults,
+            &HashSet::from(["blur".to_string()]),
+        );
+        assert_eq!(after_manual_delete.get("blur"), Some(&MappingAction::Skip));
     }
 }

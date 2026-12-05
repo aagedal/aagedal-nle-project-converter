@@ -2291,4 +2291,313 @@ mod tests {
         assert!((got.top_right.0 - 0.37).abs() < 1e-4);
         assert!((got.bot_right.0 - 0.35).abs() < 1e-4 && (got.bot_right.1 - 0.16).abs() < 1e-4);
     }
+
+    #[test]
+    fn fcpxml_writer_escapes_role_attributes_sanitizes_transition_breadcrumbs_and_skips_nonfinite_corner_pin() {
+        let media_path = "/tmp/role_escape_clip.mov";
+        let mut v_clip = make_clip("v1", "Clip", "m1", media_path, 0, 100, 0, 100);
+        v_clip.link_group_id = Some("lnk-1".into());
+        v_clip.motion.corner_pin = Some(CornerPin {
+            top_left: (f64::NAN, 0.0),
+            top_right: (0.2, 0.0),
+            bot_left: (0.0, 0.0),
+            bot_right: (0.0, 0.0),
+        });
+        let mut a_clip = make_clip("a1", "Clip", "m1", media_path, 0, 100, 0, 100);
+        a_clip.audio_channel = 1;
+        a_clip.link_group_id = Some("lnk-1".into());
+        let mut v_clip2 = make_clip("v2", "Clip2", "m1", media_path, 100, 200, 0, 100);
+        v_clip2.link_group_id = None;
+
+        let proj = Project {
+            name: "EscapeTest".into(),
+            source_format: NleFormat::FinalCutPro,
+            media_assets: vec![MediaAsset {
+                id: "m1".into(),
+                name: "Clip".into(),
+                path: media_path.into(),
+                proxy_path: None,
+                media_kind: MediaKind::Video,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 500,
+                source_tc_frame: 0,
+                source_tc_string: "00:00:00:00".into(),
+                audio_channels: 2,
+                audio_sample_rate: 48_000,
+                audio_stream_channels: Vec::new(),
+                audio_track_mappings: Vec::new(),
+                color_space: None,
+                video_codec: None,
+                audio_codec: None,
+                alpha_mode: AlphaMode::Default,
+                data_levels: DataLevels::Auto,
+                pixel_aspect_ratio: None,
+                rotation_deg: None,
+                metadata: BTreeMap::new(),
+                custom_metadata: BTreeMap::new(),
+            }],
+            sequences: vec![Sequence {
+                id: "s1".into(),
+                name: "Main".into(),
+                kind: SequenceKind::Timeline,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                start_tc_frame: 0,
+                duration_frames: 200,
+                mark_in: None,
+                mark_out: None,
+                video_tracks: vec![Track {
+                    index: 1,
+                    kind: TrackKind::Video,
+                    name: "V1".into(),
+                    clips: vec![v_clip, v_clip2],
+                    transitions: vec![Transition {
+                        name: "Transitions → Blurs → Cross Zoom".into(),
+                        effect_id: "fcp.cross_zoom".into(),
+                        start_frame: 90,
+                        end_frame: 110,
+                        alignment: "center".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                audio_tracks: vec![Track {
+                    index: 1,
+                    kind: TrackKind::Audio,
+                    name: r#"SFX & "Foley" 1"#.into(),
+                    audio_channels: 1,
+                    clips: vec![a_clip],
+                    ..Default::default()
+                }],
+                subtitle_tracks: Vec::new(),
+                audio_buses: Vec::new(),
+                markers: Vec::new(),
+                metadata: BTreeMap::new(),
+            }],
+            ..Default::default()
+        };
+
+        let out = std::env::temp_dir().join(format!(
+            "nle_fcpxml_role_escape_{}.fcpxml",
+            std::process::id()
+        ));
+        write_fcpxml_file(&proj, &out, &ConversionOptions::default()).expect("write fcpxml");
+        let written = std::fs::read_to_string(&out).expect("read written fcpxml");
+        // Must parse back as valid XML without error
+        let _reread = read_fcpxml_file(&out).expect("re-read escaped fcpxml");
+        let _ = std::fs::remove_file(&out);
+
+        assert!(
+            written.contains("role=\"sfx &amp; &quot;foley&quot;.sfx &amp; &quot;foley&quot;-1\""),
+            "expected XML-escaped role attribute, got:\n{written}"
+        );
+        assert!(
+            !written.contains("<adjust-corners"),
+            "non-finite CornerPin must not be emitted"
+        );
+        assert!(
+            written.contains("<transition name=\"Cross Zoom\""),
+            "menu breadcrumb '→' must be stripped from transition name, got:\n{written}"
+        );
+        assert!(
+            written.contains("Cross Zoom.motr"),
+            "fcp.cross_zoom must map to Cross Zoom.motr"
+        );
+    }
+
+    #[test]
+    fn fcpxml_ignores_disabled_adjust_corners_and_nonfinite_solid_color_alpha() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE fcpxml>
+<fcpxml version="1.11">
+  <resources>
+    <format id="r1" name="FFVideoFormat1080p25" frameDuration="1/25s" width="1920" height="1080"/>
+    <effect id="r2" name="Custom" uid=".../Generators.localized/Solids.localized/Custom.localized/Custom.motn"/>
+  </resources>
+  <library>
+    <event name="Ev">
+      <project name="P">
+        <sequence format="r1" duration="4s" tcStart="0s" tcFormat="NDF">
+          <spine>
+            <video ref="r2" offset="0s" name="Solid" start="0s" duration="4s">
+              <param name="Color" value="1 0.5 0 NaN"/>
+              <adjust-corners enabled="0" botLeft="-0.5 0.5" topLeft="0.5 0.5" topRight="0.2 0.2" botRight="0.1 0.1"/>
+            </video>
+          </spine>
+        </sequence>
+      </project>
+    </event>
+  </library>
+</fcpxml>"#;
+        let path = std::env::temp_dir().join(format!(
+            "nle_fcpxml_disabled_corners_{}.fcpxml",
+            std::process::id()
+        ));
+        std::fs::write(&path, xml).unwrap();
+        let proj = read_fcpxml_file(&path).expect("read fcpxml");
+        let _ = std::fs::remove_file(&path);
+        let c = &proj.sequences[0].video_tracks[0].clips[0];
+        assert!(
+            c.motion.corner_pin.is_none(),
+            "adjust-corners enabled=\"0\" must be ignored"
+        );
+        let sc = c.solid_color.as_ref().expect("solid color");
+        assert_eq!(sc.color_rgb, [255, 128, 0]);
+        assert!(sc.alpha.is_finite() && (sc.alpha - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn fcpxml_secondary_spine_connected_video_does_not_clobber_transitions() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE fcpxml>
+<fcpxml version="1.11">
+  <resources>
+    <format id="r1" name="FFVideoFormat1080p25" frameDuration="1/25s" width="1920" height="1080"/>
+    <asset id="r2" name="Main" start="0s" duration="20s" hasVideo="1" hasAudio="1" format="r1" audioSources="1" audioChannels="2" audioRate="48000">
+      <media-rep kind="original-media" src="file:///tmp/main.mov"/>
+    </asset>
+    <asset id="r3" name="Broll" start="0s" duration="20s" hasVideo="1" format="r1">
+      <media-rep kind="original-media" src="file:///tmp/broll.mov"/>
+    </asset>
+    <asset id="r4" name="VO" start="0s" duration="20s" hasAudio="1" audioSources="1" audioChannels="1" audioRate="48000">
+      <media-rep kind="original-media" src="file:///tmp/vo.wav"/>
+    </asset>
+    <effect id="r5" name="Basic Title" uid=".../Titles.localized/Bumper:Opener.localized/Basic Title.localized/Basic Title.moti"/>
+    <effect id="r6" name="Cross Dissolve" uid="FxPlug:4731E73A-8DAC-4113-9A30-AE85B1761265"/>
+    <effect id="r7" name="Audio Crossfade" uid="FFAudioTransition"/>
+  </resources>
+  <library>
+    <event name="Ev">
+      <project name="P">
+        <sequence format="r1" duration="10s" tcStart="0s" tcFormat="NDF">
+          <spine>
+            <asset-clip ref="r2" offset="0s" name="Main" start="0s" duration="10s">
+              <!-- Video secondary spine on lane 1 (V2) with a connected title on lane 2 (V3) on its last clip -->
+              <spine lane="1" offset="0s">
+                <asset-clip ref="r3" offset="0s" name="Broll1" start="0s" duration="4s"/>
+                <transition name="Cross Dissolve" offset="3s" duration="2s">
+                  <filter-video ref="r6" name="Cross Dissolve"/>
+                </transition>
+                <asset-clip ref="r3" offset="4s" name="Broll2" start="4s" duration="4s">
+                  <title ref="r5" lane="2" offset="5s" name="Overlay" start="0s" duration="2s">
+                    <text><text-style ref="ts1">Hello</text-style></text>
+                    <text-style-def id="ts1"><text-style font="Helvetica" fontSize="48"/></text-style-def>
+                  </title>
+                </asset-clip>
+              </spine>
+              <!-- Audio-only secondary spine on lane -1 with a connected title on lane 3 on its last clip -->
+              <spine lane="-1" offset="0s">
+                <asset-clip ref="r4" offset="0s" name="VO1" start="0s" duration="4s"/>
+                <transition name="Cross Dissolve" offset="3s" duration="2s">
+                  <filter-audio ref="r7" name="Audio Crossfade"/>
+                </transition>
+                <asset-clip ref="r4" offset="4s" name="VO2" start="4s" duration="4s">
+                  <title ref="r5" lane="3" offset="5s" name="LowerThird" start="0s" duration="2s">
+                    <text><text-style ref="ts2">Speaker</text-style></text>
+                    <text-style-def id="ts2"><text-style font="Helvetica" fontSize="36"/></text-style-def>
+                  </title>
+                </asset-clip>
+              </spine>
+            </asset-clip>
+          </spine>
+        </sequence>
+      </project>
+    </event>
+  </library>
+</fcpxml>"#;
+        let path = std::env::temp_dir().join(format!(
+            "nle_fcpxml_sec_spine_connected_{}.fcpxml",
+            std::process::id()
+        ));
+        std::fs::write(&path, xml).unwrap();
+        let proj = read_fcpxml_file(&path).expect("read fcpxml");
+        let _ = std::fs::remove_file(&path);
+        let seq = &proj.sequences[0];
+        // V2 (index 1) holds Broll1 & Broll2 and MUST receive the video transition, NOT V3 (Overlay)
+        let v2 = &seq.video_tracks[1];
+        assert!(v2.clips.iter().any(|c| c.name == "Broll1"));
+        assert_eq!(v2.transitions.len(), 1, "Broll track must own secondary spine transition");
+        for vt in seq.video_tracks.iter().skip(2) {
+            assert!(
+                vt.transitions.is_empty(),
+                "Connected title track {} must NOT steal secondary spine transitions",
+                vt.name
+            );
+        }
+    }
+
+    #[test]
+    fn fcpxml_conform_rate_with_constant_timemap_and_trimmed_volume_ramp() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE fcpxml>
+<fcpxml version="1.11">
+  <resources>
+    <format id="r1" name="FFVideoFormat1080p25" frameDuration="1/25s" width="1920" height="1080"/>
+    <format id="r2" name="FFVideoFormat1080p24" frameDuration="1/24s" width="1920" height="1080"/>
+    <asset id="r3" name="SlowMo24" start="3600s" duration="60s" hasVideo="1" hasAudio="1" format="r2" audioSources="1" audioChannels="2" audioRate="48000">
+      <media-rep kind="original-media" src="file:///tmp/slowmo24.mov"/>
+    </asset>
+  </resources>
+  <library>
+    <event name="Ev">
+      <project name="P">
+        <sequence format="r1" duration="10s" tcStart="0s" tcFormat="NDF">
+          <spine>
+            <asset-clip ref="r3" offset="0s" name="RetimedConformed" start="3610s" duration="4s" format="r2">
+              <conform-rate srcFrameRate="24"/>
+              <timeMap>
+                <timept time="0s" value="3610s" interp="smooth2"/>
+                <timept time="4s" value="3618s" interp="smooth2"/>
+              </timeMap>
+              <adjust-volume>
+                <param name="amount">
+                  <keyframeAnimation>
+                    <keyframe time="3460s" value="0dB"/>
+                    <keyframe time="3463s" value="-12dB"/>
+                  </keyframeAnimation>
+                </param>
+              </adjust-volume>
+            </asset-clip>
+          </spine>
+        </sequence>
+      </project>
+    </event>
+  </library>
+</fcpxml>"#;
+        let path = std::env::temp_dir().join(format!(
+            "nle_fcpxml_conform_timemap_{}.fcpxml",
+            std::process::id()
+        ));
+        std::fs::write(&path, xml).unwrap();
+        let proj = read_fcpxml_file(&path).expect("read fcpxml");
+        let _ = std::fs::remove_file(&path);
+        let seq = &proj.sequences[0];
+        let vc = &seq.video_tracks[0].clips[0];
+        // timeMap goes 3610s -> 3618s in 4s = 200% speed (must NOT be divided by conform_scale 0.96)
+        assert!(
+            (vc.speed_percent - 200.0).abs() < 0.1,
+            "expected 200% from timeMap, got {}",
+            vc.speed_percent
+        );
+        // Source range at 24fps: [10s..18s] = [240..432]
+        assert_eq!(vc.source_in_frame, 240);
+        assert_eq!(vc.source_out_frame, 432);
+
+        // Conformed clip start is 3610 * 0.96 = 3465.6s; volume ramp [3460s..3463s] was trimmed
+        // off before clip start, so it must hold steady at -12dB instead of shifting into [0..3s].
+        let ac = &seq.audio_tracks[0].clips[0];
+        assert!(
+            ac.volume_keyframes.is_empty(),
+            "trimmed-off volume ramp must not shift into active clip: {:?}",
+            ac.volume_keyframes
+        );
+        assert!(
+            (ac.volume_db - (-12.0)).abs() < 0.05,
+            "expected steady -12dB, got {}",
+            ac.volume_db
+        );
+    }
 }

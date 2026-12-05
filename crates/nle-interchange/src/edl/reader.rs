@@ -294,6 +294,7 @@ pub fn parse_edl_str(raw: &str, default_name: &str) -> NleResult<Project> {
                     start_frame: tr_start_rel,
                     end_frame: tr_end_rel,
                     alignment: "center".to_string(),
+                    ..Default::default()
                 });
             }
             for &a_idx in &ev.audio_track_indices {
@@ -311,6 +312,7 @@ pub fn parse_edl_str(raw: &str, default_name: &str) -> NleResult<Project> {
                     start_frame: tr_start_rel,
                     end_frame: tr_end_rel,
                     alignment: "center".to_string(),
+                    ..Default::default()
                 });
             }
         }

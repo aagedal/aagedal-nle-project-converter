@@ -1965,7 +1965,7 @@ fn parse_track(
                     .children()
                     .find(|n| n.has_tag_name("TransitionTrackItem"))
                 {
-                    if let Some(tr) = parse_transition(tti, seq_fps) {
+                    if let Some(tr) = parse_transition(ti_el, tti, seq_fps, by_id, by_uid) {
                         transitions.push(tr);
                     }
                     continue;
@@ -2011,7 +2011,13 @@ fn parse_track(
     }
 }
 
-fn parse_transition(tti: Node<'_, '_>, seq_fps: Rational) -> Option<Transition> {
+fn parse_transition(
+    ti_el: Node<'_, '_>,
+    tti: Node<'_, '_>,
+    seq_fps: Rational,
+    by_id: &HashMap<&str, Node<'_, '_>>,
+    by_uid: &HashMap<&str, Node<'_, '_>>,
+) -> Option<Transition> {
     let ti_inner = tti.children().find(|n| n.has_tag_name("TrackItem"));
     // Premiere omits <Start> when the transition begins at tick 0.
     let start_ticks = ti_inner
@@ -2057,6 +2063,75 @@ fn parse_transition(tti: Node<'_, '_>, seq_fps: Rational) -> Option<Transition> 
         },
     };
 
+    let mut parameters = BTreeMap::new();
+    // Direct attributes on VideoTransitionTrackItem / AudioTransitionTrackItem
+    for (tag, key, default_val) in [
+        ("FadeShapeValue", "fade_shape", Some("0")),
+        ("FadeShapeType", "fade_shape_type", Some("0")),
+        ("StartPercent", "start_percent", Some("0")),
+        ("EndPercent", "end_percent", Some("1")),
+        ("BorderWidth", "border_width", Some("0")),
+        ("BorderColor", "border_color", None),
+        ("Direction", "direction", None),
+        ("Reverse", "reverse", Some("false")),
+    ] {
+        if let Some(val) = child_text(ti_el, tag) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() && default_val.is_none_or(|d| !trimmed.eq_ignore_ascii_case(d)) {
+                parameters.insert(key.to_string(), trimmed.to_string());
+            }
+        }
+    }
+    // Plugin/filter parameters on VideoFilterComponent (e.g., Film Impact transitions, Wipe, Push)
+    if let Some(vfc_ref) = ti_el
+        .children()
+        .find(|n| n.has_tag_name("VideoFilterComponent"))
+        && let Some(vfc) = resolve_node(vfc_ref, by_id, by_uid)
+        && let Some(params_node) = vfc
+            .children()
+            .find(|n| n.has_tag_name("Component"))
+            .and_then(|c| c.children().find(|n| n.has_tag_name("Params")))
+    {
+        for pref in params_node.children().filter(|n| n.has_tag_name("Param")) {
+            let Some(pnode) = resolve_node(pref, by_id, by_uid) else {
+                continue;
+            };
+            let pname = child_text(pnode, "Name").unwrap_or_default();
+            let pname = pname.trim();
+            if pname.is_empty()
+                || pname.starts_with('_')
+                || matches!(
+                    pname,
+                    "Error occurred"
+                        | "Transition Timing"
+                        | "Controls"
+                        | "Visual Curve Editor"
+                        | "Curve Graph"
+                        | "Stroke"
+                )
+            {
+                continue;
+            }
+            let Some(sk) = child_text(pnode, "StartKeyframe") else {
+                continue;
+            };
+            let Some(raw_val) = sk.split(',').nth(1).map(str::trim) else {
+                continue;
+            };
+            if raw_val.is_empty() {
+                continue;
+            }
+            let val = raw_val.trim_end_matches('.');
+            let is_default = matches!(
+                (pname, val),
+                ("Start", "0") | ("End", "100") | ("Seed", "0") | ("Reverse Direction", "false")
+            );
+            if !is_default {
+                parameters.insert(pname.to_string(), val.to_string());
+            }
+        }
+    }
+
     Some(Transition {
         name: display_name,
         effect_id: if match_name.is_empty() {
@@ -2067,6 +2142,7 @@ fn parse_transition(tti: Node<'_, '_>, seq_fps: Rational) -> Option<Transition> 
         start_frame,
         end_frame,
         alignment,
+        parameters,
     })
 }
 
@@ -3207,6 +3283,7 @@ fn parse_clip(
         media_path,
         media_kind,
         source_kind,
+        solid_color: None,
         active_angle,
         start_frame,
         end_frame,

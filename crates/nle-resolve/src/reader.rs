@@ -22,7 +22,8 @@ use crate::titles::{
 use crate::windows::parse_resolve_ofx_and_windows_from_top;
 use nle_core::{
     AlphaMode, BlendMode, Clip, ClipSourceKind, DataLevels, EffectCategory,
-    EffectInstance, Marker, MarkerScope, MediaAsset, MediaKind, MotionTransform, NleError,
+    EffectInstance, EffectParameter, Marker, MarkerScope, MediaAsset, MediaKind, MotionTransform,
+    NleError,
     NleFormat, NleResult, PointKeyframe, Project, ProjectBin, ProjectReader, Rational,
     RetimeInterpolation, ScalarKeyframe, Sequence, SequenceKind, SubtitleCue, SubtitleTrack,
     TextStyle, TitleData, TitleKind, Track, TrackKind, Transition, frames_to_timecode,
@@ -783,6 +784,10 @@ fn parse_resolve_tracks(
                             .filter(|s| !s.is_empty())
                             .or_else(|| child_text(tnode, "Name").filter(|s| !s.is_empty()))
                             .unwrap_or_else(|| "Transition".to_string());
+                        let tr_params = child_text(tnode, "EffectFiltersBA")
+                            .as_deref()
+                            .map(decode_resolve_transition_params)
+                            .unwrap_or_default();
                         let (name, effect_id) = if ptype.eq_ignore_ascii_case("Fusion Transition") {
                             let template_id = child_text(tnode, "FieldsBlob")
                                 .as_deref()
@@ -805,15 +810,13 @@ fn parse_resolve_tracks(
                         } else if ptype.eq_ignore_ascii_case("Push")
                             || ptype.eq_ignore_ascii_case("Slide")
                         {
-                            let (dir_enum, motion_blur) = child_text(tnode, "EffectFiltersBA")
-                                .as_deref()
-                                .map(decode_push_slide_transition_params)
-                                .unwrap_or((None, None));
                             let mut label = ptype.clone();
-                            if dir_enum == Some(1) {
+                            if tr_params.get("direction").map(String::as_str) == Some("right") {
                                 label.push_str(" Right");
                             }
-                            if let Some(mb) = motion_blur
+                            if let Some(mb) = tr_params
+                                .get("motion_blur")
+                                .and_then(|s| s.parse::<f64>().ok())
                                 && mb > 0.0
                             {
                                 let pct = (mb * 100.0).round() as u32;
@@ -841,6 +844,7 @@ fn parse_resolve_tracks(
                             start_frame: start,
                             end_frame: start.saturating_add(dur),
                             alignment,
+                            parameters: tr_params,
                         });
                     }
                     continue;
@@ -1280,6 +1284,7 @@ fn parse_resolve_tracks(
                         MediaKind::Audio
                     },
                     source_kind,
+                    solid_color: None,
                     active_angle,
                     start_frame: start,
                     end_frame: start.saturating_add(dur),
@@ -1879,17 +1884,20 @@ fn decode_mp_clip_fields_blob(hex: &str, is_audio: bool) -> (Option<String>, Opt
     (display_name, proxy_path)
 }
 
-/// Decode Resolve 21.2 `Push` (`Filter 100`) / `Slide` (`Filter 98`) direction (`Param 85`/`86`)
-/// and Motion Blur (`Param 150`, `0.0..=1.0`) from `<Sm2TiTransition><EffectFiltersBA>`.
-fn decode_push_slide_transition_params(hex: &str) -> (Option<u64>, Option<f64>) {
+/// Decode Resolve 21.2 transition parameters from `<Sm2TiTransition><EffectFiltersBA>`:
+/// - `Filter 100` (Push) / `Filter 98` (Slide): `direction` (`Param 85`/`86`), `motion_blur` (`Param 150`),
+///   `border` (`Param 66`), `feather` (`Param 69`), `ease` (`Param 73`).
+/// - `Filter 18` (Cross Dissolve): `dissolve_start` (`Param 62`), `dissolve_end` (`Param 63`), `ease` (`Param 73`).
+/// - `Filter 78` (Smooth Cut): `smooth_mode` (`Param 90`).
+/// - `Filter 80` (Cross Fade): `fade_curve_in` (`Param 74`), `fade_curve_out` (`Param 75`).
+fn decode_resolve_transition_params(hex: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
     let Ok(raw) = decode_wrapper_hex(hex) else {
-        return (None, None);
+        return out;
     };
     let Ok(outer) = decode_protobuf(&raw) else {
-        return (None, None);
+        return out;
     };
-    let mut direction: Option<u64> = None;
-    let mut motion_blur: Option<f64> = None;
     for f in outer {
         if f.number != 1 {
             continue;
@@ -1900,6 +1908,10 @@ fn decode_push_slide_transition_params(hex: &str) -> (Option<u64>, Option<f64>) 
         let Ok(filter_fields) = decode_protobuf(&filter_bytes) else {
             continue;
         };
+        let filter_id = filter_fields.iter().find_map(|x| match (x.number, &x.value) {
+            (1, ProtoValue::Varint(id)) => Some(*id),
+            _ => None,
+        });
         for pf in filter_fields {
             if pf.number != 9 {
                 continue;
@@ -1924,41 +1936,113 @@ fn decode_push_slide_transition_params(hex: &str) -> (Option<u64>, Option<f64>) 
             let (Some(pid), Some(f3)) = (param_id, f3_bytes) else {
                 continue;
             };
-            if let Ok(f3_msg) = decode_protobuf(f3)
-                && let Some(ProtoValue::Bytes(f31)) = f3_msg
-                    .iter()
-                    .find(|x| x.number == 1)
-                    .map(|x| &x.value)
-                && let Ok(val_msg) = decode_protobuf(f31)
-            {
-                match pid {
-                    85 | 86 => {
-                        if let Some(ProtoValue::Varint(v)) = val_msg
-                            .iter()
-                            .find(|x| x.number == 4)
-                            .map(|x| &x.value)
-                        {
-                            direction = Some(*v);
-                        }
+            let Ok(f3_msg) = decode_protobuf(f3) else {
+                continue;
+            };
+            let Some(ProtoValue::Bytes(f31)) = f3_msg
+                .iter()
+                .find(|x| x.number == 1)
+                .map(|x| &x.value)
+            else {
+                continue;
+            };
+            let Ok(val_msg) = decode_protobuf(f31) else {
+                continue;
+            };
+            let get_varint = |fnum: u32| -> Option<u64> {
+                val_msg.iter().find_map(|x| match (x.number, &x.value) {
+                    (n, ProtoValue::Varint(v)) if n == fnum => Some(*v),
+                    _ => None,
+                })
+            };
+            let get_f64 = |fnum: u32| -> Option<f64> {
+                val_msg.iter().find_map(|x| match (x.number, &x.value) {
+                    (n, ProtoValue::Fixed64(b)) if n == fnum => {
+                        let v = f64::from_le_bytes(*b);
+                        v.is_finite().then_some(v)
                     }
-                    150 => {
-                        if let Some(ProtoValue::Fixed64(bytes)) = val_msg
-                            .iter()
-                            .find(|x| x.number == 2)
-                            .map(|x| &x.value)
-                        {
-                            let v = f64::from_le_bytes(*bytes);
-                            if v.is_finite() {
-                                motion_blur = Some(v);
+                    _ => None,
+                })
+            };
+            match (filter_id, pid) {
+                (Some(98 | 100), 85 | 86) => {
+                    if let Some(v) = get_varint(4) {
+                        let dir = match v {
+                            0 => "left",
+                            1 => "right",
+                            2 => "up",
+                            3 => "down",
+                            other => {
+                                out.insert("direction".into(), other.to_string());
+                                continue;
                             }
-                        }
+                        };
+                        out.insert("direction".into(), dir.into());
                     }
-                    _ => {}
                 }
+                (Some(98 | 100), 150) => {
+                    if let Some(v) = get_f64(2)
+                        && v > 0.0
+                    {
+                        out.insert("motion_blur".into(), format!("{:.4}", v.clamp(0.0, 1.0)));
+                    }
+                }
+                (Some(98 | 100), 66) => {
+                    if let Some(v) = get_f64(2)
+                        && v > 0.0
+                    {
+                        out.insert("border".into(), format!("{v:.4}"));
+                    }
+                }
+                (Some(98 | 100), 69) => {
+                    if let Some(v) = get_varint(5).or_else(|| get_varint(4))
+                        && v != 0
+                    {
+                        out.insert("feather".into(), "true".into());
+                    }
+                }
+                (_, 73) => {
+                    if let Some(v) = get_varint(4) {
+                        let ease = match v {
+                            1 => "in",
+                            2 => "out",
+                            3 => "in_out",
+                            4 => "custom",
+                            _ => "linear",
+                        };
+                        out.insert("ease".into(), ease.into());
+                    }
+                }
+                (Some(18), 62) => {
+                    if let Some(v) = get_varint(1) {
+                        out.insert("dissolve_start".into(), v.to_string());
+                    }
+                }
+                (Some(18), 63) => {
+                    if let Some(v) = get_varint(1) {
+                        out.insert("dissolve_end".into(), v.to_string());
+                    }
+                }
+                (Some(78), 90) => {
+                    if let Some(v) = get_varint(4) {
+                        out.insert("smooth_mode".into(), v.to_string());
+                    }
+                }
+                (Some(80), 74) => {
+                    if let Some(v) = get_varint(4) {
+                        out.insert("fade_curve_in".into(), v.to_string());
+                    }
+                }
+                (Some(80), 75) => {
+                    if let Some(v) = get_varint(4) {
+                        out.insert("fade_curve_out".into(), v.to_string());
+                    }
+                }
+                _ => {}
             }
         }
     }
-    (direction, motion_blur)
+    out
 }
 
 /// Decode Fusion Transition template path from `<Sm2TiTransition><FieldsBlob>`
@@ -2401,6 +2485,9 @@ fn decode_effect_filters(
     let mut tilt_kfs: Vec<(i64, f64)> = Vec::new();
     let mut pitch_semitones_int: Option<f64> = None;
     let mut pitch_cents_int: Option<f64> = None;
+    let mut dz_center_kfs: Vec<(i64, f64, f64)> = Vec::new();
+    let mut dz_size_kfs: Vec<(i64, f64)> = Vec::new();
+    let mut clip_eq_params: Vec<EffectParameter> = Vec::new();
 
     for f in outer {
         if f.number != 1 {
@@ -2421,6 +2508,91 @@ fn decode_effect_filters(
         let Some(filter_id) = filter_id else {
             continue;
         };
+
+        // Filter 126: Fairlight 6-Band Clip Equalizer (one filter message per band:
+        // Param 105 = band slot 0/2/4/6/8/10 -> Band 1..6, Param 102 = freq Hz,
+        // Param 104 = gain, Param 103 = Q factor; all k.f1 varints).
+        if filter_id == 126 {
+            let mut band_slot: Option<i64> = None;
+            let mut freq_hz: Option<i64> = None;
+            let mut gain_raw: Option<i64> = None;
+            let mut q_raw: Option<i64> = None;
+            for ff in &filter_fields {
+                if ff.number != 9 {
+                    continue;
+                }
+                let ProtoValue::Bytes(pbytes) = &ff.value else {
+                    continue;
+                };
+                let Ok(pfields) = decode_protobuf(pbytes) else {
+                    continue;
+                };
+                let pid = pfields.iter().find_map(|pf| match (pf.number, &pf.value) {
+                    (1, ProtoValue::Varint(v)) => Some(*v),
+                    _ => None,
+                });
+                let curve_bytes = pfields.iter().find_map(|pf| match (pf.number, &pf.value) {
+                    (3, ProtoValue::Bytes(b)) => Some(b.as_slice()),
+                    _ => None,
+                });
+                let (Some(pid), Some(cb)) = (pid, curve_bytes) else {
+                    continue;
+                };
+                let Ok(cfields) = decode_protobuf(cb) else {
+                    continue;
+                };
+                let iv = cfields.iter().find_map(|cf| {
+                    if cf.number != 1 {
+                        return None;
+                    }
+                    let ProtoValue::Bytes(kb) = &cf.value else {
+                        return None;
+                    };
+                    let ksub = decode_protobuf(kb).ok()?;
+                    ksub.iter().find_map(|k| match (k.number, &k.value) {
+                        (1, ProtoValue::Varint(v)) => Some(*v as i64),
+                        _ => None,
+                    })
+                });
+                if let Some(v) = iv {
+                    match pid {
+                        105 => band_slot = Some(v),
+                        102 => freq_hz = Some(v),
+                        104 => gain_raw = Some(v),
+                        103 => q_raw = Some(v),
+                        _ => {}
+                    }
+                }
+            }
+            if freq_hz.is_some() || gain_raw.is_some() || q_raw.is_some() {
+                let band_num = band_slot.map(|s| (s / 2) + 1).unwrap_or(1);
+                if let Some(hz) = freq_hz {
+                    clip_eq_params.push(EffectParameter {
+                        id: format!("band{band_num}_freq"),
+                        name: format!("Band {band_num} Freq"),
+                        value: format!("{hz} Hz"),
+                        is_animated: false,
+                    });
+                }
+                if let Some(g) = gain_raw {
+                    clip_eq_params.push(EffectParameter {
+                        id: format!("band{band_num}_gain"),
+                        name: format!("Band {band_num} Gain"),
+                        value: g.to_string(),
+                        is_animated: false,
+                    });
+                }
+                if let Some(q) = q_raw {
+                    clip_eq_params.push(EffectParameter {
+                        id: format!("band{band_num}_q"),
+                        name: format!("Band {band_num} Q"),
+                        value: q.to_string(),
+                        is_animated: false,
+                    });
+                }
+            }
+            continue;
+        }
 
         for ff in &filter_fields {
             if ff.number != 9 {
@@ -2465,9 +2637,19 @@ fn decode_effect_filters(
                     }
                     continue;
                 }
+                if filter_id == 118 && pid == 60 {
+                    let pts = decode_resolve_f10_point(f10_bytes);
+                    if !pts.is_empty() {
+                        dz_center_kfs = pts;
+                    }
+                    continue;
+                }
                 let pts = decode_resolve_f10_scalar(f10_bytes);
                 if !pts.is_empty() {
                     match (filter_id, pid) {
+                        (118, 61) => {
+                            dz_size_kfs = pts;
+                        }
                         (4, 42) => {
                             zoom_x = Some(eval_scalar_curve_at(&pts, in_frame));
                             zoom_x_kfs = pts;
@@ -2830,6 +3012,72 @@ fn decode_effect_filters(
     if pitch_semitones_int.is_some() || pitch_cents_int.is_some() {
         let total = pitch_semitones_int.unwrap_or(0.0) + pitch_cents_int.unwrap_or(0.0) / 100.0;
         out.pitch_semitones = total.clamp(-24.0, 24.0);
+    }
+
+    // Bake Resolve Dynamic Zoom (`Filter 118`, Param 60 center + Param 61 rect size) into
+    // canonical Transform scale & position keyframes when the clip has no manual Transform curves.
+    if dz_size_kfs.len() >= 2 && dur_frames > 0 && fps.is_finite() && fps > 0.0 {
+        let s0 = dz_size_kfs[0].1;
+        let s1 = dz_size_kfs[dz_size_kfs.len() - 1].1;
+        if s0.is_finite() && s1.is_finite() && s0 > 0.01 && s1 > 0.01 {
+            let dur_sec = dur_frames as f64 / fps;
+            let scale0 = (100.0 / s0).clamp(1.0, 10000.0);
+            let scale1 = (100.0 / s1).clamp(1.0, 10000.0);
+            if out.motion.scale_keyframes.is_empty() && (scale0 - scale1).abs() > 1e-2 {
+                out.motion.scale = scale0;
+                out.motion.scale_keyframes = vec![
+                    ScalarKeyframe {
+                        time_sec: 0.0,
+                        value: scale0,
+                    },
+                    ScalarKeyframe {
+                        time_sec: dur_sec,
+                        value: scale1,
+                    },
+                ];
+                out.motion.has_keyframes = true;
+            }
+            if dz_center_kfs.len() >= 2 && out.motion.position_keyframes.is_empty() {
+                let (_, rx0, ry0) = dz_center_kfs[0];
+                let (_, rx1, ry1) = dz_center_kfs[dz_center_kfs.len() - 1];
+                let px0 = -rx0 / s0;
+                let py0 = -ry0 / s0;
+                let px1 = -rx1 / s1;
+                let py1 = -ry1 / s1;
+                if px0.abs() > 1e-4 || py0.abs() > 1e-4 || px1.abs() > 1e-4 || py1.abs() > 1e-4 {
+                    out.motion.position_x = px0;
+                    out.motion.position_y = py0;
+                    out.motion.position_keyframes = vec![
+                        PointKeyframe {
+                            time_sec: 0.0,
+                            x: px0,
+                            y: py0,
+                        },
+                        PointKeyframe {
+                            time_sec: dur_sec,
+                            x: px1,
+                            y: py1,
+                        },
+                    ];
+                    out.motion.has_keyframes = true;
+                }
+            }
+        }
+    }
+
+    if !clip_eq_params.is_empty() {
+        out.edit_ofx_effects.push(EffectInstance {
+            id: "resolve-clip-eq".to_string(),
+            match_name: "resolve.fairlight.clip_eq".to_string(),
+            display_name: "Clip Equalizer".to_string(),
+            category: EffectCategory::Audio,
+            media_kind: TrackKind::Audio,
+            enabled: true,
+            is_intrinsic: false,
+            is_animated: false,
+            parameters: clip_eq_params,
+            masks: Vec::new(),
+        });
     }
 
     // Finalize ZoomX / ZoomY static & animated scale curves (handle ZoomY-only overrides when ZoomX is default 1.0)

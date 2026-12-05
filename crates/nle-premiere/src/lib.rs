@@ -579,6 +579,7 @@ mod tests {
                             start_frame: 90,
                             end_frame: 110,
                             alignment: "center".into(),
+                            ..Default::default()
                         }],
                         markers: vec![],
                     }],
@@ -634,6 +635,7 @@ mod tests {
                             start_frame: 0,
                             end_frame: 12,
                             alignment: "start".into(),
+                            ..Default::default()
                         }],
                         markers: vec![],
                     }],
@@ -3645,6 +3647,7 @@ mod tests {
                         start_frame: 100,
                         end_frame: 125,
                         alignment: "start".into(),
+                        ..Default::default()
                     }],
                 ),
                 make_seq(
@@ -3656,6 +3659,7 @@ mod tests {
                         start_frame: 75,
                         end_frame: 100,
                         alignment: "end".into(),
+                        ..Default::default()
                     }],
                 ),
             ],
@@ -3759,5 +3763,121 @@ mod tests {
         assert!((clip.motion.crop_right - 6.0).abs() < 1e-4);
         assert!((clip.motion.crop_bottom - 1.5).abs() < 1e-4);
         assert!(clip.effects.is_empty(), "AECrop should not leak as unmapped effect");
+    }
+
+    #[test]
+    fn premiere_lumetri_extra_controls_and_transition_params_parsed() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8" ?>
+<PremiereData Version="3">
+  <Project ObjectID="1" Version="45"><RootProjectItem ObjectURef="root"/></Project>
+  <RootProjectItem ObjectUID="root"><ProjectItem><Name>S2Extras</Name></ProjectItem></RootProjectItem>
+  <Sequence ObjectUID="seq-1" ObjectID="2">
+    <Name>Main</Name>
+    <TrackGroups>
+      <TrackGroup Index="0"><Second ObjectRef="10"/></TrackGroup>
+      <TrackGroup Index="1"><Second ObjectRef="11"/></TrackGroup>
+    </TrackGroups>
+  </Sequence>
+  <VideoTrackGroup ObjectID="10">
+    <FrameRect>0,0,1920,1080</FrameRect>
+    <TrackGroup><FrameRate>10160640000</FrameRate><Tracks><Track Index="0" ObjectRef="20"/></Tracks></TrackGroup>
+  </VideoTrackGroup>
+  <AudioTrackGroup ObjectID="11">
+    <TrackGroup><FrameRate>10160640000</FrameRate><Tracks><Track Index="0" ObjectRef="21"/></Tracks></TrackGroup>
+  </AudioTrackGroup>
+  <VideoClipTrack ObjectID="20">
+    <ClipTrack>
+      <ClipItems><TrackItems><TrackItem Index="0" ObjectRef="30"/></TrackItems></ClipItems>
+      <TransitionItems><TrackItems><TrackItem Index="0" ObjectRef="32"/></TrackItems></TransitionItems>
+    </ClipTrack>
+  </VideoClipTrack>
+  <AudioClipTrack ObjectID="21">
+    <ClipTrack>
+      <TransitionItems><TrackItems><TrackItem Index="0" ObjectRef="33"/></TrackItems></TransitionItems>
+    </ClipTrack>
+  </AudioClipTrack>
+  <VideoClipTrackItem ObjectID="30">
+    <ClipTrackItem>
+      <TrackItem><Start>0</Start><End>1016064000000</End></TrackItem>
+      <SubClip ObjectRef="31"/>
+      <ComponentOwner><Components ObjectRef="35"/></ComponentOwner>
+    </ClipTrackItem>
+  </VideoClipTrackItem>
+  <SubClip ObjectID="31"><Name>Graded.mov</Name><Clip ObjectRef="34"/></SubClip>
+  <VideoClip ObjectID="34"><Clip><Source ObjectRef="36"/><InPoint>0</InPoint><OutPoint>1016064000000</OutPoint></Clip></VideoClip>
+  <VideoMediaSource ObjectID="36"><MediaSource><Media ObjectURef="m1"/></MediaSource></VideoMediaSource>
+  <Media ObjectUID="m1"><Title>Graded.mov</Title><FilePath>/Media/Graded.mov</FilePath></Media>
+  <VideoTransitionTrackItem ObjectID="32">
+    <TransitionTrackItem>
+      <TrackItem><Start>914457600000</Start><End>1117670400000</End></TrackItem>
+      <MatchName>AE.Impact_Whip</MatchName>
+      <DisplayName>Whip</DisplayName>
+    </TransitionTrackItem>
+    <BorderWidth>4</BorderWidth>
+    <VideoFilterComponent ObjectRef="60"/>
+  </VideoTransitionTrackItem>
+  <AudioTransitionTrackItem ObjectID="33">
+    <TransitionTrackItem>
+      <TrackItem><Start>914457600000</Start><End>1117670400000</End></TrackItem>
+      <MatchName>Custom Fade</MatchName>
+      <DisplayName>Custom Fade</DisplayName>
+    </TransitionTrackItem>
+    <FadeShapeValue>-31</FadeShapeValue>
+  </AudioTransitionTrackItem>
+  <VideoComponentChain ObjectID="35">
+    <ComponentChain><Components><Component Index="0" ObjectRef="40"/></Components></ComponentChain>
+  </VideoComponentChain>
+  <VideoFilterComponent ObjectID="40">
+    <Component>
+      <DisplayName>Lumetri Color</DisplayName>
+      <Params>
+        <Param ObjectRef="41"/>
+        <Param ObjectRef="42"/>
+        <Param ObjectRef="43"/>
+        <Param ObjectRef="44"/>
+        <Param ObjectRef="45"/>
+        <Param ObjectRef="46"/>
+        <Param ObjectRef="47"/>
+      </Params>
+    </Component>
+    <MatchName>AE.ADBE Lumetri</MatchName>
+  </VideoFilterComponent>
+  <VideoComponentParam ObjectID="41"><ParameterID>23</ParameterID><Name> </Name><StartKeyframe>-91445760000000000,true,0,0,0,0,0,0</StartKeyframe></VideoComponentParam>
+  <VideoComponentParam ObjectID="42"><ParameterID>28</ParameterID><Name>Faded Film</Name><StartKeyframe>-91445760000000000,15.,0,0,0,0,0,0</StartKeyframe></VideoComponentParam>
+  <VideoComponentParam ObjectID="43"><ParameterID>31</ParameterID><Name>Saturation</Name><StartKeyframe>-91445760000000000,120.,0,0,0,0,0,0</StartKeyframe></VideoComponentParam>
+  <VideoComponentParam ObjectID="44"><ParameterID>50</ParameterID><Name> </Name><StartKeyframe>-91445760000000000,true,0,0,0,0,0,0</StartKeyframe></VideoComponentParam>
+  <VideoComponentParam ObjectID="45"><ParameterID>51</ParameterID><Name>Amount</Name><StartKeyframe>-91445760000000000,-1.5,0,0,0,0,0,0</StartKeyframe></VideoComponentParam>
+  <VideoComponentParam ObjectID="46"><ParameterID>68</ParameterID><Name> </Name><StartKeyframe>-91445760000000000,true,0,0,0,0,0,0</StartKeyframe></VideoComponentParam>
+  <VideoComponentParam ObjectID="47"><ParameterID>81</ParameterID><Name>Denoise</Name><StartKeyframe>-91445760000000000,3.,0,0,0,0,0,0</StartKeyframe></VideoComponentParam>
+  <VideoFilterComponent ObjectID="60">
+    <Component>
+      <Params>
+        <Param ObjectRef="61"/>
+      </Params>
+    </Component>
+    <MatchName>AE.Impact_Whip</MatchName>
+  </VideoFilterComponent>
+  <VideoComponentParam ObjectID="61"><ParameterID>10</ParameterID><Name>Direction</Name><StartKeyframe>-91445760000000000,2,0,0,0,0,0,0</StartKeyframe></VideoComponentParam>
+</PremiereData>"#;
+        let path = std::env::temp_dir().join(format!(
+            "nle_pr_s2_extras_{}.prproj",
+            std::process::id()
+        ));
+        std::fs::write(&path, xml).unwrap();
+        let proj = read_prproj_file(&path).expect("read s2 prproj");
+        let _ = std::fs::remove_file(&path);
+        let seq = &proj.sequences[0];
+        let lum = &seq.video_tracks[0].clips[0].lumetri_effects[0];
+        assert_eq!(lum.saturation, Some(120.0));
+        assert!(lum.unmapped_controls.iter().any(|s| s == "Creative Faded Film"));
+        assert!(lum.unmapped_controls.iter().any(|s| s == "Vignette"));
+        assert!(lum.unmapped_controls.iter().any(|s| s == "HSL Secondary"));
+
+        let vtr = &seq.video_tracks[0].transitions[0];
+        assert_eq!(vtr.parameters.get("border_width").map(String::as_str), Some("4"));
+        assert_eq!(vtr.parameters.get("Direction").map(String::as_str), Some("2"));
+
+        let atr = &seq.audio_tracks[0].transitions[0];
+        assert_eq!(atr.parameters.get("fade_shape").map(String::as_str), Some("-31"));
     }
 }

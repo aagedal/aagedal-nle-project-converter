@@ -1031,6 +1031,7 @@ impl Fcp7ParseCtx {
             media_path,
             media_kind,
             source_kind,
+            solid_color: None,
             active_angle: None,
             start_frame,
             end_frame,
@@ -1258,6 +1259,7 @@ impl Fcp7ParseCtx {
                 MediaKind::Video
             },
             source_kind,
+            solid_color: None,
             active_angle: None,
             start_frame,
             end_frame,
@@ -1627,6 +1629,7 @@ fn parse_transition_item(
             start_frame,
             end_frame,
             alignment,
+            ..Default::default()
         },
         cut_frame,
     ))

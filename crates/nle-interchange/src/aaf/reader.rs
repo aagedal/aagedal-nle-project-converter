@@ -698,6 +698,7 @@ impl<'a> AafBuildCtx<'a> {
                                     start_frame: tr_start,
                                     end_frame: tr_end,
                                     alignment: alignment.to_string(),
+                                    ..Default::default()
                                 });
                                 let cut_pos = tr_start + cut;
                                 if let Some(prev) = clips.last_mut()

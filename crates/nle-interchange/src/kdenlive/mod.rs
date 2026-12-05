@@ -486,6 +486,7 @@ mod tests {
                             start_frame: 90,
                             end_frame: 110,
                             alignment: "center".into(),
+                            ..Default::default()
                         }],
                         markers: Vec::new(),
                     },
@@ -697,5 +698,74 @@ mod tests {
         assert_eq!(rseq.subtitle_tracks[0].cues[1].text, "Second subtitle");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kdenlive_solid_color_round_trip() {
+        let proj = Project {
+            name: "KdenliveSolid".into(),
+            source_format: NleFormat::Kdenlive,
+            sequences: vec![Sequence {
+                id: "s1".into(),
+                name: "Main".into(),
+                kind: SequenceKind::Timeline,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                start_tc_frame: 0,
+                duration_frames: 75,
+                mark_in: None,
+                mark_out: None,
+                video_tracks: vec![Track {
+                    index: 1,
+                    kind: TrackKind::Video,
+                    name: "V1".into(),
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 0,
+                    output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
+                    clips: vec![Clip {
+                        id: "sc-1".into(),
+                        name: "Blue Solid".into(),
+                        media_kind: MediaKind::Video,
+                        source_kind: ClipSourceKind::SolidColor,
+                        solid_color: Some(SolidColorData {
+                            color_rgb: [64, 128, 255],
+                            alpha: 1.0,
+                        }),
+                        start_frame: 0,
+                        end_frame: 75,
+                        source_in_frame: 0,
+                        source_out_frame: 75,
+                        source_fps: Rational::FPS_25,
+                        source_width: 1920,
+                        source_height: 1080,
+                        ..Default::default()
+                    }],
+                    transitions: Vec::new(),
+                    markers: Vec::new(),
+                }],
+                audio_tracks: Vec::new(),
+                subtitle_tracks: Vec::new(),
+                audio_buses: Vec::new(),
+                markers: Vec::new(),
+                metadata: BTreeMap::new(),
+            }],
+            ..Default::default()
+        };
+        let out = std::env::temp_dir().join(format!(
+            "nle_kdenlive_solid_{}.kdenlive",
+            std::process::id()
+        ));
+        write_kdenlive_file(&proj, &out, &ConversionOptions::default()).expect("write kdenlive");
+        let reread = read_kdenlive_file(&out).expect("read kdenlive");
+        let _ = std::fs::remove_file(&out);
+        let c = &reread.sequences[0].video_tracks[0].clips[0];
+        assert_eq!(c.source_kind, ClipSourceKind::SolidColor);
+        assert_eq!(c.solid_color.as_ref().unwrap().color_rgb, [64, 128, 255]);
     }
 }

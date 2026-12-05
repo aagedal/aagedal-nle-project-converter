@@ -1129,5 +1129,6 @@ pub fn parse_transition(
         start_frame,
         end_frame,
         alignment,
+        ..Default::default()
     })
 }

@@ -911,57 +911,105 @@ fn extract_sequence_geometry_and_fps(
     (w, h, fps)
 }
 
-/// Detect Premiere Pro track mute stored on `<AudioTrack><ComponentOwner><Components>` →
-/// `<AudioFader>` → `<Param>` (`Name == "Mute"`, `StartKeyframe` containing `,true,`).
-fn is_audio_track_fader_muted(
+/// Read Premiere Pro track mixer state from `<AudioTrack>`:
+/// - `<ComponentOwner><Components>` → `<AudioFader>`: `Mute` (`bool`) and `Volume` (linear → dB)
+/// - `<Panner>` → `*PanProcessor`: `Balance`/`Pan` (`0.0..=1.0` → `-100.0..=100.0`)
+fn parse_audio_track_mixer_state(
     audio_track: Option<Node<'_, '_>>,
     by_id: &HashMap<&str, Node<'_, '_>>,
     by_uid: &HashMap<&str, Node<'_, '_>>,
-) -> bool {
+) -> (bool, f64, f64) {
     let Some(at) = audio_track else {
-        return false;
+        return (false, 0.0, 0.0);
     };
-    let Some(cc) = at
+    let mut muted = false;
+    let mut volume_db = 0.0_f64;
+    let mut pan = 0.0_f64;
+
+    if let Some(cc) = at
         .children()
         .find(|n| n.has_tag_name("ComponentOwner"))
         .and_then(|co| co.children().find(|n| n.has_tag_name("Components")))
         .and_then(|r| resolve_node(r, by_id, by_uid))
-    else {
-        return false;
-    };
-    let Some(comps) = cc
-        .children()
-        .find(|n| n.has_tag_name("ComponentChain"))
-        .and_then(|c| c.children().find(|n| n.has_tag_name("Components")))
-    else {
-        return false;
-    };
-    for comp_ref in comps.children().filter(|n| n.has_tag_name("Component")) {
-        let Some(comp) = resolve_node(comp_ref, by_id, by_uid) else {
-            continue;
-        };
-        if !comp.has_tag_name("AudioFader") {
-            continue;
+        && let Some(comps) = cc
+            .children()
+            .find(|n| n.has_tag_name("ComponentChain"))
+            .and_then(|c| c.children().find(|n| n.has_tag_name("Components")))
+    {
+        for comp_ref in comps.children().filter(|n| n.has_tag_name("Component")) {
+            let Some(comp) = resolve_node(comp_ref, by_id, by_uid) else {
+                continue;
+            };
+            if !comp.has_tag_name("AudioFader") {
+                continue;
+            }
+            let Some(params) = find_descendant(comp, "Params") else {
+                continue;
+            };
+            for pref in params.children().filter(|n| n.has_tag_name("Param")) {
+                let Some(p) = resolve_node(pref, by_id, by_uid) else {
+                    continue;
+                };
+                let pname = child_text(p, "Name").unwrap_or_default();
+                if pname == "Mute"
+                    && let Some(sk) = child_text(p, "StartKeyframe")
+                    && sk
+                        .split(',')
+                        .nth(1)
+                        .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+                {
+                    muted = true;
+                } else if pname.eq_ignore_ascii_case("Volume") {
+                    let lin = child_text(p, "StartKeyframe")
+                        .and_then(|sk| parse_keyframe_scalar(&sk))
+                        .or_else(|| {
+                            child_text(p, "CurrentValue")
+                                .and_then(|s| s.trim().parse::<f64>().ok())
+                        });
+                    if let Some(v) = lin.filter(|v| v.is_finite() && *v >= 0.0) {
+                        let db = linear_to_db(v);
+                        if db.is_finite() && db.abs() > 1e-3 {
+                            volume_db = db.clamp(nle_core::AUDIO_SILENCE_DB, 24.0);
+                        }
+                    }
+                }
+            }
         }
-        let Some(params) = find_descendant(comp, "Params") else {
-            continue;
-        };
+    }
+
+    if let Some(panner_node) = at
+        .children()
+        .find(|n| n.has_tag_name("Panner"))
+        .and_then(|r| resolve_node(r, by_id, by_uid))
+        && let Some(params) = find_descendant(panner_node, "Params")
+    {
         for pref in params.children().filter(|n| n.has_tag_name("Param")) {
             let Some(p) = resolve_node(pref, by_id, by_uid) else {
                 continue;
             };
-            if child_text(p, "Name").as_deref() == Some("Mute")
-                && let Some(sk) = child_text(p, "StartKeyframe")
-                && sk
-                    .split(',')
-                    .nth(1)
-                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
-            {
-                return true;
+            let pname = child_text(p, "Name").unwrap_or_default().to_ascii_lowercase();
+            if pname == "balance" || pname == "pan" || pname.is_empty() {
+                let raw = child_text(p, "StartKeyframe")
+                    .and_then(|sk| parse_keyframe_scalar(&sk))
+                    .or_else(|| {
+                        child_text(p, "CurrentValue").and_then(|s| s.trim().parse::<f64>().ok())
+                    });
+                if let Some(v) = raw.filter(|v| v.is_finite()) {
+                    let pval = if (0.0..=1.0).contains(&v) {
+                        ((v - 0.5) * 200.0).clamp(-100.0, 100.0)
+                    } else {
+                        (v * 100.0).clamp(-100.0, 100.0)
+                    };
+                    if pval.abs() > 1e-3 {
+                        pan = pval;
+                    }
+                    break;
+                }
             }
         }
     }
-    false
+
+    (muted, volume_db, pan)
 }
 
 fn find_media_for_clip<'a, 'input>(
@@ -1638,10 +1686,14 @@ fn parse_sequence(
                     Some(3) => default_adaptive_ch,
                     Some(_) => 2,
                 };
-                if !track.muted && is_audio_track_fader_muted(audio_track, by_id, by_uid) {
+                let (fader_muted, fader_vol_db, fader_pan) =
+                    parse_audio_track_mixer_state(audio_track, by_id, by_uid);
+                if !track.muted && fader_muted {
                     track.muted = true;
                     track.enabled = false;
                 }
+                track.volume_db = fader_vol_db;
+                track.pan = fader_pan;
                 if !audio_buses.is_empty() {
                     let assign_bus = audio_track
                         .and_then(|at| child_text(at, "Assign"))
@@ -1965,7 +2017,7 @@ fn parse_track(
                     .children()
                     .find(|n| n.has_tag_name("TransitionTrackItem"))
                 {
-                    if let Some(tr) = parse_transition(tti, seq_fps) {
+                    if let Some(tr) = parse_transition(ti_el, tti, seq_fps, by_id, by_uid) {
                         transitions.push(tr);
                     }
                     continue;
@@ -2005,13 +2057,21 @@ fn parse_track(
         output_bus_id: None,
         extra_output_bus_ids: Vec::new(),
         send_bus_ids: Vec::new(),
+        volume_db: 0.0,
+        pan: 0.0,
         clips,
         transitions,
         markers: track_markers,
     }
 }
 
-fn parse_transition(tti: Node<'_, '_>, seq_fps: Rational) -> Option<Transition> {
+fn parse_transition(
+    ti_el: Node<'_, '_>,
+    tti: Node<'_, '_>,
+    seq_fps: Rational,
+    by_id: &HashMap<&str, Node<'_, '_>>,
+    by_uid: &HashMap<&str, Node<'_, '_>>,
+) -> Option<Transition> {
     let ti_inner = tti.children().find(|n| n.has_tag_name("TrackItem"));
     // Premiere omits <Start> when the transition begins at tick 0.
     let start_ticks = ti_inner
@@ -2057,6 +2117,75 @@ fn parse_transition(tti: Node<'_, '_>, seq_fps: Rational) -> Option<Transition> 
         },
     };
 
+    let mut parameters = BTreeMap::new();
+    // Direct attributes on VideoTransitionTrackItem / AudioTransitionTrackItem
+    for (tag, key, default_val) in [
+        ("FadeShapeValue", "fade_shape", Some("0")),
+        ("FadeShapeType", "fade_shape_type", Some("0")),
+        ("StartPercent", "start_percent", Some("0")),
+        ("EndPercent", "end_percent", Some("1")),
+        ("BorderWidth", "border_width", Some("0")),
+        ("BorderColor", "border_color", None),
+        ("Direction", "direction", None),
+        ("Reverse", "reverse", Some("false")),
+    ] {
+        if let Some(val) = child_text(ti_el, tag) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() && default_val.is_none_or(|d| !trimmed.eq_ignore_ascii_case(d)) {
+                parameters.insert(key.to_string(), trimmed.to_string());
+            }
+        }
+    }
+    // Plugin/filter parameters on VideoFilterComponent (e.g., Film Impact transitions, Wipe, Push)
+    if let Some(vfc_ref) = ti_el
+        .children()
+        .find(|n| n.has_tag_name("VideoFilterComponent"))
+        && let Some(vfc) = resolve_node(vfc_ref, by_id, by_uid)
+        && let Some(params_node) = vfc
+            .children()
+            .find(|n| n.has_tag_name("Component"))
+            .and_then(|c| c.children().find(|n| n.has_tag_name("Params")))
+    {
+        for pref in params_node.children().filter(|n| n.has_tag_name("Param")) {
+            let Some(pnode) = resolve_node(pref, by_id, by_uid) else {
+                continue;
+            };
+            let pname = child_text(pnode, "Name").unwrap_or_default();
+            let pname = pname.trim();
+            if pname.is_empty()
+                || pname.starts_with('_')
+                || matches!(
+                    pname,
+                    "Error occurred"
+                        | "Transition Timing"
+                        | "Controls"
+                        | "Visual Curve Editor"
+                        | "Curve Graph"
+                        | "Stroke"
+                )
+            {
+                continue;
+            }
+            let Some(sk) = child_text(pnode, "StartKeyframe") else {
+                continue;
+            };
+            let Some(raw_val) = sk.split(',').nth(1).map(str::trim) else {
+                continue;
+            };
+            if raw_val.is_empty() {
+                continue;
+            }
+            let val = raw_val.trim_end_matches('.');
+            let is_default = matches!(
+                (pname, val),
+                ("Start", "0") | ("End", "100") | ("Seed", "0") | ("Reverse Direction", "false")
+            );
+            if !is_default {
+                parameters.insert(pname.to_string(), val.to_string());
+            }
+        }
+    }
+
     Some(Transition {
         name: display_name,
         effect_id: if match_name.is_empty() {
@@ -2067,6 +2196,7 @@ fn parse_transition(tti: Node<'_, '_>, seq_fps: Rational) -> Option<Transition> 
         start_frame,
         end_frame,
         alignment,
+        parameters,
     })
 }
 
@@ -3002,6 +3132,28 @@ fn parse_clip(
                     }
                     continue;
                 }
+                // Parse Premiere Crop effect (`AE.ADBE AECrop` / `AE.ADBE Crop`) directly into
+                // canonical `MotionTransform.crop_*` when unmasked and `Zoom` (`PID=5`) is off.
+                if kind == TrackKind::Video
+                    && (lower == "ae.adbe aecrop" || lower == "ae.adbe crop")
+                {
+                    let has_masks = !crate::masks::parse_filter_masks(
+                        component,
+                        by_id,
+                        arb_hash_index,
+                        kf_ctx.in_ticks,
+                        kf_ctx.speed_factor,
+                        seq_w.max(1) as f64,
+                        seq_h.max(1) as f64,
+                    )
+                    .is_empty();
+                    if !has_masks
+                        && (is_bypassed
+                            || parse_ae_crop_component(component, by_id, &kf_ctx, &mut motion))
+                    {
+                        continue;
+                    }
+                }
                 // Parse Premiere Pitch Shifter (`AE.ADBE PitchShifter` / `Pitch Shifter`)
                 if kind == TrackKind::Audio
                     && (lower.contains("pitchshifter")
@@ -3085,7 +3237,8 @@ fn parse_clip(
             if (tag.starts_with("ESP.RestorationSection.")
                 || tag.starts_with("ESP.ClaritySection.")
                 || tag.starts_with("ESP.Loudness")
-                || tag.starts_with("ESP.CreativeSection."))
+                || tag.starts_with("ESP.CreativeSection.")
+                || tag.starts_with("ESP.SoundEffectsSection."))
                 && let Some(val) = p.text().map(str::trim).filter(|v| !v.is_empty())
             {
                 esp_params.push(EffectParameter {
@@ -3185,6 +3338,7 @@ fn parse_clip(
         media_path,
         media_kind,
         source_kind,
+        solid_color: None,
         active_angle,
         start_frame,
         end_frame,
@@ -3217,6 +3371,8 @@ fn parse_clip(
         pitch_semitones,
         fade_in_frames: 0,
         fade_out_frames: 0,
+        fade_in_curve: None,
+        fade_out_curve: None,
         lumetri_effects,
         effects,
         markers: clip_markers,
@@ -3980,6 +4136,138 @@ fn parse_motion_component(
             motion.scale_keyframes = scale_h_kfs;
         }
     }
+}
+
+/// Parse Premiere Pro's Crop effect (`AE.ADBE AECrop` / `AE.ADBE Crop`) into `MotionTransform`:
+/// `1` = Left (%), `2` = Top (%), `3` = Right (%), `4` = Bottom (%), `5` = Zoom (bool),
+/// `6` = Edge Feather. Returns `false` if `Zoom` is enabled so it falls back to effect mapping.
+fn parse_ae_crop_component(
+    component: Node<'_, '_>,
+    by_id: &HashMap<&str, Node<'_, '_>>,
+    ctx: &PremiereKeyframeCtx,
+    motion: &mut MotionTransform,
+) -> bool {
+    let Some(params) = find_descendant(component, "Params") else {
+        return true;
+    };
+    let mut left_val: Option<f64> = None;
+    let mut top_val: Option<f64> = None;
+    let mut right_val: Option<f64> = None;
+    let mut bottom_val: Option<f64> = None;
+    let mut feather_val: Option<f64> = None;
+    let mut left_kfs: Vec<ScalarKeyframe> = Vec::new();
+    let mut top_kfs: Vec<ScalarKeyframe> = Vec::new();
+    let mut right_kfs: Vec<ScalarKeyframe> = Vec::new();
+    let mut bottom_kfs: Vec<ScalarKeyframe> = Vec::new();
+
+    for pref in params.children().filter(|n| n.has_tag_name("Param")) {
+        let Some(p) = pref.attribute("ObjectRef").and_then(|id| by_id.get(id)).copied() else {
+            continue;
+        };
+        let pid = child_text(p, "ParameterID").unwrap_or_default();
+        if pid == "5" {
+            if let Some(raw) = child_text(p, "StartKeyframe")
+                && parse_keyframe_bool(&raw) == Some(true)
+            {
+                return false;
+            }
+            continue;
+        }
+        if pid == "6" {
+            if let Some(start_raw) = child_text(p, "StartKeyframe")
+                && let Some(v) = parse_keyframe_scalar(&start_raw)
+                && v.is_finite()
+                && v.abs() > 1e-4
+            {
+                feather_val = Some(v);
+            }
+            continue;
+        }
+        if !matches!(pid.as_str(), "1" | "2" | "3" | "4") {
+            continue;
+        }
+        if let Some(raw_kf) = child_text(p, "Keyframes").filter(|s| !s.trim().is_empty()) {
+            let mut kfs = parse_premiere_scalar_keyframes(&raw_kf, ctx);
+            for kf in &mut kfs {
+                kf.value = kf.value.clamp(0.0, 100.0);
+            }
+            if let Some(first) = kfs.first() {
+                match pid.as_str() {
+                    "1" => {
+                        left_val = Some(first.value);
+                        if kfs.len() > 1 {
+                            left_kfs = kfs;
+                        }
+                    }
+                    "2" => {
+                        top_val = Some(first.value);
+                        if kfs.len() > 1 {
+                            top_kfs = kfs;
+                        }
+                    }
+                    "3" => {
+                        right_val = Some(first.value);
+                        if kfs.len() > 1 {
+                            right_kfs = kfs;
+                        }
+                    }
+                    "4" => {
+                        bottom_val = Some(first.value);
+                        if kfs.len() > 1 {
+                            bottom_kfs = kfs;
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+        }
+        if let Some(start_raw) = child_text(p, "StartKeyframe")
+            && let Some(v) = parse_keyframe_scalar(&start_raw)
+        {
+            let v = v.clamp(0.0, 100.0);
+            match pid.as_str() {
+                "1" => left_val = Some(v),
+                "2" => top_val = Some(v),
+                "3" => right_val = Some(v),
+                "4" => bottom_val = Some(v),
+                _ => {}
+            }
+        }
+    }
+
+    if let Some(v) = left_val.filter(|v| *v > 1e-4) {
+        motion.crop_left = motion.crop_left.max(v);
+    }
+    if let Some(v) = top_val.filter(|v| *v > 1e-4) {
+        motion.crop_top = motion.crop_top.max(v);
+    }
+    if let Some(v) = right_val.filter(|v| *v > 1e-4) {
+        motion.crop_right = motion.crop_right.max(v);
+    }
+    if let Some(v) = bottom_val.filter(|v| *v > 1e-4) {
+        motion.crop_bottom = motion.crop_bottom.max(v);
+    }
+    if let Some(v) = feather_val.filter(|v| v.abs() > 1e-4) {
+        motion.crop_softness = v;
+    }
+    if !left_kfs.is_empty() {
+        motion.crop_left_keyframes = left_kfs;
+        motion.has_keyframes = true;
+    }
+    if !top_kfs.is_empty() {
+        motion.crop_top_keyframes = top_kfs;
+        motion.has_keyframes = true;
+    }
+    if !right_kfs.is_empty() {
+        motion.crop_right_keyframes = right_kfs;
+        motion.has_keyframes = true;
+    }
+    if !bottom_kfs.is_empty() {
+        motion.crop_bottom_keyframes = bottom_kfs;
+        motion.has_keyframes = true;
+    }
+    true
 }
 
 /// Parse Premiere Pro's Distort -> Transform effect (`AE.ADBE Geometry2`) on Adjustment Layers

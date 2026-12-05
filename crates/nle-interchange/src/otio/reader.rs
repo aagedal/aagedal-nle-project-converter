@@ -3,8 +3,8 @@ use nle_core::{
     AlphaMode, BlendMode, Clip, ClipSourceKind, ColorConfig, DataLevels, EffectCategory,
     EffectInstance, EffectParameter, Marker, MarkerScope, MediaAsset, MediaKind, MotionTransform,
     NleError, NleFormat, NleResult, Project, ProjectReader, Rational, RetimeInterpolation,
-    Sequence, SequenceKind, TextAlignment, TextStyle, TitleData, TitleKind, Track, TrackKind,
-    Transition, frames_to_timecode,
+    Sequence, SequenceKind, SolidColorData, TextAlignment, TextStyle, TitleData, TitleKind, Track,
+    TrackKind, Transition, frames_to_timecode,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -778,18 +778,35 @@ impl<'a> OtioParseCtx<'a> {
                                 .get("transition_type")
                                 .and_then(Value::as_str)
                                 .unwrap_or("SMPTE_Dissolve");
+                            let resolve_tr_type = child
+                                .pointer("/metadata/Resolve_OTIO/Transition Type")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
                             let raw_name = child
                                 .get("name")
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
                                 .trim();
-                            let (tr_name, effect_id) = map_otio_transition(raw_name, tr_type, kind);
+                            let eff_raw_name = if !raw_name.is_empty() {
+                                raw_name
+                            } else {
+                                resolve_tr_type.unwrap_or("")
+                            };
+                            let eff_tr_type = if tr_type.eq_ignore_ascii_case("Custom_Transition") {
+                                resolve_tr_type.unwrap_or(tr_type)
+                            } else {
+                                tr_type
+                            };
+                            let (tr_name, effect_id) =
+                                map_otio_transition(eff_raw_name, eff_tr_type, kind);
                             transitions.push(Transition {
                                 name: tr_name,
                                 effect_id,
                                 start_frame,
                                 end_frame,
                                 alignment: alignment.to_string(),
+                                ..Default::default()
                             });
                         }
                     }
@@ -841,6 +858,7 @@ impl<'a> OtioParseCtx<'a> {
                                 MediaKind::Video
                             },
                             source_kind: ClipSourceKind::CompoundClip,
+                            solid_color: None,
                             active_angle: None,
                             start_frame: cursor,
                             end_frame: cursor + dur_frames,
@@ -876,6 +894,8 @@ impl<'a> OtioParseCtx<'a> {
                             pitch_semitones: 0.0,
                             fade_in_frames: 0,
                             fade_out_frames: 0,
+                            fade_in_curve: None,
+                            fade_out_curve: None,
                             lumetri_effects: Vec::new(),
                             effects: Vec::new(),
                             markers: Vec::new(),
@@ -911,6 +931,8 @@ impl<'a> OtioParseCtx<'a> {
                 output_bus_id: None,
                 extra_output_bus_ids: Vec::new(),
                 send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
                 clips,
                 transitions,
                 markers: track_markers,
@@ -1086,24 +1108,33 @@ impl<'a> OtioParseCtx<'a> {
         let ref_schema = media_ref.and_then(schema_base);
         let mut source_kind = ClipSourceKind::Media;
         let mut title_data: Option<TitleData> = None;
+        let mut solid_color: Option<SolidColorData> = None;
         let mut clip_name = name;
 
         if track_kind == TrackKind::Video {
             if ref_schema == Some("GeneratorReference")
                 && let Some(mref) = media_ref
-                && let Some(td) = parse_resolve_otio_generator_title(mref, &clip_name)
             {
-                if let Some(first_line) = td
-                    .text
-                    .lines()
-                    .next()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    clip_name = first_line.to_string();
+                let gen_kind = mref
+                    .get("generator_kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if gen_kind.eq_ignore_ascii_case("SolidColor") {
+                    source_kind = ClipSourceKind::SolidColor;
+                    solid_color = Some(parse_otio_solid_color(mref));
+                } else if let Some(td) = parse_resolve_otio_generator_title(mref, &clip_name) {
+                    if let Some(first_line) = td
+                        .text
+                        .lines()
+                        .next()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        clip_name = first_line.to_string();
+                    }
+                    title_data = Some(td);
+                    source_kind = ClipSourceKind::Title;
                 }
-                title_data = Some(td);
-                source_kind = ClipSourceKind::Title;
             } else if ref_schema == Some("MissingReference") {
                 if has_resolve_adj_effect
                     || clip_name.eq_ignore_ascii_case("Adjustment Clip")
@@ -1170,6 +1201,7 @@ impl<'a> OtioParseCtx<'a> {
             media_path,
             media_kind: ref_info.media_kind,
             source_kind,
+            solid_color,
             active_angle: None,
             start_frame: cursor,
             end_frame: cursor + tl_dur_frames,
@@ -1183,7 +1215,7 @@ impl<'a> OtioParseCtx<'a> {
             speed_percent,
             reversed,
             speed_keyframes: Vec::new(),
-            retime_interpolation: RetimeInterpolation::Default,
+            retime_interpolation: clip_meta.retime_interpolation,
             maintain_audio_pitch: None,
             enabled: node.get("enabled").and_then(Value::as_bool).unwrap_or(true),
             audio_channel,
@@ -1197,11 +1229,13 @@ impl<'a> OtioParseCtx<'a> {
             blend_mode: clip_meta.blend_mode,
             volume_db: clip_meta.volume_db,
             volume_keyframes: clip_meta.volume_keyframes,
-            pan: 0.0,
-            pan_keyframes: Vec::new(),
-            pitch_semitones: 0.0,
+            pan: clip_meta.pan,
+            pan_keyframes: clip_meta.pan_keyframes,
+            pitch_semitones: clip_meta.pitch_semitones,
             fade_in_frames: clip_meta.fade_in_frames,
             fade_out_frames: clip_meta.fade_out_frames,
+            fade_in_curve: None,
+            fade_out_curve: None,
             lumetri_effects: Vec::new(),
             effects,
             markers: clip_markers,
@@ -1624,6 +1658,12 @@ fn parse_marker(
     let comment = node
         .get("comment")
         .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            node.pointer("/metadata/Resolve_OTIO/Note")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })
         .unwrap_or("")
         .to_string();
     let color = normalize_otio_color(node.get("color").and_then(Value::as_str).unwrap_or("BLUE"));
@@ -1670,6 +1710,10 @@ struct OtioClipMeta {
     blend_mode: BlendMode,
     volume_db: f64,
     volume_keyframes: Vec<nle_core::ScalarKeyframe>,
+    pan: f64,
+    pan_keyframes: Vec<nle_core::ScalarKeyframe>,
+    pitch_semitones: f64,
+    retime_interpolation: RetimeInterpolation,
     fade_in_frames: i64,
     fade_out_frames: i64,
     label_name: Option<String>,
@@ -1878,6 +1922,10 @@ fn parse_clip_metadata(node: &Value) -> OtioClipMeta {
         blend_mode,
         volume_db,
         volume_keyframes,
+        pan: 0.0,
+        pan_keyframes: Vec::new(),
+        pitch_semitones: 0.0,
+        retime_interpolation: RetimeInterpolation::Default,
         fade_in_frames,
         fade_out_frames,
         label_name,
@@ -2071,6 +2119,70 @@ fn apply_resolve_otio_effect(
             }
             return true;
         }
+        // Type 22: Retime and Scaling
+        22 => {
+            if let Some(arr) = params {
+                for p in arr {
+                    let pid = p
+                        .get("Parameter ID")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if pid == "retime process"
+                        && let Some(code) = p.get("Parameter Value").and_then(Value::as_u64)
+                    {
+                        clip_meta.retime_interpolation = match code {
+                            1 => RetimeInterpolation::FrameSampling,
+                            2 => RetimeInterpolation::FrameBlending,
+                            3 => RetimeInterpolation::OpticalFlow,
+                            _ => RetimeInterpolation::Default,
+                        };
+                    }
+                }
+            }
+            return true;
+        }
+        // Type 67: Fairlight Clip Pitch
+        67 => {
+            if let Some(arr) = params {
+                let mut semi = 0.0_f64;
+                let mut cents = 0.0_f64;
+                for p in arr {
+                    let pid = p
+                        .get("Parameter ID")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if let Some(v) = p.get("Parameter Value").and_then(Value::as_f64) {
+                        match pid {
+                            "semitones" | "pitch" | "audioPitchSemitones" => semi = v,
+                            "cents" | "audioPitchCents" => cents = v,
+                            _ => {}
+                        }
+                    }
+                }
+                let total = semi + cents / 100.0;
+                if total.abs() > 1e-4 {
+                    clip_meta.pitch_semitones = total.clamp(-24.0, 24.0);
+                }
+            }
+            return true;
+        }
+        // Type 72: Fairlight Clip Pan
+        72 => {
+            if let Some(arr) = params {
+                for p in arr {
+                    let pid = p
+                        .get("Parameter ID")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if pid == "pan"
+                        && let Some(v) = p.get("Parameter Value").and_then(Value::as_f64)
+                    {
+                        clip_meta.pan = v.clamp(-100.0, 100.0);
+                    }
+                }
+            }
+            return true;
+        }
         // Type 74: Adjustment Clip marker effect (empty parameters)
         74 => {
             *has_adj_effect = true;
@@ -2125,6 +2237,32 @@ fn apply_resolve_otio_effect(
     }
 
     false
+}
+
+/// Parse an OTIO `GeneratorReference.1` (`generator_kind: "SolidColor"`) into `SolidColorData`.
+fn parse_otio_solid_color(mref: &Value) -> SolidColorData {
+    if let Some(arr) = mref
+        .pointer("/parameters/color")
+        .and_then(Value::as_array)
+        .filter(|a| a.len() >= 3)
+    {
+        let nums: Vec<f64> = arr.iter().filter_map(Value::as_f64).collect();
+        if nums.len() >= 3 {
+            let to_u8 = |v: f64| -> u8 {
+                if v > 1.0 {
+                    v.clamp(0.0, 255.0).round() as u8
+                } else {
+                    (v.clamp(0.0, 1.0) * 255.0).round() as u8
+                }
+            };
+            let alpha = nums.get(3).copied().unwrap_or(1.0).clamp(0.0, 1.0);
+            return SolidColorData {
+                color_rgb: [to_u8(nums[0]), to_u8(nums[1]), to_u8(nums[2])],
+                alpha,
+            };
+        }
+    }
+    SolidColorData::default()
 }
 
 /// Parse a Resolve OTIO `GeneratorReference.1` (`generator_kind: "Rich"`) into `TitleData`.

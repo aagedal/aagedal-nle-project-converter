@@ -908,6 +908,8 @@ fn build_sequence(
             output_bus_id: None,
             extra_output_bus_ids: Vec::new(),
             send_bus_ids: Vec::new(),
+            volume_db: 0.0,
+            pan: 0.0,
             clips,
             transitions,
             markers: Vec::new(),

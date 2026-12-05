@@ -41,6 +41,8 @@ mod tests {
                 output_bus_id: None,
                 extra_output_bus_ids: Vec::new(),
                 send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
                 clips: vec![Clip {
                     id: format!("c-{id}"),
                     name: clip_name.into(),
@@ -216,6 +218,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![
                         Clip {
                             id: "c1".into(),
@@ -343,6 +347,7 @@ mod tests {
                         start_frame: 90,
                         end_frame: 110,
                         alignment: "center".into(),
+                        ..Default::default()
                     }],
                     markers: vec![],
                 }],
@@ -358,6 +363,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![Clip {
                         id: "a1".into(),
                         name: "Music.wav".into(),
@@ -684,6 +691,8 @@ mod tests {
                 output_bus_id: None,
                 extra_output_bus_ids: Vec::new(),
                 send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
                 clips: vec![Clip {
                     id: "c-after-gap".into(),
                     name: "AfterGap.mov".into(),
@@ -703,6 +712,7 @@ mod tests {
                     start_frame: 50,
                     end_frame: 75,
                     alignment: "start".into(),
+                    ..Default::default()
                 }],
                 markers: vec![],
             }],
@@ -1076,6 +1086,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![Clip {
                         id: "c50".into(),
                         name: "Clip25.mxf".into(),
@@ -1202,5 +1214,211 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_resolve_otio_pan_pitch_retime_marker_note_and_transition_type() {
+        let otio_json = r#"{
+          "OTIO_SCHEMA": "Timeline.1",
+          "name": "ResolveOtioExtras",
+          "global_start_time": {"OTIO_SCHEMA": "RationalTime.1", "rate": 25.0, "value": 0.0},
+          "tracks": {
+            "OTIO_SCHEMA": "Stack.1",
+            "name": "tracks",
+            "markers": [
+              {
+                "OTIO_SCHEMA": "Marker.2",
+                "name": "NoteMark",
+                "comment": "",
+                "color": "BLUE",
+                "marked_range": {
+                  "OTIO_SCHEMA": "TimeRange.1",
+                  "start_time": {"OTIO_SCHEMA": "RationalTime.1", "rate": 25.0, "value": 10.0},
+                  "duration": {"OTIO_SCHEMA": "RationalTime.1", "rate": 25.0, "value": 1.0}
+                },
+                "metadata": {"Resolve_OTIO": {"Note": "Check audio pitch"}}
+              }
+            ],
+            "children": [
+              {
+                "OTIO_SCHEMA": "Track.1",
+                "kind": "Video",
+                "name": "V1",
+                "children": [
+                  {
+                    "OTIO_SCHEMA": "Clip.2",
+                    "name": "SlowClip",
+                    "media_reference": {"OTIO_SCHEMA": "ExternalReference.1", "target_url": "file:///Media/A.mov"},
+                    "source_range": {
+                      "OTIO_SCHEMA": "TimeRange.1",
+                      "start_time": {"OTIO_SCHEMA": "RationalTime.1", "rate": 25.0, "value": 0.0},
+                      "duration": {"OTIO_SCHEMA": "RationalTime.1", "rate": 25.0, "value": 50.0}
+                    },
+                    "effects": [
+                      {
+                        "OTIO_SCHEMA": "Effect.1",
+                        "effect_name": "Resolve Effect",
+                        "metadata": {
+                          "Resolve_OTIO": {
+                            "Effect Name": "Retime and Scaling",
+                            "Enabled": true,
+                            "Type": 22,
+                            "Parameters": [{"Parameter ID": "retime process", "Parameter Value": 3}]
+                          }
+                        }
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "OTIO_SCHEMA": "Track.1",
+                "kind": "Audio",
+                "name": "A1",
+                "children": [
+                  {
+                    "OTIO_SCHEMA": "Clip.2",
+                    "name": "Vox",
+                    "media_reference": {"OTIO_SCHEMA": "ExternalReference.1", "target_url": "file:///Media/A.mov"},
+                    "source_range": {
+                      "OTIO_SCHEMA": "TimeRange.1",
+                      "start_time": {"OTIO_SCHEMA": "RationalTime.1", "rate": 25.0, "value": 0.0},
+                      "duration": {"OTIO_SCHEMA": "RationalTime.1", "rate": 25.0, "value": 50.0}
+                    },
+                    "effects": [
+                      {
+                        "OTIO_SCHEMA": "Effect.1",
+                        "effect_name": "Resolve Effect",
+                        "metadata": {
+                          "Resolve_OTIO": {
+                            "Effect Name": "Fairlight Clip Pan",
+                            "Enabled": true,
+                            "Type": 72,
+                            "Parameters": [{"Parameter ID": "pan", "Parameter Value": -35.0}]
+                          }
+                        }
+                      },
+                      {
+                        "OTIO_SCHEMA": "Effect.1",
+                        "effect_name": "Resolve Effect",
+                        "metadata": {
+                          "Resolve_OTIO": {
+                            "Effect Name": "Fairlight Clip Pitch",
+                            "Enabled": true,
+                            "Type": 67,
+                            "Parameters": [
+                              {"Parameter ID": "semitones", "Parameter Value": 2},
+                              {"Parameter ID": "cents", "Parameter Value": 50}
+                            ]
+                          }
+                        }
+                      }
+                    ]
+                  },
+                  {
+                    "OTIO_SCHEMA": "Transition.1",
+                    "name": "Cross Fade +3 dB",
+                    "transition_type": "Custom_Transition",
+                    "in_offset": {"OTIO_SCHEMA": "RationalTime.1", "rate": 25.0, "value": 5.0},
+                    "out_offset": {"OTIO_SCHEMA": "RationalTime.1", "rate": 25.0, "value": 5.0},
+                    "metadata": {"Resolve_OTIO": {"Transition Type": "Cross Fade +3DB"}}
+                  }
+                ]
+              }
+            ]
+          }
+        }"#;
+        let path = std::env::temp_dir().join(format!(
+            "nle_otio_resolve_extras_{}.otio",
+            std::process::id()
+        ));
+        fs::write(&path, otio_json).unwrap();
+        let proj = read_otio_file(&path).expect("read resolve otio");
+        let _ = fs::remove_file(&path);
+
+        let seq = &proj.sequences[0];
+        assert_eq!(seq.markers[0].comment, "Check audio pitch");
+        let vc = &seq.video_tracks[0].clips[0];
+        assert_eq!(vc.retime_interpolation, RetimeInterpolation::OpticalFlow);
+        assert!(vc.effects.is_empty());
+
+        let ac = &seq.audio_tracks[0].clips[0];
+        assert!((ac.pan - (-35.0)).abs() < 1e-4);
+        assert!((ac.pitch_semitones - 2.5).abs() < 1e-4);
+        assert!(ac.effects.is_empty());
+
+        let tr = &seq.audio_tracks[0].transitions[0];
+        assert_eq!(tr.effect_id, "Cross Fade +3DB");
+    }
+
+    #[test]
+    fn otio_solid_color_round_trip() {
+        let proj = Project {
+            name: "OtioSolid".into(),
+            source_format: NleFormat::OpenTimelineIo,
+            sequences: vec![Sequence {
+                id: "s1".into(),
+                name: "Main".into(),
+                kind: SequenceKind::Timeline,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                start_tc_frame: 0,
+                duration_frames: 50,
+                mark_in: None,
+                mark_out: None,
+                video_tracks: vec![Track {
+                    index: 1,
+                    kind: TrackKind::Video,
+                    name: "V1".into(),
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 0,
+                    output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
+                    clips: vec![Clip {
+                        id: "sc-1".into(),
+                        name: "Red Matte".into(),
+                        media_kind: MediaKind::Video,
+                        source_kind: ClipSourceKind::SolidColor,
+                        solid_color: Some(SolidColorData {
+                            color_rgb: [255, 32, 16],
+                            alpha: 1.0,
+                        }),
+                        start_frame: 0,
+                        end_frame: 50,
+                        source_in_frame: 0,
+                        source_out_frame: 50,
+                        source_fps: Rational::FPS_25,
+                        source_width: 1920,
+                        source_height: 1080,
+                        ..Default::default()
+                    }],
+                    transitions: Vec::new(),
+                    markers: Vec::new(),
+                }],
+                audio_tracks: Vec::new(),
+                subtitle_tracks: Vec::new(),
+                audio_buses: Vec::new(),
+                markers: Vec::new(),
+                metadata: BTreeMap::new(),
+            }],
+            ..Default::default()
+        };
+        let out = std::env::temp_dir().join(format!(
+            "nle_otio_solid_{}.otio",
+            std::process::id()
+        ));
+        write_otio_file(&proj, &out, &ConversionOptions::default()).expect("write otio");
+        let reread = read_otio_file(&out).expect("read otio");
+        let _ = std::fs::remove_file(&out);
+        let c = &reread.sequences[0].video_tracks[0].clips[0];
+        assert_eq!(c.source_kind, ClipSourceKind::SolidColor);
+        assert_eq!(c.solid_color.as_ref().unwrap().color_rgb, [255, 32, 16]);
     }
 }

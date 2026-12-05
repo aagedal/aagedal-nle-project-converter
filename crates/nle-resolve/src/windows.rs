@@ -13,6 +13,7 @@ pub const DRX_LINEAR_WINDOW_CORRECTOR_ID: u64 = 3;
 pub const DRX_CIRCLE_WINDOW_CORRECTOR_ID: u64 = 4;
 pub const DRX_POLYGON_WINDOW_CORRECTOR_ID: u64 = 5;
 pub const DRX_CURVE_WINDOW_CORRECTOR_ID: u64 = 6;
+pub const DRX_GRADIENT_WINDOW_CORRECTOR_ID: u64 = 18;
 
 // Linear Window (Corrector 3) parameter IDs
 const LIN_SOFT1: u64 = 0x0870_0009;
@@ -73,6 +74,15 @@ const CURVE_MASK: u64 = 0x88D0_0013;
 
 // Cloud Tracker per-frame 3×3 homography parameter ID (inside f6[0].f2.f4)
 const TRACKER_HOMOGRAPHY_ID: u64 = 0x8600_004F;
+
+// Gradient Window (Corrector 18) parameter IDs
+const GRAD_ENABLED: u64 = 0x08F0_0001;
+const GRAD_INVERT: u64 = 0x08F0_0002;
+const GRAD_ROTATE: u64 = 0x08F0_0003;
+const GRAD_PAN: u64 = 0x08F0_0005;
+const GRAD_TILT: u64 = 0x08F0_0006;
+const GRAD_MASK: u64 = 0x08F0_0007;
+const GRAD_SOFTNESS: u64 = 0x08F0_000B;
 
 // Magic Mask (Corrector 2) sample-point parameter ID (inside f6[0].f2.f4)
 const MAGIC_MASK_STROKES_ID: u64 = 0x8830_0036;
@@ -541,6 +551,7 @@ pub(crate) fn parse_node_windows(
             && cid != DRX_CIRCLE_WINDOW_CORRECTOR_ID
             && cid != DRX_POLYGON_WINDOW_CORRECTOR_ID
             && cid != DRX_CURVE_WINDOW_CORRECTOR_ID
+            && cid != DRX_GRADIENT_WINDOW_CORRECTOR_ID
         {
             continue;
         }
@@ -908,6 +919,56 @@ pub(crate) fn parse_node_windows(
                     feather: 0.0,
                     expansion: 0.0,
                     geometry: geom,
+                    keyframes: Vec::new(),
+                },
+                is_mask_flag: is_mask,
+                is_invert_flag: is_invert,
+            });
+        } else if cid == DRX_GRADIENT_WINDOW_CORRECTOR_ID {
+            // Gradient Power Window (Corrector 18): half-plane gradient centered at (Pan, Tilt)
+            // with angle `GRAD_ROTATE` (`-deg/180` -> `rad = val * PI`) and softness `GRAD_SOFTNESS` (px).
+            let enabled = base.varints.get(&GRAD_ENABLED).copied().unwrap_or(0) != 0;
+            if !enabled {
+                continue;
+            }
+            let is_invert = base.varints.get(&GRAD_INVERT).copied().unwrap_or(0) != 0;
+            let is_mask = base.varints.get(&GRAD_MASK).copied().unwrap_or(0) != 0;
+            let pan = base.floats.get(&GRAD_PAN).copied().unwrap_or(0.0);
+            let tilt = base.floats.get(&GRAD_TILT).copied().unwrap_or(0.0);
+            let rot_rad = base.floats.get(&GRAD_ROTATE).copied().unwrap_or(0.0) * std::f64::consts::PI;
+            let soft_px = base.floats.get(&GRAD_SOFTNESS).copied().unwrap_or(0.0).abs();
+
+            // Approximate the infinite half-plane as a large oriented quad whose bottom edge
+            // passes through `(pan, tilt)` at `rot_rad`, feathered by `soft_px`.
+            let (sin_r, cos_r) = rot_rad.sin_cos();
+            let span = (frame_w.max(frame_h) * 1.5).max(100.0);
+            let local_corners = [
+                (-span, span),
+                (span, span),
+                (span, 0.0),
+                (-span, 0.0),
+            ];
+            let mut corners = [(0.0, 0.0); 4];
+            for (i, (lx, ly)) in local_corners.into_iter().enumerate() {
+                let rx = lx * cos_r - ly * sin_r + pan;
+                let ry = lx * sin_r + ly * cos_r + tilt;
+                let (nx, ny) = px_to_norm(rx, ry, frame_w, frame_h);
+                corners[i] = (nx.clamp(-2.0, 3.0), ny.clamp(-2.0, 3.0));
+            }
+            raw_windows.push(RawResolveWindow {
+                layer: MaskLayer {
+                    name: "Gradient Window".to_string(),
+                    blend_mode: if is_mask {
+                        MaskBlendMode::Subtract
+                    } else {
+                        MaskBlendMode::Add
+                    },
+                    inverted: is_invert,
+                    enabled: true,
+                    opacity: 100.0,
+                    feather: resolve_soft_wire_to_norm(soft_px),
+                    expansion: 0.0,
+                    geometry: MaskGeometry::Quad { corners },
                     keyframes: Vec::new(),
                 },
                 is_mask_flag: is_mask,

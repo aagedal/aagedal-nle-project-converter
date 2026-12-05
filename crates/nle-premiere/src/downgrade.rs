@@ -465,20 +465,21 @@ fn find_outside_comment_or_cdata(xml: &str, from: usize, needle: &str) -> Option
 /// Find every `<Project ObjectID="1" ... Version="(\d+)"...>` match in `xml`, returning the
 /// byte spans `(val_start, val_end)` of the decimal version digits in the document.
 fn find_project_version_spans(xml: &str) -> Vec<(usize, usize)> {
-    const PREFIX: &str = "<Project ObjectID=\"1\"";
+    const PREFIX: &str = "<Project";
     let bytes = xml.as_bytes();
     let mut spans = Vec::new();
     let mut search_from = 0usize;
     while let Some(tag_start) = find_outside_comment_or_cdata(xml, search_from, PREFIX) {
         let after_prefix = tag_start + PREFIX.len();
-        // Require whitespace or '>' immediately after ObjectID="1"
         if after_prefix < bytes.len()
-            && (bytes[after_prefix].is_ascii_whitespace() || bytes[after_prefix] == b'>')
+            && bytes[after_prefix].is_ascii_whitespace()
             && let Some(gt) = find_tag_end(xml, tag_start)
         {
             let tag_end = gt + 1;
             let open_tag = &xml[tag_start..tag_end];
-            if let Some((vs, ve)) = find_numeric_attr_value_span(open_tag, "Version") {
+            if find_attr_value(open_tag, "ObjectID") == Some("1")
+                && let Some((vs, ve)) = find_numeric_attr_value_span(open_tag, "Version")
+            {
                 spans.push((tag_start + vs, tag_start + ve));
             }
             search_from = tag_end;
@@ -575,16 +576,11 @@ impl MiniElement {
     }
 }
 
-fn is_xml_tag_name_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b':')
-}
-
 fn extract_open_tag_name(tok: &str) -> Option<&str> {
     let inner = tok.strip_prefix('<')?;
     let end = inner
-        .bytes()
-        .take_while(|&b| is_xml_tag_name_byte(b))
-        .count();
+        .find(|c: char| c.is_ascii_whitespace() || matches!(c, '/' | '>'))
+        .unwrap_or(inner.len());
     if end == 0 { None } else { Some(&inner[..end]) }
 }
 
@@ -1588,6 +1584,20 @@ fn walk_production_dir(dir: &Path, state: &mut ProductionWalkState) -> NleResult
             if !nle_core::local_media_probe_allowed(&src_path) {
                 state.warnings.push(format!(
                     "Skipped symlink '{rel_display}' (target is outside allowed root directories)"
+                ));
+                continue;
+            }
+            let canon_src_root =
+                fs::canonicalize(&state.src_root).unwrap_or_else(|_| state.src_root.clone());
+            let Ok(canon_target) = fs::canonicalize(&src_path) else {
+                state.warnings.push(format!(
+                    "Skipped broken or unreadable symlink '{rel_display}'"
+                ));
+                continue;
+            };
+            if !canon_target.starts_with(&canon_src_root) {
+                state.warnings.push(format!(
+                    "Skipped symlink '{rel_display}' (resolves outside source Production directory)"
                 ));
                 continue;
             }
@@ -3128,5 +3138,24 @@ mod tests {
         assert!(downgrade_production_dir(&src, &nested_dst, Some(43)).is_err());
         assert!(!src.join("sub_should_not_exist").exists());
         let _ = fs::remove_dir_all(&src);
+    }
+
+    #[test]
+    fn downgrade_supports_reordered_project_attrs_and_unicode_tags() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<PremiereData Version="3">
+    <Project ClassID="62ad66dd-0dcd-42da-a660-6d8fbde94876" ObjectID="1" Version="45">
+        <Node><Properties><ÆØÅ_Prop>ok</ÆØÅ_Prop></Properties></Node>
+    </Project>
+    <VideoComponentParam ObjectID="10" ClassID="fe47129e-6c94-4fc0-95d5-c056a517aaf3" Version="9">
+        <Node><Properties><Café>1</Café></Properties></Node>
+        <Name>Opacity</Name>
+        <ParameterID>1</ParameterID>
+    </VideoComponentParam>
+</PremiereData>"#;
+        let res = downgrade_prproj_xml(xml, Some(43)).expect("downgrade reordered attrs + unicode");
+        assert_eq!(res.target_version, 43);
+        assert!(res.xml.contains("Version=\"43\""));
+        assert!(res.xml.contains("<Café>1</Café>"));
     }
 }

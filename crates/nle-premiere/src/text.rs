@@ -534,6 +534,7 @@ pub fn encode_premiere_formatted_text(text: &str, style: &TextStyle, is_caption:
     // 3. RunStyle table (25-field vtable matching Premiere Pro 2026)
     let font_size = style
         .font_size
+        .filter(|v| v.is_finite())
         .unwrap_or(if is_caption { 48.0 } else { 96.0 })
         .clamp(8.0, 1000.0) as f32;
     b.start_table();

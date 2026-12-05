@@ -3692,4 +3692,72 @@ mod tests {
             "start"
         );
     }
+
+    #[test]
+    fn parses_ae_adbe_aecrop_into_motion_crop_without_unmapped_effect() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<PremiereData Version="3">
+  <Project ObjectRef="1"/>
+  <Project ObjectID="1" Version="45"><RootProjectItem ObjectURef="root"/></Project>
+  <RootProjectItem ObjectUID="root"><ProjectItem><Name>CropTest</Name></ProjectItem></RootProjectItem>
+  <Sequence ObjectUID="seq-1" ObjectID="10">
+    <Name>Main</Name>
+    <TrackGroups>
+      <TrackGroup Index="0"><Second ObjectRef="11"/></TrackGroup>
+    </TrackGroups>
+  </Sequence>
+  <VideoTrackGroup ObjectID="11">
+    <FrameRect>0,0,1920,1080</FrameRect>
+    <TrackGroup><FrameRate>10160640000</FrameRate><Tracks><Track ObjectRef="12"/></Tracks></TrackGroup>
+  </VideoTrackGroup>
+  <VideoClipTrack ObjectID="12">
+    <ClipTrack><ClipItems><TrackItems><TrackItem ObjectRef="20"/></TrackItems></ClipItems></ClipTrack>
+  </VideoClipTrack>
+  <VideoClipTrackItem ObjectID="20">
+    <ClipTrackItem>
+      <TrackItem><Start>0</Start><End>508032000000</End></TrackItem>
+      <SubClip ObjectRef="21"/>
+      <ComponentOwner><Components ObjectRef="30"/></ComponentOwner>
+    </ClipTrackItem>
+  </VideoClipTrackItem>
+  <SubClip ObjectID="21"><Name>Cropped.mov</Name><Clip ObjectRef="22"/></SubClip>
+  <VideoClip ObjectID="22"><Clip><Source ObjectRef="23"/><InPoint>0</InPoint><OutPoint>508032000000</OutPoint></Clip></VideoClip>
+  <VideoMediaSource ObjectID="23"><MediaSource><Media ObjectURef="m1"/></MediaSource></VideoMediaSource>
+  <Media ObjectUID="m1"><Title>Cropped.mov</Title><FilePath>/Media/Cropped.mov</FilePath></Media>
+  <VideoComponentChain ObjectID="30">
+    <ComponentChain><Components><Component ObjectRef="31"/></Components></ComponentChain>
+  </VideoComponentChain>
+  <VideoFilterComponent ObjectID="31">
+    <Component>
+      <DisplayName>Crop</DisplayName>
+      <Params>
+        <Param ObjectRef="41"/>
+        <Param ObjectRef="42"/>
+        <Param ObjectRef="43"/>
+        <Param ObjectRef="44"/>
+        <Param ObjectRef="45"/>
+      </Params>
+    </Component>
+    <MatchName>AE.ADBE AECrop</MatchName>
+  </VideoFilterComponent>
+  <VideoComponentParam ObjectID="41"><ParameterID>1</ParameterID><Name>Left</Name><StartKeyframe>-91445760000000000,4.5,0,0,0,0,0,0</StartKeyframe></VideoComponentParam>
+  <VideoComponentParam ObjectID="42"><ParameterID>2</ParameterID><Name>Top</Name><StartKeyframe>-91445760000000000,2.0,0,0,0,0,0,0</StartKeyframe></VideoComponentParam>
+  <VideoComponentParam ObjectID="43"><ParameterID>3</ParameterID><Name>Right</Name><StartKeyframe>-91445760000000000,6.0,0,0,0,0,0,0</StartKeyframe></VideoComponentParam>
+  <VideoComponentParam ObjectID="44"><ParameterID>4</ParameterID><Name>Bottom</Name><StartKeyframe>-91445760000000000,1.5,0,0,0,0,0,0</StartKeyframe></VideoComponentParam>
+  <VideoComponentParam ObjectID="45"><ParameterID>5</ParameterID><Name>Zoom</Name><StartKeyframe>-91445760000000000,false,0,0,0,0,0,0</StartKeyframe></VideoComponentParam>
+</PremiereData>"#;
+        let path = std::env::temp_dir().join(format!(
+            "nle_pr_aecrop_{}.prproj",
+            std::process::id()
+        ));
+        std::fs::write(&path, xml).unwrap();
+        let proj = read_prproj_file(&path).expect("read aecrop prproj");
+        let _ = std::fs::remove_file(&path);
+        let clip = &proj.sequences[0].video_tracks[0].clips[0];
+        assert!((clip.motion.crop_left - 4.5).abs() < 1e-4);
+        assert!((clip.motion.crop_top - 2.0).abs() < 1e-4);
+        assert!((clip.motion.crop_right - 6.0).abs() < 1e-4);
+        assert!((clip.motion.crop_bottom - 1.5).abs() < 1e-4);
+        assert!(clip.effects.is_empty(), "AECrop should not leak as unmapped effect");
+    }
 }

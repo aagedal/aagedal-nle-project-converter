@@ -21,7 +21,7 @@ use crate::titles::{
 };
 use crate::windows::parse_resolve_ofx_and_windows_from_top;
 use nle_core::{
-    AlphaMode, BlendMode, Clip, ClipSourceKind, ColorConfig, DataLevels, EffectCategory,
+    AlphaMode, BlendMode, Clip, ClipSourceKind, DataLevels, EffectCategory,
     EffectInstance, Marker, MarkerScope, MediaAsset, MediaKind, MotionTransform, NleError,
     NleFormat, NleResult, PointKeyframe, Project, ProjectBin, ProjectReader, Rational,
     RetimeInterpolation, ScalarKeyframe, Sequence, SequenceKind, SubtitleCue, SubtitleTrack,

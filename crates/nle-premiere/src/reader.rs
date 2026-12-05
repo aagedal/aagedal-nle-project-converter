@@ -3002,6 +3002,28 @@ fn parse_clip(
                     }
                     continue;
                 }
+                // Parse Premiere Crop effect (`AE.ADBE AECrop` / `AE.ADBE Crop`) directly into
+                // canonical `MotionTransform.crop_*` when unmasked and `Zoom` (`PID=5`) is off.
+                if kind == TrackKind::Video
+                    && (lower == "ae.adbe aecrop" || lower == "ae.adbe crop")
+                {
+                    let has_masks = !crate::masks::parse_filter_masks(
+                        component,
+                        by_id,
+                        arb_hash_index,
+                        kf_ctx.in_ticks,
+                        kf_ctx.speed_factor,
+                        seq_w.max(1) as f64,
+                        seq_h.max(1) as f64,
+                    )
+                    .is_empty();
+                    if !has_masks
+                        && (is_bypassed
+                            || parse_ae_crop_component(component, by_id, &kf_ctx, &mut motion))
+                    {
+                        continue;
+                    }
+                }
                 // Parse Premiere Pitch Shifter (`AE.ADBE PitchShifter` / `Pitch Shifter`)
                 if kind == TrackKind::Audio
                     && (lower.contains("pitchshifter")
@@ -3980,6 +4002,124 @@ fn parse_motion_component(
             motion.scale_keyframes = scale_h_kfs;
         }
     }
+}
+
+/// Parse Premiere Pro's Crop effect (`AE.ADBE AECrop` / `AE.ADBE Crop`) into `MotionTransform`:
+/// `1` = Left (%), `2` = Top (%), `3` = Right (%), `4` = Bottom (%), `5` = Zoom (bool),
+/// `6` = Edge Feather. Returns `false` if `Zoom` is enabled so it falls back to effect mapping.
+fn parse_ae_crop_component(
+    component: Node<'_, '_>,
+    by_id: &HashMap<&str, Node<'_, '_>>,
+    ctx: &PremiereKeyframeCtx,
+    motion: &mut MotionTransform,
+) -> bool {
+    let Some(params) = find_descendant(component, "Params") else {
+        return true;
+    };
+    let mut left_val: Option<f64> = None;
+    let mut top_val: Option<f64> = None;
+    let mut right_val: Option<f64> = None;
+    let mut bottom_val: Option<f64> = None;
+    let mut left_kfs: Vec<ScalarKeyframe> = Vec::new();
+    let mut top_kfs: Vec<ScalarKeyframe> = Vec::new();
+    let mut right_kfs: Vec<ScalarKeyframe> = Vec::new();
+    let mut bottom_kfs: Vec<ScalarKeyframe> = Vec::new();
+
+    for pref in params.children().filter(|n| n.has_tag_name("Param")) {
+        let Some(p) = pref.attribute("ObjectRef").and_then(|id| by_id.get(id)).copied() else {
+            continue;
+        };
+        let pid = child_text(p, "ParameterID").unwrap_or_default();
+        if pid == "5" {
+            if let Some(raw) = child_text(p, "StartKeyframe")
+                && parse_keyframe_bool(&raw) == Some(true)
+            {
+                return false;
+            }
+            continue;
+        }
+        if !matches!(pid.as_str(), "1" | "2" | "3" | "4") {
+            continue;
+        }
+        if let Some(raw_kf) = child_text(p, "Keyframes").filter(|s| !s.trim().is_empty()) {
+            let mut kfs = parse_premiere_scalar_keyframes(&raw_kf, ctx);
+            for kf in &mut kfs {
+                kf.value = kf.value.clamp(0.0, 100.0);
+            }
+            if let Some(first) = kfs.first() {
+                match pid.as_str() {
+                    "1" => {
+                        left_val = Some(first.value);
+                        if kfs.len() > 1 {
+                            left_kfs = kfs;
+                        }
+                    }
+                    "2" => {
+                        top_val = Some(first.value);
+                        if kfs.len() > 1 {
+                            top_kfs = kfs;
+                        }
+                    }
+                    "3" => {
+                        right_val = Some(first.value);
+                        if kfs.len() > 1 {
+                            right_kfs = kfs;
+                        }
+                    }
+                    "4" => {
+                        bottom_val = Some(first.value);
+                        if kfs.len() > 1 {
+                            bottom_kfs = kfs;
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+        }
+        if let Some(start_raw) = child_text(p, "StartKeyframe")
+            && let Some(v) = parse_keyframe_scalar(&start_raw)
+        {
+            let v = v.clamp(0.0, 100.0);
+            match pid.as_str() {
+                "1" => left_val = Some(v),
+                "2" => top_val = Some(v),
+                "3" => right_val = Some(v),
+                "4" => bottom_val = Some(v),
+                _ => {}
+            }
+        }
+    }
+
+    if let Some(v) = left_val.filter(|v| *v > 1e-4) {
+        motion.crop_left = motion.crop_left.max(v);
+    }
+    if let Some(v) = top_val.filter(|v| *v > 1e-4) {
+        motion.crop_top = motion.crop_top.max(v);
+    }
+    if let Some(v) = right_val.filter(|v| *v > 1e-4) {
+        motion.crop_right = motion.crop_right.max(v);
+    }
+    if let Some(v) = bottom_val.filter(|v| *v > 1e-4) {
+        motion.crop_bottom = motion.crop_bottom.max(v);
+    }
+    if !left_kfs.is_empty() {
+        motion.crop_left_keyframes = left_kfs;
+        motion.has_keyframes = true;
+    }
+    if !top_kfs.is_empty() {
+        motion.crop_top_keyframes = top_kfs;
+        motion.has_keyframes = true;
+    }
+    if !right_kfs.is_empty() {
+        motion.crop_right_keyframes = right_kfs;
+        motion.has_keyframes = true;
+    }
+    if !bottom_kfs.is_empty() {
+        motion.crop_bottom_keyframes = bottom_kfs;
+        motion.has_keyframes = true;
+    }
+    true
 }
 
 /// Parse Premiere Pro's Distort -> Transform effect (`AE.ADBE Geometry2`) on Adjustment Layers

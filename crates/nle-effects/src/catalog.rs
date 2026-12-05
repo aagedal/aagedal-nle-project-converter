@@ -283,7 +283,7 @@ fn build_builtin_effect_catalog() -> Vec<EffectRule> {
         EffectRule {
             id: "pr_crop".into(),
             source_nle: NleFormat::PremierePro,
-            match_patterns: vec!["adbe crop".into()],
+            match_patterns: vec!["adbe crop".into(), "adbe aecrop".into()],
             source_display_name: "Crop".into(),
             category: EffectCategory::Transform,
             fidelity: MappingFidelity::AskUserSuggested,

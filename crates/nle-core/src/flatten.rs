@@ -60,6 +60,8 @@ pub fn flatten_nested_and_multicam_clips(project: &mut Project) -> FlattenSummar
         // Only flatten regular timelines (or helper sequences if no regular timelines exist).
         let seq_name = seq.name.clone();
         let seq_fps = seq.frame_rate;
+        let seq_w = seq.width;
+        let seq_h = seq.height;
 
         let mut remaining_budget = MAX_FLATTENED_CLIPS_PER_SEQUENCE;
 
@@ -69,6 +71,8 @@ pub fn flatten_nested_and_multicam_clips(project: &mut Project) -> FlattenSummar
             &seq.id,
             &seq_name,
             seq_fps,
+            seq_w,
+            seq_h,
             &seq_snapshot,
             &mut flattened_target_ids,
             &mut next_id_counter,
@@ -81,6 +85,8 @@ pub fn flatten_nested_and_multicam_clips(project: &mut Project) -> FlattenSummar
             &seq.id,
             &seq_name,
             seq_fps,
+            seq_w,
+            seq_h,
             &seq_snapshot,
             &mut flattened_target_ids,
             &mut next_id_counter,
@@ -147,6 +153,8 @@ fn flatten_track_set(
     parent_seq_id: &str,
     parent_seq_name: &str,
     parent_fps: Rational,
+    parent_width: u32,
+    parent_height: u32,
     seq_snapshot: &HashMap<String, Sequence>,
     flattened_target_ids: &mut HashSet<String>,
     next_id_counter: &mut usize,
@@ -173,6 +181,8 @@ fn flatten_track_set(
                 &clip,
                 kind,
                 parent_fps,
+                parent_width,
+                parent_height,
                 seq_snapshot,
                 &mut visited,
                 0,
@@ -278,6 +288,8 @@ fn expand_container_clip(
     outer: &Clip,
     kind: TrackKind,
     parent_fps: Rational,
+    parent_width: u32,
+    parent_height: u32,
     seq_snapshot: &HashMap<String, Sequence>,
     visited: &mut HashSet<String>,
     depth: usize,
@@ -531,19 +543,43 @@ fn expand_container_clip(
                 inner_motion
             } else {
                 let mut m = inner_motion;
+                let inner_opaque_kfs = m.has_keyframes && !m.has_explicit_keyframes();
+                let outer_opaque_kfs =
+                    outer_motion.has_keyframes && !outer_motion.has_explicit_keyframes();
                 let inner_base_scale = m.scale;
+                let inner_base_scale_y = m.scale_y.unwrap_or(inner_base_scale);
                 let sx_mul = outer_motion.scale / 100.0;
                 let sy_mul = outer_motion.scale_y.unwrap_or(outer_motion.scale) / 100.0;
                 let (sin_o, cos_o) = outer_motion.rotation.to_radians().sin_cos();
                 let sx_signed = if outer_motion.flip_h { -sx_mul } else { sx_mul };
                 let sy_signed = if outer_motion.flip_v { -sy_mul } else { sy_mul };
-                let xform_pos = |ix: f64, iy: f64| -> (f64, f64) {
-                    let sx = ix * sx_signed;
-                    let sy = iy * sy_signed;
+                let frame_w = if parent_width > 0 {
+                    parent_width as f64
+                } else if target_seq.width > 0 {
+                    target_seq.width as f64
+                } else {
+                    1920.0
+                };
+                let frame_h = if parent_height > 0 {
+                    parent_height as f64
+                } else if target_seq.height > 0 {
+                    target_seq.height as f64
+                } else {
+                    1080.0
+                };
+                // Canonical position is +X right, +Y up with CW-positive rotation.
+                // Rotate in isotropic pixel space before re-normalizing to frame dimensions.
+                let rotate_scaled = |ix: f64, iy: f64| -> (f64, f64) {
+                    let px = ix * sx_signed * frame_w;
+                    let py = iy * sy_signed * frame_h;
                     (
-                        sx * cos_o - sy * sin_o + outer_motion.position_x,
-                        sx * sin_o + sy * cos_o + outer_motion.position_y,
+                        (px * cos_o + py * sin_o) / frame_w,
+                        (-px * sin_o + py * cos_o) / frame_h,
                     )
+                };
+                let xform_pos = |ix: f64, iy: f64| -> (f64, f64) {
+                    let (rx, ry) = rotate_scaled(ix, iy);
+                    (rx + outer_motion.position_x, ry + outer_motion.position_y)
                 };
 
                 m.scale *= sx_mul;
@@ -552,7 +588,13 @@ fn expand_container_clip(
                 } else if (sx_mul - sy_mul).abs() > 1e-4 {
                     m.scale_y = Some(inner_base_scale * sy_mul);
                 }
-                if !m.scale_keyframes.is_empty() {
+                if !m.scale_keyframes.is_empty() && !outer_motion.scale_keyframes.is_empty() {
+                    m.scale_keyframes = combine_scalar_curves(
+                        &m.scale_keyframes,
+                        &outer_motion.scale_keyframes,
+                        |a, b| a * (b / 100.0),
+                    );
+                } else if !m.scale_keyframes.is_empty() {
                     for kf in &mut m.scale_keyframes {
                         kf.value *= sx_mul;
                     }
@@ -567,12 +609,18 @@ fn expand_container_clip(
                         })
                         .collect();
                 }
-                if !m.scale_y_keyframes.is_empty() {
+                if !m.scale_y_keyframes.is_empty() && !outer_motion.scale_y_keyframes.is_empty() {
+                    m.scale_y_keyframes = combine_scalar_curves(
+                        &m.scale_y_keyframes,
+                        &outer_motion.scale_y_keyframes,
+                        |a, b| a * (b / 100.0),
+                    );
+                } else if !m.scale_y_keyframes.is_empty() {
                     for kf in &mut m.scale_y_keyframes {
                         kf.value *= sy_mul;
                     }
                 } else if !outer_motion.scale_y_keyframes.is_empty() {
-                    let inner_sy = m.scale_y.unwrap_or(inner_base_scale) / 100.0;
+                    let inner_sy = inner_base_scale_y / 100.0;
                     m.scale_y_keyframes = outer_motion
                         .scale_y_keyframes
                         .iter()
@@ -583,17 +631,23 @@ fn expand_container_clip(
                         .collect();
                 }
                 let (base_px, base_py) = (m.position_x, m.position_y);
-                if !m.position_keyframes.is_empty() {
+                if !m.position_keyframes.is_empty() && !outer_motion.position_keyframes.is_empty() {
+                    m.position_keyframes = combine_point_curves(
+                        &m.position_keyframes,
+                        &outer_motion.position_keyframes,
+                        |(ix, iy), (ox, oy)| {
+                            let (rx, ry) = rotate_scaled(ix, iy);
+                            (rx + ox, ry + oy)
+                        },
+                    );
+                } else if !m.position_keyframes.is_empty() {
                     for kf in &mut m.position_keyframes {
                         let (nx, ny) = xform_pos(kf.x, kf.y);
                         kf.x = nx;
                         kf.y = ny;
                     }
                 } else if !outer_motion.position_keyframes.is_empty() {
-                    let sx = base_px * sx_signed;
-                    let sy = base_py * sy_signed;
-                    let rx = sx * cos_o - sy * sin_o;
-                    let ry = sx * sin_o + sy * cos_o;
+                    let (rx, ry) = rotate_scaled(base_px, base_py);
                     m.position_keyframes = outer_motion
                         .position_keyframes
                         .iter()
@@ -608,7 +662,13 @@ fn expand_container_clip(
                 m.position_x = nx;
                 m.position_y = ny;
 
-                if !m.rotation_keyframes.is_empty() {
+                if !m.rotation_keyframes.is_empty() && !outer_motion.rotation_keyframes.is_empty() {
+                    m.rotation_keyframes = combine_scalar_curves(
+                        &m.rotation_keyframes,
+                        &outer_motion.rotation_keyframes,
+                        |a, b| a + b,
+                    );
+                } else if !m.rotation_keyframes.is_empty() {
                     for kf in &mut m.rotation_keyframes {
                         kf.value += outer_motion.rotation;
                     }
@@ -624,6 +684,51 @@ fn expand_container_clip(
                         .collect();
                 }
                 m.rotation += outer_motion.rotation;
+                let combine_crop_kfs = |inner_kfs: &mut Vec<crate::ScalarKeyframe>,
+                                        inner_val: f64,
+                                        outer_kfs: &[crate::ScalarKeyframe],
+                                        outer_val: f64| {
+                    if !inner_kfs.is_empty() && !outer_kfs.is_empty() {
+                        *inner_kfs =
+                            combine_scalar_curves(inner_kfs, outer_kfs, |a, b| a.max(b));
+                    } else if !inner_kfs.is_empty() && outer_val > 1e-4 {
+                        for kf in inner_kfs.iter_mut() {
+                            kf.value = kf.value.max(outer_val);
+                        }
+                    } else if inner_kfs.is_empty() && !outer_kfs.is_empty() {
+                        *inner_kfs = outer_kfs
+                            .iter()
+                            .map(|kf| crate::ScalarKeyframe {
+                                time_sec: kf.time_sec,
+                                value: inner_val.max(kf.value),
+                            })
+                            .collect();
+                    }
+                };
+                combine_crop_kfs(
+                    &mut m.crop_left_keyframes,
+                    m.crop_left,
+                    &outer_motion.crop_left_keyframes,
+                    outer_motion.crop_left,
+                );
+                combine_crop_kfs(
+                    &mut m.crop_right_keyframes,
+                    m.crop_right,
+                    &outer_motion.crop_right_keyframes,
+                    outer_motion.crop_right,
+                );
+                combine_crop_kfs(
+                    &mut m.crop_top_keyframes,
+                    m.crop_top,
+                    &outer_motion.crop_top_keyframes,
+                    outer_motion.crop_top,
+                );
+                combine_crop_kfs(
+                    &mut m.crop_bottom_keyframes,
+                    m.crop_bottom,
+                    &outer_motion.crop_bottom_keyframes,
+                    outer_motion.crop_bottom,
+                );
                 m.crop_left = m.crop_left.max(outer_motion.crop_left);
                 m.crop_right = m.crop_right.max(outer_motion.crop_right);
                 m.crop_top = m.crop_top.max(outer_motion.crop_top);
@@ -678,9 +783,13 @@ fn expand_container_clip(
                     m.anchor_x = outer_motion.anchor_x;
                     m.anchor_y = outer_motion.anchor_y;
                 }
+                if m.anchor_keyframes.is_empty() && !outer_motion.anchor_keyframes.is_empty() {
+                    m.anchor_keyframes = outer_motion.anchor_keyframes.clone();
+                }
                 m.flip_h ^= outer_motion.flip_h;
                 m.flip_v ^= outer_motion.flip_v;
-                m.has_keyframes = m.has_any_keyframes();
+                m.has_keyframes =
+                    m.has_explicit_keyframes() || inner_opaque_kfs || outer_opaque_kfs;
                 m
             };
 
@@ -877,6 +986,7 @@ fn expand_container_clip(
             }
             let total_static_vol_offset = inner_track_vol_db + outer.volume_db;
             let total_static_pan_offset = inner_track_pan + outer.pan;
+            let mut inner_opacity_eff = inner.opacity;
             let mut inner_vol_eff = inner.volume_db + inner_track_vol_db;
             let mut inner_pan_eff = inner.pan + inner_track_pan;
 
@@ -890,6 +1000,7 @@ fn expand_container_clip(
             if is_freeze {
                 if !flat.opacity_keyframes.is_empty() {
                     let v = eval_scalar_at(&flat.opacity_keyframes, inner_t_start);
+                    inner_opacity_eff = v;
                     flat.opacity = (v * (outer.opacity / 100.0)).clamp(0.0, 100.0);
                     flat.opacity_keyframes.clear();
                 }
@@ -915,8 +1026,9 @@ fn expand_container_clip(
                     outer.reversed,
                 );
                 if flat.opacity_keyframes.len() == 1 {
-                    flat.opacity = (flat.opacity_keyframes[0].value * (outer.opacity / 100.0))
-                        .clamp(0.0, 100.0);
+                    inner_opacity_eff = flat.opacity_keyframes[0].value;
+                    flat.opacity =
+                        (inner_opacity_eff * (outer.opacity / 100.0)).clamp(0.0, 100.0);
                     flat.opacity_keyframes.clear();
                 }
                 remap_scalar_keyframes(
@@ -952,7 +1064,7 @@ fn expand_container_clip(
             }
             if !outer_op_kfs.is_empty() {
                 if flat.opacity_keyframes.is_empty() {
-                    let factor = flat.opacity / (outer.opacity.max(1e-4));
+                    let factor = (inner_opacity_eff / 100.0).clamp(0.0, 1.0);
                     flat.opacity_keyframes = outer_op_kfs
                         .into_iter()
                         .map(|kf| crate::ScalarKeyframe {
@@ -966,6 +1078,12 @@ fn expand_container_clip(
                         &outer_op_kfs,
                         |a, b| ((a / 100.0) * (b / 100.0) * 100.0).clamp(0.0, 100.0),
                     );
+                }
+                if flat.opacity_keyframes.len() == 1 {
+                    flat.opacity = flat.opacity_keyframes[0].value;
+                    flat.opacity_keyframes.clear();
+                } else if let Some(first) = flat.opacity_keyframes.first() {
+                    flat.opacity = first.value;
                 }
             } else if !flat.opacity_keyframes.is_empty() && (outer.opacity - 100.0).abs() > 1e-4 {
                 let factor = outer.opacity / 100.0;
@@ -1105,6 +1223,8 @@ fn expand_container_clip(
                     &flat,
                     kind,
                     parent_fps,
+                    parent_width,
+                    parent_height,
                     seq_snapshot,
                     visited,
                     depth + 1,
@@ -1193,6 +1313,7 @@ fn remap_motion_keyframes(
     speed: f64,
     reversed: bool,
 ) {
+    let had_opaque_kfs = motion.has_keyframes && !motion.has_explicit_keyframes();
     remap_point_keyframes(&mut motion.position_keyframes, t_start, t_end, speed, reversed);
     if motion.position_keyframes.len() == 1 {
         motion.position_x = motion.position_keyframes[0].x;
@@ -1240,7 +1361,7 @@ fn remap_motion_keyframes(
         motion.crop_bottom = motion.crop_bottom_keyframes[0].value;
         motion.crop_bottom_keyframes.clear();
     }
-    motion.has_keyframes = motion.has_any_keyframes();
+    motion.has_keyframes = motion.has_explicit_keyframes() || had_opaque_kfs;
 }
 
 fn freeze_motion_at(motion: &mut crate::MotionTransform, t: f64) {
@@ -1343,6 +1464,37 @@ fn combine_scalar_curves(
         .map(|t| crate::ScalarKeyframe {
             time_sec: t,
             value: combine(eval_scalar_at(&sa, t), eval_scalar_at(&sb, t)),
+        })
+        .collect()
+}
+
+fn combine_point_curves(
+    a: &[crate::PointKeyframe],
+    b: &[crate::PointKeyframe],
+    combine: impl Fn((f64, f64), (f64, f64)) -> (f64, f64),
+) -> Vec<crate::PointKeyframe> {
+    let mut sa = a.to_vec();
+    sa.sort_by(|x, y| x.time_sec.total_cmp(&y.time_sec));
+    let mut sb = b.to_vec();
+    sb.sort_by(|x, y| x.time_sec.total_cmp(&y.time_sec));
+    let mut times: Vec<f64> = sa
+        .iter()
+        .chain(sb.iter())
+        .map(|k| k.time_sec)
+        .filter(|t| t.is_finite())
+        .collect();
+    times.sort_by(|x, y| x.total_cmp(y));
+    let mut deduped: Vec<f64> = Vec::with_capacity(times.len());
+    for t in times {
+        if deduped.last().is_none_or(|&prev| (t - prev).abs() > 1e-4) {
+            deduped.push(t);
+        }
+    }
+    deduped
+        .into_iter()
+        .map(|t| {
+            let (x, y) = combine(eval_point_at(&sa, t), eval_point_at(&sb, t));
+            crate::PointKeyframe { time_sec: t, x, y }
         })
         .collect()
 }
@@ -2656,5 +2808,157 @@ mod tests {
         // Outer 30f fade_out beat inner 10f fade_out and propagated outer curve
         assert_eq!(fv.fade_out_frames, 30);
         assert_eq!(fv.fade_out_curve, Some([0.6, 0.4]));
+    }
+
+    #[test]
+    fn flatten_fixes_opacity_fade_in_cw_rotation_scale_y_kfs_and_sticky_has_keyframes() {
+        let fps = Rational::FPS_25;
+
+        let mut inner_clip = make_media_clip("c1", "Clip 1", "/media/c1.mov", 0, 100, 0, 100);
+        inner_clip.opacity = 80.0;
+        inner_clip.motion.position_x = 0.25; // +480 px right on 1920x1080
+        inner_clip.motion.position_y = 0.0;
+        inner_clip.motion.scale = 100.0;
+        inner_clip.motion.scale_y = Some(50.0);
+        // Keyframes only before trim start (will collapse to static when outer starts at frame 25 = 1.0s)
+        inner_clip.motion.has_keyframes = true;
+        inner_clip.motion.rotation_keyframes = vec![
+            crate::ScalarKeyframe {
+                time_sec: 0.0,
+                value: 0.0,
+            },
+            crate::ScalarKeyframe {
+                time_sec: 0.5,
+                value: 10.0,
+            },
+        ];
+
+        let comp_seq = Sequence {
+            id: "comp-fix".into(),
+            name: "Comp Fix".into(),
+            kind: SequenceKind::CompoundClip,
+            width: 1920,
+            height: 1080,
+            frame_rate: fps,
+            duration_frames: 100,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![make_track(1, "V1", TrackKind::Video, vec![inner_clip])],
+            audio_tracks: Vec::new(),
+            subtitle_tracks: Vec::new(),
+            audio_buses: Vec::new(),
+            markers: Vec::new(),
+            metadata: BTreeMap::new(),
+        };
+
+        let mut outer = make_media_clip("outer-fix", "Outer", "", 0, 50, 25, 75);
+        outer.source_kind = ClipSourceKind::CompoundClip;
+        outer.media_id = "comp-fix".into();
+        // Fade-in from 0% -> 100% with outer.opacity == 0.0 (as Premiere sets it)
+        outer.opacity = 0.0;
+        outer.opacity_keyframes = vec![
+            crate::ScalarKeyframe {
+                time_sec: 0.0,
+                value: 0.0,
+            },
+            crate::ScalarKeyframe {
+                time_sec: 1.0,
+                value: 100.0,
+            },
+        ];
+        // CW +90 deg rotation, scale_y = 200% with keyframes 200% -> 300%, and outer crop keyframes
+        outer.motion.rotation = 90.0;
+        outer.motion.scale = 100.0;
+        outer.motion.scale_y = Some(200.0);
+        outer.motion.scale_y_keyframes = vec![
+            crate::ScalarKeyframe {
+                time_sec: 0.0,
+                value: 200.0,
+            },
+            crate::ScalarKeyframe {
+                time_sec: 2.0,
+                value: 300.0,
+            },
+        ];
+        outer.motion.crop_left_keyframes = vec![
+            crate::ScalarKeyframe {
+                time_sec: 0.0,
+                value: 5.0,
+            },
+            crate::ScalarKeyframe {
+                time_sec: 2.0,
+                value: 15.0,
+            },
+        ];
+
+        let main_seq = Sequence {
+            id: "main-fix".into(),
+            name: "Main Fix".into(),
+            kind: SequenceKind::Timeline,
+            width: 1920,
+            height: 1080,
+            frame_rate: fps,
+            duration_frames: 50,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![make_track(1, "V1", TrackKind::Video, vec![outer])],
+            audio_tracks: Vec::new(),
+            subtitle_tracks: Vec::new(),
+            audio_buses: Vec::new(),
+            markers: Vec::new(),
+            metadata: BTreeMap::new(),
+        };
+
+        let mut proj = Project {
+            sequences: vec![comp_seq, main_seq],
+            ..Default::default()
+        };
+        flatten_nested_and_multicam_clips(&mut proj);
+        let main = proj.sequences.iter().find(|s| s.id == "main-fix").unwrap();
+        let flat = &main.video_tracks[0].clips[0];
+
+        // 1. Outer opacity fade-in starting at 0% must scale by inner opacity (80%), NOT wipe to 0%.
+        assert_eq!(flat.opacity_keyframes.len(), 2);
+        assert!(flat.opacity_keyframes[0].value.abs() < 1e-4);
+        assert!((flat.opacity_keyframes[1].value - 80.0).abs() < 1e-4);
+
+        // 2. +90° CW rotation in +X right, +Y up on 1920x1080 maps (+480px, 0) -> (0, -480px) = (0, -480/1080).
+        assert!(flat.motion.position_x.abs() < 1e-4);
+        assert!(
+            (flat.motion.position_y - (-480.0 / 1080.0)).abs() < 1e-4,
+            "expected CW aspect-corrected position_y=-0.4444, got {}",
+            flat.motion.position_y
+        );
+
+        // 3. scale_y_keyframes scaled by inner_base_scale_y (50%) once -> [100%, 150%], not double-scaled [200%, 300%].
+        assert_eq!(flat.motion.scale_y_keyframes.len(), 2);
+        assert!((flat.motion.scale_y_keyframes[0].value - 100.0).abs() < 1e-4);
+        assert!((flat.motion.scale_y_keyframes[1].value - 150.0).abs() < 1e-4);
+
+        // 4. Outer crop_left_keyframes propagated onto composed motion.
+        assert_eq!(flat.motion.crop_left_keyframes.len(), 2);
+        assert!((flat.motion.crop_left_keyframes[1].value - 15.0).abs() < 1e-4);
+
+        // 5. Sticky has_keyframes clears when all explicit keyframes collapse after trim.
+        let mut trimmed_only = crate::MotionTransform {
+            has_keyframes: true,
+            rotation_keyframes: vec![
+                crate::ScalarKeyframe {
+                    time_sec: 0.0,
+                    value: 0.0,
+                },
+                crate::ScalarKeyframe {
+                    time_sec: 0.5,
+                    value: 15.0,
+                },
+            ],
+            ..Default::default()
+        };
+        remap_motion_keyframes(&mut trimmed_only, 1.0, 2.0, 1.0, false);
+        assert!(trimmed_only.rotation_keyframes.is_empty());
+        assert!(!trimmed_only.has_keyframes);
+        assert!((trimmed_only.rotation - 15.0).abs() < 1e-4);
     }
 }

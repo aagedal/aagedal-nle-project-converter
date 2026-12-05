@@ -429,6 +429,60 @@ fn build_builtin_effect_catalog() -> Vec<EffectRule> {
             ],
         },
         EffectRule {
+            id: "pr_zoom_blur_transition".into(),
+            source_nle: NleFormat::PremierePro,
+            match_patterns: vec!["impact_zoom_blur".into(), "zoom blur".into()],
+            source_display_name: "Zoom Blur".into(),
+            category: EffectCategory::Transition,
+            fidelity: MappingFidelity::AskUserSuggested,
+            notes: "Premiere Pro 2026 Film Impact Zoom Blur transition.".into(),
+            targets: vec![
+                TargetEffectOption {
+                    id: "resolve.transition.zoom_blur".into(),
+                    display_name: "Video Transitions → Zoom Blur (Fusion)".into(),
+                    target_nle: NleFormat::DaVinciResolve,
+                    category: EffectCategory::Transition,
+                    studio_only: false,
+                    notes: "Closest DaVinci Resolve Fusion transition equivalent.".into(),
+                },
+                TargetEffectOption {
+                    id: "fcp.cross_zoom".into(),
+                    display_name: "Transitions → Blurs → Cross Zoom".into(),
+                    target_nle: NleFormat::FinalCutPro,
+                    category: EffectCategory::Transition,
+                    studio_only: false,
+                    notes: "Closest Final Cut Pro zoom blur transition.".into(),
+                },
+            ],
+        },
+        EffectRule {
+            id: "pr_lens_blur_transition".into(),
+            source_nle: NleFormat::PremierePro,
+            match_patterns: vec!["impact_lens_blur".into(), "lens blur".into()],
+            source_display_name: "Lens Blur".into(),
+            category: EffectCategory::Transition,
+            fidelity: MappingFidelity::AskUserSuggested,
+            notes: "Premiere Pro 2026 Film Impact Lens Blur transition.".into(),
+            targets: vec![
+                TargetEffectOption {
+                    id: "resolve.transition.blur_dissolve".into(),
+                    display_name: "Video Transitions → Blur Dissolve".into(),
+                    target_nle: NleFormat::DaVinciResolve,
+                    category: EffectCategory::Transition,
+                    studio_only: false,
+                    notes: "Closest DaVinci Resolve blur dissolve transition.".into(),
+                },
+                TargetEffectOption {
+                    id: "fcp.blur".into(),
+                    display_name: "Transitions → Blurs → Focus / Cross Blur".into(),
+                    target_nle: NleFormat::FinalCutPro,
+                    category: EffectCategory::Transition,
+                    studio_only: false,
+                    notes: "Closest Final Cut Pro optical blur transition.".into(),
+                },
+            ],
+        },
+        EffectRule {
             id: "pr_tint_bw".into(),
             source_nle: NleFormat::PremierePro,
             match_patterns: vec!["adbe tint".into(), "black & white".into(), "black and white".into()],
@@ -926,6 +980,33 @@ fn build_builtin_effect_catalog() -> Vec<EffectRule> {
                     category: EffectCategory::Audio,
                     studio_only: false,
                     notes: "Premiere Pro AI dialogue cleanup.".into(),
+                },
+            ],
+        },
+        EffectRule {
+            id: "fcp_eq".into(),
+            source_nle: NleFormat::FinalCutPro,
+            match_patterns: vec!["fcp.eq".into()],
+            source_display_name: "Channel EQ (FCP)".into(),
+            category: EffectCategory::Audio,
+            fidelity: MappingFidelity::AskUserSuggested,
+            notes: "Built-in Final Cut Pro Equalization preset / 10-band EQ.".into(),
+            targets: vec![
+                TargetEffectOption {
+                    id: "resolve.fairlight.eq".into(),
+                    display_name: "Fairlight → Track / Clip Equalizer".into(),
+                    target_nle: NleFormat::DaVinciResolve,
+                    category: EffectCategory::Audio,
+                    studio_only: false,
+                    notes: "Rebuilt using Fairlight 6-band Parametric EQ.".into(),
+                },
+                TargetEffectOption {
+                    id: "premiere.parametric_eq".into(),
+                    display_name: "Audio Effects → Parametric Equalizer".into(),
+                    target_nle: NleFormat::PremierePro,
+                    category: EffectCategory::Audio,
+                    studio_only: false,
+                    notes: "Rebuilt using Premiere Pro Parametric Equalizer.".into(),
                 },
             ],
         },
@@ -1547,4 +1628,385 @@ pub fn find_catalog_rule_for_source<'a>(
                     .any(|pat| m_lower.contains(pat) || d_lower.contains(pat))
             })
         })
+}
+
+/// Summary of a known built-in effect or transition for a specific NLE, used by searchable
+/// mapping browsers in Settings so users can pick overrides without memorizing match names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnownNleItem {
+    pub display_name: String,
+    pub match_pattern: String,
+    pub kind_label: String,
+    pub builtin_target: Option<String>,
+}
+
+fn effect_category_label(cat: EffectCategory) -> &'static str {
+    match cat {
+        EffectCategory::Transform => "Transform",
+        EffectCategory::Color => "Color",
+        EffectCategory::Blur => "Blur",
+        EffectCategory::Keying => "Keying",
+        EffectCategory::Stabilization => "Stabilization",
+        EffectCategory::Distort => "Distort",
+        EffectCategory::Stylize => "Stylize",
+        EffectCategory::Transition => "Transition",
+        EffectCategory::Audio => "Audio",
+        EffectCategory::Title => "Title",
+        EffectCategory::Plugin => "Plugin",
+        EffectCategory::Other => "Effect",
+    }
+}
+
+fn builtin_transition_target(
+    display_name: &str,
+    match_pattern: &str,
+    is_audio: bool,
+    target_nle: NleFormat,
+) -> Option<String> {
+    let lower = format!("{display_name} {match_pattern}").to_ascii_lowercase();
+    if is_audio {
+        return Some(
+            match target_nle {
+                NleFormat::DaVinciResolve => {
+                    if lower.contains("exponential") || lower.contains("-3") {
+                        "Cross Fade -3DB"
+                    } else if lower.contains("constant gain")
+                        || lower.contains("custom fade")
+                        || lower.contains("0db")
+                        || lower.contains("0 db")
+                    {
+                        "Cross Fade 0DB"
+                    } else {
+                        "Cross Fade +3DB"
+                    }
+                }
+                NleFormat::PremierePro => {
+                    if lower.contains("exponential") || lower.contains("-3") {
+                        "Exponential Fade"
+                    } else if lower.contains("constant gain")
+                        || lower.contains("0db")
+                        || lower.contains("0 db")
+                    {
+                        "Constant Gain"
+                    } else {
+                        "Constant Power"
+                    }
+                }
+                NleFormat::FinalCutPro => "Audio Crossfade",
+                _ => "Crossfade",
+            }
+            .to_string(),
+        );
+    }
+
+    if lower.contains("whip") {
+        return None;
+    }
+    if lower.contains("zoom blur") || lower.contains("cross zoom") {
+        return match target_nle {
+            NleFormat::DaVinciResolve => Some("Zoom Blur (Fusion)".into()),
+            NleFormat::FinalCutPro => Some("Cross Zoom".into()),
+            NleFormat::PremierePro => Some("Zoom Blur".into()),
+            _ => None,
+        };
+    }
+    if lower.contains("lens blur") || lower.contains("blur dissolve") || lower.contains("focus") {
+        return match target_nle {
+            NleFormat::DaVinciResolve => Some("Blur Dissolve".into()),
+            NleFormat::FinalCutPro => Some("Focus / Cross Blur".into()),
+            NleFormat::PremierePro => Some("Lens Blur".into()),
+            _ => None,
+        };
+    }
+    if lower.contains("morph cut")
+        || lower.contains("smooth cut")
+        || lower.contains("flow")
+        || lower.contains("fluidmorph")
+    {
+        return match target_nle {
+            NleFormat::DaVinciResolve => Some("Smooth Cut".into()),
+            NleFormat::PremierePro => Some("Morph Cut".into()),
+            NleFormat::FinalCutPro => Some("Flow".into()),
+            _ => Some("Cross Dissolve".into()),
+        };
+    }
+    if lower.contains("dip")
+        || lower.contains("fade to color")
+        || lower.contains("blur_to_color")
+        || lower.contains("black fade")
+        || lower.contains("white fade")
+    {
+        return match target_nle {
+            NleFormat::DaVinciResolve => Some("Dip To Color Dissolve".into()),
+            NleFormat::PremierePro => Some(if lower.contains("white") {
+                "Dip to White".into()
+            } else {
+                "Dip to Black".into()
+            }),
+            NleFormat::FinalCutPro => Some("Fade To Color".into()),
+            _ => Some("Dip to Color".into()),
+        };
+    }
+    if lower.contains("non-additive") || lower.contains("non additive") {
+        return match target_nle {
+            NleFormat::DaVinciResolve => Some("Non-Additive Dissolve".into()),
+            NleFormat::PremierePro => Some("Non-Additive Dissolve".into()),
+            NleFormat::FinalCutPro => Some("Cross Dissolve".into()),
+            _ => Some("Non-Additive Dissolve".into()),
+        };
+    }
+    if lower.contains("additive") {
+        return match target_nle {
+            NleFormat::DaVinciResolve => Some("Additive Dissolve".into()),
+            NleFormat::PremierePro => Some("Additive Dissolve".into()),
+            NleFormat::FinalCutPro => Some("Cross Dissolve".into()),
+            _ => Some("Additive Dissolve".into()),
+        };
+    }
+    if lower.contains("wipe") || lower.contains("luma") {
+        return match target_nle {
+            NleFormat::DaVinciResolve => Some("Edge Wipe".into()),
+            NleFormat::PremierePro => Some("Wipe".into()),
+            NleFormat::FinalCutPro => Some("Wipe".into()),
+            _ => Some("Wipe".into()),
+        };
+    }
+    if lower.contains("push") {
+        return Some("Push".into());
+    }
+    if lower.contains("slide") {
+        return Some("Slide".into());
+    }
+    if lower.contains("dissolve") || lower.contains("mix") {
+        return Some("Cross Dissolve".into());
+    }
+    None
+}
+
+/// Return a searchable list of known built-in transitions or effects for `source_nle`,
+/// annotated with their built-in default mapping into `target_nle`.
+pub fn known_items_for_nle(
+    source_nle: NleFormat,
+    target_nle: NleFormat,
+    is_transition: bool,
+) -> Vec<KnownNleItem> {
+    if is_transition {
+        let raw: &[(&str, &str, bool)] = match source_nle {
+            NleFormat::PremierePro => &[
+                ("Cross Dissolve", "AE.AE_Impact_Dissolve", false),
+                ("Cross Dissolve (Classic)", "AE.ADBE Cross Dissolve", false),
+                ("Dip to Black", "AE.ADBE Dip to Black", false),
+                ("Dip to White", "AE.ADBE Dip to White", false),
+                ("Dip to Color", "AE.AE_Impact_Blur_To_Color", false),
+                ("Film Dissolve", "AE.ADBE Film Dissolve", false),
+                ("Additive Dissolve", "AE.ADBE Additive Dissolve", false),
+                ("Non-Additive Dissolve", "AE.ADBE Non-Additive Dissolve", false),
+                ("Morph Cut", "AE.ADBE Morph Cut", false),
+                ("Push", "AE.AE_Impact_Push", false),
+                ("Slide", "AE.ADBE Slide", false),
+                ("Linear Wipe", "AE.AE_Impact_Linear_Wipe", false),
+                ("Radial Wipe", "AE.Impact_Radial_Wipe", false),
+                ("Wipe (Classic)", "AE.ADBE Wipe", false),
+                ("Whip", "AE.Impact_Whip", false),
+                ("Zoom Blur", "AE.AE_Impact_Zoom_Blur", false),
+                ("Lens Blur", "AE.AE_Impact_Lens_Blur", false),
+                ("Constant Power", "Constant Power", true),
+                ("Constant Gain", "Constant Gain", true),
+                ("Exponential Fade", "Exponential Fade", true),
+                ("Custom Fade", "Custom Fade", true),
+            ],
+            NleFormat::DaVinciResolve => &[
+                ("Cross Dissolve", "Cross Dissolve", false),
+                ("Additive Dissolve", "Additive Dissolve", false),
+                ("Non-Additive Dissolve", "Non-Additive Dissolve", false),
+                ("Dip To Color Dissolve", "Dip To Color Dissolve", false),
+                ("Smooth Cut", "Smooth Cut", false),
+                ("Blur Dissolve", "Blur Dissolve", false),
+                ("Push", "Push", false),
+                ("Push (Motion Blur)", "Push (Motion Blur)", false),
+                ("Push Right (Motion Blur)", "Push Right (Motion Blur)", false),
+                ("Slide", "Slide", false),
+                ("Slide Right", "Templates/Edit/Transitions/Slide Right", false),
+                ("Slide Right (Motion Blur)", "Slide Right (Motion Blur)", false),
+                ("Edge Wipe", "Edge Wipe", false),
+                ("Zoom Blur (Fusion)", "Templates/Edit/Transitions/Zoom Blur", false),
+                ("Cross Fade +3DB", "Cross Fade +3DB", true),
+                ("Cross Fade 0DB", "Cross Fade 0DB", true),
+                ("Cross Fade -3DB", "Cross Fade -3DB", true),
+            ],
+            NleFormat::FinalCutPro => &[
+                ("Cross Dissolve", "Cross Dissolve", false),
+                ("Fade To Color", "Fade To Color", false),
+                ("Flow", "Flow", false),
+                ("Push", "Push", false),
+                ("Slide", "Slide", false),
+                ("Wipe", "Wipe", false),
+                ("Cross Zoom", "Cross Zoom", false),
+                ("Focus / Cross Blur", "Focus", false),
+                ("Audio Crossfade", "FFAudioTransition", true),
+            ],
+            NleFormat::AvidMediaComposer => &[
+                ("Dissolve", "Dissolve", false),
+                ("Dip to Color", "Dip to Color", false),
+                ("Film Dissolve", "Film Dissolve", false),
+                ("FluidMorph", "FluidMorph", false),
+                ("Push", "Push", false),
+                ("Wipe", "Wipe", false),
+                ("Audio Crossfade", "Audio Crossfade", true),
+            ],
+            NleFormat::CapCut => &[
+                ("Mix / Dissolve", "Mix", false),
+                ("Black Fade", "Black Fade", false),
+                ("White Fade", "White Fade", false),
+                ("Push", "Push", false),
+                ("Slide", "Slide", false),
+                ("Wipe", "Wipe", false),
+                ("Zoom Blur", "Zoom Blur", false),
+                ("Whip Pan", "Whip Pan", false),
+            ],
+            NleFormat::Kdenlive => &[
+                ("Dissolve / Wipe", "luma", false),
+                ("Slide", "slide", false),
+                ("Push", "push", false),
+                ("Audio Crossfade", "mix", true),
+            ],
+            _ => &[
+                ("Cross Dissolve", "Cross Dissolve", false),
+                ("Dip to Color", "Dip to Color", false),
+                ("Push", "Push", false),
+                ("Slide", "Slide", false),
+                ("Wipe", "Wipe", false),
+                ("Audio Crossfade", "Audio Crossfade", true),
+            ],
+        };
+
+        return raw
+            .iter()
+            .map(|&(name, pat, is_audio)| KnownNleItem {
+                display_name: name.to_string(),
+                match_pattern: pat.to_string(),
+                kind_label: if is_audio {
+                    "Audio Transition".to_string()
+                } else {
+                    "Video Transition".to_string()
+                },
+                builtin_target: builtin_transition_target(name, pat, is_audio, target_nle),
+            })
+            .collect();
+    }
+
+    // Effects: collect from built-in effect catalog for `source_nle`
+    let catalog = builtin_effect_catalog_ref();
+    let mut items: Vec<KnownNleItem> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for rule in catalog {
+        if rule.category == EffectCategory::Transition || rule.source_nle != source_nle {
+            continue;
+        }
+        let key = rule.source_display_name.to_ascii_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        let match_pattern = rule
+            .match_patterns
+            .first()
+            .cloned()
+            .unwrap_or_else(|| rule.source_display_name.clone());
+        let builtin_target = rule
+            .targets
+            .iter()
+            .find(|t| t.target_nle == target_nle)
+            .map(|t| t.display_name.clone());
+        items.push(KnownNleItem {
+            display_name: rule.source_display_name.clone(),
+            match_pattern,
+            kind_label: effect_category_label(rule.category).to_string(),
+            builtin_target,
+        });
+    }
+
+    // Also include any target-side entries authored for `source_nle` (helps Avid/CapCut/Kdenlive/FCP)
+    for rule in catalog {
+        if rule.category == EffectCategory::Transition {
+            continue;
+        }
+        for t in &rule.targets {
+            if t.target_nle != source_nle {
+                continue;
+            }
+            let clean_name = t
+                .display_name
+                .rsplit('→')
+                .next()
+                .unwrap_or(&t.display_name)
+                .trim();
+            let key = clean_name.to_ascii_lowercase();
+            if clean_name.is_empty() || !seen.insert(key) {
+                continue;
+            }
+            let builtin_target = if rule.source_nle == target_nle {
+                Some(rule.source_display_name.clone())
+            } else {
+                rule.targets
+                    .iter()
+                    .find(|ot| ot.target_nle == target_nle)
+                    .map(|ot| ot.display_name.clone())
+            };
+            items.push(KnownNleItem {
+                display_name: clean_name.to_string(),
+                match_pattern: clean_name.to_string(),
+                kind_label: effect_category_label(t.category).to_string(),
+                builtin_target,
+            });
+        }
+    }
+
+    items.sort_by(|a, b| {
+        a.display_name
+            .to_ascii_lowercase()
+            .cmp(&b.display_name.to_ascii_lowercase())
+    });
+    items
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn known_items_for_nle_lists_transitions_and_effects_for_major_nles() {
+        let pr_trs = known_items_for_nle(
+            NleFormat::PremierePro,
+            NleFormat::DaVinciResolve,
+            true,
+        );
+        let whip = pr_trs
+            .iter()
+            .find(|i| i.display_name == "Whip")
+            .expect("Premiere Whip transition");
+        assert_eq!(whip.match_pattern, "AE.Impact_Whip");
+        assert_eq!(whip.builtin_target, None);
+
+        let dip = pr_trs
+            .iter()
+            .find(|i| i.display_name == "Dip to Color")
+            .expect("Premiere Dip to Color");
+        assert_eq!(dip.builtin_target.as_deref(), Some("Dip To Color Dissolve"));
+
+        let pr_fx = known_items_for_nle(
+            NleFormat::PremierePro,
+            NleFormat::DaVinciResolve,
+            false,
+        );
+        assert!(pr_fx.len() >= 10);
+        assert!(pr_fx.iter().any(|i| i.display_name.contains("Gaussian Blur")));
+
+        let dr_trs = known_items_for_nle(
+            NleFormat::DaVinciResolve,
+            NleFormat::PremierePro,
+            true,
+        );
+        assert!(dr_trs.iter().any(|i| i.display_name == "Push Right (Motion Blur)"));
+    }
 }

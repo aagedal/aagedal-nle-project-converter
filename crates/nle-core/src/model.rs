@@ -956,6 +956,11 @@ pub enum MarkerScope {
     Clip,
 }
 
+/// Metadata key on `Project.metadata` storing a JSON array of sequence IDs open in the timeline UI.
+pub const META_OPEN_SEQUENCE_IDS: &str = "open_sequence_ids";
+/// Metadata key on `Project.metadata` storing the currently active/focused sequence ID.
+pub const META_ACTIVE_SEQUENCE_ID: &str = "active_sequence_id";
+
 /// Canonical project representation shared by every NLE reader & writer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Project {
@@ -972,6 +977,46 @@ pub struct Project {
     /// preserved across NLEs that support custom/third-party clip metadata (Premiere Pro ↔ Resolve).
     #[serde(default)]
     pub custom_metadata_schema: BTreeMap<String, String>,
+}
+
+impl Project {
+    /// Ordered list of sequence IDs that were open in the source NLE's timeline panel.
+    pub fn open_sequence_ids(&self) -> Vec<String> {
+        let Some(raw) = self.metadata.get(META_OPEN_SEQUENCE_IDS) else {
+            return Vec::new();
+        };
+        serde_json::from_str::<Vec<String>>(raw).unwrap_or_default()
+    }
+
+    /// Store the ordered list of open sequence IDs in project metadata.
+    pub fn set_open_sequence_ids(&mut self, ids: &[String]) {
+        if ids.is_empty() {
+            self.metadata.remove(META_OPEN_SEQUENCE_IDS);
+        } else if let Ok(json) = serde_json::to_string(ids) {
+            self.metadata.insert(META_OPEN_SEQUENCE_IDS.into(), json);
+        }
+    }
+
+    /// Currently active/focused sequence ID in the source NLE, if known.
+    pub fn active_sequence_id(&self) -> Option<&str> {
+        self.metadata
+            .get(META_ACTIVE_SEQUENCE_ID)
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Store the active/focused sequence ID in project metadata.
+    pub fn set_active_sequence_id(&mut self, id: Option<&str>) {
+        match id.filter(|s| !s.is_empty()) {
+            Some(s) => {
+                self.metadata
+                    .insert(META_ACTIVE_SEQUENCE_ID.into(), s.to_string());
+            }
+            None => {
+                self.metadata.remove(META_ACTIVE_SEQUENCE_ID);
+            }
+        }
+    }
 }
 
 impl Default for Project {

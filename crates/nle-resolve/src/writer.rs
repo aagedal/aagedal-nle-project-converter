@@ -111,6 +111,8 @@ pub fn write_drp_file(
         .into_iter()
         .next()
         .ok_or_else(|| NleError::InvalidFormat("Template missing Sm2MpTimelineClip".into()))?;
+    let orig_mp_tl_clip_id =
+        extract_attr(&mp_timeline_template, "Sm2MpTimelineClip", "DbId").unwrap_or_default();
 
     let mp_video_tpl = mp_video_templates
         .iter()
@@ -259,6 +261,7 @@ pub fn write_drp_file(
 
     let mut timeline_clip_blocks: Vec<(String, String)> = Vec::new(); // (source_seq_id, <Element>...</Element>)
     let mut timeline_handles: Vec<String> = Vec::new();
+    let mut timeline_handle_seq_ids: Vec<String> = Vec::new();
     let mut lockable_blobs: Vec<String> = Vec::new();
     let mut messages: Vec<ConversionMessage> = pre_messages;
 
@@ -267,11 +270,30 @@ pub fn write_drp_file(
     let mut total_markers = 0usize;
     let mut total_grades = 0usize;
 
-    // Choose project default resolution/fps from the first non-empty regular timeline
-    let primary_seq = selected_sequences
-        .iter()
-        .copied()
-        .find(|s| s.kind == SequenceKind::Timeline && s.total_clip_count() > 0)
+    // Choose project default resolution/fps preferring the active/open sequence from the source NLE
+    let open_seq_ids = project.open_sequence_ids();
+    let primary_seq = project
+        .active_sequence_id()
+        .and_then(|aid| {
+            selected_sequences
+                .iter()
+                .copied()
+                .find(|s| s.id == aid && s.kind == SequenceKind::Timeline)
+        })
+        .or_else(|| {
+            open_seq_ids.iter().find_map(|oid| {
+                selected_sequences
+                    .iter()
+                    .copied()
+                    .find(|s| &s.id == oid && s.kind == SequenceKind::Timeline)
+            })
+        })
+        .or_else(|| {
+            selected_sequences
+                .iter()
+                .copied()
+                .find(|s| s.kind == SequenceKind::Timeline && s.total_clip_count() > 0)
+        })
         .or_else(|| {
             selected_sequences
                 .iter()
@@ -872,7 +894,7 @@ pub fn write_drp_file(
 
             for tr in &track.transitions {
                 if let Some((tr_xml, approximated)) =
-                    build_resolve_transition_xml(tr, tc_offset, false)
+                    build_resolve_transition_xml(tr, &track.clips, tc_offset, false)
                 {
                     if approximated {
                         messages.push(ConversionMessage {
@@ -1210,7 +1232,7 @@ pub fn write_drp_file(
 
             for tr in &track.transitions {
                 if let Some((tr_xml, approximated)) =
-                    build_resolve_transition_xml(tr, tc_offset, true)
+                    build_resolve_transition_xml(tr, &track.clips, tc_offset, true)
                 {
                     if approximated {
                         messages.push(ConversionMessage {
@@ -1404,6 +1426,14 @@ pub fn write_drp_file(
             let old_hex = hex_encode(&encode_utf16be(&orig_container_id));
             let new_hex = hex_encode(&encode_utf16be(&new_container_id));
             tl_block = tl_block.replace(&old_hex, &new_hex);
+            // Update UTF-16BE hex MediaRef UUID inside Sm2MpTimelineClip FieldsBlob
+            if !orig_mp_tl_clip_id.is_empty() {
+                let old_mp_hex = hex_encode(&encode_utf16be(&orig_mp_tl_clip_id));
+                let new_mp_hex = hex_encode(&encode_utf16be(&new_timeline_clip_id));
+                tl_block = tl_block.replace(&old_mp_hex, &new_mp_hex);
+            }
+            // Start playhead cleanly at the timeline start timecode instead of template's stale frame
+            tl_block = set_child_text(&tl_block, "CurPlayheadPosition", &tc_offset.to_string());
 
             // Update FrameRate, Resolution, MediaExtents, Marks
             let mut fr_hex_bytes = Vec::with_capacity(16);
@@ -1549,6 +1579,7 @@ pub fn write_drp_file(
             }
 
             timeline_handles.push(new_timeline_id);
+            timeline_handle_seq_ids.push(seq.id.clone());
             tl_block
         };
 
@@ -1770,6 +1801,32 @@ pub fn write_drp_file(
         .map(|h| format!("<Element>{h}</Element>"))
         .collect();
     project_xml = set_tag_inner(&project_xml, "TimelineHandleVec", &handles_inner);
+
+    // Select active timeline on open (matching Premiere's active/open sequence when available)
+    let active_timeline_idx: i64 = if timeline_handles.is_empty() {
+        -1
+    } else {
+        project
+            .active_sequence_id()
+            .and_then(|aid| timeline_handle_seq_ids.iter().position(|id| id == aid))
+            .or_else(|| {
+                open_seq_ids
+                    .iter()
+                    .find_map(|oid| timeline_handle_seq_ids.iter().position(|id| id == oid))
+            })
+            .unwrap_or(0) as i64
+    };
+    project_xml = set_child_text(
+        &project_xml,
+        "CurrentTimelineIndex",
+        &active_timeline_idx.to_string(),
+    );
+    project_xml = replace_attr_first(
+        &project_xml,
+        "SM_Project",
+        "DbId",
+        &Uuid::new_v4().to_string(),
+    );
 
     project_xml = append_lockable_blobs(&project_xml, &lockable_blobs)?;
 
@@ -3926,8 +3983,202 @@ fn build_audio_effects_payload(clip: &Clip, in_frame: i64, seq_fps: f64) -> Opti
     Some(encode_wrapper_hex(&outer))
 }
 
+/// Determine Resolve `<Sm2TiTransition><Position>` (`1` = head of clip, `2` = cut between two
+/// clips, `3` = tail of clip), independent of `<AlignmentType>` (`1` = Start on Edit, `2` = Center
+/// on Edit, `3` = End on Edit).
+fn resolve_transition_position(
+    tr: &nle_core::Transition,
+    clips: &[nle_core::Clip],
+    align_code: u32,
+) -> u32 {
+    let mut outgoing_idx: Option<usize> = None;
+    let mut incoming_idx: Option<usize> = None;
+    for (idx, c) in clips.iter().enumerate() {
+        if c.end_frame <= c.start_frame {
+            continue;
+        }
+        if c.start_frame < tr.end_frame
+            && c.end_frame >= tr.start_frame.saturating_sub(1)
+            && c.end_frame <= tr.end_frame + 1
+            && outgoing_idx.is_none()
+        {
+            outgoing_idx = Some(idx);
+        }
+        if c.end_frame > tr.start_frame
+            && c.start_frame >= tr.start_frame.saturating_sub(1)
+            && c.start_frame <= tr.end_frame + 1
+            && incoming_idx.is_none()
+        {
+            incoming_idx = Some(idx);
+        }
+    }
+    match (outgoing_idx, incoming_idx) {
+        (Some(out_i), Some(in_i)) if out_i != in_i => 2,
+        (None, Some(_)) => 1,
+        (Some(_), None) => 3,
+        _ => align_code,
+    }
+}
+
+/// Parse optional Motion Blur strength (`0.0..=1.0`) from a transition name/effect_id.
+/// Examples: `"Push (Motion Blur)"` -> `Some(1.0)`, `"Push Right (Motion Blur 60%)"` -> `Some(0.6)`,
+/// `"Push (Motion Blur 0.75)"` -> `Some(0.75)`.
+fn parse_transition_motion_blur(combined_lower: &str) -> Option<f64> {
+    let idx = combined_lower.find("motion blur")?;
+    let after = combined_lower[idx + "motion blur".len()..].trim_start_matches([' ', ':', '=', '(']);
+    let num_str: String = after
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    if num_str.is_empty() {
+        return Some(1.0);
+    }
+    let rest = &after[num_str.len()..];
+    if let Ok(val) = num_str.parse::<f64>() {
+        let normalized = if rest.starts_with('%') || val > 1.0 {
+            (val / 100.0).clamp(0.0, 1.0)
+        } else {
+            val.clamp(0.0, 1.0)
+        };
+        Some(normalized)
+    } else {
+        Some(1.0)
+    }
+}
+
+/// Encode Resolve 21.2 `EffectFiltersBA` for native `Push` (`Filter 100`) or `Slide` (`Filter 98`)
+/// with verified direction (`Param 85` for Push, `Param 86` for Slide; `1` = Right) and Motion Blur
+/// (`Param 150`, `f64` in `0.0..=1.0`) plus the 36-byte linear progress curve (`Param 139`).
+fn build_resolve_push_slide_effect_filters_hex(
+    is_slide: bool,
+    dur: i64,
+    direction_enum: Option<u64>,
+    motion_blur: Option<f64>,
+) -> String {
+    let dir_param_id = if is_slide { 86u64 } else { 85u64 };
+    let filter_id = if is_slide { 98u64 } else { 100u64 };
+
+    let dir_entry = match direction_enum.filter(|&d| d > 0) {
+        Some(d) => encode_protobuf(&[
+            ProtoField {
+                number: 1,
+                value: ProtoValue::Varint(dir_param_id),
+            },
+            ProtoField {
+                number: 3,
+                value: ProtoValue::Bytes(encode_protobuf(&[ProtoField {
+                    number: 1,
+                    value: ProtoValue::Bytes(encode_protobuf(&[ProtoField {
+                        number: 4,
+                        value: ProtoValue::Varint(d),
+                    }])),
+                }])),
+            },
+        ]),
+        None => Vec::new(),
+    };
+
+    let blur_entry = match motion_blur.filter(|&b| b > 0.0) {
+        Some(b) => encode_protobuf(&[
+            ProtoField {
+                number: 1,
+                value: ProtoValue::Varint(150),
+            },
+            ProtoField {
+                number: 3,
+                value: ProtoValue::Bytes(encode_protobuf(&[ProtoField {
+                    number: 1,
+                    value: ProtoValue::Bytes(encode_protobuf(&[ProtoField {
+                        number: 2,
+                        value: ProtoValue::Fixed64(b.clamp(0.0, 1.0).to_le_bytes()),
+                    }])),
+                }])),
+            },
+        ]),
+        None => Vec::new(),
+    };
+
+    let mut curve = Vec::with_capacity(36);
+    curve.extend_from_slice(&[0xff, 0xff, 0xff, 0xe0]);
+    curve.extend_from_slice(&0u32.to_le_bytes());
+    curve.extend_from_slice(&0u16.to_le_bytes());
+    curve.extend_from_slice(&0x000cu16.to_le_bytes());
+    curve.extend_from_slice(&0.0f64.to_le_bytes());
+    curve.extend_from_slice(&(dur.max(1) as u32).to_le_bytes());
+    curve.extend_from_slice(&0u16.to_le_bytes());
+    curve.extend_from_slice(&0x000cu16.to_le_bytes());
+    curve.extend_from_slice(&1.0f64.to_le_bytes());
+
+    let curve_entry = encode_protobuf(&[
+        ProtoField {
+            number: 1,
+            value: ProtoValue::Varint(139),
+        },
+        ProtoField {
+            number: 10,
+            value: ProtoValue::Bytes(curve),
+        },
+    ]);
+
+    // Push (Filter 100): 7 slots [dir(85), border, color, _, motion_blur(150), ease, curve(139)]
+    // Slide (Filter 98): 8 slots [mode, dir(86), border, color, _, motion_blur(150), ease, curve(139)]
+    let mut filter_fields = vec![
+        ProtoField {
+            number: 1,
+            value: ProtoValue::Varint(filter_id),
+        },
+        ProtoField {
+            number: 7,
+            value: ProtoValue::Varint(2),
+        },
+    ];
+    if is_slide {
+        filter_fields.push(ProtoField {
+            number: 9,
+            value: ProtoValue::Bytes(Vec::new()),
+        });
+    }
+    filter_fields.extend([
+        ProtoField {
+            number: 9,
+            value: ProtoValue::Bytes(dir_entry),
+        },
+        ProtoField {
+            number: 9,
+            value: ProtoValue::Bytes(Vec::new()),
+        },
+        ProtoField {
+            number: 9,
+            value: ProtoValue::Bytes(Vec::new()),
+        },
+        ProtoField {
+            number: 9,
+            value: ProtoValue::Bytes(Vec::new()),
+        },
+        ProtoField {
+            number: 9,
+            value: ProtoValue::Bytes(blur_entry),
+        },
+        ProtoField {
+            number: 9,
+            value: ProtoValue::Bytes(Vec::new()),
+        },
+        ProtoField {
+            number: 9,
+            value: ProtoValue::Bytes(curve_entry),
+        },
+    ]);
+
+    let outer = encode_protobuf(&[ProtoField {
+        number: 1,
+        value: ProtoValue::Bytes(encode_protobuf(&filter_fields)),
+    }]);
+    encode_wrapper_hex(&outer)
+}
+
 fn build_resolve_transition_xml(
     tr: &nle_core::Transition,
+    clips: &[nle_core::Clip],
     tc_offset: i64,
     is_audio: bool,
 ) -> Option<(String, bool)> {
@@ -3980,6 +4231,7 @@ fn build_resolve_transition_xml(
         || nm_lower.contains("dip to color")
         || id_lower.contains("fade to color")
         || nm_lower.contains("fade to color")
+        || id_lower.contains("impact_blur_to_color")
     {
         ("Dip To Color Dissolve", false)
     } else if id_lower.contains("non-additive")
@@ -4000,6 +4252,10 @@ fn build_resolve_transition_xml(
         ("Smooth Cut", false)
     } else if id_lower.contains("wipe") || nm_lower.contains("wipe") {
         ("Edge Wipe", false)
+    } else if id_lower.contains("push") || nm_lower.contains("push") {
+        ("Push", false)
+    } else if id_lower.contains("slide") || nm_lower.contains("slide") {
+        ("Slide", false)
     } else if id_lower.contains("cross dissolve")
         || nm_lower.contains("cross dissolve")
         || id_lower.contains("film dissolve")
@@ -4019,12 +4275,32 @@ fn build_resolve_transition_xml(
         "end" => 3,
         _ => 2,
     };
+    let pos_code = resolve_transition_position(tr, clips, align_code);
     let abs_start = tc_offset + tr.start_frame.max(0);
     let db_id = Uuid::new_v4();
 
+    let ef_xml = if !is_audio && matches!(pretty_type, "Push" | "Slide") {
+        let combined = format!("{nm_lower} {id_lower}");
+        let direction_enum = combined.contains("right").then_some(1u64);
+        let motion_blur = parse_transition_motion_blur(&combined);
+        if direction_enum.is_some() || motion_blur.is_some() {
+            let ef_hex = build_resolve_push_slide_effect_filters_hex(
+                pretty_type == "Slide",
+                dur,
+                direction_enum,
+                motion_blur,
+            );
+            format!("<EffectFiltersBA>{ef_hex}</EffectFiltersBA>")
+        } else {
+            "<EffectFiltersBA/>".to_string()
+        }
+    } else {
+        "<EffectFiltersBA/>".to_string()
+    };
+
     Some((
         format!(
-            "<Sm2TiTransition DbId=\"{db_id}\"><FieldsBlob/><PrettyType>{pretty_type}</PrettyType><Name>Transition</Name><Start>{abs_start}</Start><Duration>{dur}</Duration><LinkedItemSync/><WasDisbanded>false</WasDisbanded><MarkersBA/><UiMemento>0</UiMemento><Flags>0</Flags><PriorityIndex>0</PriorityIndex><EffectFiltersBA/><ImportExportMetadataBA/><RenderTextEnabled>true</RenderTextEnabled><RenderTextGanged>true</RenderTextGanged><RenderTextPrefixed>true</RenderTextPrefixed><AlignmentType>{align_code}</AlignmentType><Position>{align_code}</Position></Sm2TiTransition>"
+            "<Sm2TiTransition DbId=\"{db_id}\"><FieldsBlob/><PrettyType>{pretty_type}</PrettyType><Name>Transition</Name><Start>{abs_start}</Start><Duration>{dur}</Duration><LinkedItemSync/><WasDisbanded>false</WasDisbanded><MarkersBA/><UiMemento>0</UiMemento><Flags>0</Flags><PriorityIndex>0</PriorityIndex>{ef_xml}<ImportExportMetadataBA/><RenderTextEnabled>true</RenderTextEnabled><RenderTextGanged>true</RenderTextGanged><RenderTextPrefixed>true</RenderTextPrefixed><AlignmentType>{align_code}</AlignmentType><Position>{pos_code}</Position></Sm2TiTransition>"
         ),
         approximated,
     ))

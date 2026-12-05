@@ -7,13 +7,14 @@ mod assets;
 mod backend;
 mod settings;
 mod settings_view;
+mod terminology;
 mod theme;
 
 use actions::{
     ApplyRecommendedEffects, CloseProject, ConvertProject, CopyConversionLog, DeselectAllSequences,
     HideApp, HideOtherApps, LoadDemoProject, LoadEffectPreset, OpenAbout, OpenCapCutProjects,
-    OpenProject, OpenProjectFolder, OpenSettings, OpenShortcuts, Quit, RevealOutput,
-    SaveEffectPreset, SelectAllSequences,
+    OpenProject, OpenProjectFolder, OpenSettings, OpenShortcuts, OpenTerminology, Quit,
+    RevealOutput, SaveEffectPreset, SelectAllSequences,
 };
 use app::ConverterApp;
 use gpui_kit::{component::TitleBar, *};
@@ -199,6 +200,7 @@ fn main() {
             cx.on_action(|_: &HideApp, cx| cx.hide());
             cx.on_action(|_: &HideOtherApps, cx| cx.hide_other_apps());
             cx.on_action(|_: &OpenAbout, cx| about::open_about_window(cx));
+            cx.on_action(|_: &OpenTerminology, cx| terminology::open_terminology_window(cx));
 
             // Global fallbacks for main-window actions (e.g. triggered from menu bar while About is focused)
             cx.on_action(|_: &OpenSettings, cx| {

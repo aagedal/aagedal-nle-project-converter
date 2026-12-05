@@ -14,6 +14,7 @@ gpui_kit::actions!(
         CloseWindow,
         DismissOverlay,
         OpenAbout,
+        OpenTerminology,
         OpenSettings,
         OpenShortcuts,
         OpenProject,
@@ -304,6 +305,7 @@ pub fn build_app_menus() -> Vec<Menu> {
         Menu {
             name: "Help".into(),
             items: vec![
+                MenuItem::action("NLE Terminology Guide...", OpenTerminology),
                 MenuItem::action("Keyboard Shortcuts", OpenShortcuts),
                 MenuItem::separator(),
                 MenuItem::action("About Aagedal NLE Project Converter", OpenAbout),

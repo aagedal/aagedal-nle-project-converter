@@ -10,6 +10,9 @@ use crate::assets;
 use crate::backend::{self, LoadedInput, LoadedPremiereProduction, LoadedProject, SUPPORTED_TARGETS};
 use crate::settings::{AppSettings, AppSettingsGlobal, DefaultEffectPolicy};
 use crate::settings_view::{SettingsSection, SettingsView, SettingsViewEvent};
+use crate::terminology::{
+    open_terminology_window, sequence_pair_callout, sequence_term, sequence_term_plural,
+};
 use crate::theme::{self, PillTone};
 use gpui_kit::{
     component::{
@@ -29,12 +32,13 @@ use gpui_kit::{
     *,
 };
 use nle_core::{
-    ConversionOptions, ConversionReport, NleFormat, PathRelinkRule, RelinkTarget, SequenceKind,
-    Severity,
+    ConversionOptions, ConversionReport, EffectCategory, NleFormat, PathRelinkRule, RelinkTarget,
+    SequenceKind, Severity,
 };
 use nle_effects::{
-    CrossNlePluginSummary, DetectedEffectGroup, EffectMappingPreset, InstalledPluginRegistry,
-    MappingAction, MappingFidelity, UserEffectDecisions, analyze_project_effects,
+    CrossNlePluginSummary, CustomMappingRule, DetectedEffectGroup, EffectMappingPreset,
+    InstalledPluginRegistry, MappingAction, MappingFidelity, UserEffectDecisions,
+    analyze_project_effects, apply_custom_mapping_rules,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -742,6 +746,10 @@ impl ConverterApp {
                 SettingsViewEvent::ApplyDefaultsToProject => {
                     let s = this.current_settings(cx);
                     this.apply_defaults_from_settings(&s, window, cx);
+                    if this.loaded.is_some() {
+                        this.decisions.clear();
+                        this.reanalyze_effects(window, cx);
+                    }
                     this.set_toast("Applied default settings to current project.", cx);
                 }
                 SettingsViewEvent::PluginsRescanned(cross) => {
@@ -754,6 +762,9 @@ impl ConverterApp {
                 }
                 SettingsViewEvent::BackToConverter => {
                     this.active_page = ActivePage::Converter;
+                    if this.loaded.is_some() {
+                        this.reanalyze_effects(window, cx);
+                    }
                     window.focus(&this.focus_handle, cx);
                     cx.notify();
                 }
@@ -2151,11 +2162,13 @@ impl ConverterApp {
 
     fn apply_loaded_project(
         &mut self,
-        payload: LoadedProject,
+        mut payload: LoadedProject,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let settings = self.current_settings(cx);
+        let custom_matched =
+            apply_custom_mapping_rules(&mut payload.effect_plan, &settings.custom_mapping_rules);
         self.project_epoch = self.project_epoch.wrapping_add(1);
         self.analysis_epoch = self.analysis_epoch.wrapping_add(1);
         self.downgrade_preview_epoch = self.downgrade_preview_epoch.wrapping_add(1);
@@ -2172,7 +2185,9 @@ impl ConverterApp {
 
         let mut default_actions = BTreeMap::new();
         for fx in &payload.effect_plan.effects {
-            let action = if fx.fidelity == MappingFidelity::NativeAutomatic {
+            let action = if fx.fidelity == MappingFidelity::NativeAutomatic
+                || custom_matched.contains(&fx.key)
+            {
                 fx.default_action.clone()
             } else {
                 match settings.default_effect_policy {
@@ -2579,11 +2594,13 @@ impl ConverterApp {
 
     fn apply_reanalyzed_effect_plan(
         &mut self,
-        new_plan: nle_effects::EffectMappingPlan,
+        mut new_plan: nle_effects::EffectMappingPlan,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let settings = self.current_settings(cx);
+        let custom_matched =
+            apply_custom_mapping_rules(&mut new_plan, &settings.custom_mapping_rules);
         let Some(loaded) = self.loaded.as_mut() else {
             return;
         };
@@ -2593,7 +2610,9 @@ impl ConverterApp {
         let mut next_actions = BTreeMap::new();
         for fx in &new_plan.effects {
             let valid_items = effect_action_items(fx);
-            let default_for_policy = if fx.fidelity == MappingFidelity::NativeAutomatic {
+            let default_for_policy = if fx.fidelity == MappingFidelity::NativeAutomatic
+                || custom_matched.contains(&fx.key)
+            {
                 fx.default_action.clone()
             } else {
                 match settings.default_effect_policy {
@@ -2602,12 +2621,20 @@ impl ConverterApp {
                     DefaultEffectPolicy::SkipAll => MappingAction::Skip,
                 }
             };
-            let chosen = self
-                .decisions
-                .get(&fx.key)
-                .filter(|prev| valid_items.iter().any(|item| &item.action == *prev))
-                .cloned()
-                .unwrap_or(default_for_policy);
+            let chosen = if custom_matched.contains(&fx.key)
+                && matches!(
+                    self.decisions.get(&fx.key),
+                    None | Some(MappingAction::PlaceMarkerOnly)
+                )
+            {
+                default_for_policy
+            } else {
+                self.decisions
+                    .get(&fx.key)
+                    .filter(|prev| valid_items.iter().any(|item| &item.action == *prev))
+                    .cloned()
+                    .unwrap_or(default_for_policy)
+            };
             next_actions.insert(fx.key.clone(), chosen);
         }
 
@@ -3799,6 +3826,15 @@ impl ConverterApp {
                             })),
                     )
                     .child(
+                        Button::new("topbar-terminology")
+                            .small()
+                            .label("Glossary")
+                            .tooltip("NLE Terminology Guide (Sequence vs. Timeline vs. Project)")
+                            .on_click(|_, _, cx| {
+                                open_terminology_window(cx);
+                            }),
+                    )
+                    .child(
                         Button::new("topbar-about")
                             .small()
                             .icon(IconName::Info)
@@ -4759,6 +4795,10 @@ impl ConverterApp {
             })
             .collect();
 
+        let open_seq_set: HashSet<String> =
+            loaded.project.open_sequence_ids().into_iter().collect();
+        let active_seq_id = loaded.project.active_sequence_id().map(str::to_string);
+
         let sequence_rows = filtered_seqs.into_iter().map(|(idx, seq)| {
             let sid = seq.id.clone();
             let is_selected = self.selected_seq_ids.contains(&sid);
@@ -4844,6 +4884,19 @@ impl ConverterApp {
                 }
                 SequenceKind::Timeline => None,
             };
+            let is_open_in_source = open_seq_set.contains(&sid)
+                || active_seq_id.as_deref() == Some(sid.as_str());
+            let open_badge = is_open_in_source.then(|| {
+                theme::pill("Open", PillTone::Green)
+                    .id(("seq-open-badge", idx))
+                    .flex_shrink_0()
+                    .tooltip(|window, cx| {
+                        Tooltip::new(
+                            "Open in source project — transferred as the active timeline/sequence when converting",
+                        )
+                        .build(window, cx)
+                    })
+            });
 
             let sid_text = sid.clone();
             let full_seq_name = seq.name.clone();
@@ -4918,6 +4971,7 @@ impl ConverterApp {
                                                 })
                                                 .child(seq.name.clone()),
                                         )
+                                        .when_some(open_badge, |row, badge| row.child(badge))
                                         .when_some(kind_badge, |row, badge| row.child(badge)),
                                 )
                                 .child(
@@ -5000,7 +5054,11 @@ impl ConverterApp {
             .child(
                 h_flex()
                     .gap(px(8.))
-                    .child(self.stat_box(insp.sequences.len().to_string(), "Sequences", &mono))
+                    .child(self.stat_box(
+                        insp.sequences.len().to_string(),
+                        sequence_term_plural(loaded.project.source_format),
+                        &mono,
+                    ))
                     .child(self.stat_box(insp.bin_count.to_string(), "Bins", &mono))
                     .child(self.stat_box(insp.media_count.to_string(), "Media", &mono)),
             )
@@ -5098,54 +5156,106 @@ impl ConverterApp {
                         )),
                 )
             })
-            .child(
-                h_flex()
-                    .pt(px(4.))
-                    .items_center()
-                    .justify_between()
+            .child({
+                let term_info_open = self.is_info_open("seq_terminology");
+                let src_term_plural = sequence_term_plural(loaded.project.source_format);
+                let src_term = sequence_term(loaded.project.source_format);
+                let tgt_term = sequence_term(self.target_format);
+                let term_tooltip = format!(
+                    "NLE terminology: {src_term} ({}) → {tgt_term} ({})",
+                    loaded.project.source_format.display_name(),
+                    self.target_format.display_name(),
+                );
+                v_flex()
+                    .w_full()
+                    .gap(px(6.))
                     .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::TEXT))
-                            .child(format!(
-                                "Sequences to Convert ({}/{})",
-                                self.selected_seq_ids.len(),
-                                insp.sequences.len()
-                            )),
-                    )
-                    .when(insp.sequences.len() > 1, |hdr| {
-                        hdr.child(
-                            h_flex()
-                                .gap(px(6.))
-                                .child(
-                                    Button::new("seq-select-all")
-                                        .small()
-                                        .label("All")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            if let Some(loaded) = &this.loaded {
-                                                this.selected_seq_ids = loaded
-                                                    .inspection
-                                                    .sequences
-                                                    .iter()
-                                                    .map(|s| s.id.clone())
-                                                    .collect();
-                                            }
-                                            this.reanalyze_effects(window, cx);
-                                        })),
+                        h_flex()
+                            .pt(px(4.))
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(theme::TEXT))
+                                            .child(format!(
+                                                "{src_term_plural} to Convert ({}/{})",
+                                                self.selected_seq_ids.len(),
+                                                insp.sequences.len()
+                                            )),
+                                    )
+                                    .child(
+                                        Button::new("info-seq-terminology")
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(IconName::Info)
+                                            .selected(term_info_open)
+                                            .tooltip(term_tooltip)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_info("seq_terminology", cx);
+                                            })),
+                                    ),
+                            )
+                            .when(insp.sequences.len() > 1, |hdr| {
+                                hdr.child(
+                                    h_flex()
+                                        .gap(px(6.))
+                                        .child(
+                                            Button::new("seq-select-all")
+                                                .small()
+                                                .label("All")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    if let Some(loaded) = &this.loaded {
+                                                        this.selected_seq_ids = loaded
+                                                            .inspection
+                                                            .sequences
+                                                            .iter()
+                                                            .map(|s| s.id.clone())
+                                                            .collect();
+                                                    }
+                                                    this.reanalyze_effects(window, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("seq-select-none")
+                                                .small()
+                                                .label("None")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.selected_seq_ids.clear();
+                                                    this.reanalyze_effects(window, cx);
+                                                })),
+                                        ),
                                 )
+                            }),
+                    )
+                    .when(term_info_open, |col| {
+                        let callout_text = sequence_pair_callout(
+                            loaded.project.source_format,
+                            self.target_format,
+                        );
+                        col.child(
+                            v_flex()
+                                .w_full()
+                                .gap(px(6.))
+                                .child(self.render_info_callout(callout_text))
                                 .child(
-                                    Button::new("seq-select-none")
-                                        .small()
-                                        .label("None")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.selected_seq_ids.clear();
-                                            this.reanalyze_effects(window, cx);
-                                        })),
+                                    h_flex().justify_end().child(
+                                        Button::new("open-glossary-from-callout")
+                                            .xsmall()
+                                            .label("Open Full NLE Terminology Guide...")
+                                            .on_click(|_, _, cx| {
+                                                open_terminology_window(cx);
+                                            }),
+                                    ),
                                 ),
                         )
-                    }),
-            )
+                    })
+            })
             .when(insp.sequences.len() > 5, |panel| {
                 panel.child(Input::new(&self.seq_search_input).small())
             })
@@ -5496,7 +5606,83 @@ impl ConverterApp {
                                         )
                                     })
                                     .when_some(select_el, |card, el| {
-                                        card.child(div().w_full().child(el))
+                                        let show_save_default =
+                                            fx.fidelity != MappingFidelity::NativeAutomatic;
+                                        let save_fx_key = fx.key.clone();
+                                        let save_fx_name = fx.display_name.clone();
+                                        let save_fx_match = fx.match_name.clone();
+                                        let save_is_tr = fx.category == EffectCategory::Transition;
+                                        let save_src_fmt = loaded.project.source_format;
+                                        let save_tgt_fmt = self.target_format;
+                                        card.child(
+                                            h_flex()
+                                                .w_full()
+                                                .items_center()
+                                                .gap(px(8.))
+                                                .child(div().flex_1().min_w_0().child(el))
+                                                .when(show_save_default, |row| {
+                                                    row.child(
+                                                        Button::new(("fx-save-default", idx))
+                                                            .small()
+                                                            .label("Save Default")
+                                                            .tooltip(
+                                                                "Save this choice as your default mapping in Settings",
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    let Some(action) = this
+                                                                        .decisions
+                                                                        .get(&save_fx_key)
+                                                                        .cloned()
+                                                                    else {
+                                                                        return;
+                                                                    };
+                                                                    let pat = if save_fx_match
+                                                                        .trim()
+                                                                        .is_empty()
+                                                                    {
+                                                                        save_fx_name.clone()
+                                                                    } else {
+                                                                        save_fx_match.clone()
+                                                                    };
+                                                                    let ts = std::time::SystemTime::now()
+                                                                        .duration_since(
+                                                                            std::time::UNIX_EPOCH,
+                                                                        )
+                                                                        .map(|d| d.as_millis())
+                                                                        .unwrap_or(0);
+                                                                    let rule = CustomMappingRule {
+                                                                        id: format!(
+                                                                            "rule-{ts}-{}",
+                                                                            save_fx_key.len()
+                                                                        ),
+                                                                        source_nle: save_src_fmt,
+                                                                        target_nle: save_tgt_fmt,
+                                                                        is_transition: save_is_tr,
+                                                                        source_pattern: pat,
+                                                                        action,
+                                                                        note: String::new(),
+                                                                    };
+                                                                    let mut s =
+                                                                        this.current_settings(cx);
+                                                                    s.upsert_custom_mapping_rule(
+                                                                        rule,
+                                                                    );
+                                                                    Self::persist_settings_coalesced(
+                                                                        s, cx,
+                                                                    );
+                                                                    this.set_toast(
+                                                                        format!(
+                                                                            "Saved default mapping for '{}'",
+                                                                            save_fx_name
+                                                                        ),
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                }),
+                                        )
                                     })
                                     .when_some(sample_line, |card, line| {
                                         card.child(
@@ -5602,6 +5788,18 @@ impl ConverterApp {
                         h_flex()
                             .gap(px(8.))
                             .flex_shrink_0()
+                            .child(
+                                Button::new("open-default-mappings")
+                                    .small()
+                                    .label("Default Mappings...")
+                                    .tooltip("Configure default effect and transition mappings in Settings")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_settings_section(
+                                            SettingsSection::EffectMappings,
+                                            cx,
+                                        );
+                                    })),
+                            )
                             .child(
                                 Button::new("load-preset")
                                     .small()

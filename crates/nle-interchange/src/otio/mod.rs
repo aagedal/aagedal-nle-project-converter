@@ -41,6 +41,8 @@ mod tests {
                 output_bus_id: None,
                 extra_output_bus_ids: Vec::new(),
                 send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
                 clips: vec![Clip {
                     id: format!("c-{id}"),
                     name: clip_name.into(),
@@ -216,6 +218,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![
                         Clip {
                             id: "c1".into(),
@@ -359,6 +363,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![Clip {
                         id: "a1".into(),
                         name: "Music.wav".into(),
@@ -685,6 +691,8 @@ mod tests {
                 output_bus_id: None,
                 extra_output_bus_ids: Vec::new(),
                 send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
                 clips: vec![Clip {
                     id: "c-after-gap".into(),
                     name: "AfterGap.mov".into(),
@@ -1078,6 +1086,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![Clip {
                         id: "c50".into(),
                         name: "Clip25.mxf".into(),
@@ -1369,6 +1379,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![Clip {
                         id: "sc-1".into(),
                         name: "Red Matte".into(),

@@ -772,6 +772,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![Clip {
                         id: "c1".into(),
                         name: "ClipA.mov".into(),

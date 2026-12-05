@@ -911,57 +911,105 @@ fn extract_sequence_geometry_and_fps(
     (w, h, fps)
 }
 
-/// Detect Premiere Pro track mute stored on `<AudioTrack><ComponentOwner><Components>` →
-/// `<AudioFader>` → `<Param>` (`Name == "Mute"`, `StartKeyframe` containing `,true,`).
-fn is_audio_track_fader_muted(
+/// Read Premiere Pro track mixer state from `<AudioTrack>`:
+/// - `<ComponentOwner><Components>` → `<AudioFader>`: `Mute` (`bool`) and `Volume` (linear → dB)
+/// - `<Panner>` → `*PanProcessor`: `Balance`/`Pan` (`0.0..=1.0` → `-100.0..=100.0`)
+fn parse_audio_track_mixer_state(
     audio_track: Option<Node<'_, '_>>,
     by_id: &HashMap<&str, Node<'_, '_>>,
     by_uid: &HashMap<&str, Node<'_, '_>>,
-) -> bool {
+) -> (bool, f64, f64) {
     let Some(at) = audio_track else {
-        return false;
+        return (false, 0.0, 0.0);
     };
-    let Some(cc) = at
+    let mut muted = false;
+    let mut volume_db = 0.0_f64;
+    let mut pan = 0.0_f64;
+
+    if let Some(cc) = at
         .children()
         .find(|n| n.has_tag_name("ComponentOwner"))
         .and_then(|co| co.children().find(|n| n.has_tag_name("Components")))
         .and_then(|r| resolve_node(r, by_id, by_uid))
-    else {
-        return false;
-    };
-    let Some(comps) = cc
-        .children()
-        .find(|n| n.has_tag_name("ComponentChain"))
-        .and_then(|c| c.children().find(|n| n.has_tag_name("Components")))
-    else {
-        return false;
-    };
-    for comp_ref in comps.children().filter(|n| n.has_tag_name("Component")) {
-        let Some(comp) = resolve_node(comp_ref, by_id, by_uid) else {
-            continue;
-        };
-        if !comp.has_tag_name("AudioFader") {
-            continue;
+        && let Some(comps) = cc
+            .children()
+            .find(|n| n.has_tag_name("ComponentChain"))
+            .and_then(|c| c.children().find(|n| n.has_tag_name("Components")))
+    {
+        for comp_ref in comps.children().filter(|n| n.has_tag_name("Component")) {
+            let Some(comp) = resolve_node(comp_ref, by_id, by_uid) else {
+                continue;
+            };
+            if !comp.has_tag_name("AudioFader") {
+                continue;
+            }
+            let Some(params) = find_descendant(comp, "Params") else {
+                continue;
+            };
+            for pref in params.children().filter(|n| n.has_tag_name("Param")) {
+                let Some(p) = resolve_node(pref, by_id, by_uid) else {
+                    continue;
+                };
+                let pname = child_text(p, "Name").unwrap_or_default();
+                if pname == "Mute"
+                    && let Some(sk) = child_text(p, "StartKeyframe")
+                    && sk
+                        .split(',')
+                        .nth(1)
+                        .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+                {
+                    muted = true;
+                } else if pname.eq_ignore_ascii_case("Volume") {
+                    let lin = child_text(p, "StartKeyframe")
+                        .and_then(|sk| parse_keyframe_scalar(&sk))
+                        .or_else(|| {
+                            child_text(p, "CurrentValue")
+                                .and_then(|s| s.trim().parse::<f64>().ok())
+                        });
+                    if let Some(v) = lin.filter(|v| v.is_finite() && *v >= 0.0) {
+                        let db = linear_to_db(v);
+                        if db.is_finite() && db.abs() > 1e-3 {
+                            volume_db = db.clamp(nle_core::AUDIO_SILENCE_DB, 24.0);
+                        }
+                    }
+                }
+            }
         }
-        let Some(params) = find_descendant(comp, "Params") else {
-            continue;
-        };
+    }
+
+    if let Some(panner_node) = at
+        .children()
+        .find(|n| n.has_tag_name("Panner"))
+        .and_then(|r| resolve_node(r, by_id, by_uid))
+        && let Some(params) = find_descendant(panner_node, "Params")
+    {
         for pref in params.children().filter(|n| n.has_tag_name("Param")) {
             let Some(p) = resolve_node(pref, by_id, by_uid) else {
                 continue;
             };
-            if child_text(p, "Name").as_deref() == Some("Mute")
-                && let Some(sk) = child_text(p, "StartKeyframe")
-                && sk
-                    .split(',')
-                    .nth(1)
-                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
-            {
-                return true;
+            let pname = child_text(p, "Name").unwrap_or_default().to_ascii_lowercase();
+            if pname == "balance" || pname == "pan" || pname.is_empty() {
+                let raw = child_text(p, "StartKeyframe")
+                    .and_then(|sk| parse_keyframe_scalar(&sk))
+                    .or_else(|| {
+                        child_text(p, "CurrentValue").and_then(|s| s.trim().parse::<f64>().ok())
+                    });
+                if let Some(v) = raw.filter(|v| v.is_finite()) {
+                    let pval = if (0.0..=1.0).contains(&v) {
+                        ((v - 0.5) * 200.0).clamp(-100.0, 100.0)
+                    } else {
+                        (v * 100.0).clamp(-100.0, 100.0)
+                    };
+                    if pval.abs() > 1e-3 {
+                        pan = pval;
+                    }
+                    break;
+                }
             }
         }
     }
-    false
+
+    (muted, volume_db, pan)
 }
 
 fn find_media_for_clip<'a, 'input>(
@@ -1638,10 +1686,14 @@ fn parse_sequence(
                     Some(3) => default_adaptive_ch,
                     Some(_) => 2,
                 };
-                if !track.muted && is_audio_track_fader_muted(audio_track, by_id, by_uid) {
+                let (fader_muted, fader_vol_db, fader_pan) =
+                    parse_audio_track_mixer_state(audio_track, by_id, by_uid);
+                if !track.muted && fader_muted {
                     track.muted = true;
                     track.enabled = false;
                 }
+                track.volume_db = fader_vol_db;
+                track.pan = fader_pan;
                 if !audio_buses.is_empty() {
                     let assign_bus = audio_track
                         .and_then(|at| child_text(at, "Assign"))
@@ -2005,6 +2057,8 @@ fn parse_track(
         output_bus_id: None,
         extra_output_bus_ids: Vec::new(),
         send_bus_ids: Vec::new(),
+        volume_db: 0.0,
+        pan: 0.0,
         clips,
         transitions,
         markers: track_markers,
@@ -3317,6 +3371,8 @@ fn parse_clip(
         pitch_semitones,
         fade_in_frames: 0,
         fade_out_frames: 0,
+        fade_in_curve: None,
+        fade_out_curve: None,
         lumetri_effects,
         effects,
         markers: clip_markers,
@@ -4098,6 +4154,7 @@ fn parse_ae_crop_component(
     let mut top_val: Option<f64> = None;
     let mut right_val: Option<f64> = None;
     let mut bottom_val: Option<f64> = None;
+    let mut feather_val: Option<f64> = None;
     let mut left_kfs: Vec<ScalarKeyframe> = Vec::new();
     let mut top_kfs: Vec<ScalarKeyframe> = Vec::new();
     let mut right_kfs: Vec<ScalarKeyframe> = Vec::new();
@@ -4113,6 +4170,16 @@ fn parse_ae_crop_component(
                 && parse_keyframe_bool(&raw) == Some(true)
             {
                 return false;
+            }
+            continue;
+        }
+        if pid == "6" {
+            if let Some(start_raw) = child_text(p, "StartKeyframe")
+                && let Some(v) = parse_keyframe_scalar(&start_raw)
+                && v.is_finite()
+                && v.abs() > 1e-4
+            {
+                feather_val = Some(v);
             }
             continue;
         }
@@ -4180,6 +4247,9 @@ fn parse_ae_crop_component(
     }
     if let Some(v) = bottom_val.filter(|v| *v > 1e-4) {
         motion.crop_bottom = motion.crop_bottom.max(v);
+    }
+    if let Some(v) = feather_val.filter(|v| v.abs() > 1e-4) {
+        motion.crop_softness = v;
     }
     if !left_kfs.is_empty() {
         motion.crop_left_keyframes = left_kfs;

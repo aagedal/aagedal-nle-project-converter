@@ -1249,9 +1249,42 @@ pub struct Track {
     /// Optional auxiliary/send `AudioBus` IDs (Resolve Fairlight FlexBus sends `0x401..0x40A`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub send_bus_ids: Vec<String>,
+    /// Track-level mixer fader gain in decibels (`0.0` = unity 0 dB). Ignored for video tracks.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub volume_db: f64,
+    /// Track-level mixer stereo pan/balance in `-100.0..=100.0` (`0.0` = center). Ignored for video tracks.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub pan: f64,
     pub clips: Vec<Clip>,
     pub transitions: Vec<Transition>,
     pub markers: Vec<Marker>,
+}
+
+impl Default for Track {
+    fn default() -> Self {
+        Self {
+            index: 1,
+            kind: TrackKind::Video,
+            name: String::new(),
+            enabled: true,
+            locked: false,
+            muted: false,
+            solo: false,
+            audio_channels: 0,
+            output_bus_id: None,
+            extra_output_bus_ids: Vec::new(),
+            send_bus_ids: Vec::new(),
+            volume_db: 0.0,
+            pan: 0.0,
+            clips: Vec::new(),
+            transitions: Vec::new(),
+            markers: Vec::new(),
+        }
+    }
+}
+
+fn is_zero_f64(v: &f64) -> bool {
+    v.abs() < 1e-9
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1329,6 +1362,12 @@ pub struct Clip {
     /// opacity fade on video clips).
     #[serde(default)]
     pub fade_out_frames: i64,
+    /// Optional audio fade-in curve Bezier handle coordinates `(x, y)` (Resolve `Filter 124 Param 99`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fade_in_curve: Option<[f64; 2]>,
+    /// Optional audio fade-out curve Bezier handle coordinates `(x, y)` (Resolve `Filter 124 Param 100`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fade_out_curve: Option<[f64; 2]>,
     pub lumetri_effects: Vec<LumetriData>,
     pub effects: Vec<EffectInstance>,
     pub markers: Vec<Marker>,
@@ -1381,6 +1420,8 @@ impl Default for Clip {
             pitch_semitones: 0.0,
             fade_in_frames: 0,
             fade_out_frames: 0,
+            fade_in_curve: None,
+            fade_out_curve: None,
             lumetri_effects: Vec::new(),
             effects: Vec::new(),
             markers: Vec::new(),
@@ -1393,6 +1434,28 @@ impl Default for Clip {
 impl Clip {
     pub fn duration_frames(&self) -> i64 {
         self.end_frame.saturating_sub(self.start_frame).max(0)
+    }
+}
+
+/// 4-corner perspective distort offsets (e.g. Final Cut Pro `<adjust-corners>`).
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct CornerPin {
+    pub top_left: (f64, f64),
+    pub top_right: (f64, f64),
+    pub bot_left: (f64, f64),
+    pub bot_right: (f64, f64),
+}
+
+impl CornerPin {
+    pub fn is_identity(&self) -> bool {
+        self.top_left.0.abs() < 1e-6
+            && self.top_left.1.abs() < 1e-6
+            && self.top_right.0.abs() < 1e-6
+            && self.top_right.1.abs() < 1e-6
+            && self.bot_left.0.abs() < 1e-6
+            && self.bot_left.1.abs() < 1e-6
+            && self.bot_right.0.abs() < 1e-6
+            && self.bot_right.1.abs() < 1e-6
     }
 }
 
@@ -1409,6 +1472,18 @@ pub struct MotionTransform {
     pub crop_right: f64,
     pub crop_top: f64,
     pub crop_bottom: f64,
+    /// Crop edge softness / feather (Resolve `Filter 6 Param 58`, Premiere `AECrop` Edge Feather).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub crop_softness: f64,
+    /// 3D perspective X-axis pitch tilt (Resolve `Filter 4 Param 45`).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub pitch: f64,
+    /// 3D perspective Y-axis yaw tilt (Resolve `Filter 4 Param 46`).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub yaw: f64,
+    /// Optional 4-corner perspective distort offsets (FCPXML `<adjust-corners>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corner_pin: Option<CornerPin>,
     /// Horizontal mirror flip (`FlipX` in Resolve, `AE.ADBE Horizontal Flip` in Premiere).
     #[serde(default)]
     pub flip_h: bool,
@@ -1456,6 +1531,10 @@ impl Default for MotionTransform {
             crop_right: 0.0,
             crop_top: 0.0,
             crop_bottom: 0.0,
+            crop_softness: 0.0,
+            pitch: 0.0,
+            yaw: 0.0,
+            corner_pin: None,
             flip_h: false,
             flip_v: false,
             has_keyframes: false,
@@ -1498,6 +1577,10 @@ impl MotionTransform {
             && self.crop_right.abs() < 1e-6
             && self.crop_top.abs() < 1e-6
             && self.crop_bottom.abs() < 1e-6
+            && self.crop_softness.abs() < 1e-6
+            && self.pitch.abs() < 1e-6
+            && self.yaw.abs() < 1e-6
+            && self.corner_pin.as_ref().is_none_or(CornerPin::is_identity)
             && !self.flip_h
             && !self.flip_v
             && !self.has_any_keyframes()

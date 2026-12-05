@@ -1395,6 +1395,8 @@ mod tests {
                 output_bus_id: None,
                 extra_output_bus_ids: Vec::new(),
                 send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
                 clips: vec![Clip {
                     id: "c1".into(),
                     name: "A001.mov".into(),
@@ -1527,6 +1529,8 @@ mod tests {
                 output_bus_id: None,
                 extra_output_bus_ids: Vec::new(),
                 send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
                 clips: vec![Clip {
                     id: "c1".into(),
                     name: "Shot.mov".into(),
@@ -1613,6 +1617,8 @@ mod tests {
                 output_bus_id: None,
                 extra_output_bus_ids: Vec::new(),
                 send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
                 clips: vec![Clip {
                     id: "c1".into(),
                     name: "A.mov".into(),
@@ -1661,6 +1667,8 @@ mod tests {
                 output_bus_id: None,
                 extra_output_bus_ids: Vec::new(),
                 send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
                 clips: vec![Clip {
                     id: "a1".into(),
                     name: "A.mov".into(),
@@ -1712,6 +1720,8 @@ mod tests {
                 output_bus_id: None,
                 extra_output_bus_ids: Vec::new(),
                 send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
                 clips: vec![Clip {
                     id: "c2".into(),
                     name: "B.mov".into(),
@@ -1888,6 +1898,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![clip],
                     transitions: Vec::new(),
                     markers: Vec::new(),
@@ -1986,6 +1998,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![clip],
                     transitions: Vec::new(),
                     markers: Vec::new(),
@@ -2054,6 +2068,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![Clip {
                         id: "c1".into(),
                         name: "Shot.mov".into(),
@@ -2163,6 +2179,8 @@ mod tests {
                 output_bus_id: None,
                 extra_output_bus_ids: Vec::new(),
                 send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
                 clips: vec![],
                 transitions: vec![Transition {
                     name: "Whip".into(),

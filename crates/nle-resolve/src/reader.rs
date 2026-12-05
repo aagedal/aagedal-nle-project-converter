@@ -1349,6 +1349,16 @@ fn parse_resolve_tracks(
                     } else {
                         fx.video_fade_out_frames
                     },
+                    fade_in_curve: if kind == TrackKind::Audio {
+                        fx.audio_fade_in_curve
+                    } else {
+                        None
+                    },
+                    fade_out_curve: if kind == TrackKind::Audio {
+                        fx.audio_fade_out_curve
+                    } else {
+                        None
+                    },
                     lumetri_effects,
                     effects: clip_effects,
                     markers: clip_markers,
@@ -1381,6 +1391,8 @@ fn parse_resolve_tracks(
             output_bus_id: None,
             extra_output_bus_ids: Vec::new(),
             send_bus_ids: Vec::new(),
+            volume_db: 0.0,
+            pan: 0.0,
             clips,
             transitions,
             markers: Vec::new(),
@@ -2159,6 +2171,8 @@ struct DecodedResolveEffects {
     video_fade_out_frames: i64,
     audio_fade_in_frames: i64,
     audio_fade_out_frames: i64,
+    audio_fade_in_curve: Option<[f64; 2]>,
+    audio_fade_out_curve: Option<[f64; 2]>,
     rich_title: Option<TitleData>,
     edit_ofx_effects: Vec<EffectInstance>,
 }
@@ -2181,6 +2195,8 @@ impl Default for DecodedResolveEffects {
             video_fade_out_frames: 0,
             audio_fade_in_frames: 0,
             audio_fade_out_frames: 0,
+            audio_fade_in_curve: None,
+            audio_fade_out_curve: None,
             rich_title: None,
             edit_ofx_effects: Vec::new(),
         }
@@ -2789,6 +2805,15 @@ fn decode_effect_filters(
                                 out.motion.has_keyframes = true;
                             }
                         }
+                        (6, 58) => {
+                            out.motion.crop_softness = eval_scalar_curve_at(&pts, in_frame);
+                        }
+                        (4, 45) => {
+                            out.motion.pitch = eval_scalar_curve_at(&pts, in_frame);
+                        }
+                        (4, 46) => {
+                            out.motion.yaw = eval_scalar_curve_at(&pts, in_frame);
+                        }
                         _ => {}
                     }
                     continue;
@@ -2874,6 +2899,39 @@ fn decode_effect_filters(
                             3 => RetimeInterpolation::OpticalFlow,
                             _ => RetimeInterpolation::Default,
                         };
+                    }
+                }
+                continue;
+            }
+
+            // Handle Audio Fade Curve Bezier handles (Filter 124 Params 99/100, 2x f64be in k.f7)
+            if filter_id == 124 && (pid == 99 || pid == 100) {
+                let first_handle = curve_fields.iter().find_map(|cf| {
+                    if cf.number != 1 {
+                        return None;
+                    }
+                    let ProtoValue::Bytes(kf_bytes) = &cf.value else {
+                        return None;
+                    };
+                    let kf_sub = decode_protobuf(kf_bytes).ok()?;
+                    kf_sub.iter().find_map(|k| match (k.number, &k.value) {
+                        (7, ProtoValue::Bytes(b)) if b.len() >= 16 => {
+                            let x = f64::from_be_bytes(b[0..8].try_into().ok()?);
+                            let y = f64::from_be_bytes(b[8..16].try_into().ok()?);
+                            if x.is_finite() && y.is_finite() {
+                                Some([x, y])
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    })
+                });
+                if let Some(handle) = first_handle {
+                    if pid == 99 {
+                        out.audio_fade_in_curve = Some(handle);
+                    } else {
+                        out.audio_fade_out_curve = Some(handle);
                     }
                 }
                 continue;
@@ -2989,11 +3047,14 @@ fn decode_effect_filters(
                 (4, 43) => zoom_y = Some(val),
                 (4, 40) => out.motion.position_x = val,
                 (4, 41) => out.motion.position_y = val,
+                (4, 45) => out.motion.pitch = val,
+                (4, 46) => out.motion.yaw = val,
                 (4, 47) => out.motion.rotation = -val,
                 (6, 54) => out.motion.crop_left = val * 100.0,
                 (6, 55) => out.motion.crop_right = val * 100.0,
                 (6, 56) => out.motion.crop_top = val * 100.0,
                 (6, 57) => out.motion.crop_bottom = val * 100.0,
+                (6, 58) => out.motion.crop_softness = val,
                 (2, 1) => out.opacity = val.clamp(0.0, 100.0),
                 // Filter 72: Video Fade Handles (frames)
                 (72, 137) => out.video_fade_in_frames = val.round().max(0.0) as i64,

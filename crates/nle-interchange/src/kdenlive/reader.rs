@@ -1374,6 +1374,8 @@ fn parse_sequence_tractor(
                 output_bus_id: None,
                 extra_output_bus_ids: Vec::new(),
                 send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
                 clips,
                 transitions: Vec::new(),
                 markers: Vec::new(),
@@ -1708,6 +1710,36 @@ fn parse_track_tractor(
         0
     };
 
+    let mut volume_db = 0.0_f64;
+    let mut pan = 0.0_f64;
+    if kind == TrackKind::Audio {
+        for flt in parse_filters_on_node(track_tractor) {
+            if flt.disabled {
+                continue;
+            }
+            let svc = flt.mlt_service.to_ascii_lowercase();
+            if svc == "volume"
+                && let Some(level_raw) = flt.props.get("level")
+            {
+                let kfs = parse_mlt_scalar_keyframes(level_raw, 0.0, seq_fps);
+                if let Some(first) = kfs.first()
+                    && first.value.is_finite()
+                {
+                    volume_db = first.value.clamp(nle_core::AUDIO_SILENCE_DB, 24.0);
+                }
+            } else if (svc == "panner" || svc == "stereo_panner")
+                && let Some(start_raw) = flt.props.get("start")
+            {
+                let kfs = parse_mlt_scalar_keyframes(start_raw, 0.0, seq_fps);
+                if let Some(first) = kfs.first()
+                    && first.value.is_finite()
+                {
+                    pan = ((first.value - 0.5) * 200.0).clamp(-100.0, 100.0);
+                }
+            }
+        }
+    }
+
     Track {
         index: 0,
         kind,
@@ -1720,6 +1752,8 @@ fn parse_track_tractor(
         output_bus_id: None,
         extra_output_bus_ids: Vec::new(),
         send_bus_ids: Vec::new(),
+        volume_db,
+        pan,
         clips,
         transitions,
         markers: Vec::new(),

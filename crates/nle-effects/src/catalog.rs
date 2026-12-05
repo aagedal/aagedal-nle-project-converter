@@ -202,9 +202,9 @@ fn build_builtin_effect_catalog() -> Vec<EffectRule> {
             id: "pr_mosaic".into(),
             source_nle: NleFormat::PremierePro,
             match_patterns: vec![
-                "impact_mosaic_fx".into(),
-                "adbe mosaic".into(),
                 "mosaic".into(),
+                "adbe mosaic".into(),
+                "impact_mosaic_fx".into(),
             ],
             source_display_name: "Mosaic".into(),
             category: EffectCategory::Stylize,
@@ -283,7 +283,7 @@ fn build_builtin_effect_catalog() -> Vec<EffectRule> {
         EffectRule {
             id: "pr_crop".into(),
             source_nle: NleFormat::PremierePro,
-            match_patterns: vec!["adbe crop".into(), "adbe aecrop".into()],
+            match_patterns: vec!["adbe aecrop".into(), "adbe crop".into()],
             source_display_name: "Crop".into(),
             category: EffectCategory::Transform,
             fidelity: MappingFidelity::AskUserSuggested,
@@ -971,9 +971,9 @@ fn build_builtin_effect_catalog() -> Vec<EffectRule> {
             id: "resolve_cst".into(),
             source_nle: NleFormat::DaVinciResolve,
             match_patterns: vec![
+                "color space transform".into(),
                 "resolvefx.colorspacetransform".into(),
                 "colorspacetransformv2".into(),
-                "color space transform".into(),
             ],
             source_display_name: "Color Space Transform (Resolve FX)".into(),
             category: EffectCategory::Color,
@@ -1333,8 +1333,8 @@ fn build_builtin_effect_catalog() -> Vec<EffectRule> {
             id: "fcp_noise_reduction".into(),
             source_nle: NleFormat::FinalCutPro,
             match_patterns: vec![
-                "henoisereduction".into(),
                 "fcp.noise reduction".into(),
+                "henoisereduction".into(),
             ],
             source_display_name: "Noise Reduction (FCP)".into(),
             category: EffectCategory::Stylize,
@@ -1994,20 +1994,30 @@ pub fn find_catalog_rule<'a>(
     })
 }
 
-fn rule_matches_media_kind(rule: &EffectRule, media_kind: nle_core::TrackKind) -> bool {
+fn rule_matches_media_kind(
+    rule: &EffectRule,
+    media_kind: nle_core::TrackKind,
+    is_transition: bool,
+) -> bool {
+    if (rule.category == EffectCategory::Transition) != is_transition {
+        return false;
+    }
     match media_kind {
         nle_core::TrackKind::Audio => rule.category == EffectCategory::Audio,
         nle_core::TrackKind::Video => rule.category != EffectCategory::Audio,
     }
 }
 
-/// Find the best matching catalog rule preferring rules authored for `source_nle` and matching
-/// `media_kind`. During cross-NLE fallback, prefers rules that provide a target for `target_nle`.
+/// Find the best matching catalog rule preferring rules authored for `source_nle`, matching
+/// `media_kind`, and matching `is_transition` (so transition rules never hijack clip effects).
+/// During cross-NLE fallback, prefers rules that provide a target for `target_nle`.
+#[allow(clippy::too_many_arguments)]
 pub fn find_catalog_rule_for_conversion<'a>(
     catalog: &'a [EffectRule],
     source_nle: NleFormat,
     target_nle: NleFormat,
     media_kind: nle_core::TrackKind,
+    is_transition: bool,
     match_name: &str,
     display_name: &str,
 ) -> Option<&'a EffectRule> {
@@ -2021,14 +2031,14 @@ pub fn find_catalog_rule_for_conversion<'a>(
     let is_fallback_eligible = |rule: &EffectRule| {
         (rule.fidelity != MappingFidelity::NativeAutomatic
             || matches!(rule.id.as_str(), "pr_motion" | "pr_lumetri"))
-            && rule_matches_media_kind(rule, media_kind)
+            && rule_matches_media_kind(rule, media_kind, is_transition)
             && matches_pattern(rule)
     };
     catalog
         .iter()
         .find(|rule| {
             rule.source_nle == source_nle
-                && rule_matches_media_kind(rule, media_kind)
+                && rule_matches_media_kind(rule, media_kind, is_transition)
                 && matches_pattern(rule)
         })
         .or_else(|| {
@@ -2056,6 +2066,7 @@ pub fn find_catalog_rule_for_source_and_kind<'a>(
         source_nle,
         source_nle,
         media_kind,
+        false,
         match_name,
         display_name,
     )
@@ -2368,9 +2379,14 @@ pub fn known_items_for_nle(
         }
         let match_pattern = rule
             .match_patterns
-            .first()
-            .cloned()
-            .unwrap_or_else(|| rule.source_display_name.clone());
+            .iter()
+            .map(|p| p.trim())
+            .find(|p| !p.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| rule.source_display_name.trim().to_string());
+        if match_pattern.is_empty() {
+            continue;
+        }
         let builtin_target = rule
             .targets
             .iter()
@@ -2384,7 +2400,8 @@ pub fn known_items_for_nle(
         });
     }
 
-    // Also include any target-side entries authored for `source_nle` (helps Avid/CapCut/Kdenlive/FCP)
+    // Also include any target-side entries authored for `source_nle` (helps Avid/CapCut/Kdenlive/FCP),
+    // skipping guidance-only workflow hints that are not real selectable effects.
     for rule in catalog {
         if rule.category == EffectCategory::Transition {
             continue;
@@ -2399,6 +2416,9 @@ pub fn known_items_for_nle(
                 .next()
                 .unwrap_or(&t.display_name)
                 .trim();
+            if is_guidance_only_target(t, clean_name) {
+                continue;
+            }
             let key = clean_name.to_ascii_lowercase();
             if clean_name.is_empty() || !seen.insert(key) {
                 continue;
@@ -2426,6 +2446,18 @@ pub fn known_items_for_nle(
             .cmp(&b.display_name.to_ascii_lowercase())
     });
     items
+}
+
+fn is_guidance_only_target(target: &TargetEffectOption, clean_name: &str) -> bool {
+    let id_lower = target.id.to_ascii_lowercase();
+    let name_lower = clean_name.to_ascii_lowercase();
+    id_lower.ends_with("_guidance")
+        || id_lower.contains("guidance")
+        || id_lower.ends_with("_cst")
+        || id_lower.ends_with("_override")
+        || name_lower.starts_with("duplicate clip")
+        || clean_name.contains(" + ")
+        || clean_name.contains(" & ")
 }
 
 #[cfg(test)]
@@ -2494,5 +2526,114 @@ mod tests {
         assert!(has_rule(NleFormat::DaVinciResolve, NleFormat::PremierePro, "com.blackmagicdesign.resolvefx.blankingfill"));
         assert!(has_rule(NleFormat::DaVinciResolve, NleFormat::PremierePro, "com.blackmagicdesign.resolvefx.colorspacetransformv2"));
         assert!(has_rule(NleFormat::DaVinciResolve, NleFormat::PremierePro, "resolve.fairlight.clip_eq"));
+    }
+
+    #[test]
+    fn transition_rules_never_hijack_clip_video_effects() {
+        let cat = builtin_effect_catalog_ref();
+
+        // Clip video effects must NOT match transition catalog rules
+        assert!(
+            find_catalog_rule_for_conversion(
+                cat,
+                NleFormat::PremierePro,
+                NleFormat::DaVinciResolve,
+                nle_core::TrackKind::Video,
+                false,
+                "AE.ADBE Camera Lens Blur",
+                "Camera Lens Blur",
+            )
+            .is_none()
+        );
+        assert!(
+            find_catalog_rule_for_conversion(
+                cat,
+                NleFormat::DaVinciResolve,
+                NleFormat::PremierePro,
+                nle_core::TrackKind::Video,
+                false,
+                "com.blackmagicdesign.resolvefx.lensblur",
+                "Lens Blur",
+            )
+            .is_none()
+        );
+        assert!(
+            find_catalog_rule_for_conversion(
+                cat,
+                NleFormat::DaVinciResolve,
+                NleFormat::PremierePro,
+                nle_core::TrackKind::Video,
+                false,
+                "com.blackmagicdesign.resolvefx.zoomblur",
+                "Zoom Blur",
+            )
+            .is_none()
+        );
+
+        // Real transition instances DO match transition rules when is_transition == true
+        let zb = find_catalog_rule_for_conversion(
+            cat,
+            NleFormat::PremierePro,
+            NleFormat::DaVinciResolve,
+            nle_core::TrackKind::Video,
+            true,
+            "AE.AE_Impact_Zoom_Blur",
+            "Zoom Blur",
+        )
+        .expect("Zoom Blur transition should match");
+        assert_eq!(zb.id, "pr_zoom_blur_transition");
+        assert_eq!(zb.category, EffectCategory::Transition);
+
+        let lb = find_catalog_rule_for_conversion(
+            cat,
+            NleFormat::PremierePro,
+            NleFormat::DaVinciResolve,
+            nle_core::TrackKind::Video,
+            true,
+            "AE.AE_Impact_Lens_Blur",
+            "Lens Blur",
+        )
+        .expect("Lens Blur transition should match");
+        assert_eq!(lb.id, "pr_lens_blur_transition");
+        assert_eq!(lb.category, EffectCategory::Transition);
+    }
+
+    #[test]
+    fn known_items_for_nle_have_clean_patterns_and_skip_guidance_targets() {
+        let nles = [
+            NleFormat::PremierePro,
+            NleFormat::DaVinciResolve,
+            NleFormat::FinalCutPro,
+            NleFormat::AvidMediaComposer,
+            NleFormat::CapCut,
+            NleFormat::Kdenlive,
+        ];
+        for src in nles {
+            for is_tr in [false, true] {
+                let items = known_items_for_nle(src, NleFormat::DaVinciResolve, is_tr);
+                assert!(!items.is_empty(), "expected known items for {src:?} (tr={is_tr})");
+                for item in &items {
+                    assert!(
+                        !item.display_name.trim().is_empty(),
+                        "empty display_name in {src:?}"
+                    );
+                    assert!(
+                        !item.match_pattern.trim().is_empty(),
+                        "empty match_pattern for '{}' in {src:?}",
+                        item.display_name
+                    );
+                    assert!(
+                        !item.display_name.to_ascii_lowercase().starts_with("duplicate clip"),
+                        "guidance-only target leaked into known_items_for_nle: {}",
+                        item.display_name
+                    );
+                    assert!(
+                        !item.match_pattern.to_ascii_lowercase().contains("guidance"),
+                        "guidance-only pattern leaked into known_items_for_nle: {}",
+                        item.match_pattern
+                    );
+                }
+            }
+        }
     }
 }

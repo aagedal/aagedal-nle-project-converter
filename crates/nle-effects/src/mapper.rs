@@ -2135,8 +2135,10 @@ mod tests {
 
     #[test]
     fn custom_mapping_rule_maps_premiere_whip_to_resolve_push_and_rewrites_transition() {
-        let mut project = Project::default();
-        project.source_format = NleFormat::PremierePro;
+        let mut project = Project {
+            source_format: NleFormat::PremierePro,
+            ..Default::default()
+        };
         project.sequences.push(Sequence {
             id: "s1".into(),
             name: "Edit".into(),

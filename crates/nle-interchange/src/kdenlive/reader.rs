@@ -1,8 +1,13 @@
+use super::color_masks::{
+    curves_mut, parse_alphaspot_mask, parse_avfilter_curve_points, parse_frei0r_bezier_curve,
+    parse_rotoscoping_mask, rgb_deltas_to_color_wheel, strip_mlt_keyframe_modifier,
+};
 use nle_core::{
     AlphaMode, BlendMode, Clip, ClipSourceKind, ColorConfig, DataLevels, EffectCategory,
-    EffectInstance, EffectParameter, Marker, MarkerScope, MediaAsset, MediaKind,
-    NleError, NleFormat, NleResult, PointKeyframe, Project, ProjectBin, ProjectReader, Rational,
-    RetimeInterpolation, ScalarKeyframe, Sequence, SequenceKind, SolidColorData, SpeedKeyframe,
+    EffectInstance, EffectParameter, LumetriData, Marker, MarkerScope, MaskLayer, MediaAsset,
+    MediaKind, NleError, NleFormat, NleResult, PointKeyframe, Project, ProjectBin, ProjectReader,
+    Rational, RetimeInterpolation, ScalarKeyframe, Sequence, SequenceKind, SolidColorData,
+    SpeedKeyframe,
     SubtitleCue, SubtitleTrack, TextAlignment, TextStyle, TitleData, TitleKind, Track, TrackKind,
     Transition, frames_to_timecode, slice_speed_curve, timecode_to_frames,
 };
@@ -122,6 +127,7 @@ pub(crate) fn parse_kdenlive_str_with_base(
     let mut bins_map: BTreeMap<String, ProjectBin> = BTreeMap::new();
     let mut sequence_folder_id: Option<String> = None;
     let mut active_timeline_uuid: Option<String> = None;
+    let mut open_sequence_uuids: Vec<String> = Vec::new();
     let mut main_bin_entry_ids: Vec<String> = Vec::new();
     let mut doc_guides_json: Option<String> = None;
     let mut doc_audio_channels: u32 = 2;
@@ -139,6 +145,8 @@ pub(crate) fn parse_kdenlive_str_with_base(
                 project_metadata.insert("kdenlive_version".into(), val.to_string());
             } else if name == "kdenlive:docproperties.version" && !val.is_empty() {
                 project_metadata.insert("kdenlive_doc_version".into(), val.to_string());
+            } else if name == "kdenlive:docproperties.patchversion" && !val.is_empty() {
+                project_metadata.insert("kdenlive_doc_patchversion".into(), val.to_string());
             } else if name == "kdenlive:docproperties.audioChannels" {
                 if let Ok(ch) = val.parse::<u32>()
                     && ch > 0
@@ -149,6 +157,13 @@ pub(crate) fn parse_kdenlive_str_with_base(
                 sequence_folder_id = Some(val.to_string());
             } else if name == "kdenlive:docproperties.activetimeline" && !val.is_empty() {
                 active_timeline_uuid = Some(val.to_string());
+            } else if name == "kdenlive:docproperties.opensequences" && !val.is_empty() {
+                open_sequence_uuids = val
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
             } else if name == "kdenlive:docproperties.guides" && !val.is_empty() {
                 doc_guides_json = Some(val.to_string());
             } else if name == "kdenlive:docproperties.guidesCategories" && !val.is_empty() {
@@ -225,19 +240,25 @@ pub(crate) fn parse_kdenlive_str_with_base(
     let mut asset_id_by_kdenlive_id: HashMap<String, String> = HashMap::new();
     let mut asset_id_by_path: HashMap<String, String> = HashMap::new();
     let mut bin_markers_by_kdenlive_id: HashMap<String, Vec<Marker>> = HashMap::new();
+    let mut bin_tags_by_kdenlive_id: HashMap<String, String> = HashMap::new();
     let mut bin_folder_by_kdenlive_id: HashMap<String, String> = HashMap::new();
 
     for pid in &main_bin_entry_ids {
         let Some(pinfo) = producers.get(pid) else {
             continue;
         };
-        if !pinfo.bin_markers.is_empty()
+        if !pinfo.bin_markers_raw.is_empty()
             && let Some(kid) = &pinfo.kdenlive_id
         {
+            let parsed_markers =
+                parse_markers_json(&pinfo.bin_markers_raw, &guide_colors, MarkerScope::Clip);
             bin_markers_by_kdenlive_id
                 .entry(kid.clone())
                 .or_default()
-                .extend(pinfo.bin_markers.iter().cloned());
+                .extend(parsed_markers);
+        }
+        if let (Some(kid), Some(tag_color)) = (&pinfo.kdenlive_id, &pinfo.tag_color) {
+            bin_tags_by_kdenlive_id.insert(kid.clone(), tag_color.clone());
         }
         if let (Some(kid), Some(fid)) = (&pinfo.kdenlive_id, &pinfo.folder_id)
             && fid != "-1"
@@ -263,13 +284,22 @@ pub(crate) fn parse_kdenlive_str_with_base(
         }
     }
 
-    // Also harvest clip markers from any non-main_bin producer that has them
+    // Also harvest clip markers and tag colors from any non-main_bin producer that has them
     for pinfo in producers.values() {
-        if !pinfo.bin_markers.is_empty()
+        if !pinfo.bin_markers_raw.is_empty()
             && let Some(kid) = &pinfo.kdenlive_id
             && !bin_markers_by_kdenlive_id.contains_key(kid)
         {
-            bin_markers_by_kdenlive_id.insert(kid.clone(), pinfo.bin_markers.clone());
+            let parsed_markers =
+                parse_markers_json(&pinfo.bin_markers_raw, &guide_colors, MarkerScope::Clip);
+            if !parsed_markers.is_empty() {
+                bin_markers_by_kdenlive_id.insert(kid.clone(), parsed_markers);
+            }
+        }
+        if let (Some(kid), Some(tag_color)) = (&pinfo.kdenlive_id, &pinfo.tag_color)
+            && !bin_tags_by_kdenlive_id.contains_key(kid)
+        {
+            bin_tags_by_kdenlive_id.insert(kid.clone(), tag_color.clone());
         }
     }
 
@@ -304,6 +334,7 @@ pub(crate) fn parse_kdenlive_str_with_base(
             &guide_colors,
             doc_guides_json.as_deref(),
             &bin_markers_by_kdenlive_id,
+            &bin_tags_by_kdenlive_id,
             &mut media_assets,
             &mut asset_id_by_kdenlive_id,
             &mut asset_id_by_path,
@@ -328,7 +359,7 @@ pub(crate) fn parse_kdenlive_str_with_base(
         output_space: profile.color_space.clone(),
     };
 
-    Ok(Project {
+    let mut project = Project {
         name: default_name.to_string(),
         source_format: NleFormat::Kdenlive,
         source_path: None,
@@ -339,7 +370,14 @@ pub(crate) fn parse_kdenlive_str_with_base(
         sequences,
         metadata: project_metadata,
         custom_metadata_schema: BTreeMap::new(),
-    })
+    };
+    if !open_sequence_uuids.is_empty() {
+        project.set_open_sequence_ids(&open_sequence_uuids);
+    }
+    if let Some(active) = active_timeline_uuid.as_deref() {
+        project.set_active_sequence_id(Some(active));
+    }
+    Ok(project)
 }
 
 // ── Profile & Time Parsing ───────────────────────────────────────────────────
@@ -522,27 +560,36 @@ struct ProducerInfo {
     id: String,
     mlt_service: String,
     resolved_path: String,
+    /// Optional linked proxy media path (`kdenlive:proxy` when not `"-"`).
+    proxy_path: Option<String>,
     kdenlive_id: Option<String>,
     clip_name: Option<String>,
     folder_id: Option<String>,
     is_black_track: bool,
+    /// Native Kdenlive disabled-clip flags (`meltBuilder.cpp:755-763`).
+    set_test_image: bool,
+    set_test_audio: bool,
+    video_index: Option<i32>,
+    audio_index: Option<i32>,
     length_frames: i64,
     out_frames: Option<i64>,
     width: u32,
     height: u32,
     frame_rate: Rational,
     pixel_aspect_ratio: Option<f64>,
+    rotation_deg: Option<u16>,
     source_tc_frame: i64,
     source_tc_string: String,
     has_video_stream: bool,
     has_audio_stream: bool,
     total_audio_channels: u32,
+    audio_stream_channels: Vec<u32>,
     audio_sample_rate: u32,
     video_codec: Option<String>,
     audio_codec: Option<String>,
     color_space: Option<String>,
     data_levels: DataLevels,
-    /// Selected 1-based audio channel (derived from `astream` / `audio_index`).
+    /// Selected 1-based audio channel (derived from `astream` / `audio_index` / `kdenlive:audio_index`).
     selected_audio_channel: u32,
     /// Channel count of the specifically selected audio stream (e.g. 1 for mono stream, 2 for stereo).
     selected_stream_channels: u32,
@@ -555,8 +602,12 @@ struct ProducerInfo {
     title_data: Option<TitleData>,
     /// Parsed color payload when `mlt_service == "color"` (and not `black_track`).
     solid_color: Option<SolidColorData>,
-    /// Bin-level clip markers (`kdenlive:markers`).
-    bin_markers: Vec<Marker>,
+    /// Raw JSON string of bin-level clip markers (`kdenlive:markers`), parsed with project guide colors.
+    bin_markers_raw: String,
+    /// Optional clip label color name mapped from `kdenlive:tags`.
+    tag_color: Option<String>,
+    /// Standard clip metadata (`kdenlive:description`, `meta.attr.*`).
+    metadata: BTreeMap<String, String>,
     /// Clip-level non-internal filters attached directly to the producer/chain.
     filters: Vec<RawMltFilter>,
 }
@@ -696,11 +747,58 @@ fn parse_producer_node(
         || mlt_service.eq_ignore_ascii_case("color")
         || mlt_service.eq_ignore_ascii_case("colour");
 
-    let resolved_path = if is_synthetic_service {
-        String::new()
+    // Proxy handling (`projectclip.cpp:176-178`):
+    // When a proxy is active, `kdenlive:originalurl` holds the real source media path and
+    // `kdenlive:proxy` (or `resource`) holds the proxy path (`"-"` means no proxy).
+    let raw_proxy = props
+        .get("kdenlive:proxy")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && *s != "-");
+    let raw_original = props
+        .get("kdenlive:originalurl")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+
+    let (resolved_path, proxy_path) = if is_synthetic_service {
+        (String::new(), None)
+    } else if let Some(orig) = raw_original {
+        let orig_resolved = resolve_resource_path(orig, mlt_root_dir, project_dir);
+        let pxy_resolved = raw_proxy
+            .map(|p| resolve_resource_path(p, mlt_root_dir, project_dir))
+            .filter(|p| !p.is_empty() && p != &orig_resolved);
+        (orig_resolved, pxy_resolved)
     } else {
-        resolve_resource_path(&effective_resource, mlt_root_dir, project_dir)
+        let main_resolved = resolve_resource_path(&effective_resource, mlt_root_dir, project_dir);
+        let pxy_resolved = raw_proxy
+            .map(|p| resolve_resource_path(p, mlt_root_dir, project_dir))
+            .filter(|p| !p.is_empty() && p != &main_resolved);
+        (main_resolved, pxy_resolved)
     };
+
+    // Native Kdenlive disabled-clip flags (`meltBuilder.cpp:755-763`)
+    let set_test_image = props
+        .get("set.test_image")
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .is_some_and(|v| v != 0);
+    let set_test_audio = props
+        .get("set.test_audio")
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .is_some_and(|v| v != 0);
+    let video_index = props
+        .get("video_index")
+        .and_then(|s| s.trim().parse::<i32>().ok());
+    let audio_index = props
+        .get("audio_index")
+        .and_then(|s| s.trim().parse::<i32>().ok());
+
+    // Display rotation (`rotate` / `meta.media.0.stream.rotate`)
+    let rotation_deg = props
+        .get("rotate")
+        .or_else(|| props.get("meta.media.0.stream.rotate"))
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .map(|deg| deg.rem_euclid(360))
+        .filter(|&deg| matches!(deg, 90 | 180 | 270))
+        .map(|deg| deg as u16);
 
     // Frame rate
     let mut frame_rate = profile_fps;
@@ -822,7 +920,7 @@ fn parse_producer_node(
         }
     }
 
-    // Selected audio channel (1-based) from `astream` or `audio_index`
+    // Selected audio channel (1-based) from `astream`, `audio_index`, or `kdenlive:audio_index` (when disabled)
     let mut selected_audio_channel = 1u32;
     let mut selected_stream_channels = 0u32;
     if let Some(astr) = props.get("astream").and_then(|s| s.parse::<usize>().ok()) {
@@ -837,7 +935,13 @@ fn parse_producer_node(
     } else if let Some(aidx) = props
         .get("audio_index")
         .and_then(|s| s.parse::<isize>().ok())
-        && aidx >= 0
+        .filter(|&v| v >= 0)
+        .or_else(|| {
+            props
+                .get("kdenlive:audio_index")
+                .and_then(|s| s.parse::<isize>().ok())
+                .filter(|&v| v >= 0)
+        })
     {
         let aidx_u = aidx as usize;
         let mut offset = 0u32;
@@ -853,6 +957,7 @@ fn parse_producer_node(
     if selected_stream_channels == 0 && !audio_stream_indices.is_empty() {
         selected_stream_channels = audio_stream_indices[0].1;
     }
+    let audio_stream_channels: Vec<u32> = audio_stream_indices.iter().map(|(_, ch)| *ch).collect();
 
     // Source Timecode
     let tc_raw = props
@@ -949,11 +1054,48 @@ fn parse_producer_node(
         None
     };
 
-    // Bin-level markers (`kdenlive:markers`)
-    let bin_markers = props
-        .get("kdenlive:markers")
-        .map(|raw| parse_markers_json(raw, &default_guide_colors(), MarkerScope::Clip))
-        .unwrap_or_default();
+    // Bin-level markers (`kdenlive:markers`), parsed later using project guideCategories colors
+    let bin_markers_raw = props.get("kdenlive:markers").cloned().unwrap_or_default();
+
+    // Clip color tag (`kdenlive:tags`, e.g. "#e74c3c;#2ecc71")
+    let tag_color = props.get("kdenlive:tags").and_then(|raw| {
+        raw.split(';')
+            .map(str::trim)
+            .find(|s| s.starts_with('#') && s.len() >= 7)
+            .map(hex_to_marker_color_name)
+    });
+
+    // Standard clip metadata (`kdenlive:description`, `meta.attr.*.markup`)
+    let mut metadata = BTreeMap::new();
+    if let Some(desc) = props
+        .get("kdenlive:description")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        metadata.insert("Description".to_string(), desc.to_string());
+    }
+    if let Some(comment) = props
+        .get("meta.attr.comment.markup")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        metadata.insert("Comments".to_string(), comment.to_string());
+    }
+    if let Some(artist) = props
+        .get("meta.attr.artist.markup")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        metadata.insert("Director".to_string(), artist.to_string());
+    }
+    if let Some(reel) = props
+        .get("meta.attr.reel_name.markup")
+        .or_else(|| props.get("meta.attr.com.apple.proapps.reel.markup"))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        metadata.insert("Tape Name".to_string(), reel.to_string());
+    }
 
     let filters = parse_filters_on_node(node);
 
@@ -961,21 +1103,28 @@ fn parse_producer_node(
         id,
         mlt_service,
         resolved_path,
+        proxy_path,
         kdenlive_id: props.get("kdenlive:id").cloned(),
         clip_name: props.get("kdenlive:clipname").cloned(),
         folder_id: props.get("kdenlive:folderid").cloned(),
         is_black_track,
+        set_test_image,
+        set_test_audio,
+        video_index,
+        audio_index,
         length_frames,
         out_frames,
         width,
         height,
         frame_rate,
         pixel_aspect_ratio,
+        rotation_deg,
         source_tc_frame,
         source_tc_string,
         has_video_stream,
         has_audio_stream,
         total_audio_channels,
+        audio_stream_channels,
         audio_sample_rate,
         video_codec,
         audio_codec,
@@ -988,7 +1137,9 @@ fn parse_producer_node(
         timeremap,
         title_data,
         solid_color,
-        bin_markers,
+        bin_markers_raw,
+        tag_color,
+        metadata,
         filters,
     }
 }
@@ -1021,7 +1172,11 @@ fn resolve_resource_path(
         && trimmed.as_bytes()[0].is_ascii_alphabetic()
         && trimmed.as_bytes()[1] == b':'
         && (trimmed.as_bytes()[2] == b'\\' || trimmed.as_bytes()[2] == b'/');
-    if p.is_absolute() || is_windows_abs || trimmed.starts_with("\\\\") {
+    if p.is_absolute()
+        || is_windows_abs
+        || trimmed.starts_with('/')
+        || trimmed.starts_with("\\\\")
+    {
         return trimmed.to_string();
     }
     if let Some(base) = project_dir {
@@ -1112,8 +1267,8 @@ fn register_media_asset(
         id: id.clone(),
         name: pinfo.display_name(),
         path: pinfo.resolved_path.clone(),
-        proxy_path: None,
-        audio_stream_channels: Vec::new(),
+        proxy_path: pinfo.proxy_path.clone(),
+        audio_stream_channels: pinfo.audio_stream_channels.clone(),
         audio_track_mappings: Vec::new(),
         media_kind: pinfo.media_kind(),
         width: pinfo.width,
@@ -1136,8 +1291,8 @@ fn register_media_asset(
         alpha_mode: AlphaMode::Default,
         data_levels: pinfo.data_levels,
         pixel_aspect_ratio: pinfo.pixel_aspect_ratio,
-        rotation_deg: None,
-        metadata: BTreeMap::new(),
+        rotation_deg: pinfo.rotation_deg,
+        metadata: pinfo.metadata.clone(),
         custom_metadata: BTreeMap::new(),
     };
     media_assets.push(asset);
@@ -1252,6 +1407,7 @@ fn parse_sequence_tractor(
     guide_colors: &HashMap<i64, String>,
     doc_guides_json: Option<&str>,
     bin_markers_by_kdenlive_id: &HashMap<String, Vec<Marker>>,
+    bin_tags_by_kdenlive_id: &HashMap<String, String>,
     media_assets: &mut Vec<MediaAsset>,
     asset_id_by_kdenlive_id: &mut HashMap<String, String>,
     asset_id_by_path: &mut HashMap<String, String>,
@@ -1329,6 +1485,7 @@ fn parse_sequence_tractor(
                 seq_id_by_tractor,
                 seq_name_by_tractor,
                 bin_markers_by_kdenlive_id,
+                bin_tags_by_kdenlive_id,
                 media_assets,
                 asset_id_by_kdenlive_id,
                 asset_id_by_path,
@@ -1352,6 +1509,7 @@ fn parse_sequence_tractor(
                 seq_id_by_tractor,
                 seq_name_by_tractor,
                 bin_markers_by_kdenlive_id,
+                bin_tags_by_kdenlive_id,
                 media_assets,
                 asset_id_by_kdenlive_id,
                 asset_id_by_path,
@@ -1588,6 +1746,7 @@ fn parse_track_tractor(
     seq_id_by_tractor: &HashMap<String, String>,
     seq_name_by_tractor: &HashMap<String, String>,
     bin_markers_by_kdenlive_id: &HashMap<String, Vec<Marker>>,
+    bin_tags_by_kdenlive_id: &HashMap<String, String>,
     media_assets: &mut Vec<MediaAsset>,
     asset_id_by_kdenlive_id: &mut HashMap<String, String>,
     asset_id_by_path: &mut HashMap<String, String>,
@@ -1618,6 +1777,7 @@ fn parse_track_tractor(
                 seq_id_by_tractor,
                 seq_name_by_tractor,
                 bin_markers_by_kdenlive_id,
+                bin_tags_by_kdenlive_id,
                 media_assets,
                 asset_id_by_kdenlive_id,
                 asset_id_by_path,
@@ -1626,6 +1786,12 @@ fn parse_track_tractor(
             playlist_clip_lists.push(clips);
         }
     }
+
+    // Flatten playlists first so we can check actual overlap spans when normalizing mix boundaries
+    // (Kdenlive `TrackModel::loadMix` uses `t->set_in_and_out(clipIn, clipOut)` where `out_f` is
+    // the exclusive end of clip 1, so `mixDuration = out_f - in_f`).
+    let mut clips: Vec<Clip> = playlist_clip_lists.into_iter().flatten().collect();
+    clips.sort_by_key(|c| (c.start_frame, c.end_frame));
 
     // Same-track mix transitions inside the track tractor (between playlist 0 and playlist 1)
     let mut transitions: Vec<Transition> = Vec::new();
@@ -1651,7 +1817,16 @@ fn parse_track_tractor(
             continue;
         };
         let start_frame = in_f.max(0);
-        let end_frame = out_f.saturating_add(1).max(start_frame);
+        // Align with Kdenlive `TrackModel::loadMix`: if an overlapping clip ends right at `out_f`,
+        // `out_f` is already exclusive; otherwise use standard MLT inclusive `out_f + 1`.
+        let has_exact_exclusive_clip_end = clips
+            .iter()
+            .any(|c| c.start_frame <= start_frame && c.end_frame == out_f);
+        let end_frame = if has_exact_exclusive_clip_end && out_f > start_frame {
+            out_f
+        } else {
+            out_f.saturating_add(1).max(start_frame)
+        };
         if end_frame <= start_frame {
             continue;
         }
@@ -1659,7 +1834,9 @@ fn parse_track_tractor(
             .get("kdenlive:mixcut")
             .and_then(|s| s.parse::<i64>().ok())
             .unwrap_or(end_frame.saturating_sub(start_frame) / 2);
-        let cut_frame = start_frame.saturating_add(cut_offset).clamp(start_frame, end_frame);
+        let cut_frame = start_frame
+            .saturating_add(cut_offset)
+            .clamp(start_frame, end_frame);
         mix_cuts.push((start_frame, end_frame, cut_frame));
 
         let mlt_svc = tprops.get("mlt_service").map(String::as_str).unwrap_or("");
@@ -1676,8 +1853,6 @@ fn parse_track_tractor(
     }
 
     // Merge playlist A and playlist B clips cleanly without overlap at mix boundaries
-    let mut clips: Vec<Clip> = playlist_clip_lists.into_iter().flatten().collect();
-    clips.sort_by_key(|c| (c.start_frame, c.end_frame));
     if clips.len() > 1 {
         for i in 0..(clips.len() - 1) {
             if clips[i].end_frame > clips[i + 1].start_frame {
@@ -1799,6 +1974,7 @@ fn parse_playlist_clips(
     seq_id_by_tractor: &HashMap<String, String>,
     seq_name_by_tractor: &HashMap<String, String>,
     bin_markers_by_kdenlive_id: &HashMap<String, Vec<Marker>>,
+    bin_tags_by_kdenlive_id: &HashMap<String, String>,
     media_assets: &mut Vec<MediaAsset>,
     asset_id_by_kdenlive_id: &mut HashMap<String, String>,
     asset_id_by_path: &mut HashMap<String, String>,
@@ -1843,10 +2019,34 @@ fn parse_playlist_clips(
                 cursor_frame = end_frame;
 
                 let entry_props = collect_props(child);
-                let enabled = entry_props
+                let mut enabled = entry_props
                     .get("kdenlive:disabled")
                     .map(|v| v != "1" && !v.eq_ignore_ascii_case("true"))
                     .unwrap_or(true);
+                if enabled
+                    && let Some(pinfo) = pinfo_opt
+                {
+                    // Kdenlive native disabled clip detection (`meltBuilder.cpp:755-763`):
+                    // video clip disabled when `set.test_image=1` or `video_index=-1`;
+                    // audio clip disabled when `set.test_audio=1` or `audio_index=-1`.
+                    let is_avformat = pinfo.mlt_service.to_ascii_lowercase().contains("avformat");
+                    match kind {
+                        TrackKind::Video => {
+                            if pinfo.set_test_image
+                                || (is_avformat && pinfo.video_index == Some(-1))
+                            {
+                                enabled = false;
+                            }
+                        }
+                        TrackKind::Audio => {
+                            if pinfo.set_test_audio
+                                || (is_avformat && pinfo.audio_index == Some(-1))
+                            {
+                                enabled = false;
+                            }
+                        }
+                    }
+                }
 
                 let clip_id = format!("kdenlive-clip-{}", *next_clip_uid);
                 *next_clip_uid += 1;
@@ -2021,6 +2221,13 @@ fn parse_playlist_clips(
                     pinfo.media_kind()
                 };
 
+                let label_name = pinfo.tag_color.clone().or_else(|| {
+                    entry_props
+                        .get("kdenlive:id")
+                        .or(pinfo.kdenlive_id.as_ref())
+                        .and_then(|kid| bin_tags_by_kdenlive_id.get(kid).cloned())
+                });
+
                 let mut clip = Clip {
                     id: clip_id,
                     name: pinfo.display_name(),
@@ -2055,6 +2262,7 @@ fn parse_playlist_clips(
                         0
                     },
                     audio_source_channels: Vec::new(),
+                    label_name,
                     markers: clip_markers,
                     title_data,
                     solid_color,
@@ -2130,6 +2338,48 @@ fn apply_clip_filters(
 ) {
     let fps_f = seq_fps.as_f64().max(1.0);
     let entry_in_sec = entry_in_frame as f64 / fps_f;
+    let seq_w = seq_width.max(1) as f64;
+    let seq_h = seq_height.max(1) as f64;
+
+    struct ActiveMaskBlock {
+        masks: Vec<MaskLayer>,
+        first_effect_idx: usize,
+        masked_grade: Option<LumetriData>,
+    }
+
+    let mut active_mask_block: Option<ActiveMaskBlock> = None;
+    let mut unmasked_grade: Option<LumetriData> = None;
+
+    let flush_mask_block = |block: ActiveMaskBlock, clip: &mut Clip| {
+        if !block.masks.is_empty() {
+            if clip.effects.len() > block.first_effect_idx {
+                for eff in &mut clip.effects[block.first_effect_idx..] {
+                    eff.masks.extend(block.masks.iter().cloned());
+                }
+            } else if let Some(mut mg) = block.masked_grade {
+                mg.masks.extend(block.masks);
+                mg.order = clip.lumetri_effects.len();
+                clip.lumetri_effects.push(mg);
+            } else {
+                // Mask block with no inner effect — preserve masks on a rotoscoping EffectInstance
+                clip.effects.push(EffectInstance {
+                    id: format!("mask-block-{}", clip.effects.len() + 1),
+                    match_name: "rotoscoping".to_string(),
+                    display_name: "Rotoscoping Mask".to_string(),
+                    category: EffectCategory::Keying,
+                    media_kind: track_kind,
+                    enabled: true,
+                    is_intrinsic: false,
+                    is_animated: block.masks.iter().any(MaskLayer::is_tracked),
+                    parameters: Vec::new(),
+                    masks: block.masks,
+                });
+            }
+        } else if let Some(mut mg) = block.masked_grade {
+            mg.order = clip.lumetri_effects.len();
+            clip.lumetri_effects.push(mg);
+        }
+    };
 
     for f in filters {
         if f.internal_added {
@@ -2137,6 +2387,122 @@ fn apply_clip_filters(
         }
         let kid = f.kdenlive_id.to_ascii_lowercase();
         let svc = f.mlt_service.to_ascii_lowercase();
+
+        // ── Mask Start / Mask Apply / Rotoscoping / Alphaspot ────────────────
+        if (svc == "mask_start" || kid.starts_with("mask_start")) && track_kind == TrackKind::Video {
+            if let Some(prev) = active_mask_block.take() {
+                flush_mask_block(prev, clip);
+            }
+            let inner_filter = f
+                .props
+                .get("filter")
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            let parsed_mask = if inner_filter == "rotoscoping" || kid.contains("rotoscoping") {
+                parse_rotoscoping_mask(
+                    &f.props,
+                    "filter.",
+                    entry_in_frame,
+                    seq_fps,
+                    seq_w,
+                    seq_h,
+                    f.disabled,
+                    "Rotoscoping Mask",
+                )
+            } else if inner_filter == "frei0r.alphaspot" || kid.contains("alphaspot") {
+                parse_alphaspot_mask(
+                    &f.props,
+                    "filter.",
+                    entry_in_sec,
+                    seq_fps,
+                    f.disabled,
+                    "Alpha Shape Mask",
+                    parse_mlt_scalar_keyframes,
+                )
+            } else {
+                None
+            };
+            let mut masks = Vec::new();
+            if let Some(m) = parsed_mask {
+                masks.push(m);
+            }
+            active_mask_block = Some(ActiveMaskBlock {
+                masks,
+                first_effect_idx: clip.effects.len(),
+                masked_grade: None,
+            });
+            continue;
+        }
+
+        if (svc == "mask_apply" || kid == "mask_apply") && track_kind == TrackKind::Video {
+            if let Some(block) = active_mask_block.take() {
+                flush_mask_block(block, clip);
+            }
+            continue;
+        }
+
+        if (svc == "rotoscoping" || kid == "rotoscoping")
+            && track_kind == TrackKind::Video
+            && let Some(mask) = parse_rotoscoping_mask(
+                &f.props,
+                "",
+                entry_in_frame,
+                seq_fps,
+                seq_w,
+                seq_h,
+                f.disabled,
+                "Rotoscoping",
+            )
+        {
+            if let Some(block) = active_mask_block.as_mut() {
+                block.masks.push(mask);
+                continue;
+            }
+            clip.effects.push(EffectInstance {
+                id: f.id.clone(),
+                match_name: "rotoscoping".to_string(),
+                display_name: "Rotoscoping".to_string(),
+                category: EffectCategory::Keying,
+                media_kind: track_kind,
+                enabled: !f.disabled,
+                is_intrinsic: false,
+                is_animated: mask.is_tracked(),
+                parameters: Vec::new(),
+                masks: vec![mask],
+            });
+            continue;
+        }
+
+        if (svc == "frei0r.alphaspot" || kid == "frei0r.alphaspot")
+            && track_kind == TrackKind::Video
+            && let Some(mask) = parse_alphaspot_mask(
+                &f.props,
+                "",
+                entry_in_sec,
+                seq_fps,
+                f.disabled,
+                "Alpha Shape",
+                parse_mlt_scalar_keyframes,
+            )
+        {
+            if let Some(block) = active_mask_block.as_mut() {
+                block.masks.push(mask);
+                continue;
+            }
+            clip.effects.push(EffectInstance {
+                id: f.id.clone(),
+                match_name: "frei0r.alphaspot".to_string(),
+                display_name: "Alpha Shapes".to_string(),
+                category: EffectCategory::Keying,
+                media_kind: track_kind,
+                enabled: !f.disabled,
+                is_intrinsic: false,
+                is_animated: mask.is_tracked(),
+                parameters: Vec::new(),
+                masks: vec![mask],
+            });
+            continue;
+        }
 
         // Fade In / Fade Out handles (audio & video)
         if kid == "fadein" || kid == "fade_from_black" {
@@ -2192,8 +2558,12 @@ fn apply_clip_filters(
             continue;
         }
 
-        // Audio Pan (`panner` / `stereo_panner`)
-        if (kid == "panner" || svc == "panner" || kid == "stereo_panner")
+        // Audio Pan (`panner` / `stereo_panner` / `audiobalance`)
+        if (kid == "panner"
+            || svc == "panner"
+            || kid == "stereo_panner"
+            || kid == "audiobalance"
+            || svc == "audiobalance")
             && track_kind == TrackKind::Audio
         {
             if !f.disabled
@@ -2217,19 +2587,35 @@ fn apply_clip_filters(
             continue;
         }
 
+        // Audio Pitch Shift (`rbpitch` / `rboctaveshift` — `rbpitchscale.xml` & `rboctaveshift.xml`)
+        if (svc == "rbpitch" || kid == "rbpitch" || kid == "rboctaveshift")
+            && track_kind == TrackKind::Audio
+        {
+            if !f.disabled {
+                if let Some(ps) = f
+                    .props
+                    .get("pitchscale")
+                    .and_then(|s| parse_first_mlt_scalar(s, entry_in_sec, seq_fps))
+                    && ps > 0.0
+                {
+                    clip.pitch_semitones = (12.0 * ps.log2()).clamp(-24.0, 24.0);
+                } else if let Some(oct) = f
+                    .props
+                    .get("octaveshift")
+                    .and_then(|s| parse_first_mlt_scalar(s, entry_in_sec, seq_fps))
+                {
+                    clip.pitch_semitones = (12.0 * oct).clamp(-24.0, 24.0);
+                }
+            }
+            continue;
+        }
+
         // Video Transform (`qtblend` / `affine`)
         if (kid == "qtblend" || svc == "qtblend" || kid == "affine" || svc == "affine")
             && track_kind == TrackKind::Video
         {
             if !f.disabled {
-                apply_qtblend_transform(
-                    clip,
-                    f,
-                    entry_in_sec,
-                    seq_fps,
-                    seq_width.max(1) as f64,
-                    seq_height.max(1) as f64,
-                );
+                apply_qtblend_transform(clip, f, entry_in_sec, seq_fps, seq_w, seq_h);
             }
             continue;
         }
@@ -2263,7 +2649,7 @@ fn apply_clip_filters(
             continue;
         }
 
-        // Video Crop (`crop` / `crop_scale`)
+        // Video Crop (`crop` / `qtcrop`)
         if (kid == "crop" || svc == "crop") && track_kind == TrackKind::Video {
             if !f.disabled {
                 let sw = clip.source_width.max(seq_width).max(1) as f64;
@@ -2281,6 +2667,36 @@ fn apply_clip_filters(
                     clip.motion.crop_bottom = (v / sh * 100.0).clamp(0.0, 100.0);
                 }
             }
+            continue;
+        }
+        if (kid == "qtcrop" || svc == "qtcrop") && track_kind == TrackKind::Video {
+            if !f.disabled
+                && let Some(rect_raw) = f.props.get("rect")
+            {
+                apply_qtcrop_rect(clip, rect_raw, entry_in_sec, seq_fps, seq_w, seq_h);
+            }
+            continue;
+        }
+
+        // ── Structured Color Grading Filters -> LumetriData ──────────────────
+        if track_kind == TrackKind::Video
+            && !f.disabled
+            && is_kdenlive_structured_color_filter(&svc, &kid, &f.props)
+        {
+            let target_grade = if let Some(block) = active_mask_block.as_mut() {
+                block.masked_grade.get_or_insert_with(|| LumetriData {
+                    order: 0,
+                    display_name: "Kdenlive Color Grade".to_string(),
+                    ..Default::default()
+                })
+            } else {
+                unmasked_grade.get_or_insert_with(|| LumetriData {
+                    order: 0,
+                    display_name: "Kdenlive Color Grade".to_string(),
+                    ..Default::default()
+                })
+            };
+            apply_kdenlive_color_filter(target_grade, f, &svc, &kid, entry_in_sec, seq_fps);
             continue;
         }
 
@@ -2329,6 +2745,333 @@ fn apply_clip_filters(
             parameters,
             masks: Vec::new(),
         });
+    }
+
+    if let Some(block) = active_mask_block.take() {
+        flush_mask_block(block, clip);
+    }
+    if let Some(mut grade) = unmasked_grade
+        && (grade.has_primary_adjustments() || !grade.unmapped_controls.is_empty())
+    {
+        grade.order = clip.lumetri_effects.len();
+        clip.lumetri_effects.push(grade);
+    }
+}
+
+fn parse_first_mlt_scalar(raw: &str, entry_in_sec: f64, seq_fps: Rational) -> Option<f64> {
+    parse_mlt_scalar_keyframes(raw, entry_in_sec, seq_fps)
+        .first()
+        .map(|k| k.value)
+}
+
+fn is_kdenlive_structured_color_filter(
+    svc: &str,
+    kid: &str,
+    props: &BTreeMap<String, String>,
+) -> bool {
+    match (svc, kid) {
+        ("lift_gamma_gain", _)
+        | (_, "lift_gamma_gain")
+        | ("avfilter.exposure", _)
+        | (_, "avfilter.exposure")
+        | ("avfilter.eq", _)
+        | (_, "avfilter.eq")
+        | ("frei0r.saturat0r", _)
+        | (_, "frei0r.saturat0r")
+        | ("avfilter.colortemperature", _)
+        | (_, "avfilter.colortemperature")
+        | ("frei0r.colgate", _)
+        | (_, "frei0r.colgate")
+        | ("avfilter.vibrance", _)
+        | (_, "avfilter.vibrance")
+        | ("avfilter.unsharp", _)
+        | (_, "avfilter.unsharp")
+        | ("avfilter.colorbalance", _)
+        | (_, "avfilter.colorbalance")
+        | ("avfilter.curves", _)
+        | (_, "avfilter.curves")
+        | ("frei0r.curves", "frei0r.bezier_curves")
+        | (_, "frei0r.bezier_curves")
+        | ("avfilter.lut3d", _)
+        | (_, "avfilter.lut3d") => true,
+        ("avfilter.huesaturation", _) | (_, "avfilter.huesaturation") => props
+            .get("av.colors")
+            .map(|s| s.trim().eq_ignore_ascii_case("a"))
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+fn apply_kdenlive_color_filter(
+    grade: &mut LumetriData,
+    f: &RawMltFilter,
+    svc: &str,
+    kid: &str,
+    entry_in_sec: f64,
+    seq_fps: Rational,
+) {
+    let mut animated = false;
+    let mut get_val = |k: &str| -> Option<f64> {
+        let raw = f.props.get(k)?;
+        let kfs = parse_mlt_scalar_keyframes(raw, entry_in_sec, seq_fps);
+        if kfs.len() > 1 {
+            animated = true;
+        }
+        kfs.first().map(|kf| kf.value)
+    };
+
+    if svc == "lift_gamma_gain" || kid == "lift_gamma_gain" {
+        let lr = get_val("lift_r").unwrap_or(0.0);
+        let lg = get_val("lift_g").unwrap_or(0.0);
+        let lb = get_val("lift_b").unwrap_or(0.0);
+        if let Some(w) = rgb_deltas_to_color_wheel([lr, lg, lb]) {
+            grade.shadows_wheel = Some(w);
+        }
+        let gr = get_val("gamma_r").unwrap_or(1.0) - 1.0;
+        let gg = get_val("gamma_g").unwrap_or(1.0) - 1.0;
+        let gb = get_val("gamma_b").unwrap_or(1.0) - 1.0;
+        if let Some(w) = rgb_deltas_to_color_wheel([gr, gg, gb]) {
+            grade.midtones_wheel = Some(w);
+        }
+        let hr = get_val("gain_r").unwrap_or(1.0) - 1.0;
+        let hg = get_val("gain_g").unwrap_or(1.0) - 1.0;
+        let hb = get_val("gain_b").unwrap_or(1.0) - 1.0;
+        if let Some(w) = rgb_deltas_to_color_wheel([hr, hg, hb]) {
+            grade.highlights_wheel = Some(w);
+        }
+    } else if svc == "avfilter.exposure" || kid == "avfilter.exposure" {
+        if let Some(exp) = get_val("av.exposure")
+            && exp.abs() > 1e-5
+        {
+            grade.exposure = Some(exp);
+        }
+        if let Some(blk) = get_val("av.black")
+            && blk.abs() > 1e-5
+        {
+            grade.blacks = Some((blk * 100.0).clamp(-100.0, 100.0));
+        }
+    } else if svc == "avfilter.eq" || kid == "avfilter.eq" {
+        if let Some(c) = get_val("av.contrast")
+            && (c - 1.0).abs() > 1e-4
+        {
+            grade.contrast = Some(((c - 1.0) * 100.0).clamp(-100.0, 200.0));
+        }
+        if let Some(b) = get_val("av.brightness")
+            && b.abs() > 1e-4
+            && grade.exposure.is_none()
+        {
+            grade.exposure = Some((b * 3.0).clamp(-4.0, 4.0));
+        }
+        if let Some(s) = get_val("av.saturation")
+            && (s - 1.0).abs() > 1e-4
+        {
+            grade.saturation = Some((s * 100.0).clamp(0.0, 500.0));
+        }
+        if let Some(g) = get_val("av.gamma")
+            && (g - 1.0).abs() > 1e-4
+            && grade.midtones_wheel.is_none()
+        {
+            let d = g - 1.0;
+            grade.midtones_wheel = rgb_deltas_to_color_wheel([d, d, d]);
+        }
+    } else if svc == "frei0r.saturat0r" || kid == "frei0r.saturat0r" {
+        if let Some(s) = get_val("Saturation") {
+            let pct = (s / 0.125 * 100.0).clamp(0.0, 500.0);
+            if (pct - 100.0).abs() > 0.1 {
+                grade.saturation = Some(pct);
+            }
+        }
+    } else if svc == "avfilter.colortemperature" || kid == "avfilter.colortemperature" {
+        if let Some(temp_k) = get_val("av.temperature")
+            && (temp_k - 6500.0).abs() > 1.0
+        {
+            grade.temperature = Some(((temp_k - 6500.0) / 35.0).clamp(-100.0, 100.0));
+        }
+    } else if svc == "frei0r.colgate" || kid == "frei0r.colgate" {
+        if let Some(norm) = get_val("Color Temperature") {
+            let temp_k = norm * 15_000.0;
+            if (temp_k - 6500.0).abs() > 1.0 {
+                grade.temperature = Some(((temp_k - 6500.0) / 35.0).clamp(-100.0, 100.0));
+            }
+        }
+    } else if svc == "avfilter.vibrance" || kid == "avfilter.vibrance" {
+        if let Some(v) = get_val("av.intensity")
+            && v.abs() > 1e-4
+        {
+            grade.vibrance = Some((v * 50.0).clamp(-100.0, 100.0));
+        }
+    } else if svc == "avfilter.unsharp" || kid == "avfilter.unsharp" {
+        if let Some(la) = get_val("av.la")
+            && la.abs() > 1e-4
+        {
+            grade.sharpen = Some((la / 1.5 * 100.0).clamp(-100.0, 100.0));
+        }
+    } else if svc == "avfilter.huesaturation" || kid == "avfilter.huesaturation" {
+        if let Some(h) = get_val("av.hue")
+            && h.abs() > 1e-4
+        {
+            grade.hue = Some(h.clamp(-180.0, 180.0));
+        }
+        if let Some(s) = get_val("av.sat")
+            && s.abs() > 1e-4
+            && grade.saturation.is_none()
+        {
+            grade.saturation = Some(((1.0 + s) * 100.0).clamp(0.0, 200.0));
+        }
+    } else if svc == "avfilter.colorbalance" || kid == "avfilter.colorbalance" {
+        let s = [
+            get_val("av.rs").unwrap_or(0.0),
+            get_val("av.gs").unwrap_or(0.0),
+            get_val("av.bs").unwrap_or(0.0),
+        ];
+        if let Some(w) = rgb_deltas_to_color_wheel(s)
+            && grade.shadows_wheel.is_none()
+        {
+            grade.shadows_wheel = Some(w);
+        }
+        let m = [
+            get_val("av.rm").unwrap_or(0.0),
+            get_val("av.gm").unwrap_or(0.0),
+            get_val("av.bm").unwrap_or(0.0),
+        ];
+        if let Some(w) = rgb_deltas_to_color_wheel(m)
+            && grade.midtones_wheel.is_none()
+        {
+            grade.midtones_wheel = Some(w);
+        }
+        let h = [
+            get_val("av.rh").unwrap_or(0.0),
+            get_val("av.gh").unwrap_or(0.0),
+            get_val("av.bh").unwrap_or(0.0),
+        ];
+        if let Some(w) = rgb_deltas_to_color_wheel(h)
+            && grade.highlights_wheel.is_none()
+        {
+            grade.highlights_wheel = Some(w);
+        }
+    } else if svc == "avfilter.curves" || kid == "avfilter.curves" {
+        for (prop_k, ch_slot) in [
+            ("av.master", 0u8),
+            ("av.all", 0u8),
+            ("av.r", 1u8),
+            ("av.g", 2u8),
+            ("av.b", 3u8),
+        ] {
+            if let Some(raw) = f.props.get(prop_k) {
+                let pts = parse_avfilter_curve_points(raw);
+                if pts.len() >= 2 {
+                    let c = curves_mut(grade);
+                    match ch_slot {
+                        0 => c.luma = pts,
+                        1 => c.red = pts,
+                        2 => c.green = pts,
+                        _ => c.blue = pts,
+                    }
+                }
+            }
+        }
+    } else if kid == "frei0r.bezier_curves" || svc == "frei0r.curves" {
+        if let Some(raw) = f.props.get("5") {
+            let pts = parse_frei0r_bezier_curve(raw);
+            if pts.len() >= 2 {
+                let ch = f
+                    .props
+                    .get("0")
+                    .and_then(|s| parse_f64_locale(s))
+                    .unwrap_or(0.5);
+                let c = curves_mut(grade);
+                if (ch - 0.0).abs() < 0.05 {
+                    c.red = pts;
+                } else if (ch - 0.1).abs() < 0.05 {
+                    c.green = pts;
+                } else if (ch - 0.2).abs() < 0.05 {
+                    c.blue = pts;
+                } else {
+                    c.luma = pts;
+                }
+            }
+        }
+    } else if svc == "avfilter.lut3d" || kid == "avfilter.lut3d" {
+        let lut_name = f
+            .props
+            .get("av.file")
+            .and_then(|p| Path::new(p).file_name().and_then(|s| s.to_str()))
+            .filter(|s| !s.is_empty())
+            .unwrap_or("3D LUT");
+        grade.unmapped_controls.push(format!("LUT: {lut_name}"));
+    }
+    if animated {
+        grade.is_animated = true;
+    }
+}
+
+fn apply_qtcrop_rect(
+    clip: &mut Clip,
+    rect_raw: &str,
+    entry_in_sec: f64,
+    seq_fps: Rational,
+    seq_w: f64,
+    seq_h: f64,
+) {
+    let mut cl_kfs = Vec::new();
+    let mut cr_kfs = Vec::new();
+    let mut ct_kfs = Vec::new();
+    let mut cb_kfs = Vec::new();
+    for seg in rect_raw.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        let (time_sec, val_part) = split_mlt_keyframe_segment(seg, entry_in_sec, seq_fps);
+        let nums: Vec<&str> = val_part.split_whitespace().collect();
+        if nums.len() >= 4 {
+            let parse_dim = |tok: &str, axis: f64| -> Option<f64> {
+                if let Some(pct) = tok.strip_suffix('%') {
+                    parse_f64_locale(pct).map(|p| p / 100.0 * axis)
+                } else {
+                    parse_f64_locale(tok)
+                }
+            };
+            if let (Some(x), Some(y), Some(w), Some(h)) = (
+                parse_dim(nums[0], seq_w),
+                parse_dim(nums[1], seq_h),
+                parse_dim(nums[2], seq_w),
+                parse_dim(nums[3], seq_h),
+            ) {
+                let left = (x / seq_w * 100.0).clamp(0.0, 100.0);
+                let right = ((seq_w - (x + w)) / seq_w * 100.0).clamp(0.0, 100.0);
+                let top = (y / seq_h * 100.0).clamp(0.0, 100.0);
+                let bottom = ((seq_h - (y + h)) / seq_h * 100.0).clamp(0.0, 100.0);
+                cl_kfs.push(ScalarKeyframe { time_sec, value: left });
+                cr_kfs.push(ScalarKeyframe { time_sec, value: right });
+                ct_kfs.push(ScalarKeyframe { time_sec, value: top });
+                cb_kfs.push(ScalarKeyframe { time_sec, value: bottom });
+            }
+        }
+    }
+    if let Some(first) = cl_kfs.first() {
+        clip.motion.crop_left = first.value;
+    }
+    if let Some(first) = cr_kfs.first() {
+        clip.motion.crop_right = first.value;
+    }
+    if let Some(first) = ct_kfs.first() {
+        clip.motion.crop_top = first.value;
+    }
+    if let Some(first) = cb_kfs.first() {
+        clip.motion.crop_bottom = first.value;
+    }
+    if cl_kfs.len() > 1 && cl_kfs.windows(2).any(|w| (w[0].value - w[1].value).abs() > 1e-4) {
+        clip.motion.crop_left_keyframes = cl_kfs;
+        clip.motion.has_keyframes = true;
+    }
+    if cr_kfs.len() > 1 && cr_kfs.windows(2).any(|w| (w[0].value - w[1].value).abs() > 1e-4) {
+        clip.motion.crop_right_keyframes = cr_kfs;
+        clip.motion.has_keyframes = true;
+    }
+    if ct_kfs.len() > 1 && ct_kfs.windows(2).any(|w| (w[0].value - w[1].value).abs() > 1e-4) {
+        clip.motion.crop_top_keyframes = ct_kfs;
+        clip.motion.has_keyframes = true;
+    }
+    if cb_kfs.len() > 1 && cb_kfs.windows(2).any(|w| (w[0].value - w[1].value).abs() > 1e-4) {
+        clip.motion.crop_bottom_keyframes = cb_kfs;
+        clip.motion.has_keyframes = true;
     }
 }
 
@@ -2453,6 +3196,37 @@ fn apply_qtblend_transform(
         }
     }
 
+    // Rotation / transform anchor point (`rotate_anchor`, Kdenlive 1.1 patchversion 1 / qtblend v2+):
+    // Normalized [0..1] where (0.5, 0.5) is center; mapped to canonical centered coords (+Y up).
+    if let Some(anchor_raw) = f.props.get("rotate_anchor") {
+        let mut anchor_kfs: Vec<PointKeyframe> = Vec::new();
+        for seg in anchor_raw.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            let (time_sec, val_part) = split_mlt_keyframe_segment(seg, entry_in_sec, seq_fps);
+            let nums: Vec<&str> = val_part.split_whitespace().collect();
+            if nums.len() >= 2
+                && let (Some(ax), Some(ay)) = (parse_f64_locale(nums[0]), parse_f64_locale(nums[1]))
+            {
+                anchor_kfs.push(PointKeyframe {
+                    time_sec,
+                    x: ax - 0.5,
+                    y: -(ay - 0.5),
+                });
+            }
+        }
+        if let Some(first) = anchor_kfs.first() {
+            clip.motion.anchor_x = first.x;
+            clip.motion.anchor_y = first.y;
+        }
+        if anchor_kfs.len() > 1
+            && anchor_kfs
+                .windows(2)
+                .any(|w| (w[0].x - w[1].x).abs() > 1e-5 || (w[0].y - w[1].y).abs() > 1e-5)
+        {
+            clip.motion.anchor_keyframes = anchor_kfs;
+            clip.motion.has_keyframes = true;
+        }
+    }
+
     // Blend mode on qtblend (`compositing` integer enum in Qt QPainter::CompositionMode)
     if let Some(comp) = f.props.get("compositing").and_then(|s| s.parse::<i64>().ok())
         && let Some(bm) = map_qtblend_compositing(comp)
@@ -2488,7 +3262,7 @@ fn split_mlt_keyframe_segment(
     fps: Rational,
 ) -> (f64, &str) {
     if let Some(eq_idx) = seg.find('=') {
-        let t_raw = seg[..eq_idx].trim().trim_end_matches(['~', '|']);
+        let (t_raw, _modifier) = strip_mlt_keyframe_modifier(&seg[..eq_idx]);
         let v_raw = seg[eq_idx + 1..].trim();
         let abs_t = parse_mlt_time_to_secs(t_raw, fps).unwrap_or(0.0);
         let local_t = if abs_t >= entry_in_sec - 1e-3 {
@@ -2524,14 +3298,11 @@ fn parse_mlt_time_map(raw: &str, fps: Rational) -> Vec<SpeedKeyframe> {
         let Some(eq_idx) = seg.find('=') else {
             continue;
         };
-        let t_raw = seg[..eq_idx].trim();
-        let smooth = t_raw.ends_with('~');
-        let t_clean = t_raw.trim_end_matches(['~', '|']);
+        let (t_clean, _modifier) = strip_mlt_keyframe_modifier(&seg[..eq_idx]);
         let v_raw = seg[eq_idx + 1..].trim();
         if let (Some(tl_sec), Some(src_sec)) =
             (parse_mlt_time_to_secs(t_clean, fps), parse_f64_locale(v_raw))
         {
-            let _ = smooth; // linear/smooth knots handled cleanly by slice_speed_curve
             knots.push(SpeedKeyframe::linear(tl_sec, src_sec));
         }
     }
@@ -3103,7 +3874,7 @@ fn load_sequence_subtitles(
     }
 
     let mut loaded_paths: HashSet<PathBuf> = HashSet::new();
-    for (idx, (name, raw_file)) in declared_tracks.into_iter().enumerate() {
+    for (name, raw_file) in declared_tracks {
         let resolved = resolve_subtitle_sidecar(&raw_file, project_file_path, project_dir, mlt_root_dir);
         let Some(sub_path) = resolved else {
             continue;
@@ -3127,23 +3898,42 @@ fn load_sequence_subtitles(
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let parsed = if ext == "srt" {
-            parse_srt_subtitles(&content, seq_fps)
+        if ext == "srt" {
+            if let Some((style, cues)) = parse_srt_subtitles(&content, seq_fps)
+                && !cues.is_empty()
+            {
+                tracks.push(SubtitleTrack {
+                    index: tracks.len() + 1,
+                    name,
+                    language: None,
+                    enabled: !hidden,
+                    locked: false,
+                    style,
+                    cues,
+                });
+            }
         } else {
-            parse_ass_subtitles(&content, seq_fps)
-        };
-        if let Some((style, cues)) = parsed
-            && !cues.is_empty()
-        {
-            tracks.push(SubtitleTrack {
-                index: idx + 1,
-                name,
-                language: None,
-                enabled: !hidden,
-                locked: false,
-                style,
-                cues,
-            });
+            let layers = parse_ass_subtitle_layers(&content, seq_fps);
+            let multi_layer = layers.len() > 1;
+            for (layer_num, style, cues) in layers {
+                if cues.is_empty() {
+                    continue;
+                }
+                let track_name = if multi_layer && layer_num > 0 {
+                    format!("{name} (Layer {})", layer_num + 1)
+                } else {
+                    name.clone()
+                };
+                tracks.push(SubtitleTrack {
+                    index: tracks.len() + 1,
+                    name: track_name,
+                    language: None,
+                    enabled: !hidden,
+                    locked: false,
+                    style,
+                    cues,
+                });
+            }
         }
     }
 
@@ -3220,10 +4010,27 @@ fn resolve_subtitle_sidecar(
 }
 
 /// Parse an ASS/SSA v4+ subtitle file into a default `TextStyle` and timed `SubtitleCue`s.
+#[allow(dead_code)]
 pub(crate) fn parse_ass_subtitles(
     content: &str,
     fps: Rational,
 ) -> Option<(TextStyle, Vec<SubtitleCue>)> {
+    let layers = parse_ass_subtitle_layers(content, fps);
+    if layers.is_empty() {
+        return None;
+    }
+    let default_style = layers[0].1.clone();
+    let mut cues: Vec<SubtitleCue> = layers.into_iter().flat_map(|(_, _, c)| c).collect();
+    cues.sort_by_key(|c| (c.start_frame, c.end_frame));
+    Some((default_style, cues))
+}
+
+/// Parse an ASS/SSA v4+ subtitle file preserving Kdenlive 24.08+ multi-layer `Dialogue` tracks
+/// (`Layer` column -> distinct `(layer_index, default_style, cues)` entries).
+pub(crate) fn parse_ass_subtitle_layers(
+    content: &str,
+    fps: Rational,
+) -> Vec<(i64, TextStyle, Vec<SubtitleCue>)> {
     let fps_f = fps.as_f64().max(1.0);
     let mut play_res_y = 1080.0_f64;
     let mut section = String::new();
@@ -3231,7 +4038,7 @@ pub(crate) fn parse_ass_subtitles(
     let mut event_fields: Vec<String> = Vec::new();
     let mut styles: HashMap<String, TextStyle> = HashMap::new();
     let mut default_style = TextStyle::default();
-    let mut cues: Vec<SubtitleCue> = Vec::new();
+    let mut cues_by_layer: BTreeMap<i64, Vec<SubtitleCue>> = BTreeMap::new();
 
     for raw_line in content.lines() {
         let line = raw_line.trim();
@@ -3327,6 +4134,10 @@ pub(crate) fn parse_ass_subtitles(
                         event_fields.len()
                     };
                     let vals: Vec<&str> = rest.splitn(field_count, ',').collect();
+                    let layer_idx = event_fields
+                        .iter()
+                        .position(|f| f == "layer")
+                        .unwrap_or(0);
                     let start_idx = event_fields
                         .iter()
                         .position(|f| f == "start")
@@ -3359,6 +4170,11 @@ pub(crate) fn parse_ass_subtitles(
                     if end_frame <= start_frame {
                         continue;
                     }
+                    let layer_num = vals
+                        .get(layer_idx)
+                        .and_then(|s| s.trim().parse::<i64>().ok())
+                        .unwrap_or(0)
+                        .max(0);
                     let clean_text = clean_ass_text(raw_text);
                     let style_override = vals
                         .get(style_idx)
@@ -3366,8 +4182,9 @@ pub(crate) fn parse_ass_subtitles(
                         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("Default"))
                         .and_then(|s| styles.get(s).cloned());
 
-                    cues.push(SubtitleCue {
-                        id: format!("sub-{}", cues.len() + 1),
+                    let layer_cues = cues_by_layer.entry(layer_num).or_default();
+                    layer_cues.push(SubtitleCue {
+                        id: format!("sub-{}", layer_cues.len() + 1),
                         start_frame,
                         end_frame,
                         text: clean_text,
@@ -3380,7 +4197,10 @@ pub(crate) fn parse_ass_subtitles(
         }
     }
 
-    Some((default_style, cues))
+    cues_by_layer
+        .into_iter()
+        .map(|(layer, cues)| (layer, default_style.clone(), cues))
+        .collect()
 }
 
 fn parse_ass_timestamp(raw: &str) -> Option<f64> {

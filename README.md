@@ -2,7 +2,7 @@
 
 # Aagedal NLE Project Converter
 
-> **Latest Release: [`v0.6.0-beta.1`](https://github.com/aagedal/aagedal-nle-project-converter/releases/tag/v0.6.0-beta.1)** — Signed & notarized **macOS** desktop app (Apple Silicon & Intel `.dmg`/`.zip`) + **Linux** and **Windows** `nle-convert` CLI & `nle-mcp` server builds. ([All Releases](https://github.com/aagedal/aagedal-nle-project-converter/releases) · [Changelog](CHANGELOG.md))
+> **Latest Release: [`v0.7.0-beta.1`](https://github.com/aagedal/aagedal-nle-project-converter/releases/tag/v0.7.0-beta.1)** — Signed & notarized **macOS** desktop app (Apple Silicon & Intel `.dmg`/`.zip`) + **Linux** and **Windows** `nle-convert` CLI & `nle-mcp` server builds. ([All Releases](https://github.com/aagedal/aagedal-nle-project-converter/releases) · [Changelog](CHANGELOG.md))
 
 > **Beta Release** — Core Adobe Premiere Pro ↔ DaVinci Resolve, Final Cut Pro, Kdenlive, and Avid Media Composer conversions are actively tested against live NLE builds, though edge cases remain. **Always convert copies of production projects** and keep original project backups.
 
@@ -35,7 +35,7 @@ Traditional FCP7 XML and FCPXML round-trips drop critical editorial, color, audi
 | **DaVinci Resolve** (`.drp` / `.drt`) | Yes | Yes (`.drp`) | Live-verified on **DaVinci Resolve Studio 21.2** (`DbPrjVer="17"`). Use `.fcpxml`/`.otio` for older Resolve versions. |
 | **Final Cut Pro** (`.fcpbundle`, `.fcpxml`, `.fcpxmld`) | Yes | Yes (`.fcpxml`) | Pure-Rust reader & `.fcpxml` 1.11 writer live-verified on **Final Cut Pro 11**. |
 | **Avid Media Composer** (project folder, `.avp`, `.avb`) | Yes | Via `.aaf` | Pure-Rust `DomainDJBO` / `AObjDoc` reader verified on **Media Composer 26.8** (bins, multi-track video & individually trimmed mono audio, `PVOL` gain/pan & `CTRL` volume keyframes, `Avid Titler+`, tracked `BZFX` Paint/Blur masks, `EFF2_RGB_COLOR_CORRECTION` grades, and video/audio dissolves). |
-| **Kdenlive** (`.kdenlive`) | Yes | Yes | Pure-Rust MLT 7 / Kdenlive 23–26+ reader & writer verified on **Kdenlive 26.08.3** (multi-track video/audio, multi-mono channels, `timewarp`, `timeremap` speed ramps, `qtblend` transform/opacity/blend, fades, transitions, titles, `.ass`/`.srt` subtitles, groups, guides & bins). |
+| **Kdenlive** (`.kdenlive`) | Yes | Yes | Pure-Rust MLT 7 / Kdenlive 23–26+ reader & writer verified on **Kdenlive 26.08.3** (multi-sequence & native nested sequences, dual-playlist same-track mixes, multi-mono audio, `timewarp`/`timeremap` speed ramps, `qtblend` transform/anchor/opacity/blend, `qtcrop`, `rbpitch`, structured color grading & `rotoscoping`/`alphaspot` masks, disabled clips, linked proxies, clip tags, titles, `.ass`/`.srt` subtitles, groups, guides & bins). |
 | **CapCut / JianyingPro** (project folder, `draft_info.json`, `draft_content.json`) | Yes | — | Pure-Rust desktop draft reader with automatic local project discovery and Open CapCut Project GUI overlay (multi-track video/audio, compound clips, titles, subtitles, transitions, markers, speed ramps, keyframes, Lumetri adjustments, and audio fades/pan/pitch; unencrypted local drafts). |
 | **OpenTimelineIO** (`.otio`, `.otiod`, `.otioz`) | Yes | Yes (`.otio`) | Single & multi-timeline collections, `Resolve_OTIO` effects/titles/adjustment clips, and `.otioz` embedded bundle media extraction (`--extract-bundle-media`); auto-flattens nested/multicam clips on write. |
 | **FCP7 XML** (`.xml`) | Yes | Yes | XMEML v4/v5 (reader auto-detects `<fcpxml>` in `.xml`, parses `<generatoritem>` titles & Resolve `Slug` adjustment/Fusion clips); auto-flattens nested/multicam clips on write. |
@@ -49,7 +49,7 @@ Traditional FCP7 XML and FCPXML round-trips drop critical editorial, color, audi
 
 ## Building & Running
 
-Pre-built signed & notarized macOS apps and Linux/Windows CLI & MCP archives are available on the **[Releases page](https://github.com/aagedal/aagedal-nle-project-converter/releases/tag/v0.6.0-beta.1)**.
+Pre-built signed & notarized macOS apps and Linux/Windows CLI & MCP archives are available on the **[Releases page](https://github.com/aagedal/aagedal-nle-project-converter/releases/tag/v0.7.0-beta.1)**.
 
 To build from source, you need the Rust toolchain (`cargo` / `rustc`, Rust edition 2024):
 

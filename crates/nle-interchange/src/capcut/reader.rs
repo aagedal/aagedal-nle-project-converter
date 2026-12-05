@@ -828,6 +828,7 @@ impl<'a> CapCutParseContext<'a> {
                                     start_frame: tr_start,
                                     end_frame: tr_end,
                                     alignment: "center".to_string(),
+                                    ..Default::default()
                                 });
                             }
                         }
@@ -839,6 +840,7 @@ impl<'a> CapCutParseContext<'a> {
                             media_path: media_path.clone(),
                             media_kind,
                             source_kind,
+                            solid_color: None,
                             active_angle: None,
                             start_frame,
                             end_frame,
@@ -885,6 +887,7 @@ impl<'a> CapCutParseContext<'a> {
                                 media_path,
                                 media_kind: MediaKind::Audio,
                                 source_kind,
+                                solid_color: None,
                                 active_angle: None,
                                 start_frame,
                                 end_frame,
@@ -1054,6 +1057,7 @@ impl<'a> CapCutParseContext<'a> {
                             media_path,
                             media_kind: MediaKind::Audio,
                             source_kind: ClipSourceKind::Media,
+                            solid_color: None,
                             active_angle: None,
                             start_frame,
                             end_frame,
@@ -1258,6 +1262,7 @@ impl<'a> CapCutParseContext<'a> {
                                 media_path: String::new(),
                                 media_kind: MediaKind::Video,
                                 source_kind: ClipSourceKind::Title,
+                                solid_color: None,
                                 active_angle: None,
                                 start_frame,
                                 end_frame,
@@ -1372,6 +1377,7 @@ impl<'a> CapCutParseContext<'a> {
                             media_path: String::new(),
                             media_kind: MediaKind::Video,
                             source_kind: ClipSourceKind::AdjustmentLayer,
+                            solid_color: None,
                             active_angle: None,
                             start_frame,
                             end_frame,

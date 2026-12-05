@@ -3797,6 +3797,7 @@ fn attach_transition_if_present(
         start_frame: start_f,
         end_frame: end_f,
         alignment: align,
+        ..Default::default()
     });
 }
 

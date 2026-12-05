@@ -283,6 +283,7 @@ mod tests {
                         start_frame: 40,
                         end_frame: 60,
                         alignment: "center".into(),
+                        ..Default::default()
                     }],
                     markers: vec![],
                 }],

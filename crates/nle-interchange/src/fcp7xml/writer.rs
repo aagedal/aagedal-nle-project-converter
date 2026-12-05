@@ -731,6 +731,7 @@ fn collect_fcp7_transitions_with_fades(track: &nle_core::Track, is_audio: bool) 
                     start_frame: clip.start_frame,
                     end_frame: clip.start_frame + dur,
                     alignment: "start".into(),
+                    ..Default::default()
                 });
             }
         }
@@ -751,6 +752,7 @@ fn collect_fcp7_transitions_with_fades(track: &nle_core::Track, is_audio: bool) 
                     start_frame: clip.end_frame - dur,
                     end_frame: clip.end_frame,
                     alignment: "end".into(),
+                    ..Default::default()
                 });
             }
         }

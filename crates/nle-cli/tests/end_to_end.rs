@@ -714,6 +714,7 @@ fn roundtrips_fades_transitions_opacity_and_blend_modes_across_all_three_nles() 
                             start_frame: 0,
                             end_frame: 20,
                             alignment: "start".into(),
+                            ..Default::default()
                         },
                         // Mid-cut Dip to Black
                         Transition {
@@ -722,6 +723,7 @@ fn roundtrips_fades_transitions_opacity_and_blend_modes_across_all_three_nles() 
                             start_frame: 90,
                             end_frame: 110,
                             alignment: "center".into(),
+                            ..Default::default()
                         },
                         // Tail fade-out
                         Transition {
@@ -730,6 +732,7 @@ fn roundtrips_fades_transitions_opacity_and_blend_modes_across_all_three_nles() 
                             start_frame: 180,
                             end_frame: 200,
                             alignment: "end".into(),
+                            ..Default::default()
                         },
                     ],
                     markers: vec![],
@@ -809,6 +812,7 @@ fn roundtrips_fades_transitions_opacity_and_blend_modes_across_all_three_nles() 
                         start_frame: 0,
                         end_frame: 15,
                         alignment: "start".into(),
+                        ..Default::default()
                     },
                     Transition {
                         name: "Exponential Fade".into(),
@@ -816,6 +820,7 @@ fn roundtrips_fades_transitions_opacity_and_blend_modes_across_all_three_nles() 
                         start_frame: 185,
                         end_frame: 200,
                         alignment: "end".into(),
+                        ..Default::default()
                     },
                 ],
                 markers: vec![],
@@ -3344,6 +3349,7 @@ fn avid_media_composer_project_folder_converts_to_resolve_premiere_and_fcpxml() 
                         start_frame: 70,
                         end_frame: 90,
                         alignment: "center".into(),
+                        ..Default::default()
                     }],
                     markers: vec![],
                 },
@@ -4016,6 +4022,7 @@ fn roundtrips_masked_color_curves_and_hue_sat_across_premiere_fcp_and_resolve() 
                                 ColorCurvePoint { x: 1.0, y: 0.0 },
                             ],
                             sat_vs_sat: Vec::new(),
+                            sat_vs_luma: Vec::new(),
                         }),
                         masks: vec![MaskLayer {
                             name: "Tracked Circle".into(),

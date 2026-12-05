@@ -483,6 +483,21 @@ pub fn write_kdenlive_file(
                             });
                             (pid, 0, dur - 1, kid)
                         }
+                        ClipSourceKind::SolidColor => {
+                            let pid = format!("producer{next_producer_idx}");
+                            next_producer_idx += 1;
+                            let kid = next_kid;
+                            next_kid += 1;
+                            let sc = clip.solid_color.unwrap_or_default();
+                            let a = (sc.alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+                            let hex = format!(
+                                "0x{:02x}{:02x}{:02x}{:02x}",
+                                sc.color_rgb[0], sc.color_rgb[1], sc.color_rgb[2], a
+                            );
+                            emit_color_producer(&mut xml, &pid, kid, &clip.name, &hex, dur, seq_fps);
+                            extra_bin_producers.push((pid.clone(), dur));
+                            (pid, 0, dur - 1, kid)
+                        }
                         ClipSourceKind::Media if clip.media_path.is_empty() => {
                             let pid = format!("producer{next_producer_idx}");
                             next_producer_idx += 1;

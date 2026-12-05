@@ -15,9 +15,9 @@ use nle_core::{
     EffectCategory, EffectInstance, EffectParameter, LumetriData, Marker, MarkerScope,
     MaskBlendMode, MaskGeometry, MaskKeyframe, MaskLayer, MediaAsset, MediaKind, MotionTransform,
     NleError, NleFormat, NleResult, Project, ProjectBin, ProjectReader, Rational,
-    RetimeInterpolation, ScalarKeyframe, Sequence, SequenceKind, SpeedKeyframe, SubtitleCue,
-    SubtitleTrack, TextAlignment, TextStyle, TitleData, TitleKind, Track, TrackKind, Transition,
-    eval_speed_curve, frames_to_timecode, linear_to_db, slice_speed_curve,
+    RetimeInterpolation, ScalarKeyframe, Sequence, SequenceKind, SolidColorData, SpeedKeyframe,
+    SubtitleCue, SubtitleTrack, TextAlignment, TextStyle, TitleData, TitleKind, Track, TrackKind,
+    Transition, eval_speed_curve, frames_to_timecode, linear_to_db, slice_speed_curve,
 };
 use roxmltree::Document;
 use sqlite::{SqlValue, SqliteDb};
@@ -1700,6 +1700,7 @@ fn walk_bundle_spine_items(
                         start_frame: tr_start,
                         end_frame: tr_end.max(tr_start + 1),
                         alignment: alignment.to_string(),
+                        ..Default::default()
                     })
                 } else if audio_fx.is_none() {
                     Some(Transition {
@@ -1708,6 +1709,7 @@ fn walk_bundle_spine_items(
                         start_frame: tr_start,
                         end_frame: tr_end.max(tr_start + 1),
                         alignment: alignment.to_string(),
+                        ..Default::default()
                     })
                 } else {
                     None
@@ -1730,6 +1732,7 @@ fn walk_bundle_spine_items(
                         start_frame: tr_start,
                         end_frame: tr_end.max(tr_start + 1),
                         alignment: alignment.to_string(),
+                        ..Default::default()
                     }
                 });
 
@@ -1937,6 +1940,7 @@ fn parse_bundle_item(
 
             let stacks = graph.named_child_items(pk, "effectStack");
             let mut is_adjustment_clip = false;
+            let mut is_solid_color = false;
             let mut title_motion_pk: Option<(i64, String)> = None;
             for &spk in &stacks {
                 for cpk in graph.named_child_items(spk, "customEffect") {
@@ -1957,6 +1961,10 @@ fn parse_bundle_item(
                         || eff_id.to_ascii_lowercase().contains("adjustment")
                     {
                         is_adjustment_clip = true;
+                    } else if eff_id.contains("Solids.localized")
+                        || eff_id.contains("Generators.localized/Solids")
+                    {
+                        is_solid_color = true;
                     } else if cnode.ztype == "FFMotionEffect"
                         && (eff_type == "effect.video.title"
                             || eff_id.contains("Titles.localized"))
@@ -2070,6 +2078,59 @@ fn parse_bundle_item(
                         media_kind: MediaKind::Video,
                         source_kind: ClipSourceKind::Title,
                         title_data: Some(title_data),
+                        start_frame,
+                        end_frame,
+                        source_in_frame: 0,
+                        source_out_frame: dur_frames,
+                        source_fps: tb.seq_fps,
+                        source_width: tb.seq_width,
+                        source_height: tb.seq_height,
+                        speed_percent: 100.0,
+                        enabled: clip_enabled,
+                        motion,
+                        opacity,
+                        blend_mode,
+                        fade_in_frames,
+                        fade_out_frames,
+                        lumetri_effects,
+                        effects,
+                        markers: clip_markers,
+                        ..Default::default()
+                    },
+                );
+            } else if is_solid_color {
+                let (motion, opacity, blend_mode, _vol, effects, lumetri_effects) =
+                    extract_bundle_effects(
+                        graph,
+                        &stacks,
+                        tb.seq_width,
+                        tb.seq_height,
+                        clipped_start.as_seconds(),
+                        next_id,
+                    );
+                let (fade_in_frames, fade_out_frames) = extract_bundle_fades(pl, tb.seq_fps);
+                let mut clip_markers = Vec::new();
+                extract_bundle_markers(
+                    graph,
+                    pk,
+                    clipped_start,
+                    tb.tc_start,
+                    tb.seq_fps,
+                    MarkerScope::Clip,
+                    &mut clip_markers,
+                );
+                let cid = format!("fcpb-solid-{}", *next_id);
+                *next_id += 1;
+                tb.place_video_clip(
+                    lane.max(0) as usize,
+                    Clip {
+                        id: cid,
+                        name: display_name,
+                        media_id: String::new(),
+                        media_path: String::new(),
+                        media_kind: MediaKind::Video,
+                        source_kind: ClipSourceKind::SolidColor,
+                        solid_color: Some(SolidColorData::default()),
                         start_frame,
                         end_frame,
                         source_in_frame: 0,

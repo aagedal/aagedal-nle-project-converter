@@ -1144,6 +1144,7 @@ fn parse_hue_sat_curves_params(
         hue_vs_luma: decode_curve("3"),
         luma_vs_sat: decode_curve("4"),
         sat_vs_sat: decode_curve("5"),
+        sat_vs_luma: Vec::new(),
     };
     if hsl.is_empty() {
         return None;

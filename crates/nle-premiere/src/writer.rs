@@ -2211,6 +2211,7 @@ impl<'a> PrprojBuilder<'a> {
                         start_frame: clip.start_frame,
                         end_frame: clip.start_frame + dur,
                         alignment: "start".into(),
+                        ..Default::default()
                     });
                 }
             }
@@ -2231,6 +2232,7 @@ impl<'a> PrprojBuilder<'a> {
                         start_frame: clip.end_frame - dur,
                         end_frame: clip.end_frame,
                         alignment: "end".into(),
+                        ..Default::default()
                     });
                 }
             }
@@ -2448,10 +2450,7 @@ impl<'a> PrprojBuilder<'a> {
         let native_tr =
             self.emit_native_time_remapping(&clip.speed_keyframes, clip_dur_sec, asset_dur_ticks);
 
-        let is_synthetic = matches!(
-            clip.source_kind,
-            ClipSourceKind::AdjustmentLayer | ClipSourceKind::Title
-        );
+        let is_synthetic = clip.source_kind.is_synthetic();
         let (in_ticks, out_ticks, speed_xml, reverse_xml, time_remap_xml) =
             if is_synthetic {
                 // Premiere Pro 2026 places infinite synthetic video clips (Adjustment Layers &

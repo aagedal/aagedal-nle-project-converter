@@ -3,8 +3,8 @@ use nle_core::{
     AlphaMode, BlendMode, Clip, ClipSourceKind, ColorConfig, DataLevels, EffectCategory,
     EffectInstance, EffectParameter, Marker, MarkerScope, MediaAsset, MediaKind, MotionTransform,
     NleError, NleFormat, NleResult, Project, ProjectReader, Rational, RetimeInterpolation,
-    Sequence, SequenceKind, TextAlignment, TextStyle, TitleData, TitleKind, Track, TrackKind,
-    Transition, frames_to_timecode,
+    Sequence, SequenceKind, SolidColorData, TextAlignment, TextStyle, TitleData, TitleKind, Track,
+    TrackKind, Transition, frames_to_timecode,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -806,6 +806,7 @@ impl<'a> OtioParseCtx<'a> {
                                 start_frame,
                                 end_frame,
                                 alignment: alignment.to_string(),
+                                ..Default::default()
                             });
                         }
                     }
@@ -857,6 +858,7 @@ impl<'a> OtioParseCtx<'a> {
                                 MediaKind::Video
                             },
                             source_kind: ClipSourceKind::CompoundClip,
+                            solid_color: None,
                             active_angle: None,
                             start_frame: cursor,
                             end_frame: cursor + dur_frames,
@@ -1102,24 +1104,33 @@ impl<'a> OtioParseCtx<'a> {
         let ref_schema = media_ref.and_then(schema_base);
         let mut source_kind = ClipSourceKind::Media;
         let mut title_data: Option<TitleData> = None;
+        let mut solid_color: Option<SolidColorData> = None;
         let mut clip_name = name;
 
         if track_kind == TrackKind::Video {
             if ref_schema == Some("GeneratorReference")
                 && let Some(mref) = media_ref
-                && let Some(td) = parse_resolve_otio_generator_title(mref, &clip_name)
             {
-                if let Some(first_line) = td
-                    .text
-                    .lines()
-                    .next()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    clip_name = first_line.to_string();
+                let gen_kind = mref
+                    .get("generator_kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if gen_kind.eq_ignore_ascii_case("SolidColor") {
+                    source_kind = ClipSourceKind::SolidColor;
+                    solid_color = Some(parse_otio_solid_color(mref));
+                } else if let Some(td) = parse_resolve_otio_generator_title(mref, &clip_name) {
+                    if let Some(first_line) = td
+                        .text
+                        .lines()
+                        .next()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        clip_name = first_line.to_string();
+                    }
+                    title_data = Some(td);
+                    source_kind = ClipSourceKind::Title;
                 }
-                title_data = Some(td);
-                source_kind = ClipSourceKind::Title;
             } else if ref_schema == Some("MissingReference") {
                 if has_resolve_adj_effect
                     || clip_name.eq_ignore_ascii_case("Adjustment Clip")
@@ -1186,6 +1197,7 @@ impl<'a> OtioParseCtx<'a> {
             media_path,
             media_kind: ref_info.media_kind,
             source_kind,
+            solid_color,
             active_angle: None,
             start_frame: cursor,
             end_frame: cursor + tl_dur_frames,
@@ -2219,6 +2231,32 @@ fn apply_resolve_otio_effect(
     }
 
     false
+}
+
+/// Parse an OTIO `GeneratorReference.1` (`generator_kind: "SolidColor"`) into `SolidColorData`.
+fn parse_otio_solid_color(mref: &Value) -> SolidColorData {
+    if let Some(arr) = mref
+        .pointer("/parameters/color")
+        .and_then(Value::as_array)
+        .filter(|a| a.len() >= 3)
+    {
+        let nums: Vec<f64> = arr.iter().filter_map(Value::as_f64).collect();
+        if nums.len() >= 3 {
+            let to_u8 = |v: f64| -> u8 {
+                if v > 1.0 {
+                    v.clamp(0.0, 255.0).round() as u8
+                } else {
+                    (v.clamp(0.0, 1.0) * 255.0).round() as u8
+                }
+            };
+            let alpha = nums.get(3).copied().unwrap_or(1.0).clamp(0.0, 1.0);
+            return SolidColorData {
+                color_rgb: [to_u8(nums[0]), to_u8(nums[1]), to_u8(nums[2])],
+                alpha,
+            };
+        }
+    }
+    SolidColorData::default()
 }
 
 /// Parse a Resolve OTIO `GeneratorReference.1` (`generator_kind: "Rich"`) into `TitleData`.

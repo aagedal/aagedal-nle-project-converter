@@ -2,9 +2,9 @@ use nle_core::{
     AlphaMode, BlendMode, Clip, ClipSourceKind, ColorConfig, DataLevels, EffectCategory,
     EffectInstance, EffectParameter, Marker, MarkerScope, MediaAsset, MediaKind,
     NleError, NleFormat, NleResult, PointKeyframe, Project, ProjectBin, ProjectReader, Rational,
-    RetimeInterpolation, ScalarKeyframe, Sequence, SequenceKind, SpeedKeyframe, SubtitleCue,
-    SubtitleTrack, TextAlignment, TextStyle, TitleData, TitleKind, Track, TrackKind, Transition,
-    frames_to_timecode, slice_speed_curve, timecode_to_frames,
+    RetimeInterpolation, ScalarKeyframe, Sequence, SequenceKind, SolidColorData, SpeedKeyframe,
+    SubtitleCue, SubtitleTrack, TextAlignment, TextStyle, TitleData, TitleKind, Track, TrackKind,
+    Transition, frames_to_timecode, slice_speed_curve, timecode_to_frames,
 };
 use roxmltree::{Document, Node};
 use serde_json::Value;
@@ -553,6 +553,8 @@ struct ProducerInfo {
     timeremap: Option<TimeremapLink>,
     /// Parsed `kdenlivetitle` payload when `mlt_service == "kdenlivetitle"`.
     title_data: Option<TitleData>,
+    /// Parsed color payload when `mlt_service == "color"` (and not `black_track`).
+    solid_color: Option<SolidColorData>,
     /// Bin-level clip markers (`kdenlive:markers`).
     bin_markers: Vec<Marker>,
     /// Clip-level non-internal filters attached directly to the producer/chain.
@@ -939,6 +941,14 @@ fn parse_producer_node(
         None
     };
 
+    let solid_color = if !is_black_track
+        && (mlt_service.eq_ignore_ascii_case("color") || mlt_service.eq_ignore_ascii_case("colour"))
+    {
+        Some(parse_mlt_color_resource(&resource_raw))
+    } else {
+        None
+    };
+
     // Bin-level markers (`kdenlive:markers`)
     let bin_markers = props
         .get("kdenlive:markers")
@@ -977,6 +987,7 @@ fn parse_producer_node(
         warp_pitch,
         timeremap,
         title_data,
+        solid_color,
         bin_markers,
         filters,
     }
@@ -1860,37 +1871,41 @@ fn parse_playlist_clips(
                     continue;
                 }
 
-                // Determine source_kind, media_id, media_path, title_data
-                let (source_kind, media_id, media_path, title_data) = if pinfo.is_title() {
-                    (
-                        ClipSourceKind::Title,
-                        String::new(),
-                        String::new(),
-                        pinfo.title_data.clone(),
-                    )
-                } else if pinfo.is_color_clip() {
-                    (
-                        ClipSourceKind::Media,
-                        String::new(),
-                        String::new(),
-                        None,
-                    )
-                } else if pinfo.is_real_media() {
-                    let aid = register_media_asset(
-                        pinfo,
-                        media_assets,
-                        asset_id_by_kdenlive_id,
-                        asset_id_by_path,
-                    );
-                    (
-                        ClipSourceKind::Media,
-                        aid,
-                        pinfo.resolved_path.clone(),
-                        None,
-                    )
-                } else {
-                    continue;
-                };
+                // Determine source_kind, media_id, media_path, title_data, solid_color
+                let (source_kind, media_id, media_path, title_data, solid_color) =
+                    if pinfo.is_title() {
+                        (
+                            ClipSourceKind::Title,
+                            String::new(),
+                            String::new(),
+                            pinfo.title_data.clone(),
+                            None,
+                        )
+                    } else if pinfo.is_color_clip() {
+                        (
+                            ClipSourceKind::SolidColor,
+                            String::new(),
+                            String::new(),
+                            None,
+                            Some(pinfo.solid_color.unwrap_or_default()),
+                        )
+                    } else if pinfo.is_real_media() {
+                        let aid = register_media_asset(
+                            pinfo,
+                            media_assets,
+                            asset_id_by_kdenlive_id,
+                            asset_id_by_path,
+                        );
+                        (
+                            ClipSourceKind::Media,
+                            aid,
+                            pinfo.resolved_path.clone(),
+                            None,
+                            None,
+                        )
+                    } else {
+                        continue;
+                    };
 
                 let source_fps = pinfo.frame_rate;
                 let src_fps_f = source_fps.as_f64().max(1.0);
@@ -2008,6 +2023,7 @@ fn parse_playlist_clips(
                     audio_source_channels: Vec::new(),
                     markers: clip_markers,
                     title_data,
+                    solid_color,
                     ..Default::default()
                 };
 
@@ -2584,6 +2600,79 @@ fn map_mlt_transition(
         start_frame,
         end_frame,
         alignment: "center".to_string(),
+        ..Default::default()
+    }
+}
+
+/// Parse an MLT `color` producer `resource` string (e.g. `0xRRGGBBAA`, `#RRGGBB`, `#AARRGGBB`,
+/// or a named CSS color) into `SolidColorData`.
+fn parse_mlt_color_resource(raw: &str) -> SolidColorData {
+    let s = raw.trim();
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        if hex.len() == 8
+            && let (Ok(r), Ok(g), Ok(b), Ok(a)) = (
+                u8::from_str_radix(&hex[0..2], 16),
+                u8::from_str_radix(&hex[2..4], 16),
+                u8::from_str_radix(&hex[4..6], 16),
+                u8::from_str_radix(&hex[6..8], 16),
+            )
+        {
+            return SolidColorData {
+                color_rgb: [r, g, b],
+                alpha: a as f64 / 255.0,
+            };
+        } else if hex.len() == 6
+            && let (Ok(r), Ok(g), Ok(b)) = (
+                u8::from_str_radix(&hex[0..2], 16),
+                u8::from_str_radix(&hex[2..4], 16),
+                u8::from_str_radix(&hex[4..6], 16),
+            )
+        {
+            return SolidColorData {
+                color_rgb: [r, g, b],
+                alpha: 1.0,
+            };
+        }
+    } else if let Some(hex) = s.strip_prefix('#') {
+        if hex.len() == 8
+            && let (Ok(a), Ok(r), Ok(g), Ok(b)) = (
+                u8::from_str_radix(&hex[0..2], 16),
+                u8::from_str_radix(&hex[2..4], 16),
+                u8::from_str_radix(&hex[4..6], 16),
+                u8::from_str_radix(&hex[6..8], 16),
+            )
+        {
+            return SolidColorData {
+                color_rgb: [r, g, b],
+                alpha: a as f64 / 255.0,
+            };
+        } else if hex.len() == 6
+            && let (Ok(r), Ok(g), Ok(b)) = (
+                u8::from_str_radix(&hex[0..2], 16),
+                u8::from_str_radix(&hex[2..4], 16),
+                u8::from_str_radix(&hex[4..6], 16),
+            )
+        {
+            return SolidColorData {
+                color_rgb: [r, g, b],
+                alpha: 1.0,
+            };
+        }
+    }
+    let rgb = match s.to_ascii_lowercase().as_str() {
+        "white" => [255, 255, 255],
+        "red" => [255, 0, 0],
+        "green" => [0, 128, 0],
+        "blue" => [0, 0, 255],
+        "yellow" => [255, 255, 0],
+        "cyan" => [0, 255, 255],
+        "magenta" => [255, 0, 255],
+        "gray" | "grey" => [128, 128, 128],
+        _ => [0, 0, 0],
+    };
+    SolidColorData {
+        color_rgb: rgb,
+        alpha: 1.0,
     }
 }
 

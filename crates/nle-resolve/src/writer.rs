@@ -4303,8 +4303,24 @@ fn build_resolve_transition_xml(
 
     let ef_xml = if !is_audio && matches!(pretty_type, "Push" | "Slide") {
         let combined = format!("{nm_lower} {id_lower}");
-        let direction_enum = combined.contains("right").then_some(1u64);
-        let motion_blur = parse_transition_motion_blur(&combined);
+        let direction_enum = tr
+            .parameters
+            .get("direction")
+            .and_then(|d| match d.to_ascii_lowercase().as_str() {
+                "left" => Some(0u64),
+                "right" => Some(1u64),
+                "up" => Some(2u64),
+                "down" => Some(3u64),
+                other => other.parse::<u64>().ok(),
+            })
+            .filter(|&d| d > 0)
+            .or_else(|| combined.contains("right").then_some(1u64));
+        let motion_blur = tr
+            .parameters
+            .get("motion_blur")
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .or_else(|| parse_transition_motion_blur(&combined));
         if direction_enum.is_some() || motion_blur.is_some() {
             let ef_hex = build_resolve_push_slide_effect_filters_hex(
                 pretty_type == "Slide",

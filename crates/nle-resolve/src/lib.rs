@@ -382,6 +382,7 @@ mod tests {
                         start_frame: 88,
                         end_frame: 112,
                         alignment: "center".into(),
+                        ..Default::default()
                     }],
                     markers: vec![],
                 }],
@@ -404,6 +405,7 @@ mod tests {
                         start_frame: 0,
                         end_frame: 12,
                         alignment: "start".into(),
+                        ..Default::default()
                     }],
                     markers: vec![],
                 }],
@@ -4587,6 +4589,7 @@ mod tests {
                             start_frame: 0,
                             end_frame: 25,
                             alignment: "start".into(),
+                            ..Default::default()
                         },
                         // End-on-edit between clip 0 & clip 1: AlignmentType=3, Position=2
                         Transition {
@@ -4595,6 +4598,7 @@ mod tests {
                             start_frame: 75,
                             end_frame: 100,
                             alignment: "end".into(),
+                            ..Default::default()
                         },
                         // Start-on-edit between clip 1 & clip 2: AlignmentType=1, Position=2
                         Transition {
@@ -4603,6 +4607,7 @@ mod tests {
                             start_frame: 200,
                             end_frame: 240,
                             alignment: "start".into(),
+                            ..Default::default()
                         },
                         // Tail of last clip: AlignmentType=3, Position=3
                         Transition {
@@ -4611,6 +4616,7 @@ mod tests {
                             start_frame: 260,
                             end_frame: 300,
                             alignment: "end".into(),
+                            ..Default::default()
                         },
                     ],
                     markers: vec![],
@@ -4944,6 +4950,7 @@ mod tests {
                         start_frame: 260,
                         end_frame: 277, // dur = 17 (0x11)
                         alignment: "center".into(),
+                        ..Default::default()
                     }],
                     markers: vec![],
                 }],
@@ -5111,5 +5118,148 @@ mod tests {
             reread_hlg.color_config.working_space.as_deref(),
             Some("BT.2100 HLG")
         );
+    }
+
+    #[test]
+    fn resolve_transition_params_and_sat_vs_luma_round_trip() {
+        let mut tr_params = BTreeMap::new();
+        tr_params.insert("direction".into(), "up".into());
+        tr_params.insert("motion_blur".into(), "0.75".into());
+
+        let proj = Project {
+            name: "Section2ResolveRT".into(),
+            source_format: NleFormat::DaVinciResolve,
+            media_assets: vec![MediaAsset {
+                id: "m1".into(),
+                name: "clip.mov".into(),
+                path: "/tmp/clip.mov".into(),
+                proxy_path: None,
+                media_kind: MediaKind::Video,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 500,
+                source_tc_frame: 0,
+                source_tc_string: "00:00:00:00".into(),
+                audio_channels: 0,
+                audio_sample_rate: 48000,
+                audio_stream_channels: Vec::new(),
+                audio_track_mappings: Vec::new(),
+                color_space: None,
+                video_codec: None,
+                audio_codec: None,
+                alpha_mode: AlphaMode::Default,
+                data_levels: DataLevels::Auto,
+                pixel_aspect_ratio: None,
+                rotation_deg: None,
+                metadata: BTreeMap::new(),
+                custom_metadata: BTreeMap::new(),
+            }],
+            sequences: vec![Sequence {
+                id: "seq1".into(),
+                name: "Seq1".into(),
+                kind: SequenceKind::Timeline,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                start_tc_frame: 0,
+                duration_frames: 200,
+                mark_in: None,
+                mark_out: None,
+                video_tracks: vec![Track {
+                    index: 1,
+                    kind: TrackKind::Video,
+                    name: "V1".into(),
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 0,
+                    output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
+                    clips: vec![
+                        Clip {
+                            id: "c1".into(),
+                            name: "clip.mov".into(),
+                            media_id: "m1".into(),
+                            media_path: "/tmp/clip.mov".into(),
+                            media_kind: MediaKind::Video,
+                            start_frame: 0,
+                            end_frame: 100,
+                            source_in_frame: 0,
+                            source_out_frame: 100,
+                            source_fps: Rational::FPS_25,
+                            source_width: 1920,
+                            source_height: 1080,
+                            lumetri_effects: vec![LumetriData {
+                                display_name: "SatLum".into(),
+                                hue_sat_curves: Some(HueSatCurves {
+                                    sat_vs_luma: vec![
+                                        ColorCurvePoint { x: 0.0, y: 0.2 },
+                                        ColorCurvePoint { x: 0.5, y: -0.15 },
+                                        ColorCurvePoint { x: 1.0, y: 0.1 },
+                                    ],
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        },
+                        Clip {
+                            id: "c2".into(),
+                            name: "clip.mov".into(),
+                            media_id: "m1".into(),
+                            media_path: "/tmp/clip.mov".into(),
+                            media_kind: MediaKind::Video,
+                            start_frame: 100,
+                            end_frame: 200,
+                            source_in_frame: 100,
+                            source_out_frame: 200,
+                            source_fps: Rational::FPS_25,
+                            source_width: 1920,
+                            source_height: 1080,
+                            ..Default::default()
+                        },
+                    ],
+                    transitions: vec![Transition {
+                        name: "Push".into(),
+                        effect_id: "Push".into(),
+                        start_frame: 90,
+                        end_frame: 110,
+                        alignment: "center".into(),
+                        parameters: tr_params,
+                    }],
+                    markers: Vec::new(),
+                }],
+                audio_tracks: Vec::new(),
+                subtitle_tracks: Vec::new(),
+                audio_buses: Vec::new(),
+                markers: Vec::new(),
+                metadata: BTreeMap::new(),
+            }],
+            ..Project::default()
+        };
+
+        let out = std::env::temp_dir().join(format!(
+            "nle_resolve_s2_rt_{}.drp",
+            std::process::id()
+        ));
+        write_drp_file(&proj, &out, &ConversionOptions::default()).expect("write s2 drp");
+        let reread = read_drp_file(&out).expect("read s2 drp");
+        let _ = std::fs::remove_file(&out);
+
+        let tr = &reread.sequences[0].video_tracks[0].transitions[0];
+        assert_eq!(tr.parameters.get("direction").map(String::as_str), Some("up"));
+        assert_eq!(tr.parameters.get("motion_blur").map(String::as_str), Some("0.7500"));
+
+        let hsl = reread.sequences[0].video_tracks[0].clips[0]
+            .lumetri_effects
+            .iter()
+            .find_map(|l| l.hue_sat_curves.as_ref())
+            .expect("sat_vs_luma curve round-tripped");
+        assert_eq!(hsl.sat_vs_luma.len(), 3);
+        assert!((hsl.sat_vs_luma[0].y - 0.2).abs() < 0.02);
+        assert!((hsl.sat_vs_luma[1].y - (-0.15)).abs() < 0.02);
     }
 }

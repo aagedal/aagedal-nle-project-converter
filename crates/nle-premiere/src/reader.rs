@@ -3183,7 +3183,8 @@ fn parse_clip(
             if (tag.starts_with("ESP.RestorationSection.")
                 || tag.starts_with("ESP.ClaritySection.")
                 || tag.starts_with("ESP.Loudness")
-                || tag.starts_with("ESP.CreativeSection."))
+                || tag.starts_with("ESP.CreativeSection.")
+                || tag.starts_with("ESP.SoundEffectsSection."))
                 && let Some(val) = p.text().map(str::trim).filter(|v| !v.is_empty())
             {
                 esp_params.push(EffectParameter {

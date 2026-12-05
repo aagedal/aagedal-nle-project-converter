@@ -359,6 +359,84 @@ fn build_builtin_effect_catalog() -> Vec<EffectRule> {
                     studio_only: false,
                     notes: "Zero-overhead GPU sharpening on the Color page.".into(),
                 },
+                TargetEffectOption {
+                    id: "fcp.sharpen".into(),
+                    display_name: "Effects → Blur → Sharpen".into(),
+                    target_nle: NleFormat::FinalCutPro,
+                    category: EffectCategory::Stylize,
+                    studio_only: false,
+                    notes: "Native FCP Sharpen filter.".into(),
+                },
+            ],
+        },
+        EffectRule {
+            id: "pr_vignette".into(),
+            source_nle: NleFormat::PremierePro,
+            match_patterns: vec![
+                "ae.impact_vignette_fx".into(),
+                "impact_vignette".into(),
+                "adbe vignette".into(),
+            ],
+            source_display_name: "Vignette".into(),
+            category: EffectCategory::Stylize,
+            fidelity: MappingFidelity::AskUserSuggested,
+            notes: "Maps Premiere Vignette effect to Resolve FX Vignette, FCP Vignette, or Kdenlive frei0r.vignette.".into(),
+            targets: vec![
+                TargetEffectOption {
+                    id: "resolve.ofx.vignette".into(),
+                    display_name: "Resolve FX Stylize → Vignette".into(),
+                    target_nle: NleFormat::DaVinciResolve,
+                    category: EffectCategory::Stylize,
+                    studio_only: false,
+                    notes: "Direct Resolve FX Vignette equivalent.".into(),
+                },
+                TargetEffectOption {
+                    id: "fcp.vignette".into(),
+                    display_name: "Effects → Stylize → Vignette".into(),
+                    target_nle: NleFormat::FinalCutPro,
+                    category: EffectCategory::Stylize,
+                    studio_only: false,
+                    notes: "Direct Final Cut Pro Vignette equivalent.".into(),
+                },
+                TargetEffectOption {
+                    id: "kdenlive.vignette".into(),
+                    display_name: "Effects → Stylize → Vignette (frei0r.vignette)".into(),
+                    target_nle: NleFormat::Kdenlive,
+                    category: EffectCategory::Stylize,
+                    studio_only: false,
+                    notes: "Built-in MLT/frei0r vignette filter.".into(),
+                },
+            ],
+        },
+        EffectRule {
+            id: "pr_noise".into(),
+            source_nle: NleFormat::PremierePro,
+            match_patterns: vec![
+                "ae.adbe_noise_fx".into(),
+                "adbe_noise_fx".into(),
+                "adbe noise".into(),
+            ],
+            source_display_name: "Noise / Grain".into(),
+            category: EffectCategory::Stylize,
+            fidelity: MappingFidelity::AskUserSuggested,
+            notes: "Maps Premiere Noise effect to Resolve FX Film Grain or FCP Add Noise.".into(),
+            targets: vec![
+                TargetEffectOption {
+                    id: "resolve.ofx.film_grain".into(),
+                    display_name: "Resolve FX Texture → Film Grain".into(),
+                    target_nle: NleFormat::DaVinciResolve,
+                    category: EffectCategory::Stylize,
+                    studio_only: true,
+                    notes: "Resolve Studio Film Grain OpenFX texture filter.".into(),
+                },
+                TargetEffectOption {
+                    id: "fcp.add_noise".into(),
+                    display_name: "Effects → Stylize → Add Noise".into(),
+                    target_nle: NleFormat::FinalCutPro,
+                    category: EffectCategory::Stylize,
+                    studio_only: false,
+                    notes: "Direct Final Cut Pro Add Noise equivalent.".into(),
+                },
             ],
         },
         EffectRule {
@@ -769,6 +847,189 @@ fn build_builtin_effect_catalog() -> Vec<EffectRule> {
             ],
         },
         EffectRule {
+            id: "resolve_film_grain".into(),
+            source_nle: NleFormat::DaVinciResolve,
+            match_patterns: vec![
+                "resolvefx.filmgrain".into(),
+                "resolve.ofx.film_grain".into(),
+            ],
+            source_display_name: "Film Grain (Resolve FX)".into(),
+            category: EffectCategory::Stylize,
+            fidelity: MappingFidelity::AskUserSuggested,
+            notes: "Maps Resolve FX Film Grain to Premiere Noise or FCP Add Noise.".into(),
+            targets: vec![
+                TargetEffectOption {
+                    id: "premiere.noise".into(),
+                    display_name: "Video Effects → Noise & Grain → Noise".into(),
+                    target_nle: NleFormat::PremierePro,
+                    category: EffectCategory::Stylize,
+                    studio_only: false,
+                    notes: "Closest built-in Premiere Pro grain/noise filter.".into(),
+                },
+                TargetEffectOption {
+                    id: "fcp.add_noise".into(),
+                    display_name: "Effects → Stylize → Add Noise".into(),
+                    target_nle: NleFormat::FinalCutPro,
+                    category: EffectCategory::Stylize,
+                    studio_only: false,
+                    notes: "Direct Final Cut Pro Add Noise / Film Grain equivalent.".into(),
+                },
+            ],
+        },
+        EffectRule {
+            id: "resolve_sharpen".into(),
+            source_nle: NleFormat::DaVinciResolve,
+            match_patterns: vec![
+                "resolvefx.sharpen".into(),
+                "resolve.ofx.sharpen".into(),
+            ],
+            source_display_name: "Sharpen (Resolve FX)".into(),
+            category: EffectCategory::Stylize,
+            fidelity: MappingFidelity::AskUserSuggested,
+            notes: "Maps Resolve FX Sharpen to Premiere Sharpen/Unsharp Mask or FCP Sharpen.".into(),
+            targets: vec![
+                TargetEffectOption {
+                    id: "premiere.sharpen".into(),
+                    display_name: "Video Effects → Blur & Sharpen → Unsharp Mask".into(),
+                    target_nle: NleFormat::PremierePro,
+                    category: EffectCategory::Stylize,
+                    studio_only: false,
+                    notes: "Premiere Pro sharpening filter.".into(),
+                },
+                TargetEffectOption {
+                    id: "fcp.sharpen".into(),
+                    display_name: "Effects → Blur → Sharpen".into(),
+                    target_nle: NleFormat::FinalCutPro,
+                    category: EffectCategory::Stylize,
+                    studio_only: false,
+                    notes: "Direct Final Cut Pro Sharpen filter.".into(),
+                },
+            ],
+        },
+        EffectRule {
+            id: "resolve_radial_blur".into(),
+            source_nle: NleFormat::DaVinciResolve,
+            match_patterns: vec![
+                "resolvefx.radialblur".into(),
+                "resolve.ofx.radial_blur".into(),
+            ],
+            source_display_name: "Radial Blur (Resolve FX)".into(),
+            category: EffectCategory::Blur,
+            fidelity: MappingFidelity::AskUserSuggested,
+            notes: "Maps Resolve FX Radial Blur to Premiere Radial/Zoom Blur or FCP Radial Blur.".into(),
+            targets: vec![
+                TargetEffectOption {
+                    id: "premiere.radial_blur".into(),
+                    display_name: "Video Effects → Blur & Sharpen → Radial Blur".into(),
+                    target_nle: NleFormat::PremierePro,
+                    category: EffectCategory::Blur,
+                    studio_only: false,
+                    notes: "Closest Premiere Pro radial/spin blur filter.".into(),
+                },
+                TargetEffectOption {
+                    id: "fcp.radial_blur".into(),
+                    display_name: "Effects → Blur → Radial".into(),
+                    target_nle: NleFormat::FinalCutPro,
+                    category: EffectCategory::Blur,
+                    studio_only: false,
+                    notes: "Direct Final Cut Pro Radial blur equivalent.".into(),
+                },
+            ],
+        },
+        EffectRule {
+            id: "resolve_blanking_fill".into(),
+            source_nle: NleFormat::DaVinciResolve,
+            match_patterns: vec![
+                "resolvefx.blankingfill".into(),
+                "blanking fill".into(),
+                "blankingfill".into(),
+            ],
+            source_display_name: "Blanking Fill (Resolve FX)".into(),
+            category: EffectCategory::Stylize,
+            fidelity: MappingFidelity::AskUserSuggested,
+            notes: "Resolve FX Blanking Fill stretches & blurs letterboxing/pillarboxing; recreate with a duplicated blurred background track in target NLEs.".into(),
+            targets: vec![
+                TargetEffectOption {
+                    id: "premiere.blanking_fill_guidance".into(),
+                    display_name: "Duplicate Clip Below + Scale to Fill + Gaussian Blur".into(),
+                    target_nle: NleFormat::PremierePro,
+                    category: EffectCategory::Stylize,
+                    studio_only: false,
+                    notes: "Premiere Pro has no single Blanking Fill filter; duplicate the clip underneath, scale to fill, and apply Gaussian Blur.".into(),
+                },
+                TargetEffectOption {
+                    id: "fcp.blanking_fill_guidance".into(),
+                    display_name: "Duplicate Clip Below + Spatial Conform Fill + Gaussian Blur".into(),
+                    target_nle: NleFormat::FinalCutPro,
+                    category: EffectCategory::Stylize,
+                    studio_only: false,
+                    notes: "Recreate Blanking Fill in FCP by layering a scaled blurred copy underneath.".into(),
+                },
+            ],
+        },
+        EffectRule {
+            id: "resolve_cst".into(),
+            source_nle: NleFormat::DaVinciResolve,
+            match_patterns: vec![
+                "resolvefx.colorspacetransform".into(),
+                "colorspacetransformv2".into(),
+                "color space transform".into(),
+            ],
+            source_display_name: "Color Space Transform (Resolve FX)".into(),
+            category: EffectCategory::Color,
+            fidelity: MappingFidelity::AskUserSuggested,
+            notes: "Resolve FX Color Space Transform converts camera log/gamut to timeline color space; configure Interpret Footage / Color Management or a technical LUT in target NLE.".into(),
+            targets: vec![
+                TargetEffectOption {
+                    id: "premiere.color_management_cst".into(),
+                    display_name: "Lumetri Color → Settings / Interpret Footage Color Space".into(),
+                    target_nle: NleFormat::PremierePro,
+                    category: EffectCategory::Color,
+                    studio_only: false,
+                    notes: "Match input/output gamma & gamut via Premiere Pro Color Management or a technical conversion LUT.".into(),
+                },
+                TargetEffectOption {
+                    id: "fcp.color_space_override".into(),
+                    display_name: "Info Inspector → Color Space Override / Camera LUT".into(),
+                    target_nle: NleFormat::FinalCutPro,
+                    category: EffectCategory::Color,
+                    studio_only: false,
+                    notes: "Match input log/gamut using Final Cut Pro Camera LUT or Custom LUT effect.".into(),
+                },
+            ],
+        },
+        EffectRule {
+            id: "resolve_clip_eq".into(),
+            source_nle: NleFormat::DaVinciResolve,
+            match_patterns: vec![
+                "resolve.fairlight.clip_eq".into(),
+                "resolve.fairlight.eq".into(),
+                "clip equalizer".into(),
+            ],
+            source_display_name: "Clip Equalizer (Fairlight)".into(),
+            category: EffectCategory::Audio,
+            fidelity: MappingFidelity::AskUserSuggested,
+            notes: "Maps Fairlight 6-band Clip Equalizer parameters to target NLE parametric EQ.".into(),
+            targets: vec![
+                TargetEffectOption {
+                    id: "premiere.parametric_eq".into(),
+                    display_name: "Audio Effects → Filter and EQ → Parametric Equalizer".into(),
+                    target_nle: NleFormat::PremierePro,
+                    category: EffectCategory::Audio,
+                    studio_only: false,
+                    notes: "Band frequencies, gains, and Q values recorded in marker/effect parameters.".into(),
+                },
+                TargetEffectOption {
+                    id: "fcp.channel_eq".into(),
+                    display_name: "Audio Effects → EQ → Channel EQ".into(),
+                    target_nle: NleFormat::FinalCutPro,
+                    category: EffectCategory::Audio,
+                    studio_only: false,
+                    notes: "Native Final Cut Pro parametric EQ.".into(),
+                },
+            ],
+        },
+        EffectRule {
             id: "pr_reverb".into(),
             source_nle: NleFormat::PremierePro,
             match_patterns: vec!["reverb".into()],
@@ -1034,6 +1295,67 @@ fn build_builtin_effect_catalog() -> Vec<EffectRule> {
                     category: EffectCategory::Transition,
                     studio_only: false,
                     notes: "Direct Premiere Pro optical-flow equivalent.".into(),
+                },
+            ],
+        },
+        EffectRule {
+            id: "fcp_add_noise".into(),
+            source_nle: NleFormat::FinalCutPro,
+            match_patterns: vec![
+                "fcp.add noise".into(),
+                "add noise.moef".into(),
+                "fcp.film grain".into(),
+            ],
+            source_display_name: "Add Noise / Film Grain (FCP)".into(),
+            category: EffectCategory::Stylize,
+            fidelity: MappingFidelity::AskUserSuggested,
+            notes: "Maps Final Cut Pro Add Noise / Film Grain to Resolve FX Film Grain or Premiere Noise.".into(),
+            targets: vec![
+                TargetEffectOption {
+                    id: "resolve.ofx.film_grain".into(),
+                    display_name: "Resolve FX Texture → Film Grain".into(),
+                    target_nle: NleFormat::DaVinciResolve,
+                    category: EffectCategory::Stylize,
+                    studio_only: true,
+                    notes: "DaVinci Resolve Studio Film Grain OpenFX filter.".into(),
+                },
+                TargetEffectOption {
+                    id: "premiere.noise".into(),
+                    display_name: "Video Effects → Noise & Grain → Noise".into(),
+                    target_nle: NleFormat::PremierePro,
+                    category: EffectCategory::Stylize,
+                    studio_only: false,
+                    notes: "Direct Premiere Pro Noise filter equivalent.".into(),
+                },
+            ],
+        },
+        EffectRule {
+            id: "fcp_noise_reduction".into(),
+            source_nle: NleFormat::FinalCutPro,
+            match_patterns: vec![
+                "henoisereduction".into(),
+                "fcp.noise reduction".into(),
+            ],
+            source_display_name: "Noise Reduction (FCP)".into(),
+            category: EffectCategory::Stylize,
+            fidelity: MappingFidelity::AskUserSuggested,
+            notes: "Maps Final Cut Pro video Noise Reduction to Resolve Color Page NR or Premiere VR De-Noise.".into(),
+            targets: vec![
+                TargetEffectOption {
+                    id: "resolve.color.noise_reduction".into(),
+                    display_name: "Color Page → Motion Effects → Temporal/Spatial NR".into(),
+                    target_nle: NleFormat::DaVinciResolve,
+                    category: EffectCategory::Stylize,
+                    studio_only: true,
+                    notes: "DaVinci Resolve Studio temporal/spatial video noise reduction.".into(),
+                },
+                TargetEffectOption {
+                    id: "premiere.vr_denoise".into(),
+                    display_name: "Video Effects → Immersive Video → VR De-Noise".into(),
+                    target_nle: NleFormat::PremierePro,
+                    category: EffectCategory::Stylize,
+                    studio_only: false,
+                    notes: "Built-in GPU video denoiser in Premiere Pro.".into(),
                 },
             ],
         },
@@ -2008,5 +2330,33 @@ mod tests {
             true,
         );
         assert!(dr_trs.iter().any(|i| i.display_name == "Push Right (Motion Blur)"));
+    }
+
+    #[test]
+    fn catalog_covers_corpus_resolve_premiere_and_fcp_effects() {
+        let cat = builtin_effect_catalog_ref();
+        let mut seen_ids = std::collections::HashSet::new();
+        for rule in cat {
+            assert!(seen_ids.insert(rule.id.as_str()), "duplicate rule id: {}", rule.id);
+        }
+        let has_rule = |src: NleFormat, target: NleFormat, sample: &str| -> bool {
+            let lower = sample.to_ascii_lowercase();
+            cat.iter().any(|r| {
+                r.source_nle == src
+                    && r.match_patterns.iter().any(|p| lower.contains(p))
+                    && r.targets.iter().any(|t| t.target_nle == target)
+            })
+        };
+        assert!(has_rule(NleFormat::PremierePro, NleFormat::DaVinciResolve, "AE.Impact_Vignette_FX"));
+        assert!(has_rule(NleFormat::PremierePro, NleFormat::FinalCutPro, "AE.Impact_Vignette_FX"));
+        assert!(has_rule(NleFormat::PremierePro, NleFormat::DaVinciResolve, "AE.ADBE_Noise_FX"));
+        assert!(has_rule(NleFormat::FinalCutPro, NleFormat::DaVinciResolve, "fcp.Add Noise:.../Add Noise.moef"));
+        assert!(has_rule(NleFormat::FinalCutPro, NleFormat::PremierePro, "fcp.Noise Reduction:HENoiseReduction"));
+        assert!(has_rule(NleFormat::DaVinciResolve, NleFormat::PremierePro, "com.blackmagicdesign.resolvefx.filmgrain"));
+        assert!(has_rule(NleFormat::DaVinciResolve, NleFormat::FinalCutPro, "com.blackmagicdesign.resolvefx.sharpen"));
+        assert!(has_rule(NleFormat::DaVinciResolve, NleFormat::PremierePro, "com.blackmagicdesign.resolvefx.radialblur"));
+        assert!(has_rule(NleFormat::DaVinciResolve, NleFormat::PremierePro, "com.blackmagicdesign.resolvefx.blankingfill"));
+        assert!(has_rule(NleFormat::DaVinciResolve, NleFormat::PremierePro, "com.blackmagicdesign.resolvefx.colorspacetransformv2"));
+        assert!(has_rule(NleFormat::DaVinciResolve, NleFormat::PremierePro, "resolve.fairlight.clip_eq"));
     }
 }

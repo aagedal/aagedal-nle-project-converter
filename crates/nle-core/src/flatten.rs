@@ -188,7 +188,8 @@ fn flatten_track_set(
                         ClipSourceKind::NestedSequence => summary.nested_clips_flattened += 1,
                         ClipSourceKind::Media
                         | ClipSourceKind::Title
-                        | ClipSourceKind::AdjustmentLayer => {}
+                        | ClipSourceKind::AdjustmentLayer
+                        | ClipSourceKind::SolidColor => {}
                     }
                     for (layer_offset, expanded_clip, ch) in layers {
                         if layer_offset == 0 {
@@ -246,6 +247,8 @@ fn flatten_track_set(
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: Vec::new(),
                     transitions: Vec::new(),
                     markers: Vec::new(),
@@ -1503,6 +1506,7 @@ fn source_kind_label(kind: ClipSourceKind) -> &'static str {
         ClipSourceKind::MulticamClip => "multicam clip",
         ClipSourceKind::Title => "title clip",
         ClipSourceKind::AdjustmentLayer => "adjustment layer",
+        ClipSourceKind::SolidColor => "solid color",
     }
 }
 
@@ -1570,6 +1574,8 @@ mod tests {
             output_bus_id: None,
             extra_output_bus_ids: Vec::new(),
             send_bus_ids: Vec::new(),
+            volume_db: 0.0,
+            pan: 0.0,
             clips,
             transitions: Vec::new(),
             markers: Vec::new(),

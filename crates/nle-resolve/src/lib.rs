@@ -98,6 +98,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![Clip {
                         id: "c1".into(),
                         name: "A001.mov".into(),
@@ -158,6 +160,8 @@ mod tests {
                     output_bus_id: Some("bus-1".into()),
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![Clip {
                         id: "a1".into(),
                         name: "A001.mov".into(),
@@ -342,6 +346,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![Clip {
                         id: "v1".into(),
                         name: "ShotA.mp4".into(),
@@ -382,6 +388,7 @@ mod tests {
                         start_frame: 88,
                         end_frame: 112,
                         alignment: "center".into(),
+                        ..Default::default()
                     }],
                     markers: vec![],
                 }],
@@ -397,6 +404,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![],
                     transitions: vec![Transition {
                         name: "Constant Power".into(),
@@ -404,6 +413,7 @@ mod tests {
                         start_frame: 0,
                         end_frame: 12,
                         alignment: "start".into(),
+                        ..Default::default()
                     }],
                     markers: vec![],
                 }],
@@ -576,6 +586,8 @@ mod tests {
                         output_bus_id: None,
                         extra_output_bus_ids: Vec::new(),
                         send_bus_ids: Vec::new(),
+                        volume_db: 0.0,
+                        pan: 0.0,
                         clips: vec![Clip {
                             id: "ang1".into(),
                             name: "CamA.mov".into(),
@@ -642,6 +654,8 @@ mod tests {
                         output_bus_id: None,
                         extra_output_bus_ids: Vec::new(),
                         send_bus_ids: Vec::new(),
+                        volume_db: 0.0,
+                        pan: 0.0,
                         clips: vec![
                             Clip {
                                 id: "v-mc".into(),
@@ -727,6 +741,8 @@ mod tests {
                         output_bus_id: None,
                         extra_output_bus_ids: Vec::new(),
                         send_bus_ids: Vec::new(),
+                        volume_db: 0.0,
+                        pan: 0.0,
                         clips: vec![Clip {
                             id: "a-mc".into(),
                             name: "MC_3Cam".into(),
@@ -866,6 +882,8 @@ mod tests {
                         output_bus_id: None,
                         extra_output_bus_ids: Vec::new(),
                         send_bus_ids: Vec::new(),
+                        volume_db: 0.0,
+                        pan: 0.0,
                         clips: vec![Clip {
                             id: "nc1".into(),
                             name: "Clip.mov".into(),
@@ -914,6 +932,8 @@ mod tests {
                         output_bus_id: None,
                         extra_output_bus_ids: Vec::new(),
                         send_bus_ids: Vec::new(),
+                        volume_db: 0.0,
+                        pan: 0.0,
                         clips: vec![
                             // 200% speed: 50 timeline frames consuming source 100..200
                             Clip {
@@ -1156,6 +1176,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![Clip {
                         id: "c1".into(),
                         name: "Interview_ProRes422HQ.mov".into(),
@@ -1209,6 +1231,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![Clip {
                         id: "a-ch3".into(),
                         name: "Score_Master.flac".into(),
@@ -1364,6 +1388,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![
                         Clip {
                             id: "c1".into(),
@@ -1575,6 +1601,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![Clip {
                         id: "c1".into(),
                         name: "FullStraightPQ.mov".into(),
@@ -1736,6 +1764,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![Clip {
                         id: "v1".into(),
                         name: "Shot.mov".into(),
@@ -1846,6 +1876,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![Clip {
                         id: "a1".into(),
                         name: "Voice.wav".into(),
@@ -1995,6 +2027,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![
                         // 4K clip on 1080p timeline at native 100% scale (= Zoom 2.0 in Resolve)
                         Clip {
@@ -2134,6 +2168,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![
                         Clip {
                             id: "v1".into(),
@@ -2195,6 +2231,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![
                         Clip {
                             id: "a1".into(),
@@ -2453,6 +2491,8 @@ mod tests {
                 output_bus_id: None,
                 extra_output_bus_ids: Vec::new(),
                 send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
                 clips: vec![Clip {
                     id: "v1".into(),
                     name: "Custom Display Clip".into(),
@@ -2485,6 +2525,8 @@ mod tests {
                     output_bus_id: Some("b-main".into()),
                     extra_output_bus_ids: vec!["b-51".into()],
                     send_bus_ids: vec!["b-51".into()],
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![Clip {
                         id: "ac1".into(),
                         name: "Custom Display Clip".into(),
@@ -2619,6 +2661,8 @@ mod tests {
                 output_bus_id: None,
                 extra_output_bus_ids: Vec::new(),
                 send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
                 clips: vec![Clip {
                     id: format!("mc-a{ch}"),
                     name: "Cam1.MXF".into(),
@@ -2651,6 +2695,8 @@ mod tests {
             output_bus_id: None,
             extra_output_bus_ids: Vec::new(),
             send_bus_ids: Vec::new(),
+            volume_db: 0.0,
+            pan: 0.0,
             clips: vec![Clip {
                 id: "mc-a9".into(),
                 name: "Cam2.MP4".into(),
@@ -2694,6 +2740,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![Clip {
                         id: "mc-v1".into(),
                         name: "Cam1.MXF".into(),
@@ -2725,6 +2773,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![Clip {
                         id: "mc-v2".into(),
                         name: "Cam2.MP4".into(),
@@ -2817,6 +2867,8 @@ mod tests {
                 output_bus_id: None,
                 extra_output_bus_ids: Vec::new(),
                 send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
                 clips: vec![mc_v_cut],
                 transitions: Vec::new(),
                 markers: Vec::new(),
@@ -2834,6 +2886,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![mc_a1],
                     transitions: Vec::new(),
                     markers: Vec::new(),
@@ -2850,6 +2904,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![mc_a5],
                     transitions: Vec::new(),
                     markers: Vec::new(),
@@ -3067,6 +3123,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![
                         Clip {
                             id: "c1".into(),
@@ -3250,6 +3308,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![Clip {
                         id: "c1".into(),
                         name: "Clip.mov".into(),
@@ -3409,6 +3469,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![Clip {
                         id: "cv1".into(),
                         name: "Host Interview Wide".into(),
@@ -3439,6 +3501,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![Clip {
                         id: "ca1".into(),
                         name: "Boom Dialogue Take 3".into(),
@@ -3543,6 +3607,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![Clip {
                         id: "cv1".into(),
                         name: "Interview Stereo".into(),
@@ -3571,6 +3637,8 @@ mod tests {
                     output_bus_id: Some("bus-1".into()),
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![Clip {
                         id: "ca1".into(),
                         name: "Interview Stereo".into(),
@@ -3849,6 +3917,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![Clip {
                         id: "c1".into(),
                         name: "IMG_0151.MOV".into(),
@@ -4057,6 +4127,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![
                         Clip {
                             id: "c-ts".into(),
@@ -4341,6 +4413,8 @@ mod tests {
                         output_bus_id: None,
                         extra_output_bus_ids: Vec::new(),
                         send_bus_ids: Vec::new(),
+                        volume_db: 0.0,
+                        pan: 0.0,
                         clips: vec![
                             Clip {
                                 id: "c-4ch".into(),
@@ -4403,6 +4477,8 @@ mod tests {
                         output_bus_id: None,
                         extra_output_bus_ids: Vec::new(),
                         send_bus_ids: Vec::new(),
+                        volume_db: 0.0,
+                        pan: 0.0,
                         clips: vec![Clip {
                             id: "c-wav".into(),
                             name: "Speak.wav".into(),
@@ -4578,6 +4654,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![make_clip(0, 100), make_clip(100, 200), make_clip(200, 300)],
                     transitions: vec![
                         // Head of first clip: AlignmentType=1, Position=1
@@ -4587,6 +4665,7 @@ mod tests {
                             start_frame: 0,
                             end_frame: 25,
                             alignment: "start".into(),
+                            ..Default::default()
                         },
                         // End-on-edit between clip 0 & clip 1: AlignmentType=3, Position=2
                         Transition {
@@ -4595,6 +4674,7 @@ mod tests {
                             start_frame: 75,
                             end_frame: 100,
                             alignment: "end".into(),
+                            ..Default::default()
                         },
                         // Start-on-edit between clip 1 & clip 2: AlignmentType=1, Position=2
                         Transition {
@@ -4603,6 +4683,7 @@ mod tests {
                             start_frame: 200,
                             end_frame: 240,
                             alignment: "start".into(),
+                            ..Default::default()
                         },
                         // Tail of last clip: AlignmentType=3, Position=3
                         Transition {
@@ -4611,6 +4692,7 @@ mod tests {
                             start_frame: 260,
                             end_frame: 300,
                             alignment: "end".into(),
+                            ..Default::default()
                         },
                     ],
                     markers: vec![],
@@ -4768,6 +4850,8 @@ mod tests {
                 output_bus_id: None,
                 extra_output_bus_ids: Vec::new(),
                 send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
                 clips: vec![Clip {
                     id: format!("{id}-c1"),
                     name: "Shot.mov".into(),
@@ -4937,6 +5021,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![make_clip(0, 268), make_clip(268, 500)],
                     transitions: vec![Transition {
                         name: "Push Right (Motion Blur)".into(),
@@ -4944,6 +5030,7 @@ mod tests {
                         start_frame: 260,
                         end_frame: 277, // dur = 17 (0x11)
                         alignment: "center".into(),
+                        ..Default::default()
                     }],
                     markers: vec![],
                 }],
@@ -4998,5 +5085,387 @@ mod tests {
         let tr = &reread.sequences[0].video_tracks[0].transitions[0];
         assert_eq!(tr.name, "Push Right (Motion Blur)");
         assert_eq!(tr.effect_id, "Push Right (Motion Blur)");
+    }
+
+    #[test]
+    fn roundtrips_resolve_pitch_varint_cents_and_project_color_config() {
+        let mut proj = Project {
+            name: "PitchAndColorConfig".into(),
+            source_format: NleFormat::DaVinciResolve,
+            color_config: ColorConfig {
+                working_space: Some("ACEScct".into()),
+                output_space: Some("Rec. 709".into()),
+            },
+            media_assets: vec![MediaAsset {
+                id: "a1".into(),
+                name: "Voice.wav".into(),
+                path: "/Volumes/Media/Voice.wav".into(),
+                proxy_path: None,
+                media_kind: MediaKind::Audio,
+                width: 0,
+                height: 0,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 250,
+                source_tc_frame: 0,
+                source_tc_string: "00:00:00:00".into(),
+                audio_channels: 2,
+                audio_sample_rate: 48000,
+                audio_stream_channels: vec![2],
+                audio_track_mappings: Vec::new(),
+                color_space: None,
+                video_codec: None,
+                audio_codec: Some("Linear PCM".into()),
+                alpha_mode: AlphaMode::Default,
+                data_levels: DataLevels::Auto,
+                pixel_aspect_ratio: None,
+                rotation_deg: None,
+                metadata: BTreeMap::new(),
+                custom_metadata: BTreeMap::new(),
+            }],
+            sequences: vec![Sequence {
+                id: "s1".into(),
+                name: "Main".into(),
+                kind: SequenceKind::Timeline,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 100,
+                start_tc_frame: 0,
+                mark_in: None,
+                mark_out: None,
+                video_tracks: Vec::new(),
+                audio_tracks: vec![Track {
+                    index: 1,
+                    kind: TrackKind::Audio,
+                    name: "A1".into(),
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 2,
+                    output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
+                    clips: vec![Clip {
+                        id: "c1".into(),
+                        name: "Voice.wav".into(),
+                        media_id: "a1".into(),
+                        media_path: "/Volumes/Media/Voice.wav".into(),
+                        media_kind: MediaKind::Audio,
+                        start_frame: 0,
+                        end_frame: 100,
+                        source_in_frame: 0,
+                        source_out_frame: 100,
+                        source_fps: Rational::FPS_25,
+                        audio_channel: 1,
+                        pitch_semitones: 3.26,
+                        ..Clip::default()
+                    }],
+                    transitions: Vec::new(),
+                    markers: Vec::new(),
+                }],
+                subtitle_tracks: Vec::new(),
+                audio_buses: Vec::new(),
+                markers: Vec::new(),
+                metadata: BTreeMap::new(),
+            }],
+            ..Project::default()
+        };
+
+        let out = std::env::temp_dir().join(format!(
+            "nle_resolve_pitch_color_{}.drp",
+            std::process::id()
+        ));
+        write_drp_file(&proj, &out, &ConversionOptions::default()).expect("write acescct drp");
+        let reread = read_drp_file(&out).expect("read acescct drp");
+        let _ = std::fs::remove_file(&out);
+        assert_eq!(reread.color_config.working_space.as_deref(), Some("ACEScct"));
+        assert!((reread.sequences[0].audio_tracks[0].clips[0].pitch_semitones - 3.26).abs() < 1e-3);
+
+        // Also verify HLG preset round-trips cleanly
+        proj.color_config = ColorConfig {
+            working_space: Some("BT.2100 HLG".into()),
+            output_space: Some("BT.2100 HLG".into()),
+        };
+        let out_hlg = std::env::temp_dir().join(format!(
+            "nle_resolve_hlg_color_{}.drp",
+            std::process::id()
+        ));
+        write_drp_file(&proj, &out_hlg, &ConversionOptions::default()).expect("write hlg drp");
+        let reread_hlg = read_drp_file(&out_hlg).expect("read hlg drp");
+        let _ = std::fs::remove_file(&out_hlg);
+        assert_eq!(
+            reread_hlg.color_config.working_space.as_deref(),
+            Some("BT.2100 HLG")
+        );
+    }
+
+    #[test]
+    fn resolve_transition_params_and_sat_vs_luma_round_trip() {
+        let mut tr_params = BTreeMap::new();
+        tr_params.insert("direction".into(), "up".into());
+        tr_params.insert("motion_blur".into(), "0.75".into());
+
+        let proj = Project {
+            name: "Section2ResolveRT".into(),
+            source_format: NleFormat::DaVinciResolve,
+            media_assets: vec![MediaAsset {
+                id: "m1".into(),
+                name: "clip.mov".into(),
+                path: "/tmp/clip.mov".into(),
+                proxy_path: None,
+                media_kind: MediaKind::Video,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 500,
+                source_tc_frame: 0,
+                source_tc_string: "00:00:00:00".into(),
+                audio_channels: 0,
+                audio_sample_rate: 48000,
+                audio_stream_channels: Vec::new(),
+                audio_track_mappings: Vec::new(),
+                color_space: None,
+                video_codec: None,
+                audio_codec: None,
+                alpha_mode: AlphaMode::Default,
+                data_levels: DataLevels::Auto,
+                pixel_aspect_ratio: None,
+                rotation_deg: None,
+                metadata: BTreeMap::new(),
+                custom_metadata: BTreeMap::new(),
+            }],
+            sequences: vec![Sequence {
+                id: "seq1".into(),
+                name: "Seq1".into(),
+                kind: SequenceKind::Timeline,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                start_tc_frame: 0,
+                duration_frames: 200,
+                mark_in: None,
+                mark_out: None,
+                video_tracks: vec![Track {
+                    index: 1,
+                    kind: TrackKind::Video,
+                    name: "V1".into(),
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 0,
+                    output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
+                    clips: vec![
+                        Clip {
+                            id: "c1".into(),
+                            name: "clip.mov".into(),
+                            media_id: "m1".into(),
+                            media_path: "/tmp/clip.mov".into(),
+                            media_kind: MediaKind::Video,
+                            start_frame: 0,
+                            end_frame: 100,
+                            source_in_frame: 0,
+                            source_out_frame: 100,
+                            source_fps: Rational::FPS_25,
+                            source_width: 1920,
+                            source_height: 1080,
+                            lumetri_effects: vec![LumetriData {
+                                display_name: "SatLum".into(),
+                                hue_sat_curves: Some(HueSatCurves {
+                                    sat_vs_luma: vec![
+                                        ColorCurvePoint { x: 0.0, y: 0.2 },
+                                        ColorCurvePoint { x: 0.5, y: -0.15 },
+                                        ColorCurvePoint { x: 1.0, y: 0.1 },
+                                    ],
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        },
+                        Clip {
+                            id: "c2".into(),
+                            name: "clip.mov".into(),
+                            media_id: "m1".into(),
+                            media_path: "/tmp/clip.mov".into(),
+                            media_kind: MediaKind::Video,
+                            start_frame: 100,
+                            end_frame: 200,
+                            source_in_frame: 100,
+                            source_out_frame: 200,
+                            source_fps: Rational::FPS_25,
+                            source_width: 1920,
+                            source_height: 1080,
+                            ..Default::default()
+                        },
+                    ],
+                    transitions: vec![Transition {
+                        name: "Push".into(),
+                        effect_id: "Push".into(),
+                        start_frame: 90,
+                        end_frame: 110,
+                        alignment: "center".into(),
+                        parameters: tr_params,
+                    }],
+                    markers: Vec::new(),
+                }],
+                audio_tracks: Vec::new(),
+                subtitle_tracks: Vec::new(),
+                audio_buses: Vec::new(),
+                markers: Vec::new(),
+                metadata: BTreeMap::new(),
+            }],
+            ..Project::default()
+        };
+
+        let out = std::env::temp_dir().join(format!(
+            "nle_resolve_s2_rt_{}.drp",
+            std::process::id()
+        ));
+        write_drp_file(&proj, &out, &ConversionOptions::default()).expect("write s2 drp");
+        let reread = read_drp_file(&out).expect("read s2 drp");
+        let _ = std::fs::remove_file(&out);
+
+        let tr = &reread.sequences[0].video_tracks[0].transitions[0];
+        assert_eq!(tr.parameters.get("direction").map(String::as_str), Some("up"));
+        assert_eq!(tr.parameters.get("motion_blur").map(String::as_str), Some("0.7500"));
+
+        let hsl = reread.sequences[0].video_tracks[0].clips[0]
+            .lumetri_effects
+            .iter()
+            .find_map(|l| l.hue_sat_curves.as_ref())
+            .expect("sat_vs_luma curve round-tripped");
+        assert_eq!(hsl.sat_vs_luma.len(), 3);
+        assert!((hsl.sat_vs_luma[0].y - 0.2).abs() < 0.02);
+        assert!((hsl.sat_vs_luma[1].y - (-0.15)).abs() < 0.02);
+    }
+
+    #[test]
+    fn resolve_crop_softness_pitch_yaw_and_audio_fade_curves_round_trip() {
+        let proj = Project {
+            name: "Section4ResolveRT".into(),
+            source_format: NleFormat::DaVinciResolve,
+            media_assets: vec![MediaAsset {
+                id: "m1".into(),
+                name: "clip.mov".into(),
+                path: "/tmp/clip.mov".into(),
+                proxy_path: None,
+                media_kind: MediaKind::Video,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 500,
+                source_tc_frame: 0,
+                source_tc_string: "00:00:00:00".into(),
+                audio_channels: 2,
+                audio_sample_rate: 48000,
+                audio_stream_channels: vec![2],
+                audio_track_mappings: Vec::new(),
+                color_space: None,
+                video_codec: None,
+                audio_codec: None,
+                alpha_mode: AlphaMode::Default,
+                data_levels: DataLevels::Auto,
+                pixel_aspect_ratio: None,
+                rotation_deg: None,
+                metadata: BTreeMap::new(),
+                custom_metadata: BTreeMap::new(),
+            }],
+            sequences: vec![Sequence {
+                id: "seq1".into(),
+                name: "Seq1".into(),
+                kind: SequenceKind::Timeline,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                start_tc_frame: 0,
+                duration_frames: 200,
+                mark_in: None,
+                mark_out: None,
+                video_tracks: vec![Track {
+                    index: 1,
+                    kind: TrackKind::Video,
+                    name: "V1".into(),
+                    clips: vec![Clip {
+                        id: "vc1".into(),
+                        name: "clip.mov".into(),
+                        media_id: "m1".into(),
+                        media_path: "/tmp/clip.mov".into(),
+                        media_kind: MediaKind::Video,
+                        start_frame: 0,
+                        end_frame: 200,
+                        source_in_frame: 0,
+                        source_out_frame: 200,
+                        source_fps: Rational::FPS_25,
+                        source_width: 1920,
+                        source_height: 1080,
+                        motion: MotionTransform {
+                            crop_top: 10.0,
+                            crop_softness: -14.5,
+                            pitch: 0.126,
+                            yaw: -0.057,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                audio_tracks: vec![Track {
+                    index: 1,
+                    kind: TrackKind::Audio,
+                    name: "A1".into(),
+                    audio_channels: 2,
+                    clips: vec![Clip {
+                        id: "ac1".into(),
+                        name: "clip.mov".into(),
+                        media_id: "m1".into(),
+                        media_path: "/tmp/clip.mov".into(),
+                        media_kind: MediaKind::Audio,
+                        start_frame: 0,
+                        end_frame: 200,
+                        source_in_frame: 0,
+                        source_out_frame: 200,
+                        source_fps: Rational::FPS_25,
+                        fade_in_frames: 25,
+                        fade_out_frames: 30,
+                        fade_in_curve: Some([50.4, -120.0]),
+                        fade_out_curve: Some([58.5, -37.0]),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                subtitle_tracks: Vec::new(),
+                audio_buses: Vec::new(),
+                markers: Vec::new(),
+                metadata: BTreeMap::new(),
+            }],
+            ..Project::default()
+        };
+
+        let out = std::env::temp_dir().join(format!(
+            "nle_resolve_s4_rt_{}.drp",
+            std::process::id()
+        ));
+        write_drp_file(&proj, &out, &ConversionOptions::default()).expect("write s4 drp");
+        let reread = read_drp_file(&out).expect("read s4 drp");
+        let _ = std::fs::remove_file(&out);
+
+        let vc = &reread.sequences[0].video_tracks[0].clips[0];
+        assert!((vc.motion.crop_softness - (-14.5)).abs() < 1e-4);
+        assert!((vc.motion.pitch - 0.126).abs() < 1e-4);
+        assert!((vc.motion.yaw - (-0.057)).abs() < 1e-4);
+
+        let ac = &reread.sequences[0].audio_tracks[0].clips[0];
+        let fi = ac.fade_in_curve.expect("fade_in_curve round-tripped");
+        let fo = ac.fade_out_curve.expect("fade_out_curve round-tripped");
+        assert!((fi[0] - 50.4).abs() < 1e-4 && (fi[1] - (-120.0)).abs() < 1e-4);
+        assert!((fo[0] - 58.5).abs() < 1e-4 && (fo[1] - (-37.0)).abs() < 1e-4);
     }
 }

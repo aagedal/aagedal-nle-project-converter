@@ -495,6 +495,8 @@ impl<'a> AafBuildCtx<'a> {
                             output_bus_id: None,
                             extra_output_bus_ids: Vec::new(),
                             send_bus_ids: Vec::new(),
+                            volume_db: 0.0,
+                            pan: 0.0,
                             clips,
                             transitions,
                             markers: Vec::new(),
@@ -698,6 +700,7 @@ impl<'a> AafBuildCtx<'a> {
                                     start_frame: tr_start,
                                     end_frame: tr_end,
                                     alignment: alignment.to_string(),
+                                    ..Default::default()
                                 });
                                 let cut_pos = tr_start + cut;
                                 if let Some(prev) = clips.last_mut()

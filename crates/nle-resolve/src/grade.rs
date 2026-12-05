@@ -52,11 +52,16 @@ const DRX_HUE_VS_LUM_FLAG_ID: u64 = 0x8600_00B9;
 const DRX_HUE_VS_LUM_EN2_ID: u64 = 0x8600_0118;
 const DRX_LUM_VS_SAT_FLAG_ID: u64 = 0x8600_00BA;
 const DRX_SAT_VS_SAT_FLAG_ID: u64 = 0x8600_0103;
+const DRX_SAT_VS_LUM_FLAG_ID: u64 = 0x8600_0202;
 const DRX_HUE_VS_HUE_ID: u64 = 0x8600_0400;
 const DRX_HUE_VS_SAT_ID: u64 = 0x8600_0401;
 const DRX_HUE_VS_LUM_ID: u64 = 0x8600_0402;
 const DRX_LUM_VS_SAT_ID: u64 = 0x8600_0403;
 const DRX_SAT_VS_SAT_ID: u64 = 0x8600_0404;
+const DRX_SAT_VS_LUM_ID: u64 = 0x8600_0405;
+// RGB Mixer 3x3 matrix deltas (`0x8600_00C2..00CA`)
+const DRX_RGB_MIXER_START_ID: u64 = 0x8600_00C2;
+const DRX_RGB_MIXER_END_ID: u64 = 0x8600_00CA;
 const DRX_CONTRAST_ID: u64 = 0x8600_00C1; // 2_248_147_137: ui * 1.0, neutral 1.0
 const DRX_HIGHLIGHTS_ID: u64 = 0x8600_0110; // 2_248_147_216: ui * 1.0, neutral 0.0
 const DRX_SHADOWS_ID: u64 = 0x8600_0111; // 2_248_147_217: ui * 1.0, neutral 0.0
@@ -866,6 +871,14 @@ fn primary_corrector(lumetri: &LumetriData) -> Vec<u8> {
             &hsl.sat_vs_sat,
             false,
         );
+        if !hsl.sat_vs_luma.is_empty() {
+            params.insert(DRX_SAT_VS_LUM_FLAG_ID, varint_val_msg(4));
+            params.insert(
+                DRX_SAT_VS_LUM_ID,
+                encode_drx_hue_sat_curve_val(&hsl.sat_vs_luma, false),
+            );
+            any_hsl = true;
+        }
         if any_hsl {
             params.insert(DRX_HUE_CURVES_EN_ID, varint_val_msg(2));
         }
@@ -1605,9 +1618,20 @@ fn parse_drx_primary_node(
             .get(&DRX_SAT_VS_SAT_ID)
             .map(|b| decode_drx_hue_sat_curve_val(b, false))
             .unwrap_or_default(),
+        sat_vs_luma: raw_vals
+            .get(&DRX_SAT_VS_LUM_ID)
+            .map(|b| decode_drx_hue_sat_curve_val(b, false))
+            .unwrap_or_default(),
     };
     if !hsl.is_empty() {
         data.hue_sat_curves = Some(hsl);
+    }
+
+    // Detect Resolve RGB Mixer (`0x8600_00C2..00CA`) adjustments and flag for cross-NLE review
+    if (DRX_RGB_MIXER_START_ID..=DRX_RGB_MIXER_END_ID)
+        .any(|id| params.get(&id).is_some_and(|v| v.abs() > 1e-4))
+    {
+        data.unmapped_controls.push("RGB Mixer".to_string());
     }
 
     // HDR Color Wheels (`0x8600_0301..0303`, `0x8600_0305`)

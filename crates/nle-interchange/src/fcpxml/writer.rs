@@ -19,6 +19,8 @@ const FCP_AUDIO_CROSSFADE_UID: &str = "FFAudioTransition";
 const FCP_BASIC_TITLE_UID: &str =
     ".../Titles.localized/Bumper:Opener.localized/Basic Title.localized/Basic Title.moti";
 const FCP_ADJUSTMENT_CLIP_UID: &str = "FFAdjustmentEffect";
+const FCP_SOLID_COLOR_UID: &str =
+    ".../Generators.localized/Solids.localized/Custom.localized/Custom.motn";
 
 pub struct FcpXmlWriter;
 
@@ -104,6 +106,9 @@ pub fn write_fcpxml_file(
                     }
                     ClipSourceKind::AdjustmentLayer => {
                         res.ensure_adjustment_layer_effect();
+                    }
+                    ClipSourceKind::SolidColor => {
+                        res.ensure_solid_color_effect();
                     }
                     _ => {}
                 }
@@ -818,6 +823,14 @@ impl<'a> ResourceRegistry<'a> {
     fn adjustment_layer_effect_id(&self) -> Option<&str> {
         let key = format!("Adjustment Clip|{FCP_ADJUSTMENT_CLIP_UID}");
         self.effects.get(&key).map(|e| e.res_id.as_str())
+    }
+
+    fn ensure_solid_color_effect(&mut self) -> String {
+        self.ensure_named_effect("Custom", FCP_SOLID_COLOR_UID)
+    }
+
+    fn solid_color_effect_id(&self) -> Option<&str> {
+        self.named_effect_id("Custom", FCP_SOLID_COLOR_UID)
     }
 
     fn ensure_named_effect(&mut self, name: &str, uid: &str) -> String {
@@ -1757,6 +1770,12 @@ fn write_clip_element(
             };
             ("video", eid, None, false)
         }
+        ClipSourceKind::SolidColor => {
+            let Some(eid) = res.solid_color_effect_id() else {
+                return;
+            };
+            ("video", eid, None, false)
+        }
         ClipSourceKind::CompoundClip | ClipSourceKind::NestedSequence => {
             if let Some(mid) = res.media_seq_ids.get(&clip.media_id) {
                 ("ref-clip", mid.as_str(), None, false)
@@ -1919,6 +1938,16 @@ fn write_clip_element(
         let style = td.map(|t| &t.style).unwrap_or(&default_style);
         let ts_id = stats.alloc_text_style_id("ts", &clip.id);
         write_fcpxml_text_and_style_def(text, style, &ts_id, &cpad, xml);
+    } else if clip.source_kind == ClipSourceKind::SolidColor
+        && let Some(sc) = clip.solid_color.as_ref()
+        && sc.color_rgb != [0, 0, 0]
+    {
+        let r = sc.color_rgb[0] as f64 / 255.0;
+        let g = sc.color_rgb[1] as f64 / 255.0;
+        let b = sc.color_rgb[2] as f64 / 255.0;
+        xml.push_str(&format!(
+            "{cpad}<param name=\"Color\" key=\"9999/999166631/999166633/5/999166767/2\" value=\"{r:.6} {g:.6} {b:.6}\"/>\n"
+        ));
     }
     let is_mc_clip = tag == "mc-clip";
     // Per FCPXML 1.11 DTD, <mc-clip> places video intrinsic params and <filter-video> inside <mc-source>,
@@ -2002,6 +2031,21 @@ fn write_clip_element(
                 ));
             }
             xml.push_str(&format!("{cpad}</adjust-crop>\n"));
+        }
+
+        // 2b. Corner Pin (<adjust-corners>)
+        if let Some(cp) = m.corner_pin.filter(|c| !c.is_identity()) {
+            xml.push_str(&format!(
+                "{cpad}<adjust-corners botLeft=\"{:.6} {:.6}\" topLeft=\"{:.6} {:.6}\" topRight=\"{:.6} {:.6}\" botRight=\"{:.6} {:.6}\"/>\n",
+                cp.bot_left.0,
+                cp.bot_left.1,
+                cp.top_left.0,
+                cp.top_left.1,
+                cp.top_right.0,
+                cp.top_right.1,
+                cp.bot_right.0,
+                cp.bot_right.1,
+            ));
         }
 
         // 3. Transform (<adjust-transform>)

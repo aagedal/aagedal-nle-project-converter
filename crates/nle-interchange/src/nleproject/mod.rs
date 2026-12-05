@@ -676,6 +676,7 @@ pub fn nleproject_json_schema() -> Value {
                     "da_vinci_resolve",
                     "final_cut_pro",
                     "avid_media_composer",
+                    "cap_cut",
                     "kdenlive",
                     "fcp7_xml",
                     "open_timeline_io",
@@ -772,6 +773,8 @@ mod tests {
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![Clip {
                         id: "c1".into(),
                         name: "ClipA.mov".into(),
@@ -858,5 +861,180 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn nleproject_schema_lists_cap_cut_and_roundtrips_extended_ir_fields() {
+        use nle_core::{
+            ClipSourceKind, ColorCurvePoint, CornerPin, HueSatCurves, LumetriData, MotionTransform,
+            SolidColorData, Transition,
+        };
+
+        let schema = nleproject_json_schema();
+        let origins = schema
+            .pointer("/properties/origin_format/enum")
+            .and_then(Value::as_array)
+            .expect("origin_format enum");
+        assert!(origins.iter().any(|v| v.as_str() == Some("cap_cut")));
+
+        let mut tr_params = BTreeMap::new();
+        tr_params.insert("direction".into(), "right".into());
+        tr_params.insert("motion_blur".into(), "0.6200".into());
+
+        let proj = Project {
+            name: "Extended IR".into(),
+            source_format: NleFormat::CapCut,
+            sequences: vec![Sequence {
+                id: "seq-ext".into(),
+                name: "Main".into(),
+                kind: SequenceKind::Timeline,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 150,
+                start_tc_frame: 0,
+                mark_in: None,
+                mark_out: None,
+                video_tracks: vec![Track {
+                    index: 1,
+                    kind: TrackKind::Video,
+                    name: "V1".into(),
+                    clips: vec![Clip {
+                        id: "solid-1".into(),
+                        name: "Orange Solid".into(),
+                        media_kind: MediaKind::Video,
+                        source_kind: ClipSourceKind::SolidColor,
+                        solid_color: Some(SolidColorData {
+                            color_rgb: [255, 128, 32],
+                            alpha: 0.75,
+                        }),
+                        start_frame: 0,
+                        end_frame: 100,
+                        source_in_frame: 0,
+                        source_out_frame: 100,
+                        source_fps: Rational::FPS_25,
+                        source_width: 1920,
+                        source_height: 1080,
+                        motion: MotionTransform {
+                            crop_top: 10.0,
+                            crop_softness: -14.5,
+                            pitch: 0.126,
+                            yaw: -0.057,
+                            corner_pin: Some(CornerPin {
+                                top_left: (0.1, 0.2),
+                                top_right: (0.3, 0.0),
+                                bot_left: (-0.1, 0.4),
+                                bot_right: (0.2, 0.1),
+                            }),
+                            ..Default::default()
+                        },
+                        lumetri_effects: vec![LumetriData {
+                            display_name: "Grade".into(),
+                            hue_sat_curves: Some(HueSatCurves {
+                                sat_vs_luma: vec![
+                                    ColorCurvePoint { x: 0.0, y: 0.2 },
+                                    ColorCurvePoint { x: 1.0, y: -0.1 },
+                                ],
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    transitions: vec![Transition {
+                        name: "Push".into(),
+                        effect_id: "Push".into(),
+                        start_frame: 90,
+                        end_frame: 110,
+                        alignment: "center".into(),
+                        parameters: tr_params,
+                    }],
+                    ..Default::default()
+                }],
+                audio_tracks: vec![Track {
+                    index: 1,
+                    kind: TrackKind::Audio,
+                    name: "A1".into(),
+                    audio_channels: 2,
+                    volume_db: -4.5,
+                    pan: 35.0,
+                    clips: vec![Clip {
+                        id: "aud-1".into(),
+                        name: "Music.wav".into(),
+                        media_kind: MediaKind::Audio,
+                        start_frame: 0,
+                        end_frame: 150,
+                        source_in_frame: 0,
+                        source_out_frame: 150,
+                        source_fps: Rational::FPS_25,
+                        fade_in_frames: 25,
+                        fade_out_frames: 30,
+                        fade_in_curve: Some([50.4, -120.0]),
+                        fade_out_curve: Some([58.5, -37.0]),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                subtitle_tracks: Vec::new(),
+                audio_buses: Vec::new(),
+                markers: Vec::new(),
+                metadata: BTreeMap::new(),
+            }],
+            ..Default::default()
+        };
+
+        let path = std::env::temp_dir().join(format!(
+            "nleproject_extended_ir_{}.nleproject",
+            std::process::id()
+        ));
+        write_nleproject_file(&proj, &path, &ConversionOptions::default())
+            .expect("write extended .nleproject");
+        let doc = read_nleproject_document(&path).expect("read extended .nleproject");
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(doc.schema_version, NLEPROJECT_SCHEMA_VERSION);
+        assert_eq!(doc.origin_format, Some(NleFormat::CapCut));
+
+        let seq = &doc.project.sequences[0];
+        let vc = &seq.video_tracks[0].clips[0];
+        assert_eq!(vc.source_kind, ClipSourceKind::SolidColor);
+        assert_eq!(
+            vc.solid_color,
+            Some(SolidColorData {
+                color_rgb: [255, 128, 32],
+                alpha: 0.75,
+            })
+        );
+        assert!((vc.motion.crop_softness - (-14.5)).abs() < 1e-6);
+        assert!((vc.motion.pitch - 0.126).abs() < 1e-6);
+        assert!((vc.motion.yaw - (-0.057)).abs() < 1e-6);
+        assert_eq!(
+            vc.motion.corner_pin,
+            Some(CornerPin {
+                top_left: (0.1, 0.2),
+                top_right: (0.3, 0.0),
+                bot_left: (-0.1, 0.4),
+                bot_right: (0.2, 0.1),
+            })
+        );
+        let svl = &vc.lumetri_effects[0]
+            .hue_sat_curves
+            .as_ref()
+            .unwrap()
+            .sat_vs_luma;
+        assert_eq!(svl.len(), 2);
+
+        let tr = &seq.video_tracks[0].transitions[0];
+        assert_eq!(tr.parameters.get("direction").map(String::as_str), Some("right"));
+        assert_eq!(
+            tr.parameters.get("motion_blur").map(String::as_str),
+            Some("0.6200")
+        );
+
+        let at = &seq.audio_tracks[0];
+        assert!((at.volume_db - (-4.5)).abs() < 1e-6);
+        assert!((at.pan - 35.0).abs() < 1e-6);
+        assert_eq!(at.clips[0].fade_in_curve, Some([50.4, -120.0]));
+        assert_eq!(at.clips[0].fade_out_curve, Some([58.5, -37.0]));
     }
 }

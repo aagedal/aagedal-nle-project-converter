@@ -236,6 +236,8 @@ pub fn parse_edl_str(raw: &str, default_name: &str) -> NleResult<Project> {
             output_bus_id: None,
             extra_output_bus_ids: Vec::new(),
             send_bus_ids: Vec::new(),
+            volume_db: 0.0,
+            pan: 0.0,
             clips: Vec::new(),
             transitions: Vec::new(),
             markers: Vec::new(),
@@ -254,6 +256,8 @@ pub fn parse_edl_str(raw: &str, default_name: &str) -> NleResult<Project> {
             output_bus_id: None,
             extra_output_bus_ids: Vec::new(),
             send_bus_ids: Vec::new(),
+            volume_db: 0.0,
+            pan: 0.0,
             clips: Vec::new(),
             transitions: Vec::new(),
             markers: Vec::new(),
@@ -294,6 +298,7 @@ pub fn parse_edl_str(raw: &str, default_name: &str) -> NleResult<Project> {
                     start_frame: tr_start_rel,
                     end_frame: tr_end_rel,
                     alignment: "center".to_string(),
+                    ..Default::default()
                 });
             }
             for &a_idx in &ev.audio_track_indices {
@@ -311,6 +316,7 @@ pub fn parse_edl_str(raw: &str, default_name: &str) -> NleResult<Project> {
                     start_frame: tr_start_rel,
                     end_frame: tr_end_rel,
                     alignment: "center".to_string(),
+                    ..Default::default()
                 });
             }
         }

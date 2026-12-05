@@ -686,6 +686,8 @@ fn roundtrips_fades_transitions_opacity_and_blend_modes_across_all_three_nles() 
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![
                         mk_clip(
                             "v1",
@@ -714,6 +716,7 @@ fn roundtrips_fades_transitions_opacity_and_blend_modes_across_all_three_nles() 
                             start_frame: 0,
                             end_frame: 20,
                             alignment: "start".into(),
+                            ..Default::default()
                         },
                         // Mid-cut Dip to Black
                         Transition {
@@ -722,6 +725,7 @@ fn roundtrips_fades_transitions_opacity_and_blend_modes_across_all_three_nles() 
                             start_frame: 90,
                             end_frame: 110,
                             alignment: "center".into(),
+                            ..Default::default()
                         },
                         // Tail fade-out
                         Transition {
@@ -730,6 +734,7 @@ fn roundtrips_fades_transitions_opacity_and_blend_modes_across_all_three_nles() 
                             start_frame: 180,
                             end_frame: 200,
                             alignment: "end".into(),
+                            ..Default::default()
                         },
                     ],
                     markers: vec![],
@@ -746,6 +751,8 @@ fn roundtrips_fades_transitions_opacity_and_blend_modes_across_all_three_nles() 
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![
                         mk_clip(
                             "v3",
@@ -782,6 +789,8 @@ fn roundtrips_fades_transitions_opacity_and_blend_modes_across_all_three_nles() 
                 output_bus_id: None,
                 extra_output_bus_ids: Vec::new(),
                 send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
                 clips: vec![
                     mk_clip(
                         "a1",
@@ -809,6 +818,7 @@ fn roundtrips_fades_transitions_opacity_and_blend_modes_across_all_three_nles() 
                         start_frame: 0,
                         end_frame: 15,
                         alignment: "start".into(),
+                        ..Default::default()
                     },
                     Transition {
                         name: "Exponential Fade".into(),
@@ -816,6 +826,7 @@ fn roundtrips_fades_transitions_opacity_and_blend_modes_across_all_three_nles() 
                         start_frame: 185,
                         end_frame: 200,
                         alignment: "end".into(),
+                        ..Default::default()
                     },
                 ],
                 markers: vec![],
@@ -1413,6 +1424,8 @@ fn roundtrips_keyframes_volume_and_fade_handles_across_formats() {
                 output_bus_id: None,
                 extra_output_bus_ids: Vec::new(),
                 send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
                 clips: vec![Clip {
                     id: "v1".into(),
                     name: "ShotA.mov".into(),
@@ -1519,6 +1532,8 @@ fn roundtrips_keyframes_volume_and_fade_handles_across_formats() {
                 output_bus_id: None,
                 extra_output_bus_ids: Vec::new(),
                 send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
                 clips: vec![Clip {
                     id: "a1".into(),
                     name: "ShotA.mov".into(),
@@ -1924,6 +1939,8 @@ fn bidirectional_premiere_resolve_time_remapping_flip_pan_and_pitch() {
                 output_bus_id: None,
                 extra_output_bus_ids: Vec::new(),
                 send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
                 clips: vec![
                     Clip {
                         id: "v1".into(),
@@ -1985,6 +2002,8 @@ fn bidirectional_premiere_resolve_time_remapping_flip_pan_and_pitch() {
                 output_bus_id: None,
                 extra_output_bus_ids: Vec::new(),
                 send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
                 clips: vec![
                     Clip {
                         id: "a1".into(),
@@ -2200,6 +2219,8 @@ fn roundtrips_tracked_masks_negative_wall_masks_censoring_fx_and_ofx_across_all_
                 output_bus_id: None,
                 extra_output_bus_ids: Vec::new(),
                 send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
                 clips: vec![
                     Clip {
                         id: "c-blur".into(),
@@ -2638,6 +2659,8 @@ fn roundtrips_titles_subtitles_and_adjustment_layers_across_resolve_premiere_and
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![Clip {
                         id: "c1".into(),
                         name: "Interview.mxf".into(),
@@ -2668,6 +2691,8 @@ fn roundtrips_titles_subtitles_and_adjustment_layers_across_resolve_premiere_and
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![Clip {
                         id: "adj-1".into(),
                         name: "Adjustment Clip".into(),
@@ -2704,6 +2729,8 @@ fn roundtrips_titles_subtitles_and_adjustment_layers_across_resolve_premiere_and
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![
                         Clip {
                             id: "t-basic".into(),
@@ -3240,6 +3267,8 @@ fn avid_media_composer_project_folder_converts_to_resolve_premiere_and_fcpxml() 
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![
                         Clip {
                             id: "avid-v1".into(),
@@ -3344,6 +3373,7 @@ fn avid_media_composer_project_folder_converts_to_resolve_premiere_and_fcpxml() 
                         start_frame: 70,
                         end_frame: 90,
                         alignment: "center".into(),
+                        ..Default::default()
                     }],
                     markers: vec![],
                 },
@@ -3359,6 +3389,8 @@ fn avid_media_composer_project_folder_converts_to_resolve_premiere_and_fcpxml() 
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![Clip {
                         id: "avid-title-1".into(),
                         name: "Hello World æøå".into(),
@@ -3401,6 +3433,8 @@ fn avid_media_composer_project_folder_converts_to_resolve_premiere_and_fcpxml() 
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![Clip {
                         id: "avid-a1".into(),
                         name: "732_1758".into(),
@@ -3442,6 +3476,8 @@ fn avid_media_composer_project_folder_converts_to_resolve_premiere_and_fcpxml() 
                     output_bus_id: None,
                     extra_output_bus_ids: Vec::new(),
                     send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
                     clips: vec![Clip {
                         id: "avid-a2".into(),
                         name: "732_1758".into(),
@@ -3637,6 +3673,8 @@ fn roundtrips_color_grade_power_windows_and_lumetri_effect_masks_across_resolve_
                 output_bus_id: None,
                 extra_output_bus_ids: Vec::new(),
                 send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
                 clips: vec![
                     // Clip 1: Primary grade + manually keyframed Circle Power Window + Subtract Linear Window
                     Clip {
@@ -3968,6 +4006,8 @@ fn roundtrips_masked_color_curves_and_hue_sat_across_premiere_fcp_and_resolve() 
                 output_bus_id: None,
                 extra_output_bus_ids: Vec::new(),
                 send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
                 clips: vec![Clip {
                     id: "c1".into(),
                     name: "GradeShot".into(),
@@ -4016,6 +4056,7 @@ fn roundtrips_masked_color_curves_and_hue_sat_across_premiere_fcp_and_resolve() 
                                 ColorCurvePoint { x: 1.0, y: 0.0 },
                             ],
                             sat_vs_sat: Vec::new(),
+                            sat_vs_luma: Vec::new(),
                         }),
                         masks: vec![MaskLayer {
                             name: "Tracked Circle".into(),

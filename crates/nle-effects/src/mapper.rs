@@ -1171,9 +1171,9 @@ pub fn apply_effect_decisions(
                         }
                     }
                 }
-                for eff in &mut clip.effects {
+                clip.effects.retain_mut(|eff| {
                     if eff.is_intrinsic {
-                        continue;
+                        return true;
                     }
                     let key = if eff.match_name.trim().is_empty() {
                         eff.display_name.trim().to_ascii_lowercase()
@@ -1185,7 +1185,9 @@ pub fn apply_effect_decisions(
                         .cloned()
                         .unwrap_or(MappingAction::PlaceMarkerOnly);
 
-                    if matches!(action, MappingAction::Skip | MappingAction::PlaceMarkerOnly) {
+                    let keep_effect =
+                        !matches!(action, MappingAction::Skip | MappingAction::PlaceMarkerOnly);
+                    if !keep_effect {
                         eff.enabled = false;
                     }
 
@@ -1406,7 +1408,8 @@ pub fn apply_effect_decisions(
                             }
                         }
                     }
-                }
+                    keep_effect
+                });
             }
 
             // Apply decisions to transitions (honoring explicit overrides for standard native transitions too)
@@ -2527,6 +2530,12 @@ mod tests {
             summary.messages.iter().any(|m| m.code == "FX_SKIPPED"),
             "expected FX_SKIPPED for mixed-case decision key, got: {:?}",
             summary.messages
+        );
+        assert!(
+            project.sequences[0].video_tracks[0].clips[0]
+                .effects
+                .is_empty(),
+            "skipped effect should be removed from clip.effects so downstream writers don't emit it"
         );
     }
 

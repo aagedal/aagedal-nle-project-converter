@@ -1553,9 +1553,8 @@ impl Default for MotionTransform {
 }
 
 impl MotionTransform {
-    pub fn has_any_keyframes(&self) -> bool {
-        self.has_keyframes
-            || self.position_keyframes.len() > 1
+    pub fn has_explicit_keyframes(&self) -> bool {
+        self.position_keyframes.len() > 1
             || self.scale_keyframes.len() > 1
             || self.scale_y_keyframes.len() > 1
             || self.rotation_keyframes.len() > 1
@@ -1564,6 +1563,10 @@ impl MotionTransform {
             || self.crop_right_keyframes.len() > 1
             || self.crop_top_keyframes.len() > 1
             || self.crop_bottom_keyframes.len() > 1
+    }
+
+    pub fn has_any_keyframes(&self) -> bool {
+        self.has_keyframes || self.has_explicit_keyframes()
     }
 
     pub fn is_identity(&self) -> bool {

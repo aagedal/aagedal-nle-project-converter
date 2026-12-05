@@ -1367,6 +1367,7 @@ fn parse_bplist_dict(data: &[u8]) -> Option<XmlPlistDict> {
         Some((usize::try_from(v).ok()?, end))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn parse_val(
         data: &[u8],
         offsets: &[usize],
@@ -1375,6 +1376,7 @@ fn parse_bplist_dict(data: &[u8]) -> Option<XmlPlistDict> {
         visiting: &mut HashSet<usize>,
         depth: usize,
         budget: &mut usize,
+        byte_budget: &mut usize,
     ) -> Option<XmlPlistVal> {
         if depth >= 32 || *budget == 0 {
             return None;
@@ -1394,12 +1396,21 @@ fn parse_bplist_dict(data: &[u8]) -> Option<XmlPlistDict> {
             match kind {
                 0x5 => {
                     let (len, start) = read_len(data, off, info)?;
+                    if len > *byte_budget {
+                        return None;
+                    }
                     let slice = data.get(start..start.checked_add(len)?)?;
+                    *byte_budget -= len;
                     Some(XmlPlistVal::Str(String::from_utf8_lossy(slice).into_owned()))
                 }
                 0x6 => {
                     let (units, start) = read_len(data, off, info)?;
-                    let bytes = data.get(start..start.checked_add(units.checked_mul(2)?)?)?;
+                    let byte_len = units.checked_mul(2)?;
+                    if byte_len > *byte_budget {
+                        return None;
+                    }
+                    let bytes = data.get(start..start.checked_add(byte_len)?)?;
+                    *byte_budget -= byte_len;
                     let u16s: Vec<u16> = bytes
                         .as_chunks::<2>()
                         .0
@@ -1416,14 +1427,21 @@ fn parse_bplist_dict(data: &[u8]) -> Option<XmlPlistDict> {
                     }
                     let mut arr = Vec::with_capacity(count.min(*budget));
                     for i in 0..count {
-                        if *budget == 0 {
+                        if *budget == 0 || *byte_budget == 0 {
                             break;
                         }
                         let r_off = start + i * ref_size;
                         let r_idx = read_be(data.get(r_off..r_off + ref_size)?);
-                        if let Some(v) =
-                            parse_val(data, offsets, ref_size, r_idx, visiting, depth + 1, budget)
-                        {
+                        if let Some(v) = parse_val(
+                            data,
+                            offsets,
+                            ref_size,
+                            r_idx,
+                            visiting,
+                            depth + 1,
+                            budget,
+                            byte_budget,
+                        ) {
                             arr.push(v);
                         }
                     }
@@ -1438,24 +1456,31 @@ fn parse_bplist_dict(data: &[u8]) -> Option<XmlPlistDict> {
                     }
                     let mut dict = XmlPlistDict::default();
                     for i in 0..count {
-                        if *budget == 0 {
+                        if *budget == 0 || *byte_budget == 0 {
                             break;
                         }
                         let k_idx = read_be(data.get(start + i * ref_size..start + (i + 1) * ref_size)?);
                         let v_idx =
                             read_be(data.get(vals_start + i * ref_size..vals_start + (i + 1) * ref_size)?);
-                        if let Some(XmlPlistVal::Str(k)) =
-                            parse_val(data, offsets, ref_size, k_idx, visiting, depth + 1, budget)
-                            && let Some(v) = parse_val(
-                                data,
-                                offsets,
-                                ref_size,
-                                v_idx,
-                                visiting,
-                                depth + 1,
-                                budget,
-                            )
-                        {
+                        if let Some(XmlPlistVal::Str(k)) = parse_val(
+                            data,
+                            offsets,
+                            ref_size,
+                            k_idx,
+                            visiting,
+                            depth + 1,
+                            budget,
+                            byte_budget,
+                        ) && let Some(v) = parse_val(
+                            data,
+                            offsets,
+                            ref_size,
+                            v_idx,
+                            visiting,
+                            depth + 1,
+                            budget,
+                            byte_budget,
+                        ) {
                             dict.entries.insert(k, v);
                         }
                     }
@@ -1470,6 +1495,7 @@ fn parse_bplist_dict(data: &[u8]) -> Option<XmlPlistDict> {
 
     let mut visiting = HashSet::new();
     let mut budget = 10_000usize;
+    let mut byte_budget = 32 * 1024 * 1024usize;
     match parse_val(
         data,
         &offsets,
@@ -1478,6 +1504,7 @@ fn parse_bplist_dict(data: &[u8]) -> Option<XmlPlistDict> {
         &mut visiting,
         0,
         &mut budget,
+        &mut byte_budget,
     )? {
         XmlPlistVal::Dict(d) => Some(d),
         _ => None,

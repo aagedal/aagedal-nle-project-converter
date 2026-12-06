@@ -703,28 +703,31 @@ impl<'a> AafBuildCtx<'a> {
                                     ..Default::default()
                                 });
                                 let cut_pos = tr_start.saturating_add(cut);
+                                let mut next_cursor = cut_pos;
                                 if let Some(prev) = clips.last_mut()
                                     && prev.end_frame > cut_pos
                                 {
-                                    let trim = prev.end_frame.saturating_sub(cut_pos);
-                                    let spd = if prev.speed_percent.is_finite()
-                                        && prev.speed_percent.abs() > 1e-3
-                                    {
-                                        prev.speed_percent.abs() / 100.0
-                                    } else {
+                                    let new_end = cut_pos.max(prev.start_frame.saturating_add(1));
+                                    let trim = prev.end_frame.saturating_sub(new_end);
+                                    let spd = if !prev.speed_percent.is_finite() {
                                         1.0
+                                    } else if prev.speed_percent.abs() < 1e-3 {
+                                        0.0
+                                    } else {
+                                        prev.speed_percent.abs() / 100.0
                                     };
                                     let trim_src = ((convert_frames(trim, seq_fps, prev.source_fps)
                                         as f64)
                                         * spd)
                                         .round() as i64;
-                                    prev.end_frame = cut_pos;
+                                    prev.end_frame = new_end;
                                     prev.source_out_frame = prev
                                         .source_out_frame
                                         .saturating_sub(trim_src)
                                         .max(prev.source_in_frame);
+                                    next_cursor = new_end;
                                 }
-                                *cursor = cut_pos;
+                                *cursor = next_cursor;
                                 pending_head_trim = cut;
                                 pending_fade_in = 0;
                             } else {
@@ -759,20 +762,22 @@ impl<'a> AafBuildCtx<'a> {
                             let trim = pending_head_trim
                                 .min(clips[before_len].duration_frames().saturating_sub(1).max(0));
                             let incoming = &mut clips[before_len];
-                            let spd = if incoming.speed_percent.is_finite()
-                                && incoming.speed_percent.abs() > 1e-3
-                            {
-                                incoming.speed_percent.abs() / 100.0
-                            } else {
+                            let spd = if !incoming.speed_percent.is_finite() {
                                 1.0
+                            } else if incoming.speed_percent.abs() < 1e-3 {
+                                0.0
+                            } else {
+                                incoming.speed_percent.abs() / 100.0
                             };
                             let trim_src = ((convert_frames(trim, seq_fps, incoming.source_fps)
                                 as f64)
                                 * spd)
                                 .round() as i64;
                             incoming.end_frame = incoming.end_frame.saturating_sub(trim);
-                            incoming.source_in_frame =
-                                incoming.source_in_frame.saturating_add(trim_src);
+                            incoming.source_in_frame = incoming
+                                .source_in_frame
+                                .saturating_add(trim_src)
+                                .min(incoming.source_out_frame);
                             for extra in &mut clips[(before_len + 1)..] {
                                 extra.start_frame = extra.start_frame.saturating_sub(trim).max(0);
                                 extra.end_frame = extra

@@ -376,11 +376,12 @@ fn expand_container_clip(
 
     // Visible window inside `target_seq` in target_seq's frame coordinates (0-based relative to target_seq start).
     // `outer.source_in_frame` / `source_out_frame` are stored in `outer.source_fps` units.
-    let win_start_inner = (outer.source_in_frame.max(0) as f64) * outer_src_to_inner;
+    let src_in_clamped = outer.source_in_frame.max(0);
+    let win_start_inner = (src_in_clamped as f64) * outer_src_to_inner;
     let win_span_inner = if is_freeze {
         1.0
-    } else if outer.source_out_frame > outer.source_in_frame {
-        ((outer.source_out_frame - outer.source_in_frame) as f64) * outer_src_to_inner
+    } else if outer.source_out_frame > src_in_clamped {
+        (outer.source_out_frame.saturating_sub(src_in_clamped) as f64) * outer_src_to_inner
     } else {
         (outer_dur_parent as f64) * outer_abs_speed * fps_ratio
     };
@@ -496,7 +497,7 @@ fn expand_container_clip(
             let composed_speed_mag = if is_freeze || inner_is_freeze {
                 0.0
             } else {
-                (inner.speed_percent.abs() * outer_abs_speed).clamp(0.1, 10_000.0)
+                (inner_speed_abs * 100.0 * outer_abs_speed).clamp(0.1, 10_000.0)
             };
             let composed_speed = if composed_reversed && composed_speed_mag > 0.0 {
                 -composed_speed_mag
@@ -1028,12 +1029,16 @@ fn expand_container_clip(
                 (inner.pitch_semitones + outer.pitch_semitones).clamp(-24.0, 24.0);
             if is_freeze {
                 if !flat.opacity_keyframes.is_empty() {
+                    flat.opacity_keyframes
+                        .sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
                     let v = eval_scalar_at(&flat.opacity_keyframes, inner_t_start);
                     inner_opacity_eff = v;
                     flat.opacity = (v * (outer.opacity / 100.0)).clamp(0.0, 100.0);
                     flat.opacity_keyframes.clear();
                 }
                 if !flat.volume_keyframes.is_empty() {
+                    flat.volume_keyframes
+                        .sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
                     let v = eval_scalar_at(&flat.volume_keyframes, inner_t_start);
                     inner_vol_eff = v + inner_track_vol_db;
                     flat.volume_db =
@@ -1041,6 +1046,8 @@ fn expand_container_clip(
                     flat.volume_keyframes.clear();
                 }
                 if !flat.pan_keyframes.is_empty() {
+                    flat.pan_keyframes
+                        .sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
                     let v = eval_scalar_at(&flat.pan_keyframes, inner_t_start);
                     inner_pan_eff = v + inner_track_pan;
                     flat.pan = (inner_pan_eff + outer.pan).clamp(-100.0, 100.0);
@@ -3114,5 +3121,116 @@ mod tests {
         assert!((flat_a.volume_db - (-12.0)).abs() < 1e-4);
         assert!(flat_a.pan_keyframes.is_empty());
         assert!((flat_a.pan - (-50.0)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn flatten_handles_negative_src_in_nan_speed_and_unsorted_freeze_keyframes() {
+        let fps = Rational::FPS_25;
+        let mut inner = make_media_clip("inner", "Inner", "/inner.mov", 0, 100, 0, 100);
+        inner.speed_percent = f64::NAN;
+        inner.opacity_keyframes = vec![
+            crate::ScalarKeyframe {
+                time_sec: 2.0,
+                value: 80.0,
+            },
+            crate::ScalarKeyframe {
+                time_sec: 0.0,
+                value: 20.0,
+            },
+        ];
+        inner.volume_keyframes = vec![
+            crate::ScalarKeyframe {
+                time_sec: 2.0,
+                value: 0.0,
+            },
+            crate::ScalarKeyframe {
+                time_sec: 0.0,
+                value: -12.0,
+            },
+        ];
+        inner.pan_keyframes = vec![
+            crate::ScalarKeyframe {
+                time_sec: 2.0,
+                value: 50.0,
+            },
+            crate::ScalarKeyframe {
+                time_sec: 0.0,
+                value: -50.0,
+            },
+        ];
+
+        let comp_seq = Sequence {
+            id: "comp-edge".into(),
+            name: "Comp Edge".into(),
+            kind: SequenceKind::CompoundClip,
+            width: 1920,
+            height: 1080,
+            frame_rate: fps,
+            duration_frames: 100,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![make_track(1, "V1", TrackKind::Video, vec![inner.clone()])],
+            audio_tracks: vec![make_track(1, "A1", TrackKind::Audio, vec![inner])],
+            subtitle_tracks: Vec::new(),
+            audio_buses: Vec::new(),
+            markers: Vec::new(),
+            metadata: BTreeMap::new(),
+        };
+
+        // 1) Negative outer.source_in_frame with huge source_out_frame + NaN inner speed
+        let mut outer_nan = make_media_clip("o-nan", "OuterNaN", "", 0, 50, -10, i64::MAX);
+        outer_nan.source_kind = ClipSourceKind::CompoundClip;
+        outer_nan.media_id = "comp-edge".into();
+
+        // 2) Frozen outer at t=1.0s (frame 25) evaluating unsorted inner keyframes -> midpoint!
+        let mut outer_freeze = make_media_clip("o-frz", "OuterFreeze", "", 50, 100, 25, 26);
+        outer_freeze.source_kind = ClipSourceKind::CompoundClip;
+        outer_freeze.media_id = "comp-edge".into();
+        outer_freeze.speed_percent = 0.0;
+
+        let main_seq = Sequence {
+            id: "main-edge".into(),
+            name: "Main Edge".into(),
+            kind: SequenceKind::Timeline,
+            width: 1920,
+            height: 1080,
+            frame_rate: fps,
+            duration_frames: 100,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![make_track(
+                1,
+                "V1",
+                TrackKind::Video,
+                vec![outer_nan, outer_freeze.clone()],
+            )],
+            audio_tracks: vec![make_track(1, "A1", TrackKind::Audio, vec![outer_freeze])],
+            subtitle_tracks: Vec::new(),
+            audio_buses: Vec::new(),
+            markers: Vec::new(),
+            metadata: BTreeMap::new(),
+        };
+
+        let mut proj = Project {
+            sequences: vec![comp_seq, main_seq],
+            ..Default::default()
+        };
+        flatten_nested_and_multicam_clips(&mut proj);
+        let main = proj
+            .sequences
+            .iter()
+            .find(|s| s.id == "main-edge")
+            .unwrap();
+        let flat_nan = &main.video_tracks[0].clips[0];
+        assert!(flat_nan.speed_percent.is_finite());
+        assert!((flat_nan.speed_percent - 100.0).abs() < 1e-4);
+
+        let flat_freeze_v = &main.video_tracks[0].clips[1];
+        assert!((flat_freeze_v.opacity - 50.0).abs() < 1e-4);
+        let flat_freeze_a = &main.audio_tracks[0].clips[0];
+        assert!((flat_freeze_a.volume_db - (-6.0)).abs() < 1e-4);
+        assert!(flat_freeze_a.pan.abs() < 1e-4);
     }
 }

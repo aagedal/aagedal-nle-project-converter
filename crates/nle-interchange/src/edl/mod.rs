@@ -637,4 +637,31 @@ M2   B002     000.0                      00:00:05:00
         assert!(text.contains(" A3 "), "expected A3 for track 2 after AA:\n{text}");
         assert!(!text.contains(" A2 "), "track 2 must not collide on A2 after AA:\n{text}");
     }
+
+    #[test]
+    fn edl_combined_b_dissolve_shifts_only_tracks_with_preceding_clip() {
+        // Event 1: video-only 0..100 (00:00:00:00..00:00:04:00 @ 25fps)
+        // Event 2: B (V + A) D 020 starting at 00:00:04:00 (100..200)
+        // Video has preceding clip -> shifted to midpoint 110; Audio has NO preceding clip -> stays at 100!
+        let edl = "\
+TITLE: CombinedB
+FCM: NON-DROP FRAME
+
+001  AX       V     C        00:00:00:00 00:00:04:00 00:00:00:00 00:00:04:00
+* FROM CLIP NAME: ShotA.mov
+002  AX       B     D    020 00:00:00:00 00:00:04:00 00:00:04:00 00:00:08:00
+* FROM CLIP NAME: ShotB.mov
+";
+        let proj = parse_edl_str(edl, "CombinedB").expect("parse edl");
+        let seq = &proj.sequences[0];
+        let v_shot_b = &seq.video_tracks[0].clips[1];
+        assert_eq!(v_shot_b.start_frame, 110);
+        assert_eq!(v_shot_b.source_in_frame, 10);
+        let a_shot_b = &seq.audio_tracks[0].clips[0];
+        assert_eq!(
+            a_shot_b.start_frame, 100,
+            "audio fade-in with no preceding audio clip must NOT be shifted to video dissolve midpoint"
+        );
+        assert_eq!(a_shot_b.source_in_frame, 0);
+    }
 }

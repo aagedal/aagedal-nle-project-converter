@@ -247,6 +247,7 @@ impl<'a> PrprojBuilder<'a> {
         // 1. Pre-assign UUIDs & sequence source IDs so nested/multicam clips can reference any sequence
         // regardless of sequence ordering.
         let mut used_seq_uids: HashSet<String> = HashSet::new();
+        let mut seq_handles_by_idx: Vec<SeqHandle> = Vec::with_capacity(sequences.len());
         for seq in sequences {
             let mut seq_uid = normalize_uuid(&seq.id);
             if !used_seq_uids.insert(seq_uid.clone()) {
@@ -258,17 +259,18 @@ impl<'a> PrprojBuilder<'a> {
             let video_source_id = self.alloc_id();
             let audio_source_id = self.alloc_id();
             let track_names = seq.video_tracks.iter().map(|t| t.name.clone()).collect();
-            self.seq_handles.insert(
-                seq.id.clone(),
-                SeqHandle {
-                    seq_uid,
-                    master_clip_uid,
-                    clip_project_item_uid,
-                    video_source_id,
-                    audio_source_id,
-                    track_names,
-                },
-            );
+            let handle = SeqHandle {
+                seq_uid,
+                master_clip_uid,
+                clip_project_item_uid,
+                video_source_id,
+                audio_source_id,
+                track_names,
+            };
+            self.seq_handles
+                .entry(seq.id.clone())
+                .or_insert_with(|| handle.clone());
+            seq_handles_by_idx.push(handle);
         }
 
         // Open sequences: preserve source project's open/active sequence tabs when present,
@@ -291,12 +293,13 @@ impl<'a> PrprojBuilder<'a> {
         if open_seq_uids.is_empty() {
             open_seq_uids = sequences
                 .iter()
-                .filter(|s| s.kind == SequenceKind::Timeline)
-                .filter_map(|s| self.seq_handles.get(&s.id).map(|h| h.seq_uid.clone()))
+                .zip(seq_handles_by_idx.iter())
+                .filter(|(s, _)| s.kind == SequenceKind::Timeline)
+                .map(|(_, h)| h.seq_uid.clone())
                 .collect();
         }
         if open_seq_uids.is_empty()
-            && let Some(first) = sequences.first().and_then(|s| self.seq_handles.get(&s.id))
+            && let Some(first) = seq_handles_by_idx.first()
         {
             open_seq_uids.push(first.seq_uid.clone());
         }
@@ -410,7 +413,7 @@ impl<'a> PrprojBuilder<'a> {
                     }
                     let dur = clip
                         .source_out_frame
-                        .max(clip.source_in_frame + clip.duration_frames())
+                        .max(clip.source_in_frame.saturating_add(clip.duration_frames()))
                         .max(1);
                     all_assets.push(MediaAsset {
                         id: id_key,
@@ -540,13 +543,13 @@ impl<'a> PrprojBuilder<'a> {
         }
 
         // 4. Emit Sequences + their MasterClips + ClipProjectItems
-        for seq in sequences {
-            self.emit_sequence(seq, &mut report);
+        for (seq, seq_handle) in sequences.iter().zip(seq_handles_by_idx.iter()) {
+            self.emit_sequence(seq, seq_handle, &mut report);
             report.sequences_converted += 1;
         }
 
         // 5. Emit BinProjectItem hierarchy and RootProjectItem
-        self.emit_bins_and_root(project, sequences, &root_bin_uid, &mut report);
+        self.emit_bins_and_root(project, &seq_handles_by_idx, &root_bin_uid, &mut report);
 
         Ok(report)
     }
@@ -800,12 +803,12 @@ impl<'a> PrprojBuilder<'a> {
         let dur_ticks = fps.frames_to_adobe_ticks(dur_frames);
         let start_tc_ticks = fps.frames_to_adobe_ticks(asset.source_tc_frame.max(0));
         let is_video = asset.media_kind != MediaKind::Audio;
-        let is_51 = !is_multi_mono && (effective_audio_channels == 6 || asset.audio_channels == 6);
+        let is_51 = !is_multi_mono && effective_audio_channels == 6;
         let ch_total = if is_multi_mono {
             effective_audio_channels.max(2)
         } else if is_51 {
             6
-        } else if effective_audio_channels == 1 || asset.audio_channels == 1 {
+        } else if effective_audio_channels == 1 {
             1
         } else {
             2
@@ -976,7 +979,7 @@ impl<'a> PrprojBuilder<'a> {
         // ClipLoggingInfo
         let log_id = self.alloc_id();
         let td = video_time_display_format(fps);
-        let media_out_ticks = start_tc_ticks + dur_ticks;
+        let media_out_ticks = start_tc_ticks.saturating_add(dur_ticks);
         let log_rate = if is_video { frame_ticks } else { sample_ticks };
         let mut extra_log = String::new();
         if let Some(desc) = asset.metadata.get("Description").filter(|s| !s.is_empty()) {
@@ -1286,8 +1289,13 @@ impl<'a> PrprojBuilder<'a> {
         grp_id
     }
 
-    fn emit_sequence(&mut self, seq: &Sequence, report: &mut ConversionReport) {
-        let seq_handle = self.seq_handles[&seq.id].clone();
+    fn emit_sequence(
+        &mut self,
+        seq: &Sequence,
+        seq_handle: &SeqHandle,
+        report: &mut ConversionReport,
+    ) {
+        let seq_handle = seq_handle.clone();
         let fps = if seq.frame_rate.num > 0 && seq.frame_rate.den > 0 {
             seq.frame_rate
         } else {
@@ -1333,12 +1341,16 @@ impl<'a> PrprojBuilder<'a> {
         let main_bus = seq
             .audio_buses
             .iter()
-            .find(|b| b.is_main || b.parent_bus_id.is_none());
+            .find(|b| b.is_main)
+            .or_else(|| seq.audio_buses.iter().find(|b| b.parent_bus_id.is_none()));
         let main_bus_id = main_bus.map(|b| b.id.as_str());
+        let mut seen_submix_ids: HashSet<&str> = HashSet::new();
         let submix_buses: Vec<&nle_core::AudioBus> = seq
             .audio_buses
             .iter()
-            .filter(|b| Some(b.id.as_str()) != main_bus_id)
+            .filter(|b| {
+                Some(b.id.as_str()) != main_bus_id && seen_submix_ids.insert(b.id.as_str())
+            })
             .collect();
 
         // Assign unique numeric Track.IDs (Master = 1, ClipTracks = 2..=atracks.len()+1, SubMixes = atracks.len()+2..)
@@ -2532,18 +2544,21 @@ impl<'a> PrprojBuilder<'a> {
         let start_ticks = fps.frames_to_adobe_ticks(start_f);
         let end_ticks = fps.frames_to_adobe_ticks(end_f);
         let clip_dur_sec = (end_f.saturating_sub(start_f).max(1) as f64) / fps.as_f64().max(1.0);
-        let native_tr =
-            self.emit_native_time_remapping(&clip.speed_keyframes, clip_dur_sec, asset_dur_ticks);
-
         let is_synthetic = clip.source_kind.is_synthetic();
+        let native_tr = if is_synthetic {
+            None
+        } else {
+            self.emit_native_time_remapping(&clip.speed_keyframes, clip_dur_sec, asset_dur_ticks)
+        };
         let (in_ticks, out_ticks, speed_xml, reverse_xml, time_remap_xml) =
             if is_synthetic {
                 // Premiere Pro 2026 places infinite synthetic video clips (Adjustment Layers &
                 // Essential Graphics) at a 01:00:00:00 base offset inside their 12h media duration
                 // so head/tail dissolves have full handles and no time-remapping is inferred.
                 const SYNTH_ORIGIN_TICKS: i64 = 914_457_600_000_000;
-                let base_in = SYNTH_ORIGIN_TICKS + start_ticks;
-                let base_out = base_in + (end_ticks - start_ticks).max(fps.frames_to_adobe_ticks(1));
+                let base_in = SYNTH_ORIGIN_TICKS.saturating_add(start_ticks);
+                let base_out = base_in
+                    .saturating_add(end_ticks.saturating_sub(start_ticks).max(fps.frames_to_adobe_ticks(1)));
                 (base_in, base_out, String::new(), String::new(), String::new())
             } else if let Some(ref tr) = native_tr {
                 let rev_xml = if tr.reversed {
@@ -2562,7 +2577,7 @@ impl<'a> PrprojBuilder<'a> {
                 let (i, o, s, r) = self.compute_clip_source_timing(
                     clip,
                     fps,
-                    end_ticks - start_ticks,
+                    end_ticks.saturating_sub(start_ticks),
                     asset_dur_ticks,
                 );
                 (i, o, s, r, String::new())
@@ -3486,8 +3501,8 @@ impl<'a> PrprojBuilder<'a> {
                  \t\t</DataClip>\n\
                  \t</TranscriptClip>",
                 Uuid::new_v4(),
-                zero_ticks + start_ticks,
-                zero_ticks + end_ticks
+                zero_ticks.saturating_add(start_ticks),
+                zero_ticks.saturating_add(end_ticks)
             ));
 
             let sc_id = self.alloc_id();
@@ -5892,7 +5907,7 @@ impl<'a> PrprojBuilder<'a> {
     fn emit_bins_and_root(
         &mut self,
         project: &Project,
-        sequences: &[&Sequence],
+        seq_handles: &[SeqHandle],
         root_bin_uid: &str,
         report: &mut ConversionReport,
     ) {
@@ -5900,7 +5915,7 @@ impl<'a> PrprojBuilder<'a> {
         let mut root_items: Vec<String> = Vec::new();
 
         if self.options.include_bins && !project.bins.is_empty() {
-            // Deduplicate bins by ID so malformed duplicate IDs never emit colliding ObjectUIDs.
+            // Deduplicate bins by ID and normalized ObjectUID so colliding variants never emit duplicate UIDs.
             let mut seen_bin_ids: HashSet<&str> = HashSet::new();
             let unique_bins: Vec<&nle_core::ProjectBin> = project
                 .bins
@@ -5909,9 +5924,15 @@ impl<'a> PrprojBuilder<'a> {
                 .collect();
             let bins_by_id: HashMap<&str, &nle_core::ProjectBin> =
                 unique_bins.iter().map(|&b| (b.id.as_str(), b)).collect();
+            let mut used_bin_uids: HashSet<String> = HashSet::from([root_bin_uid.to_string()]);
             let mut bin_uid_by_id: HashMap<String, String> = HashMap::new();
             for bin in &unique_bins {
-                bin_uid_by_id.insert(bin.id.clone(), normalize_uuid(&bin.id));
+                let mut uid = normalize_uuid(&bin.id);
+                if !used_bin_uids.insert(uid.clone()) {
+                    uid = Uuid::new_v4().to_string();
+                    used_bin_uids.insert(uid.clone());
+                }
+                bin_uid_by_id.insert(bin.id.clone(), uid);
             }
 
             // Collect child bins while breaking self-parenting / cyclic bin chains into Root Bin.
@@ -5971,10 +5992,8 @@ impl<'a> PrprojBuilder<'a> {
         }
 
         // Place any remaining unbinned sequences and media items directly in Root Bin
-        for seq in sequences {
-            if let Some(sh) = self.seq_handles.get(&seq.id)
-                && placed_cpis.insert(sh.clip_project_item_uid.clone())
-            {
+        for sh in seq_handles {
+            if placed_cpis.insert(sh.clip_project_item_uid.clone()) {
                 root_items.push(sh.clip_project_item_uid.clone());
             }
         }

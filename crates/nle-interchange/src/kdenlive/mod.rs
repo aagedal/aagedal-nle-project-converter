@@ -2716,4 +2716,101 @@ mod tests {
             style.font_size
         );
     }
+
+    #[test]
+    fn kdenlive_animated_non_uniform_scale_distort_and_mix_keyframe_trim() {
+        // 1. Animated non-uniform scale starting uniform (100% x 100%) and stretching only X -> 150% x 100%
+        let fps = Rational::FPS_25;
+        let mut clip = Clip {
+            id: "c-stretch".into(),
+            name: "Stretch".into(),
+            media_path: "/Media/Stretch.mov".into(),
+            start_frame: 0,
+            end_frame: 50,
+            source_in_frame: 0,
+            source_out_frame: 50,
+            source_fps: fps,
+            source_width: 1920,
+            source_height: 1080,
+            ..Default::default()
+        };
+        clip.motion.scale = 100.0;
+        clip.motion.scale_y = None;
+        clip.motion.scale_keyframes = vec![
+            ScalarKeyframe {
+                time_sec: 0.0,
+                value: 100.0,
+            },
+            ScalarKeyframe {
+                time_sec: 2.0,
+                value: 150.0,
+            },
+        ];
+        clip.motion.scale_y_keyframes = vec![
+            ScalarKeyframe {
+                time_sec: 0.0,
+                value: 100.0,
+            },
+            ScalarKeyframe {
+                time_sec: 2.0,
+                value: 100.0,
+            },
+        ];
+        let proj = Project {
+            name: "NonUniformAnim".into(),
+            sequences: vec![Sequence {
+                id: "s1".into(),
+                name: "Main".into(),
+                kind: SequenceKind::Timeline,
+                width: 1920,
+                height: 1080,
+                frame_rate: fps,
+                duration_frames: 50,
+                start_tc_frame: 0,
+                mark_in: None,
+                mark_out: None,
+                video_tracks: vec![Track {
+                    index: 1,
+                    name: "V1".into(),
+                    kind: TrackKind::Video,
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 0,
+                    output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
+                    clips: vec![clip],
+                    transitions: Vec::new(),
+                    markers: Vec::new(),
+                }],
+                audio_tracks: Vec::new(),
+                subtitle_tracks: Vec::new(),
+                audio_buses: Vec::new(),
+                markers: Vec::new(),
+                metadata: BTreeMap::new(),
+            }],
+            ..Default::default()
+        };
+        let out = std::env::temp_dir().join(format!(
+            "nle_kdenlive_non_uniform_anim_{}.kdenlive",
+            std::process::id()
+        ));
+        write_kdenlive_file(&proj, &out, &ConversionOptions::default()).expect("write kdenlive");
+        let xml = std::fs::read_to_string(&out).unwrap();
+        let _ = std::fs::remove_file(&out);
+        assert!(
+            xml.contains("<property name=\"distort\">1</property>"),
+            "animated scale_y_keyframes must emit distort=1 even when scale_y is None:\n{xml}"
+        );
+        let rt = parse_kdenlive_str(&xml, "RT").expect("parse kdenlive");
+        let rt_c = &rt.sequences[0].video_tracks[0].clips[0];
+        assert!(rt_c.motion.scale_y.is_some());
+        assert_eq!(rt_c.motion.scale_y_keyframes.len(), 2);
+        assert!((rt_c.motion.scale_y_keyframes[1].value - 100.0).abs() < 0.5);
+        assert!((rt_c.motion.scale_keyframes[1].value - 150.0).abs() < 0.5);
+    }
 }

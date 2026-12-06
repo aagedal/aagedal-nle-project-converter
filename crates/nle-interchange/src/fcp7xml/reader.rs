@@ -1226,23 +1226,23 @@ impl Fcp7ParseCtx {
             match eff_id.to_ascii_lowercase().as_str() {
                 "basic" => parse_basic_motion_filter(
                     eff_node,
-                    source_in_frame,
-                    seq_fps,
+                    raw_in,
+                    clip_fps,
                     clip_dur_sec,
                     &mut motion,
                 ),
                 "crop" => parse_crop_filter(
                     eff_node,
-                    source_in_frame,
-                    seq_fps,
+                    raw_in,
+                    clip_fps,
                     clip_dur_sec,
                     &mut motion,
                 ),
                 "opacity" => {
                     let _ = parse_opacity_filter(
                         eff_node,
-                        source_in_frame,
-                        seq_fps,
+                        raw_in,
+                        clip_fps,
                         clip_dur_sec,
                         &mut opacity,
                         &mut opacity_keyframes,
@@ -1344,7 +1344,11 @@ impl Fcp7ParseCtx {
             }
             if asset.audio_channels == 0 && finfo.audio_channels > 0 {
                 asset.audio_channels = finfo.audio_channels;
-                asset.audio_sample_rate = finfo.audio_sample_rate.max(48_000);
+                asset.audio_sample_rate = if finfo.audio_sample_rate > 0 {
+                    finfo.audio_sample_rate
+                } else {
+                    48_000
+                };
             }
             for (k, v) in &finfo.metadata {
                 asset.metadata.entry(k.clone()).or_insert_with(|| v.clone());
@@ -1410,7 +1414,11 @@ impl Fcp7ParseCtx {
             source_tc_string: frames_to_timecode(finfo.source_tc_frame.max(0), fps),
             audio_channels: audio_ch,
             audio_sample_rate: if audio_ch > 0 {
-                finfo.audio_sample_rate.max(48_000)
+                if finfo.audio_sample_rate > 0 {
+                    finfo.audio_sample_rate
+                } else {
+                    48_000
+                }
             } else {
                 0
             },

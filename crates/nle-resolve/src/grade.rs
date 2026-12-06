@@ -87,7 +87,7 @@ const DRX_STAB_CORRECTOR_ID: u64 = 10;
 const DRX_STAB_MODE_PARAM_ID: u64 = 0x1030_0016; // 271_581_206
 const DRX_STAB_OPTS_PARAM_ID: u64 = 0x1030_001D; // 271_581_213
 
-const VERSION_TABLE_FIELDS_BLOB: &str = "00000001000000010000002200410063007400690076006500560065007200730069006f006e0054007900700065000000020000";
+const VERSION_TABLE_FIELDS_BLOB: &str = "00000001000000010000002200410063007400690076006500560065007200730069006f006e0054007900700065000000020000000000";
 
 // Rec.709 luminance weights matching Resolve's Primaries Y channel and Premiere's BasicCorrection3.
 const LUMA_R: f64 = 0.2126;
@@ -2089,5 +2089,17 @@ mod tests {
         assert_eq!(data.display_name, "RGB Mixer Only");
         assert!(!data.has_primary_adjustments());
         assert_eq!(data.unmapped_controls, vec!["RGB Mixer".to_string()]);
+    }
+
+    #[test]
+    fn version_table_fields_blob_decodes_cleanly() {
+        let bytes = crate::binary::hex_decode(VERSION_TABLE_FIELDS_BLOB)
+            .expect("VERSION_TABLE_FIELDS_BLOB must be valid hex");
+        let fields = crate::binary::decode_keyed_fields(&bytes)
+            .expect("VERSION_TABLE_FIELDS_BLOB must be a valid keyed fields QVariant blob");
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].0, "ActiveVersionType");
+        assert_eq!(fields[0].1, 2);
+        assert_eq!(fields[0].2, 0i32.to_be_bytes());
     }
 }

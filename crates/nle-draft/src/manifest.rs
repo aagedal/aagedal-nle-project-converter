@@ -496,12 +496,14 @@ pub fn parse_ffprobe_json(
     let mut start_tc_frame = parsed_tc_frame.unwrap_or(0);
 
     // BWF WAV `time_reference` (samples since midnight) for Zoom / Sound Devices recorders
+    let mut bwf_time_ref: Option<u64> = None;
     if raw_tc.is_none()
         && audio_sample_rate > 0
         && let Some(tr_str) = extract_tag_ci(format, "time_reference")
         && let Ok(samples) = tr_str.trim().parse::<u64>()
         && samples > 0
     {
+        bwf_time_ref = Some(samples);
         let sec = samples as f64 / audio_sample_rate as f64;
         start_tc_frame = (sec * effective_fps.as_f64()).round() as i64;
         raw_tc = Some(frames_to_timecode(start_tc_frame, effective_fps));
@@ -509,6 +511,9 @@ pub fn parse_ffprobe_json(
     }
 
     let mut metadata = BTreeMap::new();
+    if let Some(samples) = bwf_time_ref {
+        metadata.insert("BWF TimeReference".into(), samples.to_string());
+    }
     if let Some(reel) = extract_tag_ci(video_stream, "reel_name")
         .or_else(|| extract_tag_ci(format, "reel_name"))
     {

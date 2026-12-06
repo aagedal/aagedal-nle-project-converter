@@ -905,4 +905,166 @@ mod tests {
         assert_eq!(rt_nest.audio_tracks[0].clips.len(), 1);
         assert_eq!(rt_nest.audio_tracks[0].clips[0].media_path, "/Media/Mux.mov");
     }
+
+    #[test]
+    fn aaf_preserves_media_path_on_empty_clip_path_and_scales_mixed_fps_and_retimed_transitions() {
+        let seq_fps = Rational::FPS_24;
+        let clip_fps = Rational::FPS_60;
+        let asset = MediaAsset {
+            id: "m-60p".into(),
+            name: "Cam60p.mov".into(),
+            path: "/Media/Cam60p.mov".into(),
+            proxy_path: None,
+            media_kind: MediaKind::Video,
+            width: 1920,
+            height: 1080,
+            frame_rate: clip_fps,
+            duration_frames: 2400,
+            source_tc_frame: 0,
+            source_tc_string: "00:00:00:00".into(),
+            audio_channels: 0,
+            audio_sample_rate: 0,
+            audio_stream_channels: Vec::new(),
+            audio_track_mappings: Vec::new(),
+            color_space: None,
+            video_codec: None,
+            audio_codec: None,
+            alpha_mode: AlphaMode::Default,
+            data_levels: DataLevels::Auto,
+            pixel_aspect_ratio: None,
+            rotation_deg: None,
+            metadata: BTreeMap::new(),
+            custom_metadata: BTreeMap::new(),
+        };
+        let proj = Project {
+            name: "AafMixedAndIdOnly".into(),
+            media_assets: vec![asset],
+            sequences: vec![Sequence {
+                id: "s1".into(),
+                name: "Main".into(),
+                kind: SequenceKind::Timeline,
+                width: 1920,
+                height: 1080,
+                frame_rate: seq_fps,
+                duration_frames: 120,
+                start_tc_frame: 0,
+                mark_in: None,
+                mark_out: None,
+                video_tracks: vec![Track {
+                    index: 1,
+                    name: "V1".into(),
+                    kind: TrackKind::Video,
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 0,
+                    output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
+                    clips: vec![
+                        Clip {
+                            id: "v1".into(),
+                            name: "Cam60p.mov".into(),
+                            media_id: "m-60p".into(),
+                            media_path: "/Media/Cam60p.mov".into(),
+                            media_kind: MediaKind::Video,
+                            start_frame: 0,
+                            end_frame: 60,
+                            source_in_frame: 600, // 10s @ 60fps
+                            source_out_frame: 750,
+                            source_fps: clip_fps,
+                            ..Default::default()
+                        },
+                        Clip {
+                            id: "v2".into(),
+                            name: "Freeze60p".into(),
+                            media_id: "m-60p".into(),
+                            media_path: "/Media/Cam60p.mov".into(),
+                            media_kind: MediaKind::Video,
+                            start_frame: 60,
+                            end_frame: 120,
+                            source_in_frame: 300, // 5s @ 60fps
+                            source_out_frame: 300,
+                            source_fps: clip_fps,
+                            speed_percent: 0.0,
+                            ..Default::default()
+                        },
+                    ],
+                    transitions: vec![Transition {
+                        name: "Cross Dissolve".into(),
+                        effect_id: "Cross Dissolve".into(),
+                        start_frame: 50,
+                        end_frame: 70,
+                        alignment: "center".into(),
+                        parameters: BTreeMap::new(),
+                    }],
+                    markers: Vec::new(),
+                }],
+                audio_tracks: vec![Track {
+                    index: 1,
+                    name: "A1".into(),
+                    kind: TrackKind::Audio,
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 2,
+                    output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
+                    clips: vec![Clip {
+                        id: "a1".into(),
+                        name: "Cam60p.mov".into(),
+                        media_id: "m-60p".into(),
+                        media_path: String::new(), // empty: must NOT shadow m-60p with empty path!
+                        media_kind: MediaKind::Audio,
+                        start_frame: 0,
+                        end_frame: 60,
+                        source_in_frame: 0,
+                        source_out_frame: 150,
+                        source_fps: clip_fps,
+                        audio_channel: 1,
+                        ..Default::default()
+                    }],
+                    transitions: Vec::new(),
+                    markers: Vec::new(),
+                }],
+                subtitle_tracks: Vec::new(),
+                audio_buses: Vec::new(),
+                markers: Vec::new(),
+                metadata: BTreeMap::new(),
+            }],
+            ..Default::default()
+        };
+        let out = std::env::temp_dir().join(format!(
+            "nle_aaf_mixed_fps_and_id_{}.aaf",
+            std::process::id()
+        ));
+        write_aaf_file(&proj, &out, &ConversionOptions::default()).expect("write aaf");
+        let rt = read_aaf_file(&out).expect("read aaf");
+        let _ = std::fs::remove_file(&out);
+
+        let v1 = &rt.sequences[0].video_tracks[0].clips[0];
+        assert_eq!(
+            v1.source_in_frame, 600,
+            "60fps source_in_frame=600 in 24fps AAF slot must roundtrip to 600, got {}",
+            v1.source_in_frame
+        );
+        let v2 = &rt.sequences[0].video_tracks[0].clips[1];
+        assert_eq!(
+            v2.source_in_frame, 300,
+            "freeze frame after centered transition must keep held frame 300, got {}",
+            v2.source_in_frame
+        );
+        let a1 = &rt.sequences[0].audio_tracks[0].clips[0];
+        assert_eq!(
+            a1.media_path, "/Media/Cam60p.mov",
+            "audio clip referencing asset by media_id with empty media_path must preserve asset path"
+        );
+    }
 }

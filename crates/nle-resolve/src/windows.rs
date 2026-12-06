@@ -303,11 +303,11 @@ fn parse_f2_snapshot(f2_bytes: &[u8]) -> (ParsedWindowSnapshot, Vec<(i64, [f64; 
                         let Ok(ef) = decode_protobuf(&eb) else {
                             continue;
                         };
-                        let frame2 = ef.iter().find_map(|x| match (&x.number, &x.value) {
-                            (1, ProtoValue::Varint(v)) => Some(*v as i64),
+                        let frame = ef.iter().find_map(|x| match (&x.number, &x.value) {
+                            (1, ProtoValue::Varint(v)) => Some((*v / 2) as i64),
                             _ => None,
                         });
-                        let Some(frame2) = frame2 else {
+                        let Some(frame) = frame else {
                             continue;
                         };
                         for sub in &ef {
@@ -331,7 +331,7 @@ fn parse_f2_snapshot(f2_bytes: &[u8]) -> (ParsedWindowSnapshot, Vec<(i64, [f64; 
                             if pid == Some(TRACKER_HOMOGRAPHY_ID)
                                 && let Some(m) = pval.and_then(read_param_mat3)
                             {
-                                homographies.push((frame2 / 2, m));
+                                homographies.push((frame, m));
                             }
                         }
                     }
@@ -391,11 +391,12 @@ fn parse_magic_mask_prompts(
                 let frame = ef
                     .iter()
                     .find_map(|x| match (&x.number, &x.value) {
-                        (1, ProtoValue::Varint(v)) => Some((*v as i64) / 2),
+                        (1, ProtoValue::Varint(v)) => Some((*v / 2) as i64),
                         _ => None,
                     })
                     .unwrap_or(clip_in_frame);
-                let time_sec = ((frame - clip_in_frame) as f64 / clip_fps.max(1.0)).max(0.0);
+                let time_sec =
+                    (frame.saturating_sub(clip_in_frame) as f64 / clip_fps.max(1.0)).max(0.0);
                 for sub in ef {
                     if sub.number != 2 {
                         continue;
@@ -578,8 +579,8 @@ pub(crate) fn parse_node_windows(
             let Ok(f6f) = decode_protobuf(f6b) else {
                 continue;
             };
-            let frame2 = f6f.iter().find_map(|x| match (&x.number, &x.value) {
-                (1, ProtoValue::Varint(v)) => Some(*v as i64),
+            let frame = f6f.iter().find_map(|x| match (&x.number, &x.value) {
+                (1, ProtoValue::Varint(v)) => Some((*v / 2) as i64),
                 _ => None,
             });
             let Some(f2b) = f6f.iter().find_map(|x| match (&x.number, &x.value) {
@@ -589,8 +590,8 @@ pub(crate) fn parse_node_windows(
                 continue;
             };
             let (snap, homos) = parse_f2_snapshot(f2b);
-            if let Some(fr2) = frame2 {
-                keyframe_snaps.push((fr2 / 2, snap));
+            if let Some(fr) = frame {
+                keyframe_snaps.push((fr, snap));
             } else {
                 static_snap = Some(snap);
                 if !homos.is_empty() {
@@ -636,7 +637,8 @@ pub(crate) fn parse_node_windows(
                         &h_norm, cx0, cy0, rx0, ry0, rot0, frame_w, frame_h,
                     );
                     keyframes.push(MaskKeyframe {
-                        time_sec: ((*fr - clip_in_frame) as f64 / clip_fps.max(1.0)).max(0.0),
+                        time_sec: (fr.saturating_sub(clip_in_frame) as f64 / clip_fps.max(1.0))
+                            .max(0.0),
                         center_x: cx,
                         center_y: cy,
                         radius_x: rx,
@@ -651,7 +653,8 @@ pub(crate) fn parse_node_windows(
                 for (fr, snap) in &keyframe_snaps {
                     let (cx, cy, rx, ry, rot_deg, feather) = extract_circle(snap);
                     keyframes.push(MaskKeyframe {
-                        time_sec: ((*fr - clip_in_frame) as f64 / clip_fps.max(1.0)).max(0.0),
+                        time_sec: (fr.saturating_sub(clip_in_frame) as f64 / clip_fps.max(1.0))
+                            .max(0.0),
                         center_x: cx,
                         center_y: cy,
                         radius_x: rx,
@@ -763,7 +766,8 @@ pub(crate) fn parse_node_windows(
                         &h_norm, cx0, cy0, rx0, ry0, rot0, frame_w, frame_h,
                     );
                     keyframes.push(MaskKeyframe {
-                        time_sec: ((*fr - clip_in_frame) as f64 / clip_fps.max(1.0)).max(0.0),
+                        time_sec: (fr.saturating_sub(clip_in_frame) as f64 / clip_fps.max(1.0))
+                            .max(0.0),
                         center_x: cx,
                         center_y: cy,
                         radius_x: rx,
@@ -780,7 +784,8 @@ pub(crate) fn parse_node_windows(
                     let (cx, cy, rx, ry, rot_deg) = MaskGeometry::Quad { corners: c }
                         .bounding_center_and_radii_in_frame(frame_w, frame_h);
                     keyframes.push(MaskKeyframe {
-                        time_sec: ((*fr - clip_in_frame) as f64 / clip_fps.max(1.0)).max(0.0),
+                        time_sec: (fr.saturating_sub(clip_in_frame) as f64 / clip_fps.max(1.0))
+                            .max(0.0),
                         center_x: cx,
                         center_y: cy,
                         radius_x: rx,
@@ -919,7 +924,8 @@ pub(crate) fn parse_node_windows(
                         &h_norm, cx0, cy0, rx0, ry0, rot0, frame_w, frame_h,
                     );
                     keyframes.push(MaskKeyframe {
-                        time_sec: ((*fr - clip_in_frame) as f64 / clip_fps.max(1.0)).max(0.0),
+                        time_sec: (fr.saturating_sub(clip_in_frame) as f64 / clip_fps.max(1.0))
+                            .max(0.0),
                         center_x: cx,
                         center_y: cy,
                         radius_x: rx,
@@ -951,7 +957,8 @@ pub(crate) fn parse_node_windows(
                     let cy = cy0 + (ny - ny0);
                     let _ = (d_sin, d_cos);
                     keyframes.push(MaskKeyframe {
-                        time_sec: ((*fr - clip_in_frame) as f64 / clip_fps.max(1.0)).max(0.0),
+                        time_sec: (fr.saturating_sub(clip_in_frame) as f64 / clip_fps.max(1.0))
+                            .max(0.0),
                         center_x: cx,
                         center_y: cy,
                         radius_x: rx0 * d_scale,
@@ -1041,7 +1048,8 @@ pub(crate) fn parse_node_windows(
                         &h_norm, cx0, cy0, rx0, ry0, rot0, frame_w, frame_h,
                     );
                     keyframes.push(MaskKeyframe {
-                        time_sec: ((*fr - clip_in_frame) as f64 / clip_fps.max(1.0)).max(0.0),
+                        time_sec: (fr.saturating_sub(clip_in_frame) as f64 / clip_fps.max(1.0))
+                            .max(0.0),
                         center_x: cx,
                         center_y: cy,
                         radius_x: rx,
@@ -1071,7 +1079,8 @@ pub(crate) fn parse_node_windows(
                     let (nx, ny) = px_to_norm(s_pan, s_tilt, frame_w, frame_h);
                     let (nx0, ny0) = px_to_norm(pan, tilt, frame_w, frame_h);
                     keyframes.push(MaskKeyframe {
-                        time_sec: ((*fr - clip_in_frame) as f64 / clip_fps.max(1.0)).max(0.0),
+                        time_sec: (fr.saturating_sub(clip_in_frame) as f64 / clip_fps.max(1.0))
+                            .max(0.0),
                         center_x: cx0 + (nx - nx0),
                         center_y: cy0 + (ny - ny0),
                         radius_x: rx0,

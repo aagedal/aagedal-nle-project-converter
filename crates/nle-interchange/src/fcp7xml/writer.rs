@@ -710,7 +710,12 @@ fn marker_color_to_rgb(color: &str) -> (u8, u8, u8) {
 }
 
 fn collect_fcp7_transitions_with_fades(track: &nle_core::Track, is_audio: bool) -> Vec<Transition> {
-    let mut out = track.transitions.clone();
+    let mut out: Vec<Transition> = track
+        .transitions
+        .iter()
+        .filter(|t| t.end_frame > t.start_frame)
+        .cloned()
+        .collect();
     for clip in &track.clips {
         let clip_dur = clip.duration_frames();
         if clip_dur <= 1 {
@@ -1042,7 +1047,9 @@ fn render_file_ref(
         String::new()
     } else {
         let std_url = path_to_file_url(path);
-        if let Some(rest) = std_url.strip_prefix("file://") {
+        if std_url.starts_with("file://localhost") {
+            std_url
+        } else if let Some(rest) = std_url.strip_prefix("file://") {
             format!("file://localhost{rest}")
         } else {
             std_url

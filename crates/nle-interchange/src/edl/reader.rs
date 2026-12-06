@@ -268,10 +268,11 @@ pub fn parse_edl_str(raw: &str, default_name: &str) -> NleResult<Project> {
         let is_blank = ev.reel.eq_ignore_ascii_case("BL") || ev.reel.eq_ignore_ascii_case("BLK");
 
         // Handle dissolve / wipe transition attached to this event
+        let mut had_prev_clip = false;
         if let Some((tr_kind, tr_dur)) = ev.transition {
-            let tr_start_rel = (ev.rec_in - start_tc_frame).max(0);
-            let tr_end_rel = tr_start_rel + tr_dur.max(1);
-            let cut_rel = tr_start_rel + (tr_dur / 2);
+            let tr_start_rel = ev.rec_in.saturating_sub(start_tc_frame).max(0);
+            let tr_end_rel = tr_start_rel.saturating_add(tr_dur.max(1));
+            let cut_rel = tr_start_rel.saturating_add(tr_dur / 2);
 
             let (tr_name, tr_id) = match tr_kind {
                 EdlTransitionKind::Dissolve => ("Cross Dissolve", "AE.ADBE Cross Dissolve"),
@@ -283,39 +284,63 @@ pub fn parse_edl_str(raw: &str, default_name: &str) -> NleResult<Project> {
 
             if ev.has_video {
                 let vtrack = ensure_vtrack(&mut video_tracks_map, ev.video_track_index);
-                // If previous clip ended right at tr_start_rel (standard CMX dissolve pair),
-                // extend outgoing clip to cut_rel and start incoming clip at cut_rel!
+                let mut v_had_prev = false;
+                // If previous clip ended right at tr_start_rel:
+                // - For a Fade-Out to Black (`is_blank`), extend outgoing clip through `tr_end_rel`
+                //   and mark transition alignment as `"end"`.
+                // - For a standard A->B dissolve, extend outgoing clip to `cut_rel` (`"center"`).
                 if let Some(prev_clip) = vtrack.clips.last_mut()
-                    && (prev_clip.end_frame - tr_start_rel).abs() <= 1
+                    && (prev_clip.end_frame.saturating_sub(tr_start_rel)).abs() <= 1
                 {
-                    let delta = cut_rel - prev_clip.end_frame;
-                    prev_clip.end_frame = cut_rel;
-                    prev_clip.source_out_frame += delta.max(0);
+                    v_had_prev = true;
+                    let target_end = if is_blank { tr_end_rel } else { cut_rel };
+                    let delta = target_end.saturating_sub(prev_clip.end_frame).max(0);
+                    prev_clip.end_frame = target_end;
+                    prev_clip.source_out_frame = prev_clip.source_out_frame.saturating_add(delta);
                 }
+                had_prev_clip |= v_had_prev;
+                let alignment = if is_blank {
+                    "end"
+                } else if !v_had_prev {
+                    "start"
+                } else {
+                    "center"
+                };
                 vtrack.transitions.push(Transition {
                     name: tr_name.to_string(),
                     effect_id: tr_id.to_string(),
                     start_frame: tr_start_rel,
                     end_frame: tr_end_rel,
-                    alignment: "center".to_string(),
+                    alignment: alignment.to_string(),
                     ..Default::default()
                 });
             }
             for &a_idx in &ev.audio_track_indices {
                 let atrack = ensure_atrack(&mut audio_tracks_map, a_idx, ev.audio_channels);
+                let mut a_had_prev = false;
                 if let Some(prev_clip) = atrack.clips.last_mut()
-                    && (prev_clip.end_frame - tr_start_rel).abs() <= 1
+                    && (prev_clip.end_frame.saturating_sub(tr_start_rel)).abs() <= 1
                 {
-                    let delta = cut_rel - prev_clip.end_frame;
-                    prev_clip.end_frame = cut_rel;
-                    prev_clip.source_out_frame += delta.max(0);
+                    a_had_prev = true;
+                    let target_end = if is_blank { tr_end_rel } else { cut_rel };
+                    let delta = target_end.saturating_sub(prev_clip.end_frame).max(0);
+                    prev_clip.end_frame = target_end;
+                    prev_clip.source_out_frame = prev_clip.source_out_frame.saturating_add(delta);
                 }
+                had_prev_clip |= a_had_prev;
+                let alignment = if is_blank {
+                    "end"
+                } else if !a_had_prev {
+                    "start"
+                } else {
+                    "center"
+                };
                 atrack.transitions.push(Transition {
                     name: "Constant Power".to_string(),
                     effect_id: "Constant Power".to_string(),
                     start_frame: tr_start_rel,
                     end_frame: tr_end_rel,
-                    alignment: "center".to_string(),
+                    alignment: alignment.to_string(),
                     ..Default::default()
                 });
             }
@@ -326,16 +351,20 @@ pub fn parse_edl_str(raw: &str, default_name: &str) -> NleResult<Project> {
             continue;
         }
 
-        let mut start_frame = (ev.rec_in - start_tc_frame).max(0);
-        let end_frame = (ev.rec_out - start_tc_frame).max(start_frame + 1);
+        let mut start_frame = ev.rec_in.saturating_sub(start_tc_frame).max(0);
+        let end_frame = ev
+            .rec_out
+            .saturating_sub(start_tc_frame)
+            .max(start_frame.saturating_add(1));
         let mut src_in = ev.src_in.max(0);
 
-        // If this event starts with a dissolve/wipe after an outgoing clip, shift its start to the midpoint cut
-        if let Some((_, tr_dur)) = ev.transition {
+        // If this event starts with a dissolve/wipe AFTER an outgoing clip (A->B), shift its start to
+        // the midpoint cut. For Fade-In from Black (`!had_prev_clip`), keep the clip starting at `tr_start_rel`.
+        if had_prev_clip && let Some((_, tr_dur)) = ev.transition {
             let half = tr_dur / 2;
-            if start_frame + half < end_frame {
-                start_frame += half;
-                src_in += half;
+            if start_frame.saturating_add(half) < end_frame {
+                start_frame = start_frame.saturating_add(half);
+                src_in = src_in.saturating_add(half);
             }
         }
 
@@ -348,11 +377,13 @@ pub fn parse_edl_str(raw: &str, default_name: &str) -> NleResult<Project> {
             .to_string();
         let media_path = ev.source_file.clone().unwrap_or_else(|| clip_name.clone());
 
-        let (speed_percent, reversed) = if let Some(m2) = ev.m2_fps {
+        let (speed_percent, reversed) = if let Some(m2) = ev.m2_fps
+            && m2.is_finite()
+        {
             if m2.abs() < 1e-4 {
                 (0.0, false)
             } else {
-                let pct = (m2.abs() / seq_fps.as_f64()) * 100.0;
+                let pct = ((m2.abs() / seq_fps.as_f64().max(1e-6)) * 100.0).clamp(0.01, 10_000.0);
                 (pct, m2 < 0.0)
             }
         } else {
@@ -364,8 +395,11 @@ pub fn parse_edl_str(raw: &str, default_name: &str) -> NleResult<Project> {
         } else if ev.src_out > src_in {
             ev.src_out
         } else {
-            let tl_dur = (end_frame - start_frame).max(1) as f64;
-            src_in + (tl_dur * (speed_percent / 100.0)).round().max(1.0) as i64
+            let tl_dur = end_frame.saturating_sub(start_frame).max(1) as f64;
+            let scaled = (tl_dur * (speed_percent / 100.0))
+                .round()
+                .clamp(1.0, (i64::MAX / 2) as f64) as i64;
+            src_in.saturating_add(scaled)
         };
 
         // Register MediaAsset (storing source_tc_frame = 0 so clip.source_in_frame holds exact tape/file TC frames,
@@ -380,6 +414,21 @@ pub fn parse_edl_str(raw: &str, default_name: &str) -> NleResult<Project> {
             let a = &mut assets[idx];
             if src_out > a.duration_frames {
                 a.duration_frames = src_out;
+            }
+            if ev.has_video && a.media_kind == MediaKind::Audio {
+                a.media_kind = MediaKind::Video;
+                if a.width == 0 {
+                    a.width = 1920;
+                    a.height = 1080;
+                }
+            }
+            if !ev.audio_track_indices.is_empty() {
+                if a.audio_channels < ev.audio_channels {
+                    a.audio_channels = ev.audio_channels;
+                }
+                if a.audio_sample_rate == 0 {
+                    a.audio_sample_rate = 48_000;
+                }
             }
             a.id.clone()
         } else {
@@ -722,7 +771,8 @@ fn parse_event_line(line: &str, fps: Rational, is_drop_frame: bool) -> Option<Ra
             .get(4)
             .filter(|t| !is_timecode_token(t))
             .and_then(|t| t.parse::<i64>().ok())
-            .unwrap_or(0);
+            .unwrap_or(0)
+            .clamp(0, 1_000_000);
         if dur > 0 {
             Some((EdlTransitionKind::Dissolve, dur))
         } else {
@@ -734,7 +784,8 @@ fn parse_event_line(line: &str, fps: Rational, is_drop_frame: bool) -> Option<Ra
             .get(4)
             .filter(|t| !is_timecode_token(t))
             .and_then(|t| t.parse::<i64>().ok())
-            .unwrap_or(0);
+            .unwrap_or(0)
+            .clamp(0, 1_000_000);
         if dur > 0 {
             Some((EdlTransitionKind::Wipe(code), dur))
         } else {

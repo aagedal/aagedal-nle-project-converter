@@ -163,11 +163,9 @@ pub fn decode_aemask2_tracker_frame(raw: &[u8]) -> Option<DecodedPremiereTracker
 /// `scale = (1.0, 1.0)`, `rot = 0.0` so `m1 = h_norm`).
 pub fn encode_aemask2_tracker_frame(h_norm_row: &[f64; 9], cx: f64, cy: f64) -> Vec<u8> {
     let m1_col = mat3_transpose(h_norm_row);
-    // m2 applies the same linear/projective part around the anchor, translating (0, 0) -> h_norm*(cx, cy)
-    let (tx, ty) = mat3_apply_point(h_norm_row, cx, cy);
-    let mut m2_row = *h_norm_row;
-    m2_row[2] = tx;
-    m2_row[5] = ty;
+    // m2 applies h_norm right-multiplied by T(cx, cy), preserving projective denominator h[6]*cx + h[7]*cy + h[8]
+    let t_center = [1.0, 0.0, cx, 0.0, 1.0, cy, 0.0, 0.0, 1.0];
+    let m2_row = mat3_mul(h_norm_row, &t_center);
     let m2_col = mat3_transpose(&m2_row);
 
     let mut out = Vec::with_capacity(104);
@@ -305,9 +303,14 @@ fn resolve_arb_start_bytes(
     let skv = param
         .children()
         .find(|n| n.is_element() && n.tag_name().name() == "StartKeyframeValue")?;
-    let b64 = skv.text().map(str::trim).unwrap_or("");
+    let b64: String = skv
+        .text()
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
     if !b64.is_empty()
-        && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64)
+        && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&b64)
     {
         return Some(bytes);
     }
@@ -329,12 +332,13 @@ fn parse_arb_keyframes_ticks(param: Node<'_, '_>) -> Vec<(i64, Vec<u8>)> {
         if part.is_empty() {
             continue;
         }
-        let Some((ts, b64)) = part.split_once(',') else {
+        let Some((ts, b64_raw)) = part.split_once(',') else {
             continue;
         };
+        let b64: String = b64_raw.chars().filter(|c| !c.is_whitespace()).collect();
         if let (Ok(t), Ok(bytes)) = (
             ts.trim().parse::<i64>(),
-            base64::engine::general_purpose::STANDARD.decode(b64.trim()),
+            base64::engine::general_purpose::STANDARD.decode(&b64),
         ) {
             out.push((t, bytes));
         }
@@ -355,11 +359,11 @@ fn sample_scalar_at(kfs: &[(i64, f64)], t: i64, default: f64) -> f64 {
     }
     for w in kfs.windows(2) {
         if t >= w[0].0 && t <= w[1].0 {
-            let dt = (w[1].0 - w[0].0) as f64;
+            let dt = (w[1].0 as i128 - w[0].0 as i128) as f64;
             if dt <= 0.0 {
                 return w[0].1;
             }
-            let alpha = (t - w[0].0) as f64 / dt;
+            let alpha = (t as i128 - w[0].0 as i128) as f64 / dt;
             return w[0].1 + (w[1].1 - w[0].1) * alpha;
         }
     }
@@ -378,11 +382,11 @@ fn sample_point_at(kfs: &[(i64, (f64, f64))], t: i64, default: (f64, f64)) -> (f
     }
     for w in kfs.windows(2) {
         if t >= w[0].0 && t <= w[1].0 {
-            let dt = (w[1].0 - w[0].0) as f64;
+            let dt = (w[1].0 as i128 - w[0].0 as i128) as f64;
             if dt <= 0.0 {
                 return w[0].1;
             }
-            let alpha = (t - w[0].0) as f64 / dt;
+            let alpha = (t as i128 - w[0].0 as i128) as f64 / dt;
             return (
                 w[0].1.0 + (w[1].1.0 - w[0].1.0) * alpha,
                 w[0].1.1 + (w[1].1.1 - w[0].1.1) * alpha,
@@ -419,13 +423,14 @@ fn parse_object_mask_prompts(
 
     // Best-effort scan for the interaction tick timestamp near the end of the FlatBuffers table
     let mut prompt_ticks = clip_in_ticks;
+    let max_prompt_ticks = clip_in_ticks.saturating_add(ADOBE_TICKS_PER_SECOND * 3600);
     for off in (0..raw.len().saturating_sub(16)).step_by(4) {
         let v = i64::from_le_bytes(raw[off..off + 8].try_into().unwrap());
-        if v >= clip_in_ticks && v <= clip_in_ticks + ADOBE_TICKS_PER_SECOND * 3600 {
+        if v >= clip_in_ticks && v <= max_prompt_ticks {
             prompt_ticks = v;
         }
     }
-    let time_sec = ((prompt_ticks - clip_in_ticks) as f64
+    let time_sec = ((prompt_ticks.saturating_sub(clip_in_ticks)) as f64
         / (ADOBE_TICKS_PER_SECOND as f64 * speed_factor.max(1e-4)))
     .max(0.0);
 
@@ -777,6 +782,9 @@ pub fn parse_filter_masks<'a>(
         for (t, _) in &pos_kfs {
             manual_ticks.push(*t);
         }
+        for (t, _) in &anchor_kfs {
+            manual_ticks.push(*t);
+        }
         for (t, _) in &scale_w_kfs {
             manual_ticks.push(*t);
         }
@@ -789,7 +797,7 @@ pub fn parse_filter_masks<'a>(
         manual_ticks.sort_unstable();
         manual_ticks.dedup();
 
-        if manual_ticks.len() > 1 {
+        if manual_ticks.len() > 1 || (last_tracker_ticks.is_some() && !manual_ticks.is_empty()) {
             for t in manual_ticks {
                 // Keep tracker keyframes inside the tracker span; append manual edits outside it
                 if let Some(lt) = last_tracker_ticks

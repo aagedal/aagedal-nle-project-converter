@@ -314,7 +314,7 @@ pub fn probe_isobmff_reader<R: Read + Seek>(
     let mut saw_valid_box = false;
     let mut safety = 0u32;
 
-    while pos + 8 <= file_len && safety < 4096 {
+    while pos.checked_add(8).is_some_and(|end| end <= file_len) && safety < 4096 {
         safety += 1;
         reader.seek(SeekFrom::Start(pos))?;
         if reader.read_exact(&mut hdr).is_err() {
@@ -323,7 +323,7 @@ pub fn probe_isobmff_reader<R: Read + Seek>(
         let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
         let kind = &hdr[4..8];
         let (box_size, header_len) = if size32 == 1 {
-            if pos + 16 > file_len {
+            if pos.checked_add(16).is_none_or(|end| end > file_len) {
                 break;
             }
             reader.read_exact(&mut ext_buf)?;
@@ -801,7 +801,9 @@ fn parse_stts_fps(stts: &[u8], timescale: u32) -> Option<(Rational, bool)> {
     let mut max_delta: Option<u32> = None;
 
     for i in 0..entry_count {
-        let off = 8 + i * 8;
+        let Some(off) = i.checked_mul(8).and_then(|v| v.checked_add(8)) else {
+            break;
+        };
         let Some(count) = read_u32_be(stts, off) else {
             break;
         };

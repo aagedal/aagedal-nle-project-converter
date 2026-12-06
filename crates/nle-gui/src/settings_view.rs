@@ -2437,7 +2437,7 @@ impl SettingsView {
                         .map(|v| format!(" v{v}"))
                         .unwrap_or_default();
                     h_flex()
-                        .id(("plugin-inst", idx * 16 + i))
+                        .id(SharedString::from(format!("plugin-inst-{idx}-{i}")))
                         .w_full()
                         .items_center()
                         .justify_between()

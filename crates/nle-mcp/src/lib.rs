@@ -16,7 +16,7 @@ use nle_pipeline::{
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 const SERVER_NAME: &str = "aagedal-nle-mcp";
@@ -463,7 +463,11 @@ fn read_line_bounded<R: BufRead>(
     buf.clear();
     let mut raw = Vec::new();
     loop {
-        let available = reader.fill_buf()?;
+        let available = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
         if available.is_empty() {
             break;
         }
@@ -548,8 +552,17 @@ fn read_mcp_message<R: BufRead>(reader: &mut R) -> io::Result<Option<(String, bo
                 format!("MCP header count exceeded maximum of {MAX_MCP_HEADERS}"),
             ));
         }
-        if content_length.is_none() {
-            content_length = parse_content_length_header(t);
+        if let Some(cl) = parse_content_length_header(t) {
+            if let Some(prev) = content_length {
+                if prev != cl {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("Conflicting Content-Length headers ({prev} vs {cl})"),
+                    ));
+                }
+            } else {
+                content_length = Some(cl);
+            }
         }
     }
 
@@ -564,8 +577,17 @@ fn read_mcp_message<R: BufRead>(reader: &mut R) -> io::Result<Option<(String, bo
             ),
         ));
     }
-    let mut buf = vec![0u8; len];
-    reader.read_exact(&mut buf)?;
+    let mut buf = Vec::with_capacity(len.min(64 * 1024));
+    reader.by_ref().take(len as u64).read_to_end(&mut buf)?;
+    if buf.len() != len {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!(
+                "Truncated MCP message body: expected {len} bytes, got {}",
+                buf.len()
+            ),
+        ));
+    }
     let text = String::from_utf8(buf)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("Invalid UTF-8: {e}")))?;
     Ok(Some((text, true)))
@@ -2407,5 +2429,17 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(bad_args["error"]["code"], -32602);
+
+        // 6. Conflicting duplicate Content-Length headers are rejected with InvalidData
+        let mut conflict = io::Cursor::new(
+            b"Content-Length: 10\r\nContent-Length: 20\r\n\r\n{\"jsonrpc\":\"2.0\"}".to_vec(),
+        );
+        let err = read_mcp_message(&mut conflict).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // 7. Large Content-Length with truncated body returns UnexpectedEof without eager allocation
+        let mut truncated = io::Cursor::new(b"Content-Length: 16000000\r\n\r\n{\"a\":1}".to_vec());
+        let err_eof = read_mcp_message(&mut truncated).unwrap_err();
+        assert_eq!(err_eof.kind(), io::ErrorKind::UnexpectedEof);
     }
 }

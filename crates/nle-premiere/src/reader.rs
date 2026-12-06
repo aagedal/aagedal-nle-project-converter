@@ -597,8 +597,8 @@ fn extract_clip_project_item_metadata(
 
         // Read ClipLoggingInfo fields (ClipName, TapeName, Description, LogNote, Comment, Scene, Shot, TC, duration)
         let mut log_fps: Option<Rational> = None;
-        let mut log_tc_frame: Option<i64> = None;
-        let mut log_dur_frames: Option<i64> = None;
+        let mut log_mip_ticks: Option<i64> = None;
+        let mut log_mop_ticks: Option<i64> = None;
         let mut log_clip_name: Option<String> = None;
         if let Some(cli) = master
             .children()
@@ -632,17 +632,8 @@ fn extract_clip_project_item_metadata(
                     log_fps = Some(rate);
                 }
             }
-            let mip = child_text(cli, "MediaInPoint").and_then(|s| s.trim().parse::<i64>().ok());
-            let mop = child_text(cli, "MediaOutPoint").and_then(|s| s.trim().parse::<i64>().ok());
-            let fps_for_log = log_fps.unwrap_or(Rational::FPS_25);
-            if let Some(mip_t) = mip.filter(|&v| v >= 0) {
-                log_tc_frame = Some(fps_for_log.adobe_ticks_to_frames(mip_t));
-            }
-            if let (Some(mip_t), Some(mop_t)) = (mip, mop)
-                && mop_t > mip_t
-            {
-                log_dur_frames = Some(fps_for_log.adobe_ticks_to_frames(mop_t.saturating_sub(mip_t)));
-            }
+            log_mip_ticks = child_text(cli, "MediaInPoint").and_then(|s| s.trim().parse::<i64>().ok());
+            log_mop_ticks = child_text(cli, "MediaOutPoint").and_then(|s| s.trim().parse::<i64>().ok());
         }
 
         // Resolve the primary Media node referenced by this MasterClip (prefer VideoClip over AudioClip)
@@ -703,11 +694,20 @@ fn extract_clip_project_item_metadata(
             {
                 asset.frame_rate = f;
             }
-            if let Some(tc) = log_tc_frame {
+            let effective_fps = if asset.frame_rate.num > 0 && asset.frame_rate.den > 0 {
+                asset.frame_rate
+            } else {
+                log_fps.unwrap_or(Rational::FPS_25)
+            };
+            if let Some(mip_t) = log_mip_ticks.filter(|&v| v >= 0) {
+                let tc = effective_fps.adobe_ticks_to_frames(mip_t);
                 asset.source_tc_frame = tc;
-                asset.source_tc_string = frames_to_timecode(tc, asset.frame_rate);
+                asset.source_tc_string = frames_to_timecode(tc, effective_fps);
             }
-            if let Some(dur) = log_dur_frames {
+            if let (Some(mip_t), Some(mop_t)) = (log_mip_ticks, log_mop_ticks)
+                && mop_t > mip_t
+            {
+                let dur = effective_fps.adobe_ticks_to_frames(mop_t.saturating_sub(mip_t));
                 asset.duration_frames = asset.duration_frames.max(dur);
             }
             media_map.entry(asset.id.clone()).or_insert(asset);
@@ -2119,7 +2119,7 @@ fn parse_transition(
         .unwrap_or(true);
     let align_ticks = child_text(tti, "Alignment")
         .and_then(|s| s.trim().parse::<i64>().ok());
-    let dur_ticks = (end_ticks - start_ticks).max(1);
+    let dur_ticks = end_ticks.saturating_sub(start_ticks).max(1);
     let alignment = match (has_out, has_in) {
         (false, true) => "start".to_string(),
         (true, false) => "end".to_string(),
@@ -2260,15 +2260,18 @@ fn parse_clip(
     let mut source_in_ticks: Option<i64> = None;
     let mut source_out_ticks: Option<i64> = None;
     let mut source_in_frame = 0i64;
-    let mut source_out_frame = (end_frame - start_frame).max(0);
+    let mut source_out_frame = end_frame.saturating_sub(start_frame).max(0);
     let mut source_full_duration = 0i64;
     let mut source_tc_frame = 0i64;
+    let mut clip_log_mip_ticks: Option<i64> = None;
+    let mut clip_log_mop_ticks: Option<i64> = None;
     let mut sample_rate = 48_000u32;
     let mut media_color_space: Option<String> = None;
     let mut media_alpha_mode = AlphaMode::Default;
     let mut media_par: Option<f64> = None;
     let mut media_rotation: Option<u16> = None;
     let mut speed_percent = 100.0f64;
+    let mut static_speed_factor = 1.0f64;
     let mut reversed = false;
     let mut speed_keyframes: Vec<SpeedKeyframe> = Vec::new();
     let mut has_native_time_remapping = false;
@@ -2337,6 +2340,8 @@ fn parse_clip(
                     child_text(cli, "MediaInPoint").and_then(|s| s.trim().parse::<i64>().ok());
                 let mop =
                     child_text(cli, "MediaOutPoint").and_then(|s| s.trim().parse::<i64>().ok());
+                clip_log_mip_ticks = mip;
+                clip_log_mop_ticks = mop;
                 if let Some(mip_ticks) = mip.filter(|&v| v >= 0) {
                     source_tc_frame = source_fps.adobe_ticks_to_frames(mip_ticks);
                 }
@@ -2465,6 +2470,15 @@ fn parse_clip(
                     }
                     if let Some(overridden_fps) = extract_video_stream_fps(vs) {
                         source_fps = overridden_fps;
+                        if let Some(mip_ticks) = clip_log_mip_ticks.filter(|&v| v >= 0) {
+                            source_tc_frame = source_fps.adobe_ticks_to_frames(mip_ticks);
+                        }
+                        if let (Some(mip_t), Some(mop_t)) = (clip_log_mip_ticks, clip_log_mop_ticks)
+                            && mop_t > mip_t
+                        {
+                            source_full_duration =
+                                source_fps.adobe_ticks_to_frames(mop_t.saturating_sub(mip_t));
+                        }
                     }
                     clip_color_space = extract_video_stream_color_space(vs);
                     media_alpha_mode = extract_video_stream_alpha_mode(vs);
@@ -2555,7 +2569,7 @@ fn parse_clip(
                     .and_then(|r| resolve_node(r, by_id, by_uid))
                 {
                     let clip_dur_sec =
-                        ((end_frame - start_frame).max(1) as f64) / seq_fps.as_f64().max(1.0);
+                        (end_frame.saturating_sub(start_frame).max(1) as f64) / seq_fps.as_f64().max(1.0);
                     let static_speed = if speed_percent.is_finite() && speed_percent.abs() > 1e-4 {
                         speed_percent.abs() / 100.0
                     } else {
@@ -2574,6 +2588,7 @@ fn parse_clip(
                         reversed,
                     ) {
                         has_native_time_remapping = true;
+                        static_speed_factor = static_speed;
                         speed_percent = composed.speed_percent;
                         reversed = composed.reversed;
                         speed_keyframes = composed.speed_keyframes;
@@ -2830,17 +2845,20 @@ fn parse_clip(
     let mut title_data: Option<TitleData> = None;
     let mut geometry2_opacity: Option<(f64, Vec<ScalarKeyframe>)> = None;
 
-    let clip_dur_sec = ((end_frame - start_frame).max(1) as f64) / seq_fps.as_f64().max(1.0);
+    let clip_dur_sec =
+        (end_frame.saturating_sub(start_frame).max(1) as f64) / seq_fps.as_f64().max(1.0);
     let kf_ctx = PremiereKeyframeCtx {
         start_ticks: seq_fps.frames_to_adobe_ticks(start_frame.max(0)),
-        end_ticks: seq_fps.frames_to_adobe_ticks(end_frame.max(start_frame + 1)),
+        end_ticks: seq_fps.frames_to_adobe_ticks(end_frame.max(start_frame.saturating_add(1))),
         in_ticks: raw_clip_in_ticks
             .or(source_in_ticks)
             .unwrap_or_else(|| source_fps.frames_to_adobe_ticks(source_in_frame.max(0))),
         out_ticks: raw_clip_out_ticks.or(source_out_ticks).unwrap_or_else(|| {
-            source_fps.frames_to_adobe_ticks(source_out_frame.max(source_in_frame + 1))
+            source_fps.frames_to_adobe_ticks(source_out_frame.max(source_in_frame.saturating_add(1)))
         }),
-        speed_factor: if speed_percent.is_finite() && speed_percent.abs() > 1e-3 {
+        speed_factor: if has_native_time_remapping {
+            static_speed_factor
+        } else if speed_percent.is_finite() && speed_percent.abs() > 1e-3 {
             speed_percent.abs() / 100.0
         } else {
             1.0
@@ -3227,7 +3245,12 @@ fn parse_clip(
 
     if let Some((geom_op, geom_op_kfs)) = geometry2_opacity {
         let base_op = opacity;
-        opacity = (base_op * geom_op.clamp(0.0, 100.0) / 100.0).clamp(0.0, 100.0);
+        let geom_clamped = if geom_op.is_finite() {
+            geom_op.clamp(0.0, 100.0)
+        } else {
+            100.0
+        };
+        opacity = (base_op * geom_clamped / 100.0).clamp(0.0, 100.0);
         if !geom_op_kfs.is_empty() && opacity_keyframes.is_empty() {
             opacity_keyframes = geom_op_kfs
                 .into_iter()
@@ -3236,6 +3259,63 @@ fn parse_clip(
                     value: (base_op * kf.value.clamp(0.0, 100.0) / 100.0).clamp(0.0, 100.0),
                 })
                 .collect();
+        } else if geom_op_kfs.is_empty() && !opacity_keyframes.is_empty() {
+            let factor = geom_clamped / 100.0;
+            for kf in &mut opacity_keyframes {
+                kf.value = (kf.value * factor).clamp(0.0, 100.0);
+            }
+        } else if !geom_op_kfs.is_empty() && !opacity_keyframes.is_empty() {
+            let eval_curve = |sorted: &[ScalarKeyframe], t: f64| -> f64 {
+                if t <= sorted[0].time_sec {
+                    return sorted[0].value;
+                }
+                let last = sorted.last().unwrap();
+                if t >= last.time_sec {
+                    return last.value;
+                }
+                for w in sorted.windows(2) {
+                    if t <= w[1].time_sec {
+                        let dt = w[1].time_sec - w[0].time_sec;
+                        if dt.abs() < 1e-9 {
+                            return w[1].value;
+                        }
+                        let frac = ((t - w[0].time_sec) / dt).clamp(0.0, 1.0);
+                        return w[0].value + (w[1].value - w[0].value) * frac;
+                    }
+                }
+                last.value
+            };
+            let mut sa = opacity_keyframes;
+            sa.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+            let mut sb = geom_op_kfs;
+            sb.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+            let mut times: Vec<f64> = sa
+                .iter()
+                .chain(sb.iter())
+                .map(|k| k.time_sec)
+                .filter(|t| t.is_finite())
+                .collect();
+            times.sort_by(|a, b| a.total_cmp(b));
+            let mut deduped: Vec<f64> = Vec::with_capacity(times.len());
+            for t in times {
+                if deduped.last().is_none_or(|&prev| (t - prev).abs() > 1e-4) {
+                    deduped.push(t);
+                }
+            }
+            opacity_keyframes = deduped
+                .into_iter()
+                .map(|t| {
+                    let a = eval_curve(&sa, t).clamp(0.0, 100.0);
+                    let b = eval_curve(&sb, t).clamp(0.0, 100.0);
+                    ScalarKeyframe {
+                        time_sec: t,
+                        value: (a * b / 100.0).clamp(0.0, 100.0),
+                    }
+                })
+                .collect();
+            if let Some(first) = opacity_keyframes.first() {
+                opacity = first.value;
+            }
         }
     }
 
@@ -3251,8 +3331,14 @@ fn parse_clip(
                 || tag.starts_with("ESP.ClaritySection.")
                 || tag.starts_with("ESP.Loudness")
                 || tag.starts_with("ESP.CreativeSection.")
-                || tag.starts_with("ESP.SoundEffectsSection."))
-                && let Some(val) = p.text().map(str::trim).filter(|v| !v.is_empty())
+                || tag.starts_with("ESP.SoundEffectsSection.")
+                || tag.starts_with("ESP.EnhanceSpeech"))
+                && let Some(val) = p.text().map(str::trim).filter(|v| {
+                    !v.is_empty()
+                        && !v.eq_ignore_ascii_case("false")
+                        && *v != "0"
+                        && *v != "0.0"
+                })
             {
                 esp_params.push(EffectParameter {
                     id: tag.to_string(),
@@ -4723,10 +4809,11 @@ fn parse_time_remapping_component(
     } else {
         fps_f
     };
-    let clip_dur_sec = ((clip_end_frame - clip_start_frame).max(1) as f64) / fps_f;
+    let clip_dur_sec = (clip_end_frame.saturating_sub(clip_start_frame).max(1) as f64) / fps_f;
     let start_ticks = seq_fps.frames_to_adobe_ticks(clip_start_frame.max(0));
-    let end_ticks = seq_fps.frames_to_adobe_ticks(clip_end_frame.max(clip_start_frame + 1));
-    let dur_ticks = (end_ticks - start_ticks).max(1);
+    let end_ticks =
+        seq_fps.frames_to_adobe_ticks(clip_end_frame.max(clip_start_frame.saturating_add(1)));
+    let dur_ticks = end_ticks.saturating_sub(start_ticks).max(1);
     let in_ticks =
         source_in_ticks.unwrap_or_else(|| source_fps.frames_to_adobe_ticks(source_in_frame.max(0)));
 
@@ -4831,29 +4918,27 @@ fn parse_time_remapping_component(
         let mut curve: Vec<SpeedKeyframe> = Vec::with_capacity(speed_pts.len());
         curve.push(SpeedKeyframe::linear(speed_pts[0].0, cur_src_sec));
 
-        // Special case: a 2-keyframe smooth acceleration/deceleration ramp (s0 != s1) would
-        // collapse to a single straight chord (constant average speed) without parabolic subdivision.
-        if speed_pts.len() == 2 && (speed_pts[1].1 - speed_pts[0].1).abs() > 1.0 {
-            let (t0, s0) = speed_pts[0];
-            let (t1, s1) = speed_pts[1];
+        for win in speed_pts.windows(2) {
+            let (t0, s0) = win[0];
+            let (t1, s1) = win[1];
             let dt = (t1 - t0).max(0.0);
-            let steps = 4usize;
-            for step in 1..=steps {
-                let u = (step as f64) / (steps as f64);
-                let seg_t = t0 + u * dt;
-                let seg_src = cur_src_sec + (u * dt) * (s0 + 0.5 * u * (s1 - s0)) / 100.0;
-                curve.push(SpeedKeyframe::linear(seg_t, seg_src));
+            // Step speed transitions (e.g. 1-tick hold pairs) switch speed instantaneously
+            // without emitting a duplicate timestamp into the canonical curve.
+            if dt < 1e-6 {
+                continue;
             }
-        } else {
-            for win in speed_pts.windows(2) {
-                let (t0, s0) = win[0];
-                let (t1, s1) = win[1];
-                let dt = (t1 - t0).max(0.0);
-                // Step speed transitions (e.g. 1-tick hold pairs) switch speed instantaneously
-                // without emitting a duplicate timestamp into the canonical curve.
-                if dt < 1e-6 {
-                    continue;
+            if (s1 - s0).abs() > 1.0 {
+                // Subdivide sloped speed ramps parabolically so acceleration/deceleration curves
+                // don't collapse to flat constant-speed chords.
+                let steps = 4usize;
+                for step in 1..=steps {
+                    let u = (step as f64) / (steps as f64);
+                    let seg_t = t0 + u * dt;
+                    let seg_src = cur_src_sec + (u * dt) * (s0 + 0.5 * u * (s1 - s0)) / 100.0;
+                    curve.push(SpeedKeyframe::linear(seg_t, seg_src));
                 }
+                cur_src_sec += dt * 0.5 * (s0 + s1) / 100.0;
+            } else {
                 let avg_ratio = 0.5 * (s0 + s1) / 100.0;
                 cur_src_sec += dt * avg_ratio;
                 curve.push(SpeedKeyframe::linear(t1, cur_src_sec));

@@ -469,7 +469,10 @@ fn parse_magic_mask_prompts(
                                             }
                                         }
                                     }
-                                    if let (Some(x), Some(y)) = (cx, cy) {
+                                    if let (Some(x), Some(y)) = (cx, cy)
+                                        && x.is_finite()
+                                        && y.is_finite()
+                                    {
                                         prompts.push(AiMaskPrompt {
                                             time_sec,
                                             x: (0.5 + x).clamp(0.0, 1.0),
@@ -901,6 +904,61 @@ pub(crate) fn parse_node_windows(
                 }
             };
 
+            let (cx0, cy0, rx0, ry0, rot0) =
+                geom.bounding_center_and_radii_in_frame(frame_w, frame_h);
+            let mut keyframes = Vec::new();
+            if !cloud_homographies.is_empty() {
+                cloud_homographies.sort_by_key(|(fr, _)| *fr);
+                for (fr, h_px) in &cloud_homographies {
+                    let h_norm = homography_resolve_px_to_norm(h_px, frame_w, frame_h);
+                    let (cx, cy, rx, ry, rot_deg) = decompose_homography_for_ellipse(
+                        &h_norm, cx0, cy0, rx0, ry0, rot0, frame_w, frame_h,
+                    );
+                    keyframes.push(MaskKeyframe {
+                        time_sec: ((*fr - clip_in_frame) as f64 / clip_fps.max(1.0)).max(0.0),
+                        center_x: cx,
+                        center_y: cy,
+                        radius_x: rx,
+                        radius_y: ry,
+                        rotation_deg: rot_deg,
+                        feather: Some(0.0),
+                        homography: Some(h_norm),
+                    });
+                }
+            } else if keyframe_snaps.len() > 1 {
+                keyframe_snaps.sort_by_key(|(fr, _)| *fr);
+                for (fr, snap) in &keyframe_snaps {
+                    let s_pan = snap.floats.get(&POLY_PAN).copied().unwrap_or(pan);
+                    let s_tilt = snap.floats.get(&POLY_TILT).copied().unwrap_or(tilt);
+                    let s_size = snap
+                        .floats
+                        .get(&POLY_SIZE)
+                        .copied()
+                        .unwrap_or(size)
+                        .max(1e-4);
+                    let s_rot_rad =
+                        snap.floats.get(&POLY_ROTATE).copied().unwrap_or(rot_rad / std::f64::consts::PI)
+                            * std::f64::consts::PI;
+                    let (d_sin, d_cos) = (s_rot_rad - rot_rad).sin_cos();
+                    let d_scale = s_size / size.max(1e-4);
+                    let (nx, ny) = px_to_norm(s_pan, s_tilt, frame_w, frame_h);
+                    let (nx0, ny0) = px_to_norm(pan, tilt, frame_w, frame_h);
+                    let cx = cx0 + (nx - nx0);
+                    let cy = cy0 + (ny - ny0);
+                    let _ = (d_sin, d_cos);
+                    keyframes.push(MaskKeyframe {
+                        time_sec: ((*fr - clip_in_frame) as f64 / clip_fps.max(1.0)).max(0.0),
+                        center_x: cx,
+                        center_y: cy,
+                        radius_x: rx0 * d_scale,
+                        radius_y: ry0 * d_scale,
+                        rotation_deg: rot0 - (s_rot_rad - rot_rad).to_degrees(),
+                        feather: Some(0.0),
+                        homography: None,
+                    });
+                }
+            }
+
             raw_windows.push(RawResolveWindow {
                 layer: MaskLayer {
                     name: if is_curve {
@@ -919,7 +977,7 @@ pub(crate) fn parse_node_windows(
                     feather: 0.0,
                     expansion: 0.0,
                     geometry: geom,
-                    keyframes: Vec::new(),
+                    keyframes,
                 },
                 is_mask_flag: is_mask,
                 is_invert_flag: is_invert,
@@ -966,6 +1024,60 @@ pub(crate) fn parse_node_windows(
                     },
                 );
             }
+            let geom0 = MaskGeometry::Quad { corners };
+            let feather0 = resolve_soft_wire_to_norm(soft_px);
+            let (cx0, cy0, rx0, ry0, rot0) =
+                geom0.bounding_center_and_radii_in_frame(frame_w, frame_h);
+            let mut keyframes = Vec::new();
+            if !cloud_homographies.is_empty() {
+                cloud_homographies.sort_by_key(|(fr, _)| *fr);
+                for (fr, h_px) in &cloud_homographies {
+                    let h_norm = homography_resolve_px_to_norm(h_px, frame_w, frame_h);
+                    let (cx, cy, rx, ry, rot_deg) = decompose_homography_for_ellipse(
+                        &h_norm, cx0, cy0, rx0, ry0, rot0, frame_w, frame_h,
+                    );
+                    keyframes.push(MaskKeyframe {
+                        time_sec: ((*fr - clip_in_frame) as f64 / clip_fps.max(1.0)).max(0.0),
+                        center_x: cx,
+                        center_y: cy,
+                        radius_x: rx,
+                        radius_y: ry,
+                        rotation_deg: rot_deg,
+                        feather: Some(feather0),
+                        homography: Some(h_norm),
+                    });
+                }
+            } else if keyframe_snaps.len() > 1 {
+                keyframe_snaps.sort_by_key(|(fr, _)| *fr);
+                for (fr, snap) in &keyframe_snaps {
+                    let s_pan = snap.floats.get(&GRAD_PAN).copied().unwrap_or(pan);
+                    let s_tilt = snap.floats.get(&GRAD_TILT).copied().unwrap_or(tilt);
+                    let s_rot = snap
+                        .floats
+                        .get(&GRAD_ROTATE)
+                        .copied()
+                        .unwrap_or(rot_rad / std::f64::consts::PI)
+                        * std::f64::consts::PI;
+                    let s_soft = snap
+                        .floats
+                        .get(&GRAD_SOFTNESS)
+                        .copied()
+                        .unwrap_or(soft_px)
+                        .abs();
+                    let (nx, ny) = px_to_norm(s_pan, s_tilt, frame_w, frame_h);
+                    let (nx0, ny0) = px_to_norm(pan, tilt, frame_w, frame_h);
+                    keyframes.push(MaskKeyframe {
+                        time_sec: ((*fr - clip_in_frame) as f64 / clip_fps.max(1.0)).max(0.0),
+                        center_x: cx0 + (nx - nx0),
+                        center_y: cy0 + (ny - ny0),
+                        radius_x: rx0,
+                        radius_y: ry0,
+                        rotation_deg: rot0 - (s_rot - rot_rad).to_degrees(),
+                        feather: Some(resolve_soft_wire_to_norm(s_soft)),
+                        homography: None,
+                    });
+                }
+            }
             raw_windows.push(RawResolveWindow {
                 layer: MaskLayer {
                     name: "Gradient Window".to_string(),
@@ -977,10 +1089,10 @@ pub(crate) fn parse_node_windows(
                     inverted: is_invert,
                     enabled: true,
                     opacity: 100.0,
-                    feather: resolve_soft_wire_to_norm(soft_px),
+                    feather: feather0,
                     expansion: 0.0,
-                    geometry: MaskGeometry::Quad { corners },
-                    keyframes: Vec::new(),
+                    geometry: geom0,
+                    keyframes,
                 },
                 is_mask_flag: is_mask,
                 is_invert_flag: is_invert,
@@ -1845,10 +1957,32 @@ fn translate_param_to_ofx(plugin_id: &str, p: &EffectParameter) -> Option<(Strin
     if vtrim.eq_ignore_ascii_case("false") {
         return Some((mapped_name.to_string(), OfxParamVal::Bool(false)));
     }
+    // Preserve integer wire type (`f1` varint) for explicit integer/choice parameters
+    if !vtrim.contains('.')
+        && !vtrim.contains('e')
+        && !vtrim.contains('E')
+        && let Ok(iv) = vtrim.parse::<u64>()
+        && !matches!(
+            mapped_name,
+            "horiStrength"
+                | "vertStrength"
+                | "pixelFrequency"
+                | "aspectRatio"
+                | "sharpness"
+                | "cellRoundness"
+                | "borderSize"
+                | "frostAmount"
+        )
+    {
+        return Some((mapped_name.to_string(), OfxParamVal::Int(iv)));
+    }
     if let Ok(f) = vtrim.parse::<f64>()
         && f.is_finite()
     {
         return Some((mapped_name.to_string(), OfxParamVal::F64(f)));
+    }
+    if !vtrim.is_empty() {
+        return Some((mapped_name.to_string(), OfxParamVal::Str(vtrim.to_string())));
     }
     None
 }

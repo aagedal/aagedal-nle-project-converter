@@ -1193,10 +1193,14 @@ fn collect_ozml_params(xml_bytes: &[u8]) -> BTreeMap<String, String> {
             .map(str::to_string)
     }
 
-    fn walk_ozml_params(node: Node<'_, '_>, map: &mut BTreeMap<String, String>) {
+    const MAX_OZML_PARAM_DEPTH: usize = 64;
+    fn walk_ozml_params(node: Node<'_, '_>, map: &mut BTreeMap<String, String>, depth: usize) {
+        if depth >= MAX_OZML_PARAM_DEPTH {
+            return;
+        }
         for child in node.children().filter(|n| n.is_element()) {
             if !child.has_tag_name("parameter") {
-                walk_ozml_params(child, map);
+                walk_ozml_params(child, map, depth + 1);
                 continue;
             }
             if let Some(id) = child
@@ -1248,11 +1252,11 @@ fn collect_ozml_params(xml_bytes: &[u8]) -> BTreeMap<String, String> {
                 }
             }
             // Recurse into legitimate container parameter folders (e.g. "Inside Correction").
-            walk_ozml_params(child, map);
+            walk_ozml_params(child, map, depth + 1);
         }
     }
 
-    walk_ozml_params(doc.root(), &mut map);
+    walk_ozml_params(doc.root(), &mut map, 0);
     map
 }
 
@@ -1328,11 +1332,25 @@ pub fn parse_fcpxml_color_filter(
 }
 
 /// Invert a mask stack for the second ("Outside Mask") `<filter-video>` child inside
-/// Final Cut Pro's `<filter-video-mask>` pair (used by `Color Adjustments` and `Match Color`).
+/// Final Cut Pro's `<filter-video-mask>` pair (or `<filter-video-mask inverted="1">`).
+/// Applies De Morgan's law across multi-mask stacks so `¬(A ∪ B)` becomes `(¬A) ∩ (¬B)`.
 pub fn invert_masks_for_outside_grade(masks: &[MaskLayer]) -> Vec<MaskLayer> {
     let mut out = masks.to_vec();
-    if let Some(first) = out.first_mut() {
-        first.inverted = !first.inverted;
+    if out.len() <= 1 {
+        if let Some(first) = out.first_mut() {
+            first.inverted = !first.inverted;
+        }
+        return out;
+    }
+    for (i, m) in out.iter_mut().enumerate() {
+        m.inverted = !m.inverted;
+        if i > 0 {
+            m.blend_mode = match m.blend_mode {
+                nle_core::MaskBlendMode::Add => nle_core::MaskBlendMode::Intersect,
+                nle_core::MaskBlendMode::Intersect => nle_core::MaskBlendMode::Add,
+                nle_core::MaskBlendMode::Subtract => nle_core::MaskBlendMode::Add,
+            };
+        }
     }
     out
 }

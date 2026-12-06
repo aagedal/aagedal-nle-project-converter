@@ -3039,7 +3039,7 @@ fn write_mask_shape_elements(
     let tpad = format!("{mpad}    ");
 
     for (i, mask) in active_masks.iter().enumerate() {
-        let (blend_mode, _) = mask.normalized_blend_and_invert();
+        let (blend_mode, is_inverted) = mask.normalized_blend_and_invert();
         let blend_str = match blend_mode {
             nle_core::MaskBlendMode::Add => "add",
             nle_core::MaskBlendMode::Subtract => "subtract",
@@ -3066,6 +3066,9 @@ fn write_mask_shape_elements(
             "{mpad}<mask-shape name=\"{}\" blendMode=\"{blend_str}\">\n",
             xml_escape(&mname)
         ));
+        if is_inverted {
+            xml.push_str(&format!("{ppad}<param name=\"Invert Mask\" value=\"1\"/>\n"));
+        }
         xml.push_str(&format!(
             "{ppad}<param name=\"Radius\" key=\"160\" value=\"{rad_x_px:.2} {rad_y_px:.2}\"/>\n"
         ));
@@ -3240,12 +3243,22 @@ fn write_filter_video_element(
         return;
     }
 
-    let mask_inverted = active_masks.len() == 1 && active_masks[0].normalized_blend_and_invert().1;
+    let mask_inverted = active_masks
+        .first()
+        .is_some_and(|m| m.normalized_blend_and_invert().1);
+    let owned_inner: Vec<nle_core::MaskLayer>;
+    let shape_masks: Vec<&nle_core::MaskLayer> = if mask_inverted {
+        let cloned: Vec<nle_core::MaskLayer> = active_masks.iter().map(|m| (*m).clone()).collect();
+        owned_inner = super::color::invert_masks_for_outside_grade(&cloned);
+        owned_inner.iter().collect()
+    } else {
+        active_masks
+    };
     let inv_attr = if mask_inverted { " inverted=\"1\"" } else { "" };
     xml.push_str(&format!("{pad}<filter-video-mask{inv_attr}>\n"));
     let mpad = format!("{pad}  ");
     write_mask_shape_elements(
-        &active_masks,
+        &shape_masks,
         allow_mask_anim,
         local_start,
         seq_fps,
@@ -3281,6 +3294,15 @@ fn write_clip_lumetri_filters(
         let is_outside_grade = active_masks
             .first()
             .is_some_and(|m| m.normalized_blend_and_invert().1);
+        let owned_inner: Vec<nle_core::MaskLayer>;
+        let shape_masks: Vec<&nle_core::MaskLayer> = if is_outside_grade {
+            let cloned: Vec<nle_core::MaskLayer> =
+                active_masks.iter().map(|m| (*m).clone()).collect();
+            owned_inner = super::color::invert_masks_for_outside_grade(&cloned);
+            owned_inner.iter().collect()
+        } else {
+            active_masks.clone()
+        };
         let has_basic = super::color::lumetri_has_basic_adjustments(lum);
         let has_curves = super::color::lumetri_has_rgb_curves(lum);
         let has_hsl = super::color::lumetri_has_hue_sat_curves(lum);
@@ -3298,7 +3320,7 @@ fn write_clip_lumetri_filters(
                 // <filter-video> pair: 1st = Inside Mask, 2nd = Outside Mask.
                 xml.push_str(&format!("{pad}<filter-video-mask>\n"));
                 write_mask_shape_elements(
-                    &active_masks,
+                    &shape_masks,
                     allow_mask_anim,
                     local_start,
                     seq_fps,
@@ -3343,7 +3365,7 @@ fn write_clip_lumetri_filters(
                 };
                 xml.push_str(&format!("{pad}<filter-video-mask{inv_attr}>\n"));
                 write_mask_shape_elements(
-                    &active_masks,
+                    &shape_masks,
                     allow_mask_anim,
                     local_start,
                     seq_fps,
@@ -3373,7 +3395,7 @@ fn write_clip_lumetri_filters(
                 };
                 xml.push_str(&format!("{pad}<filter-video-mask{inv_attr}>\n"));
                 write_mask_shape_elements(
-                    &active_masks,
+                    &shape_masks,
                     allow_mask_anim,
                     local_start,
                     seq_fps,

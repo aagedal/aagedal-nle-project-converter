@@ -819,4 +819,92 @@ mod tests {
             clip.opacity_keyframes[1].time_sec
         );
     }
+
+    #[test]
+    fn fcp7xml_writer_emits_tail_transition_before_one_frame_gap() {
+        let fps = Rational::FPS_25;
+        let proj = Project {
+            name: "OneFrameGapTr".into(),
+            source_format: NleFormat::Fcp7Xml,
+            sequences: vec![Sequence {
+                id: "s1".into(),
+                name: "Main".into(),
+                kind: SequenceKind::Timeline,
+                width: 1920,
+                height: 1080,
+                frame_rate: fps,
+                duration_frames: 200,
+                start_tc_frame: 0,
+                mark_in: None,
+                mark_out: None,
+                video_tracks: vec![Track {
+                    index: 1,
+                    name: "V1".into(),
+                    kind: TrackKind::Video,
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 0,
+                    output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
+                    clips: vec![
+                        Clip {
+                            id: "c1".into(),
+                            name: "A".into(),
+                            media_path: "/Media/A.mov".into(),
+                            start_frame: 0,
+                            end_frame: 100,
+                            source_in_frame: 0,
+                            source_out_frame: 100,
+                            source_fps: fps,
+                            ..Default::default()
+                        },
+                        Clip {
+                            id: "c2".into(),
+                            name: "B".into(),
+                            media_path: "/Media/B.mov".into(),
+                            start_frame: 101,
+                            end_frame: 200,
+                            source_in_frame: 0,
+                            source_out_frame: 99,
+                            source_fps: fps,
+                            ..Default::default()
+                        },
+                    ],
+                    transitions: vec![Transition {
+                        name: "Cross Dissolve".into(),
+                        effect_id: "Cross Dissolve".into(),
+                        start_frame: 80,
+                        end_frame: 100,
+                        alignment: "end".into(),
+                        parameters: BTreeMap::new(),
+                    }],
+                    markers: Vec::new(),
+                }],
+                audio_tracks: Vec::new(),
+                subtitle_tracks: Vec::new(),
+                audio_buses: Vec::new(),
+                markers: Vec::new(),
+                metadata: BTreeMap::new(),
+            }],
+            ..Default::default()
+        };
+        let out = std::env::temp_dir().join(format!(
+            "nle_fcp7_1f_gap_tr_{}.xml",
+            std::process::id()
+        ));
+        write_fcp7_xml_file(&proj, &out, &ConversionOptions::default()).expect("write fcp7xml");
+        let xml = std::fs::read_to_string(&out).unwrap();
+        let _ = std::fs::remove_file(&out);
+        let pos_tr = xml.find("<transitionitem>").expect("transitionitem emitted");
+        let pos_b = xml.find("<name>B</name>").expect("clip B emitted");
+        assert!(
+            pos_tr < pos_b,
+            "tail transition ending before 1-frame gap must be emitted right after Clip A, not orphaned after Clip B"
+        );
+    }
 }

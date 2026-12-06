@@ -577,6 +577,7 @@ fn parse_otio_str_with_base(
         sequences,
         metadata,
         custom_metadata_schema: BTreeMap::new(),
+        custom_metadata_types: BTreeMap::new(),
     })
 }
 
@@ -1395,6 +1396,11 @@ impl<'a> OtioParseCtx<'a> {
             data_levels: DataLevels::Auto,
             pixel_aspect_ratio: None,
             rotation_deg: None,
+            label_name: None,
+            label_preset_index: None,
+            mark_in: None,
+            mark_out: None,
+            markers: Vec::new(),
             metadata: BTreeMap::new(),
             custom_metadata: BTreeMap::new(),
         };
@@ -1754,6 +1760,7 @@ fn parse_marker(
         comment,
         color,
         scope,
+        ..Default::default()
     })
 }
 

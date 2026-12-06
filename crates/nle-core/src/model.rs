@@ -973,18 +973,89 @@ pub fn linear_to_db(amp: f64) -> f64 {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MarkerScope {
+    #[default]
     Sequence,
     Track,
     Clip,
+}
+
+/// Kind of marker (Premiere Pro `DVAMarker.mType` ↔ FCP `<marker>` / `<chapter-marker>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarkerType {
+    #[default]
+    Comment,
+    Chapter,
+    Segmentation,
+    WebLink,
+    CuePoint,
+}
+
+impl MarkerType {
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Comment)
+    }
+
+    pub fn as_premiere_type(self) -> &'static str {
+        match self {
+            Self::Comment => "Comment",
+            Self::Chapter => "Chapter",
+            Self::Segmentation => "Segmentation",
+            Self::WebLink => "WebLink",
+            Self::CuePoint => "FLVCuePoint",
+        }
+    }
+
+    pub fn from_premiere_type(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "chapter" => Self::Chapter,
+            "segmentation" => Self::Segmentation,
+            "weblink" | "web_link" => Self::WebLink,
+            "flvcuepoint" | "cuepoint" | "cue_point" => Self::CuePoint,
+            _ => Self::Comment,
+        }
+    }
 }
 
 /// Metadata key on `Project.metadata` storing a JSON array of sequence IDs open in the timeline UI.
 pub const META_OPEN_SEQUENCE_IDS: &str = "open_sequence_ids";
 /// Metadata key on `Project.metadata` storing the currently active/focused sequence ID.
 pub const META_ACTIVE_SEQUENCE_ID: &str = "active_sequence_id";
+
+/// Value type of a custom project metadata property (e.g. Premiere `Project.Metadata.Schema`
+/// `<xmp_property type="text|integer|real|boolean" .../>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CustomMetadataType {
+    #[default]
+    Text,
+    Integer,
+    Real,
+    Boolean,
+}
+
+impl CustomMetadataType {
+    pub fn as_premiere_type(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Integer => "integer",
+            Self::Real => "real",
+            Self::Boolean => "boolean",
+        }
+    }
+
+    pub fn from_premiere_type(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "integer" | "int" => Self::Integer,
+            "real" | "float" | "double" => Self::Real,
+            "boolean" | "bool" => Self::Boolean,
+            _ => Self::Text,
+        }
+    }
+}
 
 /// Canonical project representation shared by every NLE reader & writer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1002,6 +1073,10 @@ pub struct Project {
     /// preserved across NLEs that support custom/third-party clip metadata (Premiere Pro ↔ Resolve).
     #[serde(default)]
     pub custom_metadata_schema: BTreeMap<String, String>,
+    /// Optional value types for custom metadata schema properties (`property_name -> CustomMetadataType`).
+    /// Defaults to `CustomMetadataType::Text` when omitted.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub custom_metadata_types: BTreeMap<String, CustomMetadataType>,
 }
 
 impl Project {
@@ -1057,6 +1132,7 @@ impl Default for Project {
             sequences: Vec::new(),
             metadata: BTreeMap::new(),
             custom_metadata_schema: BTreeMap::new(),
+            custom_metadata_types: BTreeMap::new(),
         }
     }
 }
@@ -1067,14 +1143,23 @@ pub struct ColorConfig {
     pub output_space: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProjectBin {
     pub id: String,
     pub name: String,
     pub parent_id: Option<String>,
     pub media_paths: Vec<String>,
     pub sequence_ids: Vec<String>,
-    /// Custom / third-party metadata attached to this bin (e.g. external asset manager folder IDs).
+    /// Optional bin/folder color label name (e.g. Premiere `BE.Prefs.LabelColors.7`, Resolve `FOLDER_COLOR_*`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_name: Option<String>,
+    /// Optional canonical label color preset index (`0..=15`, matching `Clip.label_preset_index`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_preset_index: Option<u8>,
+    /// Standard project-panel metadata on this bin (e.g. `Hide`, `Description`, `Comments`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, String>,
+    /// Custom / third-party metadata attached to this bin (e.g. external asset manager folder IDs or user schema fields).
     #[serde(default)]
     pub custom_metadata: BTreeMap<String, String>,
 }
@@ -1139,8 +1224,23 @@ pub struct MediaAsset {
     /// display dimensions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rotation_deg: Option<u16>,
+    /// Optional Media Pool / Project Panel clip color label name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_name: Option<String>,
+    /// Optional canonical label color preset index (`0..=15`, matching `Clip.label_preset_index`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_preset_index: Option<u8>,
+    /// Optional source clip Mark In point (0-based frame offset relative to media start in `frame_rate`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark_in: Option<i64>,
+    /// Optional source clip Mark Out point (0-based exclusive frame offset relative to media start in `frame_rate`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark_out: Option<i64>,
+    /// Source clip markers attached to this media asset (0-based frame offsets relative to media start in `frame_rate`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub markers: Vec<Marker>,
     /// Standard file/clip metadata (e.g. Description, Comments, Keywords, Scene, Shot, Take,
-    /// Good Take, Angle, Camera #, Director, Location, Tape Name, etc.).
+    /// Good Take, Hide, Rating, Angle, Camera #, Director, Location, Tape Name, etc.).
     #[serde(default)]
     pub metadata: BTreeMap<String, String>,
     /// Custom / third-party plugin metadata (Premiere private project metadata ↔ Resolve
@@ -1869,7 +1969,7 @@ pub struct Transition {
     pub parameters: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Marker {
     pub frame: i64,
     pub duration_frames: i64,
@@ -1877,6 +1977,17 @@ pub struct Marker {
     pub comment: String,
     pub color: String,
     pub scope: MarkerScope,
+    /// Marker kind (`Comment` default; `Chapter` ↔ FCP `<chapter-marker>` / Premiere `"Chapter"`;
+    /// `Segmentation`, `WebLink`, `CuePoint` for Premiere DVAMarker preservation).
+    #[serde(default, skip_serializing_if = "MarkerType::is_default")]
+    pub marker_type: MarkerType,
+    /// Optional marker keywords (DaVinci Resolve marker keywords `f2` ↔ FCP range `<keyword>`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keywords: Vec<String>,
+    /// Optional extra marker properties (e.g. Premiere `WebLink` `location`/`target`,
+    /// `FLVCuePoint` `cue_point_type` and custom cue key/value parameters).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, String>,
 }
 
 #[cfg(test)]

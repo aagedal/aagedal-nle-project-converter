@@ -8,14 +8,17 @@ use crate::text::{
     decode_premiere_formatted_text_with_box,
 };
 use flate2::read::GzDecoder;
+use crate::{
+    parse_premiere_label_preset, unescape_premiere_prop_tag, unwrap_adobe_localized_label,
+};
 use nle_core::{
     ADOBE_TICKS_PER_SECOND, AUDIO_SILENCE_DB, AlphaMode, AudioBus, BlendMode, Clip, ClipSourceKind,
-    ColorConfig, DataLevels, EffectCategory, EffectInstance, EffectParameter, LumetriData, Marker,
-    MarkerScope, MediaAsset, MediaKind, MotionTransform, NleError, NleFormat, NleResult,
-    PointKeyframe, Project, ProjectBin, ProjectReader, Rational, RetimeInterpolation,
-    ScalarKeyframe, Sequence, SequenceKind, SpeedKeyframe, SubtitleCue, SubtitleTrack, TextStyle,
-    TitleData, TitleKind, Track, TrackKind, Transition, frames_to_timecode, linear_to_db,
-    slice_speed_curve,
+    ColorConfig, CustomMetadataType, DataLevels, EffectCategory, EffectInstance, EffectParameter,
+    LumetriData, Marker, MarkerScope, MarkerType, MediaAsset, MediaKind, MotionTransform, NleError,
+    NleFormat, NleResult, PointKeyframe, Project, ProjectBin, ProjectReader, Rational,
+    RetimeInterpolation, ScalarKeyframe, Sequence, SequenceKind, SpeedKeyframe, SubtitleCue,
+    SubtitleTrack, TextStyle, TitleData, TitleKind, Track, TrackKind, Transition,
+    frames_to_timecode, linear_to_db, slice_speed_curve,
 };
 
 const PREMIERE_SYNTHETIC_IMPL_ID: &str = "42008e7a-de6f-4270-96de-7e287abb9b4b";
@@ -130,7 +133,7 @@ pub fn parse_prproj_xml(xml_text: &str, project_name: &str) -> NleResult<Project
         .unwrap_or(true);
 
     let color_config = extract_color_config(root);
-    let custom_metadata_schema = extract_custom_metadata_schema(root);
+    let (custom_metadata_schema, custom_metadata_types) = extract_custom_metadata_schema(root);
     let bins = extract_bins(root, &by_id, &by_uid, &custom_metadata_schema);
     let link_map = extract_link_groups(root, &by_id);
     let arb_hash_index = crate::masks::build_arb_binary_hash_index(root);
@@ -306,6 +309,43 @@ pub fn parse_prproj_xml(xml_text: &str, project_name: &str) -> NleResult<Project
                     .or_insert_with(|| v.clone());
             }
         }
+        if let Some((lbl_name, lbl_idx)) = cpi_info
+            .label_by_id
+            .get(&asset.id)
+            .or_else(|| {
+                (!asset.path.is_empty())
+                    .then(|| cpi_info.label_by_path.get(&asset.path))
+                    .flatten()
+            })
+        {
+            if asset.label_name.is_none() {
+                asset.label_name = lbl_name.clone();
+            }
+            if asset.label_preset_index.is_none() {
+                asset.label_preset_index = *lbl_idx;
+            }
+        }
+        if asset.markers.is_empty()
+            && let Some(src_markers) = cpi_info.markers_by_id.get(&asset.id).or_else(|| {
+                (!asset.path.is_empty())
+                    .then(|| cpi_info.markers_by_path.get(&asset.path))
+                    .flatten()
+            })
+        {
+            asset.markers = src_markers.clone();
+        }
+        if let Some(&(mi, mo)) = cpi_info.marks_by_id.get(&asset.id).or_else(|| {
+            (!asset.path.is_empty())
+                .then(|| cpi_info.marks_by_path.get(&asset.path))
+                .flatten()
+        }) {
+            if asset.mark_in.is_none() {
+                asset.mark_in = mi;
+            }
+            if asset.mark_out.is_none() {
+                asset.mark_out = mo;
+            }
+        }
     }
 
     let mut project_metadata = BTreeMap::new();
@@ -331,6 +371,7 @@ pub fn parse_prproj_xml(xml_text: &str, project_name: &str) -> NleResult<Project
         sequences,
         metadata: project_metadata,
         custom_metadata_schema,
+        custom_metadata_types,
     };
     if !open_seq_ids.is_empty() {
         project.set_active_sequence_id(open_seq_ids.first().map(String::as_str));
@@ -434,22 +475,25 @@ fn resolve_node<'a, 'input>(
     None
 }
 
-fn extract_custom_metadata_schema(root: Node<'_, '_>) -> BTreeMap<String, String> {
+fn extract_custom_metadata_schema(
+    root: Node<'_, '_>,
+) -> (BTreeMap<String, String>, BTreeMap<String, CustomMetadataType>) {
     let mut schema = BTreeMap::new();
+    let mut types = BTreeMap::new();
     let Some(schema_node) = root
         .descendants()
         .find(|n| n.is_element() && n.tag_name().name() == "Project.Metadata.Schema")
     else {
-        return schema;
+        return (schema, types);
     };
     let Some(raw_xml) = schema_node.text().filter(|s| !s.trim().is_empty()) else {
-        return schema;
+        return (schema, types);
     };
     let Ok(cleaned) = nle_core::strip_safe_xml_doctype(raw_xml) else {
-        return schema;
+        return (schema, types);
     };
     let Ok(doc) = Document::parse_with_options(&cleaned, SAFE_XML_OPTIONS) else {
-        return schema;
+        return (schema, types);
     };
     for prop in doc
         .root_element()
@@ -459,12 +503,19 @@ fn extract_custom_metadata_schema(root: Node<'_, '_>) -> BTreeMap<String, String
         if let Some(name) = prop.attribute("name").filter(|s| !s.is_empty()) {
             let label = prop
                 .attribute("label")
+                .map(unwrap_adobe_localized_label)
                 .filter(|s| !s.is_empty())
-                .unwrap_or(name);
-            schema.insert(name.to_string(), label.to_string());
+                .unwrap_or_else(|| name.to_string());
+            schema.insert(name.to_string(), label);
+            if let Some(raw_ty) = prop.attribute("type").filter(|s| !s.is_empty()) {
+                let ty = CustomMetadataType::from_premiere_type(raw_ty);
+                if ty != CustomMetadataType::Text {
+                    types.insert(name.to_string(), ty);
+                }
+            }
         }
     }
-    schema
+    (schema, types)
 }
 
 fn is_ignored_premiere_ui_prop(tag: &str) -> bool {
@@ -475,7 +526,6 @@ fn is_ignored_premiere_ui_prop(tag: &str) -> bool {
         || tag.starts_with("MZ.")
         || tag.starts_with("AMM.")
         || tag.starts_with("Monitor.")
-        || tag == "Column.PropertyText.Label"
 }
 
 fn map_premiere_column_prop_to_canonical(tag: &str) -> Option<&'static str> {
@@ -489,19 +539,32 @@ fn map_premiere_column_prop_to_canonical(tag: &str) -> Option<&'static str> {
         "Column.PropertyText.Keywords" => Some("Keywords"),
         "Column.PropertyText.Client" => Some("Client"),
         "Column.PropertyText.TapeName" => Some("Tape Name"),
-        "Column.PropertyText.Good" => Some("Good Take"),
+        "Column.PropertyText.Good" | "Column.PropertyBool.Good" => Some("Good Take"),
+        "Column.PropertyBool.Hide" => Some("Hide"),
         "Column.PropertyText.CameraAngle" => Some("Angle"),
         "Column.PropertyText.CameraLabel" => Some("Camera #"),
+        "Column.PropertyText.SoundRoll" => Some("Sound Roll"),
+        "Column.PropertyText.FilmCameraRoll" => Some("Roll/Card"),
+        "Column.PropertyText.Lut" => Some("LUT Used"),
         _ => None,
     }
+}
+
+struct ExtractedNodeProps {
+    std_meta: BTreeMap<String, String>,
+    custom_meta: BTreeMap<String, String>,
+    label_name: Option<String>,
+    label_preset_index: Option<u8>,
 }
 
 fn extract_node_properties_metadata(
     props_node: Node<'_, '_>,
     custom_schema: &BTreeMap<String, String>,
-) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+) -> ExtractedNodeProps {
     let mut std_meta = BTreeMap::new();
     let mut custom_meta = BTreeMap::new();
+    let mut label_name = None;
+    let mut label_preset_index = None;
     for ch in props_node.children().filter(|n| n.is_element()) {
         let tag = ch.tag_name().name();
         if is_ignored_premiere_ui_prop(tag) {
@@ -511,19 +574,37 @@ fn extract_node_properties_metadata(
         if val.is_empty() {
             continue;
         }
-        if custom_schema.contains_key(tag) {
-            custom_meta.insert(tag.to_string(), val.to_string());
-        } else if let Some(canon) = map_premiere_column_prop_to_canonical(tag) {
+        if tag == "Column.PropertyText.Label" {
+            if !val.eq_ignore_ascii_case("BE.Prefs.LabelColors.Unknown") {
+                label_name = Some(val.to_string());
+                label_preset_index = parse_premiere_label_preset(val);
+            }
+            continue;
+        }
+        if let Some(canon) = map_premiere_column_prop_to_canonical(tag) {
             std_meta.insert(canon.to_string(), val.to_string());
-        } else if let Some(rest) = tag.strip_prefix("Column.PropertyText.") {
+        } else if let Some(rest) = tag
+            .strip_prefix("Column.PropertyText.")
+            .or_else(|| tag.strip_prefix("Column.PropertyBool."))
+        {
             if !rest.is_empty() {
                 std_meta.insert(rest.to_string(), val.to_string());
             }
         } else if !tag.starts_with("Column.") {
-            custom_meta.insert(tag.to_string(), val.to_string());
+            let unescaped = unescape_premiere_prop_tag(tag);
+            if custom_schema.contains_key(&unescaped) {
+                custom_meta.insert(unescaped, val.to_string());
+            } else {
+                custom_meta.insert(unescaped, val.to_string());
+            }
         }
     }
-    (std_meta, custom_meta)
+    ExtractedNodeProps {
+        std_meta,
+        custom_meta,
+        label_name,
+        label_preset_index,
+    }
 }
 
 #[allow(clippy::type_complexity)]
@@ -534,6 +615,12 @@ struct ClipProjectItemInfo {
     meta_by_path: HashMap<String, MetadataMaps>,
     name_by_id: HashMap<String, String>,
     name_by_path: HashMap<String, String>,
+    label_by_id: HashMap<String, (Option<String>, Option<u8>)>,
+    label_by_path: HashMap<String, (Option<String>, Option<u8>)>,
+    markers_by_id: HashMap<String, Vec<Marker>>,
+    markers_by_path: HashMap<String, Vec<Marker>>,
+    marks_by_id: HashMap<String, (Option<i64>, Option<i64>)>,
+    marks_by_path: HashMap<String, (Option<i64>, Option<i64>)>,
 }
 
 fn insert_preferred_clip_name(
@@ -568,6 +655,12 @@ fn extract_clip_project_item_metadata(
     let mut meta_by_path: HashMap<String, MetadataMaps> = HashMap::new();
     let mut name_by_id: HashMap<String, String> = HashMap::new();
     let mut name_by_path: HashMap<String, String> = HashMap::new();
+    let mut label_by_id: HashMap<String, (Option<String>, Option<u8>)> = HashMap::new();
+    let mut label_by_path: HashMap<String, (Option<String>, Option<u8>)> = HashMap::new();
+    let mut markers_by_id: HashMap<String, Vec<Marker>> = HashMap::new();
+    let mut markers_by_path: HashMap<String, Vec<Marker>> = HashMap::new();
+    let mut marks_by_id: HashMap<String, (Option<i64>, Option<i64>)> = HashMap::new();
+    let mut marks_by_path: HashMap<String, (Option<i64>, Option<i64>)> = HashMap::new();
 
     for cpi in root
         .children()
@@ -578,11 +671,19 @@ fn extract_clip_project_item_metadata(
             .and_then(|pi| child_text(pi, "Name"))
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        let (mut std_meta, custom_meta) = project_item
+        let extracted_props = project_item
             .and_then(|pi| pi.children().find(|n| n.has_tag_name("Node")))
             .and_then(|node| node.children().find(|n| n.has_tag_name("Properties")))
-            .map(|props| extract_node_properties_metadata(props, custom_schema))
-            .unwrap_or_default();
+            .map(|props| extract_node_properties_metadata(props, custom_schema));
+        let (mut std_meta, custom_meta, cpi_label_name, cpi_label_preset) = match extracted_props {
+            Some(ep) => (
+                ep.std_meta,
+                ep.custom_meta,
+                ep.label_name,
+                ep.label_preset_index,
+            ),
+            None => (BTreeMap::new(), BTreeMap::new(), None, None),
+        };
 
         let Some(master) = cpi
             .children()
@@ -595,7 +696,7 @@ fn extract_clip_project_item_metadata(
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
-        // Read ClipLoggingInfo fields (ClipName, TapeName, Description, LogNote, Comment, Scene, Shot, TC, duration)
+        // Read ClipLoggingInfo fields (ClipName, TapeName, Description, LogNote, Comment, Scene, ShotTake/Shot, TC, duration)
         let mut log_fps: Option<Rational> = None;
         let mut log_sample_rate: Option<u32> = None;
         let mut log_mip_ticks: Option<i64> = None;
@@ -609,18 +710,31 @@ fn extract_clip_project_item_metadata(
             log_clip_name = child_text(cli, "ClipName")
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
+            let cli_clip_id = child_text(cli, "ClipID")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
             for (xml_tag, canon) in [
                 ("Description", "Description"),
                 ("Comment", "Comments"),
                 ("LogNote", "Log Note"),
                 ("TapeName", "Tape Name"),
                 ("Scene", "Scene"),
+                ("ShotTake", "Shot"),
                 ("Shot", "Shot"),
             ] {
                 if let Some(v) = child_text(cli, xml_tag)
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                 {
+                    // Panasonic P2 MXF clips auto-fill <ShotTake> with the 64-hex SMPTE UMID
+                    // identical to <ClipID>; skip those raw UMIDs so they don't pollute Shot.
+                    if xml_tag == "ShotTake"
+                        && cli_clip_id.as_deref() == Some(v.as_str())
+                        && v.len() >= 32
+                        && v.bytes().all(|b| b.is_ascii_hexdigit())
+                    {
+                        continue;
+                    }
                     std_meta.entry(canon.to_string()).or_insert(v);
                 }
             }
@@ -645,6 +759,10 @@ fn extract_clip_project_item_metadata(
         };
         let mut chosen_media: Option<(String, String, Node<'_, '_>)> = None;
         let mut is_sequence_master = false;
+        let mut audio_language: Option<String> = None;
+        let mut master_marker_owner: Option<Node<'_, '_>> = None;
+        let mut master_in_ticks: Option<i64> = None;
+        let mut master_out_ticks: Option<i64> = None;
         for clip_ref in clips_el.children().filter(|n| n.has_tag_name("Clip")) {
             let Some(clip_el) = resolve_node(clip_ref, by_id, by_uid) else {
                 continue;
@@ -653,15 +771,43 @@ fn extract_clip_project_item_metadata(
                 is_sequence_master = true;
                 break;
             }
+            let is_video_clip = clip_el.has_tag_name("VideoClip");
+            if let Some(inner_clip) = clip_el.children().find(|n| n.has_tag_name("Clip")) {
+                if let Some(mo) = inner_clip.children().find(|n| n.has_tag_name("MarkerOwner"))
+                    && (master_marker_owner.is_none() || is_video_clip)
+                {
+                    master_marker_owner = Some(mo);
+                }
+                if let Some(inp) = child_text(inner_clip, "InPoint")
+                    .and_then(|s| s.trim().parse::<i64>().ok())
+                    && (master_in_ticks.is_none() || is_video_clip)
+                {
+                    master_in_ticks = Some(inp);
+                }
+                if let Some(outp) = child_text(inner_clip, "OutPoint")
+                    .and_then(|s| s.trim().parse::<i64>().ok())
+                    && (master_out_ticks.is_none() || is_video_clip)
+                {
+                    master_out_ticks = Some(outp);
+                }
+            }
+            if audio_language.is_none()
+                && let Some(lang) = find_descendant(clip_el, "BE.Text.LanguageIdentifier")
+                    .and_then(|n| n.text())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            {
+                audio_language = Some(lang);
+            }
             if let Some(found) = find_media_for_clip(clip_el, by_id, by_uid) {
                 let has_vs = found.2.children().any(|n| n.has_tag_name("VideoStream"));
                 if chosen_media.is_none() || has_vs {
                     chosen_media = Some(found);
-                    if has_vs {
-                        break;
-                    }
                 }
             }
+        }
+        if let Some(lang) = audio_language {
+            std_meta.entry("Language".to_string()).or_insert(lang);
         }
         if is_sequence_master {
             continue;
@@ -688,6 +834,9 @@ fn extract_clip_project_item_metadata(
             });
 
         // Ensure unplaced bin media items exist in media_map with accurate properties
+        let mut resolved_fps = log_fps.unwrap_or(Rational::FPS_25);
+        let mut resolved_kind = MediaKind::Video;
+        let mut resolved_dur_frames = 0i64;
         if let Some((mut asset, has_explicit_fps)) = extract_media_asset(media_node, by_id) {
             if let Some(ref dn) = premiere_display_name {
                 asset.name = dn.clone();
@@ -716,7 +865,52 @@ fn extract_clip_project_item_metadata(
                 let dur = effective_fps.adobe_ticks_to_frames(mop_t.saturating_sub(mip_t));
                 asset.duration_frames = asset.duration_frames.max(dur);
             }
+            resolved_fps = effective_fps;
+            resolved_kind = asset.media_kind;
+            resolved_dur_frames = asset.duration_frames;
             media_map.entry(asset.id.clone()).or_insert(asset);
+        }
+
+        // Source clip markers on the MasterClip's shared MarkerOwner
+        let mut source_markers =
+            parse_marker_owner(master_marker_owner, by_id, resolved_fps, MarkerScope::Clip);
+        source_markers.sort_by_key(|m| m.frame);
+        if !source_markers.is_empty() {
+            if !media_id.is_empty() {
+                markers_by_id
+                    .entry(media_id.clone())
+                    .or_insert_with(|| source_markers.clone());
+            }
+            if !path.is_empty() {
+                markers_by_path
+                    .entry(path.clone())
+                    .or_insert(source_markers);
+            }
+        }
+
+        // Source clip Mark In / Mark Out on the MasterClip's VideoClip/AudioClip
+        // Skip Premiere's synthetic 0..5s still-image range and synthetic full-clip 0..dur ranges.
+        if resolved_kind != MediaKind::Image && (master_in_ticks.is_some() || master_out_ticks.is_some()) {
+            let mut mi = master_in_ticks
+                .filter(|&t| t >= 0)
+                .map(|t| resolved_fps.adobe_ticks_to_frames(t));
+            let mut mo = master_out_ticks
+                .filter(|&t| t > 0)
+                .map(|t| resolved_fps.adobe_ticks_to_frames(t));
+            if mi == Some(0)
+                && mo.is_some_and(|o| resolved_dur_frames > 0 && (o - resolved_dur_frames).abs() <= 1)
+            {
+                mi = None;
+                mo = None;
+            }
+            if mi.is_some() || mo.is_some() {
+                if !media_id.is_empty() {
+                    marks_by_id.entry(media_id.clone()).or_insert((mi, mo));
+                }
+                if !path.is_empty() {
+                    marks_by_path.entry(path.clone()).or_insert((mi, mo));
+                }
+            }
         }
 
         if let Some(ref dn) = premiere_display_name {
@@ -725,6 +919,19 @@ fn extract_clip_project_item_metadata(
             }
             if !path.is_empty() {
                 insert_preferred_clip_name(&mut name_by_path, path.clone(), dn, &file_name);
+            }
+        }
+
+        if cpi_label_name.is_some() || cpi_label_preset.is_some() {
+            if !media_id.is_empty() {
+                label_by_id
+                    .entry(media_id.clone())
+                    .or_insert_with(|| (cpi_label_name.clone(), cpi_label_preset));
+            }
+            if !path.is_empty() {
+                label_by_path
+                    .entry(path.clone())
+                    .or_insert_with(|| (cpi_label_name.clone(), cpi_label_preset));
             }
         }
 
@@ -747,6 +954,12 @@ fn extract_clip_project_item_metadata(
         meta_by_path,
         name_by_id,
         name_by_path,
+        label_by_id,
+        label_by_path,
+        markers_by_id,
+        markers_by_path,
+        marks_by_id,
+        marks_by_path,
     }
 }
 
@@ -827,13 +1040,22 @@ fn extract_bins(
             }
         }
 
-        let bin_custom_meta = bin_el
+        let extracted_bin_props = bin_el
             .children()
             .find(|n| n.has_tag_name("ProjectItem"))
             .and_then(|pi| pi.children().find(|n| n.has_tag_name("Node")))
             .and_then(|node| node.children().find(|n| n.has_tag_name("Properties")))
-            .map(|props| extract_node_properties_metadata(props, custom_schema).1)
-            .unwrap_or_default();
+            .map(|props| extract_node_properties_metadata(props, custom_schema));
+        let (bin_std_meta, bin_custom_meta, bin_label_name, bin_label_preset) =
+            match extracted_bin_props {
+                Some(ep) => (
+                    ep.std_meta,
+                    ep.custom_meta,
+                    ep.label_name,
+                    ep.label_preset_index,
+                ),
+                None => (BTreeMap::new(), BTreeMap::new(), None, None),
+            };
 
         result.push(ProjectBin {
             id: uid.to_string(),
@@ -841,6 +1063,9 @@ fn extract_bins(
             parent_id: parent_by_uid.get(uid).cloned(),
             media_paths,
             sequence_ids,
+            label_name: bin_label_name,
+            label_preset_index: bin_label_preset,
+            metadata: bin_std_meta,
             custom_metadata: bin_custom_meta,
         });
     }
@@ -1155,7 +1380,7 @@ fn extract_media_asset(
     let has_video = media.children().any(|n| n.has_tag_name("VideoStream"));
     let media_kind = if matches!(
         ext.as_str(),
-        "png" | "jpg" | "jpeg" | "tif" | "tiff" | "psd"
+        "png" | "jpg" | "jpeg" | "tif" | "tiff" | "psd" | "bmp" | "webp" | "heic" | "exr" | "tga" | "gif"
     ) {
         MediaKind::Image
     } else if has_video || width > 0 {
@@ -1188,6 +1413,11 @@ fn extract_media_asset(
             data_levels: DataLevels::Auto,
             pixel_aspect_ratio,
             rotation_deg,
+            label_name: None,
+            label_preset_index: None,
+            mark_in: None,
+            mark_out: None,
+            markers: Vec::new(),
             metadata: BTreeMap::new(),
             custom_metadata: BTreeMap::new(),
         },
@@ -2454,7 +2684,7 @@ fn parse_clip(
                 let has_vs = media_node.children().any(|n| n.has_tag_name("VideoStream"));
                 if matches!(
                     ext.as_str(),
-                    "png" | "jpg" | "jpeg" | "tif" | "tiff" | "psd"
+                    "png" | "jpg" | "jpeg" | "tif" | "tiff" | "psd" | "bmp" | "webp" | "heic" | "exr" | "tga" | "gif"
                 ) {
                     media_kind = MediaKind::Image;
                 } else if has_vs {
@@ -2837,6 +3067,11 @@ fn parse_clip(
                 data_levels: DataLevels::Auto,
                 pixel_aspect_ratio: media_par,
                 rotation_deg: media_rotation,
+                label_name: None,
+                label_preset_index: None,
+                mark_in: None,
+                mark_out: None,
+                markers: Vec::new(),
                 metadata: BTreeMap::new(),
                 custom_metadata: BTreeMap::new(),
             });
@@ -5118,7 +5353,53 @@ fn parse_marker_owner(
             .unwrap_or("")
             .to_string();
 
-        let color = extract_premiere_marker_color(details).unwrap_or_else(|| "Blue".to_string());
+        let marker_type = details
+            .get("mType")
+            .and_then(|v| v.as_str())
+            .map(MarkerType::from_premiere_type)
+            .unwrap_or_default();
+
+        let mut extra = BTreeMap::new();
+        if let Some(loc) = details
+            .get("mLocation")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            extra.insert("location".to_string(), loc.to_string());
+        }
+        if let Some(target) = details
+            .get("mTarget")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            extra.insert("target".to_string(), target.to_string());
+        }
+        if let Some(cpt) = details
+            .get("mCuePointType")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            extra.insert("cue_point_type".to_string(), cpt.to_string());
+        }
+        if let Some(cue_list) = details.get("mCuePointList").and_then(|v| v.as_array()) {
+            for item in cue_list {
+                let Some(k) = item.get("mKey").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                if k.starts_with("keywordExtDVAv1_") {
+                    continue;
+                }
+                let val = item
+                    .get("mValue")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                extra.insert(format!("cue:{k}"), val);
+            }
+        }
+
+        // Premiere Pro omits color from mCuePointList for default Green markers.
+        let color = extract_premiere_marker_color(details).unwrap_or_else(|| "Green".to_string());
 
         out.push(Marker {
             frame: fps.adobe_ticks_to_frames(start_ticks),
@@ -5127,6 +5408,9 @@ fn parse_marker_owner(
             comment,
             color,
             scope,
+            marker_type,
+            keywords: Vec::new(),
+            extra,
         });
     }
     out
@@ -5143,32 +5427,34 @@ fn extract_premiere_marker_color(details: &serde_json::Value) -> Option<String> 
                 .get("color")
                 .and_then(|v| v.as_u64().or_else(|| v.as_i64().map(|n| n as u32 as u64)))
         {
+            // Premiere Pro 2026 stores DVAMarker color as 0xFF_BB_GG_RR (ABGR);
+            // also recognize legacy ARGB values for compatibility.
             let color_name = match argb as u32 {
                 4285640049 => "Green",
-                4291314231 => "Red",
+                4281740498 | 4291314231 => "Red",
                 4289825711 => "Purple",
-                4293496637 => "Orange",
-                4293774903 => "Yellow",
+                4280578025 | 4293496637 => "Orange",
+                4281049552 | 4293774903 => "Yellow",
                 4294967295 => "White",
-                4282552534 => "Blue",
-                4283018442 => "Cyan",
+                4294741314 | 4282552534 => "Blue",
+                4292277273 | 4283018442 => "Cyan",
                 4293418162 => "Pink",
                 other => {
-                    // Classify unknown ARGB color by dominant RGB channel
-                    let r = ((other >> 16) & 0xFF) as i32;
+                    // Classify unknown ABGR color (0xFF_BB_GG_RR) by dominant RGB channel
+                    let b = ((other >> 16) & 0xFF) as i32;
                     let g = ((other >> 8) & 0xFF) as i32;
-                    let b = (other & 0xFF) as i32;
+                    let r = (other & 0xFF) as i32;
                     if r > 220 && g > 220 && b > 220 {
                         "White"
                     } else if r > g + 40 && r > b + 40 {
-                        if g > 140 { "Orange" } else { "Red" }
+                        if g > 90 { "Orange" } else { "Red" }
                     } else if g > r + 30 && g > b + 30 {
                         "Green"
-                    } else if r > 180 && g > 180 && b < 120 {
+                    } else if r > 180 && g > 140 && b < 120 {
                         "Yellow"
                     } else if g > 160 && b > 160 && r < 120 {
                         "Cyan"
-                    } else if r > 140 && b > 140 && g < 130 {
+                    } else if r > 140 && b > 140 && g < 155 {
                         "Purple"
                     } else {
                         "Blue"

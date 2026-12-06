@@ -3322,6 +3322,7 @@ impl ConverterApp {
         let premiere_target_version =
             (target_format == NleFormat::PremierePro).then_some(self.premiere_target_version);
 
+        let settings = self.current_settings(cx);
         let options = ConversionOptions {
             target_format,
             project_name: Some(effective_name),
@@ -3335,6 +3336,7 @@ impl ConverterApp {
             flatten_nested_and_multicam: self.flatten_nested_and_multicam,
             relink_rules,
             premiere_target_version,
+            fcp_note_mapping: settings.default_fcp_note_mapping,
         };
         let decisions = UserEffectDecisions {
             actions: self.decisions.clone(),
@@ -3344,7 +3346,6 @@ impl ConverterApp {
         self.busy_label = Some("Choose save location...".into());
         self.error_msg = None;
         self.status_toast = None;
-        let settings = self.current_settings(cx);
         let last_dir = settings.last_dir_path();
         let auto_reveal = settings.auto_reveal_output;
         cx.notify();

@@ -145,8 +145,8 @@ Verified Filter & Parameter IDs from Resolve 21.2:
   - Field `13` (`varint`): `Data Level` — `1` = `Video`, `2` = `Full`, omitted (or `0`) = `Auto`.
   - Implemented bidirectionally in `crates/nle-resolve/src/reader.rs` (`decode_bt_radiometry`) and `crates/nle-resolve/src/writer.rs` (`patch_bt_radiometry`).
 - **Standard & Third-Party Clip Metadata (`BtMetadataLockableBlob` & `Sm2MpItemLockableBlob`)**: stored in `project.xml` `<LocableBlobSet>` with `<BlobOwner>` set to the clip's `<BtVideoInfo>` / `<BtAudioInfo>` `DbId` (`BtMetadataLockableBlob`, metadata at `f2`) or Media Pool item `DbId` (`Sm2MpItemLockableBlob`, metadata at `f3` and clip color at `f5`). The `FieldsBlob` wraps a `10001`-version `0x80`/`0x81` protobuf whose metadata payload begins with an 8-byte header `[1_000_001: u32be][inner_len: u32be]` followed by an inner protobuf:
-  - Repeated field `2`: standard metadata entries (`f1` = varint enum ID, `f2` = UTF-8 value) — verified IDs include `24` (`Date Recorded`), `64` (`Description`), `65` (`Comments`), `66` (`Scene`), `67` (`Shot`), `68` (`Take`), `69` (`Angle`), `74` (`Keywords`), **`77` (`Good Take`, `"1"` = true / `"2"` = false)**, `78` (`Shoot Day`), `80` (`Camera #`), `88` (`Location`), `96` (`Camera Manufacturer`), `97` (`Camera Type`), `98` (`Camera Serial #`), `100` (`Camera Notes`), `104` (`Camera FPS`), `107` (`ISO`), `108` (`White Balance Kelvin`), `110` (`Camera Model`), `112` (`Camera Firmware`), `113` (`Color Space`), `115` (`LUT Used`), `116` (`Lens Type`), `134` (`Shutter Angle`), `135` (`Shutter`), `146` (`Aspect Ratio`), `211` (`Audio Notes`), `304` (`Production Name`), and `336` (`Director`).
-  - Repeated field `4`: arbitrary third-party / MAM plugin metadata entries (`f1` = UTF-8 key, `f2` = UTF-8 value, e.g. `External.Item.Id`, `External.Artifact`; `Column.Intrinsic.TapeName` maps bidirectionally to Premiere `<ClipLoggingInfo><TapeName>`). Implemented in `crates/nle-resolve/src/state.rs`.
+  - Repeated field `2`: standard metadata entries (`f1` = varint enum ID, `f2` = UTF-8 value) — verified IDs include `24` (`Date Recorded`), `64` (`Description`), `65` (`Comments`), `66` (`Scene`), `67` (`Shot`), `68` (`Take`), `69` (`Angle`), `74` (`Keywords`), **`77` (`Good Take`, `"1"` = true / `"2"` = false)**, `78` (`Shoot Day`), `80` (`Camera #`), `81` (`Roll/Card`), `82` (`Reel Number`), `83` (`Clip Number`), `85` (`Episode #`), `86` (`Episode Name`), `88` (`Location`), `89` (`Unit Name`), **`93` (`Rating`, `"1"`–`"5"` stars)**, `96` (`Camera Manufacturer`), `97` (`Camera Type`), `98` (`Camera Serial #`), `100` (`Camera Notes`), `104` (`Camera FPS`), `105` (`Shutter Type`), `107` (`ISO`), `108` (`White Balance Kelvin`), `109` (`White Balance Tint`), `110` (`Camera Model`), `112` (`Camera Firmware`), `113` (`Color Space`), `115` (`LUT Used`), `116` (`Lens Type`), `117` (`Lens Number`), `118` (`Lens Notes`), `134` (`Shutter Angle`), `135` (`Shutter`), `144` (`PAR Notes`), `146` (`Aspect Ratio`), `147` (`Gamma Notes`), `148` (`Color Space Notes`), `157` (`Colorist Notes`), `211` (`Audio Notes`), `304` (`Production Name`), and `336` (`Director`).
+  - Repeated field `4`: arbitrary third-party / MAM plugin metadata entries (`f1` = UTF-8 key, `f2` = UTF-8 value, e.g. `External.Item.Id`, `External.Artifact`; `Column.Intrinsic.TapeName`, `Column.Intrinsic.LogNote`, and `Column.PropertyBool.Hide` map bidirectionally to Premiere `<ClipLoggingInfo>` / `Column.PropertyBool.Hide`). Media Pool bin colors live in `<Sm2MpFolder><ColorTag>` (`FOLDER_COLOR_*`). Implemented in `crates/nle-resolve/src/state.rs`.
 
 ## 6. Fairlight FlexBus Mixer, 5.1 Surround & Multi-Bus/Send Routing (`FLStudioModelBA`)
 
@@ -287,7 +287,24 @@ Verified directly against live **DaVinci Resolve Studio 21.2** exports (`Resolve
 
 ---
 
-## 11. Regenerating the Reference Corpus
+## 11. Source Clip Markers, Marker Keywords & Source In/Out (`Sm2MpItemLockableBlob`)
+
+Verified directly against live **DaVinci Resolve Studio 21.2** exports (`Metadata_SourceClipMarkers.drp`):
+
+- **Source Clip Markers & Clip Colors (`Sm2MpItemLockableBlob` in `project.xml`)**:
+  - Attached via `<BlobOwner>` = `<Sm2MpVideoClip DbId="...">` / `<Sm2MpAudioClip DbId="...">`.
+  - Uses the same wrapper protobuf as timeline/clip lockable blobs:
+    - **`f2`**: Source clip markers map (repeated `f2` entries with `f1.f1 = offset * 2`, `f2 = [ver=2:u32be][len:u32be]` + inner `f1`: `f1` = color bitmask, **`f2` (repeated UTF-8 bytes) = marker keywords**, `f3[0]` = comment/note, `f3[1]` = duration as decimal ASCII string, `f3[2]` = marker name).
+    - **`f3`**: Optional Media Pool item metadata (`BtMetadataLockableBlob` inner format).
+    - **`f5`**: Clip color enum (`enum * 2`).
+- **Source Clip Mark In / Mark Out**:
+  - Stored directly on `<Sm2MpVideoClip>` / `<Sm2MpAudioClip>` as 0-based `<MarkInVideo>`, `<MarkOutVideo>` (inclusive last frame/field), `<MarkInAudio>`, and `<MarkOutAudio>`.
+- **Interlaced Field-Rate Coordinate Quirk (`ScanType > 0`)**:
+  - For interlaced media (`BtVideoInfo/Geometry` `ScanType > 0`, e.g. 1080i50 `ScanType = 2`, `FrameRate = 25.0`), Resolve stores source clip marker offsets, marker durations, `<MarkInVideo>`, `<MarkOutVideo>`, and `<CurPlayheadPosition>` at **field rate (`2 × FrameRate`)** rather than frame rate — divide by 2 to normalize to `FrameRate` frames.
+
+---
+
+## 12. Regenerating the Reference Corpus
 
 With DaVinci Resolve Studio running (or installed at `/Applications/DaVinci Resolve`):
 

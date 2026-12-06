@@ -192,6 +192,7 @@ fn parse_capcut_draft_with_sidecars(
         sequences,
         metadata,
         custom_metadata_schema: BTreeMap::new(),
+        custom_metadata_types: BTreeMap::new(),
     })
 }
 
@@ -336,6 +337,11 @@ impl<'a> CapCutParseContext<'a> {
             data_levels: Default::default(),
             pixel_aspect_ratio: None,
             rotation_deg: None,
+            label_name: None,
+            label_preset_index: None,
+            mark_in: None,
+            mark_out: None,
+            markers: Vec::new(),
             metadata: BTreeMap::new(),
             custom_metadata: BTreeMap::new(),
         };
@@ -1639,6 +1645,9 @@ fn build_bins_from_virtual_store(
                 parent_id,
                 media_paths,
                 sequence_ids: Vec::new(),
+                label_name: None,
+                label_preset_index: None,
+                metadata: BTreeMap::new(),
                 custom_metadata: BTreeMap::new(),
             }
         })
@@ -2428,6 +2437,7 @@ fn parse_time_marks(draft: &Value, fps: Rational) -> Vec<Marker> {
             comment: String::new(),
             color,
             scope: MarkerScope::Sequence,
+            ..Default::default()
         });
     }
     out

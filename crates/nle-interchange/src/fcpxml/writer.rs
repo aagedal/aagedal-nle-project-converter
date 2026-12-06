@@ -2,9 +2,9 @@ use super::audio::infer_fcp_role_from_track;
 use super::time::{FcpTime, path_to_file_url, xml_escape};
 use nle_core::{
     Clip, ClipSourceKind, ConversionMessage, ConversionOptions, ConversionReport, Marker,
-    MediaAsset, MediaKind, NleError, NleFormat, NleResult, Project, ProjectWriter, Rational,
-    Sequence, SequenceKind, SubtitleCue, SubtitleTrack, TextAlignment, TextStyle, Transition,
-    flatten_nested_and_multicam_clips,
+    MarkerType, MediaAsset, MediaKind, NleError, NleFormat, NleResult, Project, ProjectWriter,
+    Rational, Sequence, SequenceKind, SubtitleCue, SubtitleTrack, TextAlignment, TextStyle,
+    Transition, flatten_nested_and_multicam_clips,
 };
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -67,7 +67,9 @@ pub fn write_fcpxml_file(
     let project = project_cow.as_ref();
 
     let selected = collect_target_sequences(project, options);
-    if selected.is_empty() {
+    let has_media_pool_only =
+        selected.is_empty() && options.include_unused_media && !project.media_assets.is_empty();
+    if selected.is_empty() && !has_media_pool_only {
         return Err(NleError::InvalidFormat(
             "No sequences selected for FCPXML export".into(),
         ));
@@ -288,6 +290,10 @@ pub fn write_fcpxml_file(
         stats.sequences_converted += 1;
     }
 
+    // Emit browser <asset-clip> entries inside <event> for unplaced/annotated media so FCP's
+    // Event Browser shows the clips along with their editable <note>, <rating>, <keyword>, and <metadata>.
+    res.write_event_browser_clips_xml(options, &mut xml);
+
     xml.push_str("    </event>\n");
     xml.push_str("  </library>\n");
     xml.push_str("</fcpxml>\n");
@@ -426,6 +432,7 @@ struct RegisteredAsset {
     mono_audio_sources: bool,
     audio_sample_rate: u32,
     standard_metadata: BTreeMap<String, String>,
+    markers: Vec<Marker>,
 }
 
 struct RegisteredEffect {
@@ -632,6 +639,7 @@ impl<'a> ResourceRegistry<'a> {
             mono_audio_sources,
             audio_sample_rate: if is_audio { 48_000 } else { 0 },
             standard_metadata: BTreeMap::new(),
+            markers: Vec::new(),
         };
         self.asset_order.push(key.clone());
         self.assets.insert(key, reg);
@@ -712,6 +720,7 @@ impl<'a> ResourceRegistry<'a> {
             },
             // Only standard editorial metadata — never custom/third-party MAM metadata!
             standard_metadata: ma.metadata.clone(),
+            markers: ma.markers.clone(),
         };
         self.asset_order.push(key.clone());
         self.assets.insert(key, reg);
@@ -1080,6 +1089,125 @@ impl<'a> ResourceRegistry<'a> {
             ));
         }
     }
+
+    fn write_event_browser_clips_xml(&self, options: &ConversionOptions, xml: &mut String) {
+        for key in &self.asset_order {
+            let a = &self.assets[key];
+            let note = options
+                .fcp_note_mapping
+                .format_for_fcp(&a.standard_metadata);
+            let is_favorite = a
+                .standard_metadata
+                .get("Good Take")
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
+            let is_rejected = a
+                .standard_metadata
+                .get("Hide")
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
+            let keywords: Vec<String> = a
+                .standard_metadata
+                .get("Keywords")
+                .map(|raw| {
+                    raw.split([',', ';'])
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let has_markers = options.include_markers && !a.markers.is_empty();
+            let has_browser_annotations = note.is_some()
+                || is_favorite
+                || is_rejected
+                || !keywords.is_empty()
+                || has_markers
+                || !a.standard_metadata.is_empty();
+            if !options.include_unused_media && !has_browser_annotations {
+                continue;
+            }
+
+            let start_time = FcpTime::from_frames(a.start_tc_frame, a.fps);
+            let dur_frames = if a.media_kind == MediaKind::Image {
+                100
+            } else {
+                a.duration_frames.max(1)
+            };
+            let dur_time = FcpTime::from_frames(dur_frames, a.fps);
+            let start_str = start_time.to_fcpxml_string();
+            let dur_str = dur_time.to_fcpxml_string();
+            let tc_fmt = if a.fps.is_ntsc() && a.fps.timebase() >= 30 {
+                "DF"
+            } else {
+                "NDF"
+            };
+
+            let mut children = String::new();
+            // FCPXML 1.11 DTD order inside <asset-clip>:
+            // 1. <note> (first)
+            if let Some(ref note_text) = note {
+                children.push_str(&format!("        <note>{}</note>\n", xml_escape(note_text)));
+            }
+            // 2. %marker_item;* (<marker>, <chapter-marker>, <rating>, <keyword>)
+            if has_markers {
+                for m in &a.markers {
+                    let m_start = FcpTime::from_frames(a.start_tc_frame + m.frame.max(0), a.fps);
+                    write_marker_element(m, m_start, a.fps, 8, &mut children);
+                    if !m.keywords.is_empty() {
+                        let m_dur = FcpTime::from_frames(m.duration_frames.max(1), a.fps);
+                        let ms_str = m_start.to_fcpxml_string();
+                        let md_str = m_dur.to_fcpxml_string();
+                        for kw in &m.keywords {
+                            let trimmed = kw.trim();
+                            if !trimmed.is_empty() {
+                                children.push_str(&format!(
+                                    "        <keyword start=\"{ms_str}\" duration=\"{md_str}\" value=\"{}\"/>\n",
+                                    xml_escape(trimmed)
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            if is_favorite {
+                children.push_str(&format!(
+                    "        <rating start=\"{start_str}\" duration=\"{dur_str}\" value=\"favorite\"/>\n"
+                ));
+            }
+            if is_rejected {
+                children.push_str(&format!(
+                    "        <rating start=\"{start_str}\" duration=\"{dur_str}\" value=\"rejected\"/>\n"
+                ));
+            }
+            for kw in &keywords {
+                children.push_str(&format!(
+                    "        <keyword start=\"{start_str}\" duration=\"{dur_str}\" value=\"{}\"/>\n",
+                    xml_escape(kw)
+                ));
+            }
+            // 3. <metadata> (last)
+            write_standard_asset_metadata_xml_indented(&a.standard_metadata, "        ", &mut children);
+
+            xml.push_str(&format!(
+                "      <asset-clip ref=\"{}\" name=\"{}\" duration=\"{dur_str}\"",
+                a.res_id,
+                xml_escape(&a.name)
+            ));
+            if a.start_tc_frame > 0 {
+                xml.push_str(&format!(" start=\"{start_str}\""));
+            }
+            if let Some(ref fid) = a.format_id {
+                xml.push_str(&format!(" format=\"{fid}\""));
+            }
+            xml.push_str(&format!(" tcFormat=\"{tc_fmt}\""));
+            if children.is_empty() {
+                xml.push_str("/>\n");
+            } else {
+                xml.push_str(">\n");
+                xml.push_str(&children);
+                xml.push_str("      </asset-clip>\n");
+            }
+        }
+    }
 }
 
 fn asset_key(path: &str, name: &str) -> String {
@@ -1091,6 +1219,14 @@ fn asset_key(path: &str, name: &str) -> String {
 }
 
 fn write_standard_asset_metadata_xml(meta: &BTreeMap<String, String>, xml: &mut String) {
+    write_standard_asset_metadata_xml_indented(meta, "      ", xml);
+}
+
+fn write_standard_asset_metadata_xml_indented(
+    meta: &BTreeMap<String, String>,
+    indent: &str,
+    xml: &mut String,
+) {
     let mut entries = Vec::new();
     for (k, v) in meta {
         if v.trim().is_empty() {
@@ -1114,14 +1250,14 @@ fn write_standard_asset_metadata_xml(meta: &BTreeMap<String, String>, xml: &mut 
     if entries.is_empty() {
         return;
     }
-    xml.push_str("      <metadata>\n");
+    xml.push_str(&format!("{indent}<metadata>\n"));
     for (fk, val) in entries {
         xml.push_str(&format!(
-            "        <md key=\"{fk}\" value=\"{}\"/>\n",
+            "{indent}  <md key=\"{fk}\" value=\"{}\"/>\n",
             xml_escape(val)
         ));
     }
-    xml.push_str("      </metadata>\n");
+    xml.push_str(&format!("{indent}</metadata>\n"));
 }
 
 // ── Sequence & Spine Serialization ──────────────────────────────────────
@@ -3018,6 +3154,17 @@ fn write_marker_element(
     } else {
         format!(" note=\"{}\"", xml_escape(&m.comment))
     };
+    if m.marker_type == MarkerType::Chapter {
+        let poster = FcpTime::from_frames(1, fps);
+        xml.push_str(&format!(
+            "{pad}<chapter-marker start=\"{}\" duration=\"{}\" value=\"{}\" posterOffset=\"{}\"{note_attr}/>\n",
+            start.to_fcpxml_string(),
+            dur.to_fcpxml_string(),
+            xml_escape(&m.name),
+            poster.to_fcpxml_string()
+        ));
+        return;
+    }
     let completed_attr = match m.color.to_ascii_lowercase().as_str() {
         "red" => " completed=\"0\"",
         "green" => " completed=\"1\"",

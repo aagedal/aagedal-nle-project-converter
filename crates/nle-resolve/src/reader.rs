@@ -12,7 +12,7 @@ use crate::grade::{
 };
 use crate::state::{
     decode_lockable_blob, decode_media_metadata_blob, decode_mp_item_lockable_blob,
-    resolve_color_to_premiere_label,
+    resolve_color_to_premiere_label, resolve_folder_color_to_label,
 };
 use crate::timemap::decode_media_timemap_full;
 use crate::titles::{
@@ -21,7 +21,7 @@ use crate::titles::{
 };
 use crate::windows::parse_resolve_ofx_and_windows_from_top;
 use nle_core::{
-    AlphaMode, BlendMode, Clip, ClipSourceKind, DataLevels, EffectCategory,
+    AlphaMode, BlendMode, Clip, ClipSourceKind, CustomMetadataType, DataLevels, EffectCategory,
     EffectInstance, EffectParameter, Marker, MarkerScope, MediaAsset, MediaKind, MotionTransform,
     NleError,
     NleFormat, NleResult, PointKeyframe, Project, ProjectBin, ProjectReader, Rational,
@@ -124,6 +124,7 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
     type MediaMetadataPair = (BTreeMap<String, String>, BTreeMap<String, String>);
     let mut seq_markers_by_id: HashMap<String, Vec<Marker>> = HashMap::new();
     let mut clip_markers_by_id: HashMap<String, Vec<Marker>> = HashMap::new();
+    let mut mp_markers_by_id: HashMap<String, Vec<Marker>> = HashMap::new();
     let mut clip_color_by_id: HashMap<String, u32> = HashMap::new();
     let mut media_meta_by_info_id: HashMap<String, MediaMetadataPair> = HashMap::new();
     let mut timeline_handles: Vec<String> = Vec::new();
@@ -193,11 +194,18 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
                             child_text(node, "BlobOwner"),
                             child_text(node, "FieldsBlob"),
                         ) {
-                            let (std_m, custom_m, color) = decode_mp_item_lockable_blob(&hex);
+                            let (std_m, custom_m, color, markers) =
+                                decode_mp_item_lockable_blob(&hex);
                             if !std_m.is_empty() || !custom_m.is_empty() {
                                 let entry = media_meta_by_info_id.entry(owner.clone()).or_default();
                                 entry.0.extend(std_m);
                                 entry.1.extend(custom_m);
+                            }
+                            if !markers.is_empty() {
+                                mp_markers_by_id
+                                    .entry(owner.clone())
+                                    .or_default()
+                                    .extend(markers);
                             }
                             if let Some(c) = color {
                                 clip_color_by_id.entry(owner).or_insert(c);
@@ -245,6 +253,11 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
         let bin_id = root.attribute("DbId").unwrap_or("").to_string();
         let bin_name = child_text(root, "Name").unwrap_or_default();
         let parent_id = child_text(root, "MpFolder").filter(|s| !s.is_empty());
+        let (bin_label_name, bin_label_preset) = child_text(root, "ColorTag")
+            .as_deref()
+            .and_then(resolve_folder_color_to_label)
+            .map(|(n, p)| (Some(n), Some(p)))
+            .unwrap_or((None, None));
 
         let mut bin_media_paths = Vec::new();
         let mut bin_seq_ids = Vec::new();
@@ -375,18 +388,20 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
                     let mut alpha_mode = AlphaMode::Default;
                     let mut data_levels = DataLevels::Auto;
                     let mut rotation_deg: Option<u16> = None;
+                    let mut is_interlaced = false;
 
                     if let Some(bvi) = node.descendants().find(|n| n.has_tag_name("BtVideoInfo")) {
                         if let Some(clip_hex) = child_text(bvi, "Clip") {
                             video_codec = decode_bt_clip_codec(&clip_hex);
                         }
                         if let Some(geo_hex) = child_text(bvi, "Geometry") {
-                            let (dims, par) = decode_bt_geometry(&geo_hex);
+                            let (dims, par, interlaced) = decode_bt_geometry(&geo_hex);
                             if let Some((w, h)) = dims {
                                 width = w;
                                 height = h;
                             }
                             pixel_aspect_ratio = par;
+                            is_interlaced = interlaced;
                         }
                         if let Some(time_hex) = child_text(bvi, "Time") {
                             let (sf, nf, fr) = decode_bt_time(&time_hex);
@@ -497,6 +512,37 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
                         }
                     }
 
+                    let asset_label_preset = clip_color_by_id
+                        .get(&db_id)
+                        .and_then(|&c| resolve_color_to_premiere_label(c));
+                    let asset_label_name =
+                        asset_label_preset.map(|idx| format!("BE.Prefs.LabelColors.{idx}"));
+
+                    // Resolve stores interlaced source-clip Mark In/Out and Sm2MpItemLockableBlob
+                    // marker coordinates at field rate (2x frame rate) when ScanType > 0 (50i/60i).
+                    let field_scale: i64 = if is_interlaced { 2 } else { 1 };
+                    let mut asset_markers = mp_markers_by_id.remove(&db_id).unwrap_or_default();
+                    if field_scale > 1 {
+                        for m in &mut asset_markers {
+                            m.frame /= field_scale;
+                            m.duration_frames = (m.duration_frames / field_scale).max(1);
+                        }
+                    }
+                    asset_markers.sort_by_key(|m| m.frame);
+
+                    let asset_mark_in = child_text(node, "MarkInVideo")
+                        .or_else(|| child_text(node, "MarkInAudio"))
+                        .or_else(|| child_text(node, "MarkIn"))
+                        .and_then(|s| s.trim().parse::<i64>().ok())
+                        .filter(|&v| v >= 0)
+                        .map(|v| v / field_scale);
+                    let asset_mark_out = child_text(node, "MarkOutVideo")
+                        .or_else(|| child_text(node, "MarkOutAudio"))
+                        .or_else(|| child_text(node, "MarkOut"))
+                        .and_then(|s| s.trim().parse::<i64>().ok())
+                        .filter(|&v| v >= 0)
+                        .map(|v| (v / field_scale).saturating_add(1));
+
                     if !db_id.is_empty() {
                         media_assets.insert(
                             db_id.clone(),
@@ -523,6 +569,11 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
                                 data_levels,
                                 pixel_aspect_ratio,
                                 rotation_deg,
+                                label_name: asset_label_name,
+                                label_preset_index: asset_label_preset,
+                                mark_in: asset_mark_in,
+                                mark_out: asset_mark_out,
+                                markers: asset_markers,
                                 metadata: item_std_meta,
                                 custom_metadata: item_custom_meta,
                             },
@@ -543,6 +594,9 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
                 parent_id,
                 media_paths: bin_media_paths,
                 sequence_ids: bin_seq_ids,
+                label_name: bin_label_name,
+                label_preset_index: bin_label_preset,
+                metadata: BTreeMap::new(),
                 custom_metadata: BTreeMap::new(),
             });
         }
@@ -716,11 +770,39 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
     }
 
     let mut custom_metadata_schema = BTreeMap::new();
+    let mut custom_values_by_key: BTreeMap<String, Vec<&str>> = BTreeMap::new();
     for asset in media_assets.values() {
-        for key in asset.custom_metadata.keys() {
+        for (key, val) in &asset.custom_metadata {
             custom_metadata_schema
                 .entry(key.clone())
-                .or_insert_with(|| key.replace('.', " "));
+                .or_insert_with(|| key.replace(['.', '_'], " "));
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                custom_values_by_key
+                    .entry(key.clone())
+                    .or_default()
+                    .push(trimmed);
+            }
+        }
+    }
+    let mut custom_metadata_types = BTreeMap::new();
+    for (key, vals) in custom_values_by_key {
+        if vals.is_empty() {
+            continue;
+        }
+        if vals
+            .iter()
+            .all(|v| v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("false"))
+        {
+            custom_metadata_types.insert(key, CustomMetadataType::Boolean);
+        } else if vals.iter().all(|v| v.parse::<i64>().is_ok()) {
+            custom_metadata_types.insert(key, CustomMetadataType::Integer);
+        } else if vals
+            .iter()
+            .all(|v| v.parse::<f64>().is_ok_and(|f| f.is_finite()))
+            && vals.iter().any(|v| v.contains('.'))
+        {
+            custom_metadata_types.insert(key, CustomMetadataType::Real);
         }
     }
 
@@ -740,6 +822,7 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
         sequences,
         metadata: BTreeMap::new(),
         custom_metadata_schema,
+        custom_metadata_types,
     };
     if let Some(idx) = current_timeline_index
         && idx >= 0
@@ -1664,15 +1747,16 @@ fn decode_resolve_media_extents(hex: &str) -> Option<(f64, f64)> {
     }
 }
 
-fn decode_bt_geometry(hex: &str) -> (Option<(u32, u32)>, Option<f64>) {
+fn decode_bt_geometry(hex: &str) -> (Option<(u32, u32)>, Option<f64>, bool) {
     let Ok(raw) = hex_decode(hex) else {
-        return (None, None);
+        return (None, None, false);
     };
     let Ok(fields) = decode_keyed_fields(&raw) else {
-        return (None, None);
+        return (None, None, false);
     };
     let mut dims = None;
     let mut par = None;
+    let mut interlaced = false;
     for (k, _, v) in fields {
         if k == "Resolution" && v.len() >= 16 {
             let w = u64::from_be_bytes(v[0..8].try_into().unwrap()) as u32;
@@ -1685,9 +1769,14 @@ fn decode_bt_geometry(hex: &str) -> (Option<(u32, u32)>, Option<f64>) {
             if val.is_finite() && (0.25..=4.0).contains(&val) && (val - 1.0).abs() > 1e-3 {
                 par = Some(val);
             }
+        } else if k == "ScanType" && v.len() >= 4 {
+            let scan = i32::from_be_bytes(v[0..4].try_into().unwrap());
+            if scan > 0 {
+                interlaced = true;
+            }
         }
     }
-    (dims, par)
+    (dims, par, interlaced)
 }
 
 fn decode_bt_time(hex: &str) -> (Option<i64>, Option<i64>, Option<Rational>) {

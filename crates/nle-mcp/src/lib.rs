@@ -1432,6 +1432,7 @@ fn tool_assemble_draft(args: &Value, config: &McpServerConfig) -> Result<Value, 
         flatten_nested_and_multicam: false,
         relink_rules: Vec::new(),
         premiere_target_version,
+        fcp_note_mapping: nle_core::FcpNoteMapping::Description,
     };
 
     if let Some(parent) = out_path.parent()
@@ -1608,6 +1609,7 @@ fn tool_convert_project(args: &Value, config: &McpServerConfig) -> Result<Value,
         flatten_nested_and_multicam: bool_arg(args, "flatten_nested", false)?,
         relink_rules,
         premiere_target_version,
+        fcp_note_mapping: nle_core::FcpNoteMapping::Description,
     };
 
     let report = nle_pipeline::convert_project_owned(
@@ -1847,6 +1849,7 @@ fn tool_patch_project(args: &Value, config: &McpServerConfig) -> Result<Value, S
         flatten_nested_and_multicam: false,
         relink_rules: Vec::new(),
         premiere_target_version: None,
+        fcp_note_mapping: nle_core::FcpNoteMapping::Description,
     };
 
     let conv_report = if fmt == NleFormat::NleProject {
@@ -2088,6 +2091,11 @@ mod tests {
                 alpha_mode: nle_core::AlphaMode::default(),
                 data_levels: nle_core::DataLevels::default(),
                 rotation_deg: None,
+                label_name: None,
+                label_preset_index: None,
+                mark_in: None,
+                mark_out: None,
+                markers: Vec::new(),
                 metadata: BTreeMap::new(),
                 custom_metadata: BTreeMap::new(),
             }],
@@ -2231,6 +2239,7 @@ mod tests {
             comment: String::new(),
             color: "Green".into(),
             scope: nle_core::MarkerScope::Sequence,
+            ..Default::default()
         });
         proj.sequences[0].video_tracks.push(nle_core::Track {
             index: 1,

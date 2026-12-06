@@ -116,6 +116,7 @@ pub fn parse_fcp7_xml_str(xml: &str, default_name: &str) -> NleResult<Project> {
         sequences,
         metadata,
         custom_metadata_schema: BTreeMap::new(),
+        custom_metadata_types: BTreeMap::new(),
     })
 }
 
@@ -255,6 +256,9 @@ impl Fcp7ParseCtx {
             parent_id: parent_bin_id.map(ToString::to_string),
             media_paths: Vec::new(),
             sequence_ids: Vec::new(),
+            label_name: None,
+            label_preset_index: None,
+            metadata: BTreeMap::new(),
             custom_metadata: BTreeMap::new(),
         });
 
@@ -1429,6 +1433,11 @@ impl Fcp7ParseCtx {
             data_levels: DataLevels::Auto,
             pixel_aspect_ratio: finfo.pixel_aspect_ratio,
             rotation_deg: None,
+            label_name: None,
+            label_preset_index: None,
+            mark_in: None,
+            mark_out: None,
+            markers: Vec::new(),
             metadata,
             custom_metadata: BTreeMap::new(),
         };
@@ -1673,6 +1682,7 @@ fn parse_marker(node: Node<'_, '_>, scope: MarkerScope) -> Option<Marker> {
         comment,
         color,
         scope,
+        ..Default::default()
     })
 }
 

@@ -4,7 +4,7 @@ use crate::model::{
 };
 use crate::time::{Rational, frames_to_timecode};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,6 +97,137 @@ impl PathRelinkRule {
     }
 }
 
+/// Controls how Final Cut Pro's single editable `Notes` field (`<note>` / `FFAnchoredCollection.metadata["notes"]`)
+/// maps to/from canonical editorial logging fields (`Description`, `Comments`, `Log Note`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FcpNoteMapping {
+    /// Map FCP `Notes` ↔ `Description` (default).
+    #[default]
+    Description,
+    /// Map FCP `Notes` ↔ `Comments`.
+    Comments,
+    /// Map FCP `Notes` ↔ `Log Note`.
+    LogNote,
+    /// Combine `Description`, `Comments`, and `Log Note` into labeled lines when exporting to FCP,
+    /// and parse labeled lines back into their respective fields when importing from FCP.
+    Combine,
+}
+
+impl FcpNoteMapping {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Description => "Description",
+            Self::Comments => "Comments",
+            Self::LogNote => "Log Note",
+            Self::Combine => "Combine (Description + Comments + Log Note)",
+        }
+    }
+
+    /// Format a `MediaAsset`'s canonical metadata into Final Cut Pro's `<note>` string.
+    pub fn format_for_fcp(self, meta: &BTreeMap<String, String>) -> Option<String> {
+        let get = |k: &str| {
+            meta.get(k)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+        };
+        match self {
+            Self::Description => get("Description").map(str::to_string),
+            Self::Comments => get("Comments").map(str::to_string),
+            Self::LogNote => get("Log Note").map(str::to_string),
+            Self::Combine => {
+                let parts: Vec<(&str, &str)> = [
+                    ("Description", get("Description")),
+                    ("Comments", get("Comments")),
+                    ("Log Note", get("Log Note")),
+                ]
+                .into_iter()
+                .filter_map(|(k, v)| v.map(|val| (k, val)))
+                .collect();
+                match parts.as_slice() {
+                    [] => None,
+                    [(_, single)] => Some((*single).to_string()),
+                    many => Some(
+                        many.iter()
+                            .map(|(k, v)| format!("{k}: {v}"))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    ),
+                }
+            }
+        }
+    }
+
+    /// Apply this mapping to an FCP-imported `MediaAsset` whose FCP `Notes` text was read into
+    /// `metadata["Description"]`.
+    pub fn apply_from_fcp(self, meta: &mut BTreeMap<String, String>) {
+        if self == Self::Description {
+            return;
+        }
+        let Some(raw) = meta.remove("Description") else {
+            return;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        match self {
+            Self::Description => {
+                meta.insert("Description".to_string(), trimmed.to_string());
+            }
+            Self::Comments => {
+                meta.entry("Comments".to_string())
+                    .or_insert_with(|| trimmed.to_string());
+            }
+            Self::LogNote => {
+                meta.entry("Log Note".to_string())
+                    .or_insert_with(|| trimmed.to_string());
+            }
+            Self::Combine => {
+                let mut matched_any = false;
+                let mut current_key: Option<&'static str> = None;
+                let mut buckets: BTreeMap<&'static str, Vec<&str>> = BTreeMap::new();
+                for line in trimmed.lines() {
+                    if let Some(rest) = line.strip_prefix("Description:") {
+                        matched_any = true;
+                        current_key = Some("Description");
+                        let v = rest.trim();
+                        if !v.is_empty() {
+                            buckets.entry("Description").or_default().push(v);
+                        }
+                    } else if let Some(rest) = line.strip_prefix("Comments:") {
+                        matched_any = true;
+                        current_key = Some("Comments");
+                        let v = rest.trim();
+                        if !v.is_empty() {
+                            buckets.entry("Comments").or_default().push(v);
+                        }
+                    } else if let Some(rest) = line.strip_prefix("Log Note:") {
+                        matched_any = true;
+                        current_key = Some("Log Note");
+                        let v = rest.trim();
+                        if !v.is_empty() {
+                            buckets.entry("Log Note").or_default().push(v);
+                        }
+                    } else if let Some(k) = current_key {
+                        buckets.entry(k).or_default().push(line);
+                    }
+                }
+                if matched_any {
+                    for (k, lines) in buckets {
+                        let val = lines.join("\n").trim().to_string();
+                        if !val.is_empty() {
+                            meta.entry(k.to_string()).or_insert(val);
+                        }
+                    }
+                } else {
+                    meta.insert("Description".to_string(), trimmed.to_string());
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConversionOptions {
     pub target_format: NleFormat,
@@ -117,6 +248,9 @@ pub struct ConversionOptions {
     /// (e.g. `43` for Premiere Pro 2025, `42` for 2024; `None` defaults to Premiere Pro 2026 / `45`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub premiere_target_version: Option<u32>,
+    /// Controls how Final Cut Pro's editable `Notes` field maps to/from `Description`, `Comments`, or `Log Note`.
+    #[serde(default)]
+    pub fcp_note_mapping: FcpNoteMapping,
 }
 
 fn default_true() -> bool {
@@ -138,6 +272,7 @@ impl Default for ConversionOptions {
             flatten_nested_and_multicam: false,
             relink_rules: Vec::new(),
             premiere_target_version: None,
+            fcp_note_mapping: FcpNoteMapping::Description,
         }
     }
 }
@@ -1340,6 +1475,11 @@ mod tests {
                 data_levels: DataLevels::Auto,
                 pixel_aspect_ratio: None,
                 rotation_deg: None,
+                label_name: None,
+                label_preset_index: None,
+                mark_in: None,
+                mark_out: None,
+                markers: Vec::new(),
                 metadata: BTreeMap::new(),
                 custom_metadata: BTreeMap::new(),
             }],
@@ -1415,6 +1555,11 @@ mod tests {
                 data_levels: DataLevels::Auto,
                 pixel_aspect_ratio: None,
                 rotation_deg: None,
+                label_name: None,
+                label_preset_index: None,
+                mark_in: None,
+                mark_out: None,
+                markers: Vec::new(),
                 metadata: BTreeMap::new(),
                 custom_metadata: BTreeMap::new(),
             }],
@@ -1475,6 +1620,11 @@ mod tests {
             data_levels: DataLevels::Auto,
             pixel_aspect_ratio: None,
             rotation_deg: None,
+            label_name: None,
+            label_preset_index: None,
+            mark_in: None,
+            mark_out: None,
+            markers: Vec::new(),
             metadata: BTreeMap::new(),
             custom_metadata: BTreeMap::new(),
         };
@@ -1539,6 +1689,11 @@ mod tests {
                 data_levels: DataLevels::Auto,
                 pixel_aspect_ratio: None,
                 rotation_deg: None,
+                label_name: None,
+                label_preset_index: None,
+                mark_in: None,
+                mark_out: None,
+                markers: Vec::new(),
                 metadata: BTreeMap::new(),
                 custom_metadata: BTreeMap::new(),
             }],
@@ -1633,6 +1788,7 @@ mod tests {
                         comment: "Insert office wide".into(),
                         color: "green".into(),
                         scope: MarkerScope::Sequence,
+                        ..Default::default()
                     }],
                     metadata: BTreeMap::new(),
                 },
@@ -1711,6 +1867,7 @@ mod tests {
                 comment: String::new(),
                 color: "blue".into(),
                 scope: MarkerScope::Clip,
+                ..Default::default()
             }],
             ..Default::default()
         };
@@ -1795,6 +1952,11 @@ mod tests {
             data_levels: DataLevels::Auto,
             pixel_aspect_ratio: None,
             rotation_deg: None,
+            label_name: None,
+            label_preset_index: None,
+            mark_in: None,
+            mark_out: None,
+            markers: Vec::new(),
             metadata: BTreeMap::new(),
             custom_metadata: BTreeMap::new(),
         };

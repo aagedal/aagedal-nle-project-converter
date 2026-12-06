@@ -222,6 +222,7 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
     }
 
     let mut seq_meta_by_id: HashMap<String, SeqMeta> = HashMap::new();
+    let mut container_to_seq_id: HashMap<String, String> = HashMap::new();
     // Maps Sm2Timeline DbId (in project.xml TimelineHandleVec) -> Sm2Sequence DbId (Sequence.id).
     let mut timeline_handle_to_seq_id: HashMap<String, String> = HashMap::new();
     // Maps MediaPoolItem DbId -> (ClipSourceKind, inner Sm2Sequence DbId) for nested timelines,
@@ -293,10 +294,19 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
                             .or_else(|| child_text(node, "MarkOutAudio"))
                             .and_then(|s| s.trim().parse::<i64>().ok())
                             .map(|v| v.saturating_sub(start_tc_frame).saturating_add(1).max(0));
-                        let fairlight = child_text(seq_el, "FieldsBlob")
-                            .and_then(|h| hex_decode(&h).ok())
-                            .and_then(|b| decode_fairlight_mixer(&b));
+                        let seq_fields_bytes =
+                            child_text(seq_el, "FieldsBlob").and_then(|h| hex_decode(&h).ok());
+                        let fairlight = seq_fields_bytes.as_deref().and_then(decode_fairlight_mixer);
                         if !seq_id.is_empty() {
+                            if let Some(ref b) = seq_fields_bytes
+                                && let Ok(fields) = decode_keyed_fields(b)
+                                && let Some((_, _, v)) =
+                                    fields.into_iter().find(|(k, _, _)| k == "SeqRef")
+                                && let Ok(cid) = decode_utf16be(&v)
+                                && !cid.is_empty()
+                            {
+                                container_to_seq_id.insert(cid, seq_id.clone());
+                            }
                             if let Some(tl_id) = node
                                 .descendants()
                                 .find(|n| n.has_tag_name("Sm2Timeline"))
@@ -564,7 +574,13 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
             .find(|n| n.has_tag_name("Sequence"))
             .and_then(|n| n.text())
             .map(|s| s.to_string())
-            .unwrap_or_else(|| root.attribute("DbId").unwrap_or("seq").to_string());
+            .unwrap_or_else(|| {
+                let container_id = root.attribute("DbId").unwrap_or("seq");
+                container_to_seq_id
+                    .get(container_id)
+                    .cloned()
+                    .unwrap_or_else(|| container_id.to_string())
+            });
         let meta = seq_meta_by_id.get(&seq_id);
         let seq_name = meta
             .map(|m| m.name.clone())
@@ -3207,10 +3223,13 @@ fn decode_effect_filters(
         if non_uniform {
             out.motion.scale_y = Some(sy_trimmed[0].value);
             out.motion.scale_y_keyframes = sy_trimmed;
-        } else if out.motion.scale_keyframes.len() > 1 && sy_trimmed.is_empty() {
-            // Unlinked animated ZoomX with static ZoomY: lock scale_y explicitly so writers
-            // don't treat `scale_y: None` as uniform animated scale.
-            let static_y = zoom_y.unwrap_or(1.0) * 100.0;
+        } else if out.motion.scale_keyframes.len() > 1 && sy_trimmed.len() <= 1 {
+            // Unlinked animated ZoomX with static/single-keyframe ZoomY: lock scale_y explicitly
+            // so writers don't treat `scale_y: None` as uniform animated scale.
+            let static_y = sy_trimmed
+                .first()
+                .map(|k| k.value)
+                .unwrap_or_else(|| zoom_y.unwrap_or(1.0) * 100.0);
             if static_y.is_finite() {
                 out.motion.scale_y = Some(static_y);
             }

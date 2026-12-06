@@ -484,7 +484,7 @@ where
         has_keyframes: bool,
     }
 
-    let mut groups: BTreeMap<String, Accum> = BTreeMap::new();
+    let mut groups: BTreeMap<(bool, String), Accum> = BTreeMap::new();
     let target_seq_ids: std::collections::HashSet<&str> =
         nle_core::collect_target_sequences(project, selected_sequence_ids)
             .into_iter()
@@ -500,7 +500,7 @@ where
                 // Non-identity Motion
                 if !clip.motion.is_identity() {
                     let key = "ae.adbe motion".to_string();
-                    let acc = groups.entry(key).or_insert_with(|| Accum {
+                    let acc = groups.entry((false, key)).or_insert_with(|| Accum {
                         match_name: "AE.ADBE Motion".to_string(),
                         display_name: "Motion (Transform)".to_string(),
                         category: EffectCategory::Transform,
@@ -520,7 +520,7 @@ where
                 // Lumetri Color
                 if !clip.lumetri_effects.is_empty() {
                     let key = "ae.adbe lumetri".to_string();
-                    let acc = groups.entry(key).or_insert_with(|| Accum {
+                    let acc = groups.entry((false, key)).or_insert_with(|| Accum {
                         match_name: "AE.ADBE Lumetri".to_string(),
                         display_name: "Lumetri Color".to_string(),
                         category: EffectCategory::Color,
@@ -548,7 +548,7 @@ where
                         eff.match_name.trim()
                     };
                     let key = raw_key.to_ascii_lowercase();
-                    let acc = groups.entry(key).or_insert_with(|| Accum {
+                    let acc = groups.entry((false, key)).or_insert_with(|| Accum {
                         match_name: raw_key.to_string(),
                         display_name: eff.display_name.clone(),
                         category: eff.category,
@@ -577,7 +577,7 @@ where
                     tr.effect_id.clone()
                 };
                 let key = match_name.trim().to_ascii_lowercase();
-                let acc = groups.entry(key).or_insert_with(|| Accum {
+                let acc = groups.entry((true, key)).or_insert_with(|| Accum {
                     match_name,
                     display_name: tr.name.clone(),
                     category: EffectCategory::Transition,
@@ -601,7 +601,18 @@ where
     let mut needs_user_review_count = 0usize;
     let mut unmapped_count = 0usize;
 
-    for (key, acc) in groups {
+    let clip_effect_keys: std::collections::HashSet<String> = groups
+        .keys()
+        .filter(|(is_tr, _)| !*is_tr)
+        .map(|(_, k)| k.clone())
+        .collect();
+
+    for ((is_tr, raw_key), acc) in groups {
+        let key = if is_tr && clip_effect_keys.contains(&raw_key) {
+            format!("transition:{raw_key}")
+        } else {
+            raw_key
+        };
         if target_format == NleFormat::NleProject {
             native_auto_count += 1;
             effects.push(DetectedEffectGroup {
@@ -623,7 +634,8 @@ where
         // For likely third-party plugins (e.g. Neat Video DeNoise, Valhalla Reverb, BCC Blur),
         // check locally installed cross-NLE plugins BEFORE generic built-in catalog fallback so
         // installed plugins aren't swallowed by generic built-in rules.
-        let installed_first = if is_likely_third_party_effect(&acc.match_name) {
+        let installed_first = if !acc.is_transition && is_likely_third_party_effect(&acc.match_name)
+        {
             let registry = get_registry();
             registry.find_target_matches(
                 project.source_format,
@@ -725,7 +737,7 @@ where
             } else {
                 let installed_matches = if !installed_first.is_empty() {
                     installed_first
-                } else {
+                } else if !acc.is_transition {
                     let registry = get_registry();
                     registry.find_target_matches(
                         project.source_format,
@@ -734,6 +746,8 @@ where
                         &acc.display_name,
                         acc.media_kind,
                     )
+                } else {
+                    Vec::new()
                 };
                 if !installed_matches.is_empty() {
                     let targets: Vec<TargetEffectOption> = installed_matches
@@ -951,27 +965,44 @@ pub fn apply_effect_decisions(
         .iter()
         .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.clone()))
         .collect();
-    let mut resolved: HashMap<String, MappingAction> = plan
-        .effects
-        .iter()
-        .map(|g| {
-            let action = decisions
-                .actions
-                .get(&g.key)
-                .or_else(|| lower_decisions.get(&g.key))
-                .cloned()
-                .unwrap_or_else(|| g.default_action.clone());
-            (g.key.clone(), action)
-        })
-        .collect();
+    let mut resolved_effects: HashMap<String, MappingAction> = HashMap::new();
+    let mut resolved_transitions: HashMap<String, MappingAction> = HashMap::new();
+    for g in &plan.effects {
+        let action = decisions
+            .actions
+            .get(&g.key)
+            .or_else(|| lower_decisions.get(&g.key))
+            .cloned()
+            .unwrap_or_else(|| g.default_action.clone());
+        if g.category == EffectCategory::Transition {
+            resolved_transitions.insert(g.key.clone(), action);
+        } else {
+            resolved_effects.insert(g.key.clone(), action);
+        }
+    }
     // Honor explicit user decisions even for entries omitted from `plan.effects`
-    // (such as direct overrides targeting standard native transitions).
+    // (such as direct overrides targeting standard native transitions), without
+    // letting a clip-effect key leak onto transitions or vice versa.
     for (k, v) in lower_decisions {
-        resolved.entry(k).or_insert(v);
+        if let Some(stripped) = k.strip_prefix("transition:") {
+            resolved_transitions
+                .entry(k.clone())
+                .or_insert_with(|| v.clone());
+            if !resolved_transitions.contains_key(stripped) {
+                resolved_transitions.insert(stripped.to_string(), v);
+            }
+        } else {
+            let in_effects = resolved_effects.contains_key(&k);
+            let in_transitions = resolved_transitions.contains_key(&k);
+            if !in_effects && !in_transitions {
+                resolved_effects.insert(k.clone(), v.clone());
+                resolved_transitions.insert(k, v);
+            }
+        }
     }
 
-    let lumetri_action = resolved.get("ae.adbe lumetri").cloned();
-    let motion_action = resolved.get("ae.adbe motion").cloned();
+    let lumetri_action = resolved_effects.get("ae.adbe lumetri").cloned();
+    let motion_action = resolved_effects.get("ae.adbe motion").cloned();
     if matches!(
         lumetri_action,
         Some(MappingAction::Skip | MappingAction::PlaceMarkerOnly)
@@ -1180,7 +1211,7 @@ pub fn apply_effect_decisions(
                     } else {
                         eff.match_name.trim().to_ascii_lowercase()
                     };
-                    let action = resolved
+                    let action = resolved_effects
                         .get(&key)
                         .cloned()
                         .unwrap_or(MappingAction::PlaceMarkerOnly);
@@ -1422,13 +1453,18 @@ pub fn apply_effect_decisions(
                 let orig_name = tr.name.clone();
                 let key = match_name.trim().to_ascii_lowercase();
                 let name_key = orig_name.trim().to_ascii_lowercase();
-                let explicit_action = resolved
-                    .get(&key)
+                let tr_key = format!("transition:{key}");
+                let tr_name_key = format!("transition:{name_key}");
+                let explicit_action = resolved_transitions
+                    .get(&tr_key)
+                    .or_else(|| resolved_transitions.get(&key))
                     .or_else(|| {
                         if name_key.is_empty() {
                             None
                         } else {
-                            resolved.get(&name_key)
+                            resolved_transitions
+                                .get(&tr_name_key)
+                                .or_else(|| resolved_transitions.get(&name_key))
                         }
                     })
                     .cloned();
@@ -3162,5 +3198,99 @@ mod tests {
         assert_eq!(plan.native_auto_count, 1);
         assert_eq!(plan.needs_user_review_count, 2);
         assert_eq!(plan.unmapped_count, 1);
+    }
+
+    #[test]
+    fn clip_effects_and_transitions_with_same_key_stay_isolated() {
+        let mut proj = Project {
+            name: "CollisionTest".into(),
+            source_format: NleFormat::CapCut,
+            sequences: vec![Sequence {
+                id: "s1".into(),
+                name: "Main".into(),
+                kind: SequenceKind::Timeline,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 100,
+                start_tc_frame: 0,
+                mark_in: None,
+                mark_out: None,
+                video_tracks: vec![Track {
+                    index: 1,
+                    name: "V1".into(),
+                    kind: TrackKind::Video,
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 0,
+                    output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
+                    clips: vec![Clip {
+                        id: "c1".into(),
+                        name: "Shot1".into(),
+                        start_frame: 0,
+                        end_frame: 100,
+                        effects: vec![EffectInstance {
+                            id: "fx1".into(),
+                            display_name: "Zoom Blur".into(),
+                            match_name: "Zoom Blur".into(),
+                            category: EffectCategory::Blur,
+                            media_kind: TrackKind::Video,
+                            enabled: true,
+                            is_intrinsic: false,
+                            is_animated: false,
+                            parameters: Vec::new(),
+                            masks: Vec::new(),
+                        }],
+                        ..Default::default()
+                    }],
+                    transitions: vec![Transition {
+                        name: "Zoom Blur".into(),
+                        effect_id: "Zoom Blur".into(),
+                        start_frame: 40,
+                        end_frame: 60,
+                        alignment: "center".into(),
+                        parameters: BTreeMap::new(),
+                    }],
+                    markers: Vec::new(),
+                }],
+                audio_tracks: Vec::new(),
+                subtitle_tracks: Vec::new(),
+                audio_buses: Vec::new(),
+                markers: Vec::new(),
+                metadata: Default::default(),
+            }],
+            ..Default::default()
+        };
+
+        let plan = analyze_project_effects(&proj, &[], NleFormat::DaVinciResolve);
+        let fx_group = plan
+            .effects
+            .iter()
+            .find(|g| g.category != EffectCategory::Transition && g.match_name == "Zoom Blur")
+            .expect("clip effect group must exist");
+        let tr_group = plan
+            .effects
+            .iter()
+            .find(|g| g.category == EffectCategory::Transition && g.match_name == "Zoom Blur")
+            .expect("transition group must exist separately from clip effect");
+        assert_ne!(fx_group.key, tr_group.key);
+
+        let mut decisions = UserEffectDecisions::default();
+        decisions
+            .actions
+            .insert(fx_group.key.clone(), MappingAction::Skip);
+        decisions
+            .actions
+            .insert(tr_group.key.clone(), MappingAction::NativeConvert);
+
+        apply_effect_decisions(&mut proj, &plan, &decisions, false);
+        assert!(proj.sequences[0].video_tracks[0].clips[0].effects.is_empty());
+        assert_eq!(proj.sequences[0].video_tracks[0].transitions.len(), 1);
     }
 }

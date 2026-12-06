@@ -284,10 +284,28 @@ pub(crate) fn compile_draft_with_context(
         if let Some(fps_spec) = &ann.fps_override {
             match fps_spec.resolve() {
                 Ok(Some(r)) => {
+                    let old_fps = rec.asset.frame_rate;
                     rec.asset.frame_rate = r;
                     if rec.entry.duration_sec > 0.0 {
                         rec.asset.duration_frames =
                             (rec.entry.duration_sec * r.as_f64()).round().max(1.0) as i64;
+                    }
+                    if let Some(ref tc_str) = rec.entry.start_tc {
+                        if let Some(f) = timecode_to_frames(tc_str, r) {
+                            rec.asset.source_tc_frame = f;
+                            rec.asset.source_tc_string = frames_to_timecode(f, r);
+                            rec.entry.start_tc_frame = f;
+                        } else if rec.asset.source_tc_frame > 0 {
+                            let rescaled = convert_frames(rec.asset.source_tc_frame, old_fps, r);
+                            rec.asset.source_tc_frame = rescaled;
+                            rec.asset.source_tc_string = frames_to_timecode(rescaled, r);
+                            rec.entry.start_tc_frame = rescaled;
+                        }
+                    } else if rec.asset.source_tc_frame > 0 {
+                        let rescaled = convert_frames(rec.asset.source_tc_frame, old_fps, r);
+                        rec.asset.source_tc_frame = rescaled;
+                        rec.asset.source_tc_string = frames_to_timecode(rescaled, r);
+                        rec.entry.start_tc_frame = rescaled;
                     }
                 }
                 Ok(None) => {}
@@ -426,12 +444,25 @@ pub(crate) fn compile_draft_with_context(
     }
 
     // 3. Compile Compounds
+    let explicit_cp_ids: BTreeSet<&str> = spec
+        .compounds
+        .iter()
+        .filter_map(|c| c.id.as_deref())
+        .collect();
+    let mut next_auto_cp = 1usize;
     for (cp_idx, cp_spec) in spec.compounds.iter().enumerate() {
         let diag_prefix = format!("compounds[{cp_idx}]");
-        let cp_id = cp_spec
-            .id
-            .clone()
-            .unwrap_or_else(|| format!("compound-{}", cp_idx + 1));
+        let cp_id = if let Some(explicit) = &cp_spec.id {
+            explicit.clone()
+        } else {
+            loop {
+                let cand = format!("compound-{next_auto_cp}");
+                next_auto_cp += 1;
+                if !containers.contains_key(&cand) && !explicit_cp_ids.contains(cand.as_str()) {
+                    break cand;
+                }
+            }
+        };
         if containers.contains_key(&cp_id) {
             diags.push(Diagnostic::error(
                 "DUPLICATE_COMPOUND_ID",
@@ -492,12 +523,25 @@ pub(crate) fn compile_draft_with_context(
         .chain(containers.keys().cloned())
         .collect();
 
+    let explicit_seq_ids: BTreeSet<&str> = spec
+        .sequences
+        .iter()
+        .filter_map(|s| s.id.as_deref())
+        .collect();
+    let mut next_auto_seq = 1usize;
     for (seq_idx, seq_spec) in spec.sequences.iter().enumerate() {
         let diag_prefix = format!("sequences[{seq_idx}]");
-        let seq_id = seq_spec
-            .id
-            .clone()
-            .unwrap_or_else(|| format!("seq-{}", seq_idx + 1));
+        let seq_id = if let Some(explicit) = &seq_spec.id {
+            explicit.clone()
+        } else {
+            loop {
+                let cand = format!("seq-{next_auto_seq}");
+                next_auto_seq += 1;
+                if !seen_seq_ids.contains(&cand) && !explicit_seq_ids.contains(cand.as_str()) {
+                    break cand;
+                }
+            }
+        };
         if !seen_seq_ids.insert(seq_id.clone()) {
             diags.push(Diagnostic::error(
                 "DUPLICATE_SEQUENCE_ID",
@@ -1884,6 +1928,11 @@ fn compile_spine_clip(
             .audio_angle
             .as_deref()
             .or(container.default_audio_angle.as_deref());
+        if let Some(aa) = default_audio_pref
+            && !aa.eq_ignore_ascii_case("follow_video")
+        {
+            validate_multicam_angle(container, aa, false, &format!("{item_path}.audio_angle"), diags);
+        }
         let audio_follows_video = default_audio_pref
             .is_some_and(|a| a.eq_ignore_ascii_case("follow_video"))
             || pts.iter().any(|p| p.audio_angle.is_some());
@@ -1892,8 +1941,16 @@ fn compile_spine_clip(
             let chosen = default_audio_pref
                 .map(str::to_string)
                 .or_else(|| container.audio_angles.first().cloned());
-            if let Some(ref aa) = chosen {
-                validate_multicam_angle(container, aa, false, &format!("{item_path}.audio_angle"), diags);
+            if default_audio_pref.is_none()
+                && let Some(ref aa) = chosen
+            {
+                validate_multicam_angle(
+                    container,
+                    aa,
+                    false,
+                    &format!("{item_path}.audio_angle"),
+                    diags,
+                );
             }
             chosen
         } else {
@@ -1965,6 +2022,7 @@ fn compile_spine_clip(
         }
 
         let mut seg_tl_cursor = start_frame;
+        let mut audio_transition_frame = start_frame;
         let first_v_seg_idx = video_tracks_map.get(&1).map_or(0, |t| t.clips.len());
         let first_a_seg_idx = audio_tracks_map.get(&1).map_or(0, |t| t.clips.len());
         let shared_link = if include_video && include_audio && !audio_follows_video {
@@ -2056,6 +2114,7 @@ fn compile_spine_clip(
                     src_fps,
                     seq_fps,
                     speed_abs,
+                    reversed,
                     sc.audio_in_offset.as_ref().filter(|_| seg_idx == 0),
                     sc.audio_out_offset
                         .as_ref()
@@ -2064,6 +2123,9 @@ fn compile_spine_clip(
                     options.clamp,
                     diags,
                 );
+                if seg_idx == 0 {
+                    audio_transition_frame = a_start;
+                }
                 let mut aclip = make_source_clip(
                     format!("{seq_id}-a-{}", *clip_uid),
                     &source,
@@ -2114,7 +2176,6 @@ fn compile_spine_clip(
         }
 
         // Emit single continuous audio clip when audio is locked to a master angle
-        let mut audio_transition_frame = start_frame;
         if include_audio && !audio_follows_video {
             let (a_start, a_end, a_src_in, a_src_out) = apply_jl_cut_offsets(
                 start_frame,
@@ -2125,6 +2186,7 @@ fn compile_spine_clip(
                 src_fps,
                 seq_fps,
                 speed_abs,
+                reversed,
                 sc.audio_in_offset.as_ref(),
                 sc.audio_out_offset.as_ref(),
                 item_path,
@@ -2346,6 +2408,7 @@ fn compile_spine_clip(
             src_fps,
             seq_fps,
             speed_abs,
+            reversed,
             sc.audio_in_offset.as_ref(),
             sc.audio_out_offset.as_ref(),
             item_path,
@@ -2881,14 +2944,19 @@ fn compile_audio_track_clip(
         && containers[cid].kind == SequenceKind::MulticamClip
     {
         let container = &containers[cid];
-        let ang = ac
-            .audio_angle
-            .clone()
-            .or_else(|| container.default_audio_angle.clone())
-            .or_else(|| container.audio_angles.first().cloned());
-        if let Some(ref a) = ang
-            && !a.eq_ignore_ascii_case("follow_video")
-        {
+        let inherited_default = container
+            .default_audio_angle
+            .as_deref()
+            .filter(|a| !a.eq_ignore_ascii_case("follow_video"))
+            .map(str::to_string);
+        let ang = match ac.audio_angle.as_deref() {
+            Some(a) if a.eq_ignore_ascii_case("follow_video") => {
+                container.audio_angles.first().cloned()
+            }
+            Some(a) => Some(a.to_string()),
+            None => inherited_default.or_else(|| container.audio_angles.first().cloned()),
+        };
+        if let Some(ref a) = ang {
             validate_multicam_angle(container, a, false, &format!("{c_path}.audio_angle"), diags);
         }
         ang
@@ -3369,6 +3437,7 @@ fn apply_jl_cut_offsets(
     src_fps: Rational,
     seq_fps: Rational,
     speed_abs: f64,
+    reversed: bool,
     in_off: Option<&TimeValue>,
     out_off: Option<&TimeValue>,
     item_path: &str,
@@ -3387,39 +3456,78 @@ fn apply_jl_cut_offsets(
                 let delta_src =
                     (convert_frames(delta_seq, seq_fps, src_fps) as f64 * eff_speed).round() as i64;
                 let mut new_start = v_start + delta_seq;
-                let mut new_in = v_src_in + delta_src;
-                if new_start < 0 {
-                    let shift = -new_start;
-                    new_start = 0;
-                    new_in +=
-                        (convert_frames(shift, seq_fps, src_fps) as f64 * eff_speed).round() as i64;
-                }
-                if new_in < 0 {
-                    let msg = format!(
-                        "J-cut audio_in_offset exceeds available source head handle ({v_src_in}f)"
-                    );
-                    if clamp {
-                        diags.push(Diagnostic::warning(
-                            "JL_CUT_CLAMPED",
-                            Some(format!("{item_path}.audio_in_offset")),
-                            msg,
-                        ));
-                        let clamped_delta_seq =
-                            -((convert_frames(v_src_in, src_fps, seq_fps) as f64) / eff_speed)
-                                .round() as i64;
-                        new_start = (v_start + clamped_delta_seq).max(0);
-                        new_in = 0;
-                    } else {
-                        diags.push(Diagnostic::error(
-                            "INSUFFICIENT_HANDLE",
-                            Some(format!("{item_path}.audio_in_offset")),
-                            msg,
-                        ));
-                        return (v_start, v_end, v_src_in, v_src_out);
+                if !reversed {
+                    let mut new_in = v_src_in + delta_src;
+                    if new_start < 0 {
+                        let shift = -new_start;
+                        new_start = 0;
+                        new_in += (convert_frames(shift, seq_fps, src_fps) as f64 * eff_speed)
+                            .round() as i64;
                     }
+                    if new_in < 0 {
+                        let msg = format!(
+                            "J-cut audio_in_offset exceeds available source head handle ({v_src_in}f)"
+                        );
+                        if clamp {
+                            diags.push(Diagnostic::warning(
+                                "JL_CUT_CLAMPED",
+                                Some(format!("{item_path}.audio_in_offset")),
+                                msg,
+                            ));
+                            let clamped_delta_seq =
+                                -((convert_frames(v_src_in, src_fps, seq_fps) as f64) / eff_speed)
+                                    .round() as i64;
+                            new_start = (v_start + clamped_delta_seq).max(0);
+                            new_in = 0;
+                        } else {
+                            diags.push(Diagnostic::error(
+                                "INSUFFICIENT_HANDLE",
+                                Some(format!("{item_path}.audio_in_offset")),
+                                msg,
+                            ));
+                            return (v_start, v_end, v_src_in, v_src_out);
+                        }
+                    }
+                    a_start = new_start;
+                    a_in = new_in;
+                } else {
+                    // Reversed playback runs backward from `v_src_out` down to `v_src_in`:
+                    // head handle is above `v_src_out` up to `src_dur`.
+                    let mut new_out = v_src_out - delta_src;
+                    if new_start < 0 {
+                        let shift = -new_start;
+                        new_start = 0;
+                        new_out -= (convert_frames(shift, seq_fps, src_fps) as f64 * eff_speed)
+                            .round() as i64;
+                    }
+                    if new_out > src_dur {
+                        let avail = (src_dur - v_src_out).max(0);
+                        let msg = format!(
+                            "J-cut audio_in_offset exceeds available reversed source head handle ({avail}f remaining)"
+                        );
+                        if clamp {
+                            diags.push(Diagnostic::warning(
+                                "JL_CUT_CLAMPED",
+                                Some(format!("{item_path}.audio_in_offset")),
+                                msg,
+                            ));
+                            let clamped_delta_seq =
+                                -((convert_frames(avail, src_fps, seq_fps) as f64) / eff_speed)
+                                    .round() as i64;
+                            new_start = (v_start + clamped_delta_seq).max(0);
+                            new_out = src_dur;
+                        } else {
+                            diags.push(Diagnostic::error(
+                                "INSUFFICIENT_HANDLE",
+                                Some(format!("{item_path}.audio_in_offset")),
+                                msg,
+                            ));
+                            return (v_start, v_end, v_src_in, v_src_out);
+                        }
+                    }
+                    a_start = new_start;
+                    a_out = new_out;
                 }
-                a_start = new_start;
-                a_in = new_in;
             }
             Err(e) => diags.push(Diagnostic::error(
                 "INVALID_TIME",
@@ -3435,35 +3543,66 @@ fn apply_jl_cut_offsets(
                 let delta_src =
                     (convert_frames(delta_seq, seq_fps, src_fps) as f64 * eff_speed).round() as i64;
                 let mut new_end = v_end + delta_seq;
-                let mut new_out = v_src_out + delta_src;
-                if new_out > src_dur {
-                    let msg = format!(
-                        "L-cut audio_out_offset exceeds available source tail handle ({}f remaining)",
-                        src_dur - v_src_out
-                    );
-                    if clamp {
-                        diags.push(Diagnostic::warning(
-                            "JL_CUT_CLAMPED",
-                            Some(format!("{item_path}.audio_out_offset")),
-                            msg,
-                        ));
-                        let clamped_delta_seq =
-                            ((convert_frames(src_dur - v_src_out, src_fps, seq_fps) as f64)
-                                / eff_speed)
-                                .round() as i64;
-                        new_end = v_end + clamped_delta_seq;
-                        new_out = src_dur;
-                    } else {
-                        diags.push(Diagnostic::error(
-                            "INSUFFICIENT_HANDLE",
-                            Some(format!("{item_path}.audio_out_offset")),
-                            msg,
-                        ));
-                        return (a_start, v_end, a_in, v_src_out);
+                if !reversed {
+                    let mut new_out = v_src_out + delta_src;
+                    if new_out > src_dur {
+                        let msg = format!(
+                            "L-cut audio_out_offset exceeds available source tail handle ({}f remaining)",
+                            src_dur - v_src_out
+                        );
+                        if clamp {
+                            diags.push(Diagnostic::warning(
+                                "JL_CUT_CLAMPED",
+                                Some(format!("{item_path}.audio_out_offset")),
+                                msg,
+                            ));
+                            let clamped_delta_seq =
+                                ((convert_frames(src_dur - v_src_out, src_fps, seq_fps) as f64)
+                                    / eff_speed)
+                                    .round() as i64;
+                            new_end = v_end + clamped_delta_seq;
+                            new_out = src_dur;
+                        } else {
+                            diags.push(Diagnostic::error(
+                                "INSUFFICIENT_HANDLE",
+                                Some(format!("{item_path}.audio_out_offset")),
+                                msg,
+                            ));
+                            return (a_start, v_end, a_in, v_src_out);
+                        }
                     }
+                    a_end = new_end;
+                    a_out = new_out;
+                } else {
+                    // Reversed tail handle extends downward from `v_src_in` toward `0`.
+                    let mut new_in = v_src_in - delta_src;
+                    if new_in < 0 {
+                        let msg = format!(
+                            "L-cut audio_out_offset exceeds available reversed source tail handle ({v_src_in}f)"
+                        );
+                        if clamp {
+                            diags.push(Diagnostic::warning(
+                                "JL_CUT_CLAMPED",
+                                Some(format!("{item_path}.audio_out_offset")),
+                                msg,
+                            ));
+                            let clamped_delta_seq =
+                                ((convert_frames(v_src_in, src_fps, seq_fps) as f64) / eff_speed)
+                                    .round() as i64;
+                            new_end = v_end + clamped_delta_seq;
+                            new_in = 0;
+                        } else {
+                            diags.push(Diagnostic::error(
+                                "INSUFFICIENT_HANDLE",
+                                Some(format!("{item_path}.audio_out_offset")),
+                                msg,
+                            ));
+                            return (a_start, v_end, v_src_in, a_out);
+                        }
+                    }
+                    a_end = new_end;
+                    a_in = new_in;
                 }
-                a_end = new_end;
-                a_out = new_out;
             }
             Err(e) => diags.push(Diagnostic::error(
                 "INVALID_TIME",
@@ -4567,5 +4706,50 @@ mod unit_tests {
         assert_eq!(l_clips[1].start_frame, 120);
         assert_eq!(l_clips[1].source_in_frame, 0);
         assert_eq!(l_clips[1].source_out_frame, 80);
+    }
+
+    #[test]
+    fn apply_jl_cut_offsets_adjusts_reversed_head_and_tail_handles() {
+        let mut diags = Vec::new();
+        // 20s (500f) clip @ 25fps, reversed, using [0..250] on timeline [100..350].
+        // J-cut -1.0s (-25f) must extend source_out_frame from 250 -> 275 (not fail on source_in=0).
+        let (a_start, a_end, a_in, a_out) = apply_jl_cut_offsets(
+            100,
+            350,
+            0,
+            250,
+            500,
+            Rational::FPS_25,
+            Rational::FPS_25,
+            1.0,
+            true,
+            Some(&TimeValue::Seconds(-1.0)),
+            None,
+            "seq.spine[0]",
+            false,
+            &mut diags,
+        );
+        assert!(diags.is_empty(), "expected no errors, got {diags:?}");
+        assert_eq!((a_start, a_end, a_in, a_out), (75, 350, 0, 275));
+
+        // L-cut +1.0s (+25f) on reversed [125..375] must extend source_in_frame from 125 -> 100.
+        let (l_start, l_end, l_in, l_out) = apply_jl_cut_offsets(
+            100,
+            350,
+            125,
+            375,
+            500,
+            Rational::FPS_25,
+            Rational::FPS_25,
+            1.0,
+            true,
+            None,
+            Some(&TimeValue::Seconds(1.0)),
+            "seq.spine[0]",
+            false,
+            &mut diags,
+        );
+        assert!(diags.is_empty(), "expected no errors, got {diags:?}");
+        assert_eq!((l_start, l_end, l_in, l_out), (100, 375, 100, 375));
     }
 }

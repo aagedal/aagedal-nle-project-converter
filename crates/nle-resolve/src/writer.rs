@@ -492,7 +492,31 @@ pub fn write_drp_file(
                         kind: TitleKind::Basic,
                         style: Default::default(),
                     });
-                    let use_basic_rich = title.kind == TitleKind::Basic
+                    let lumetri_slice: &[nle_core::LumetriData] = if options.include_lumetri_grades
+                    {
+                        &clip.lumetri_effects
+                    } else {
+                        &[]
+                    };
+                    let enable_stabilization = clip.effects.iter().any(|e| {
+                        e.enabled
+                            && (e.category == nle_core::EffectCategory::Stabilization
+                                || e.match_name
+                                    .to_ascii_lowercase()
+                                    .contains("subspacestabilizer")
+                                || e.match_name.to_ascii_lowercase().contains("stabiliz"))
+                    });
+                    let grade_and_fx_body = build_grade_and_effects_body(
+                        lumetri_slice,
+                        &clip.effects,
+                        enable_stabilization,
+                        0,
+                        seq_fps,
+                        seq.width,
+                        seq.height,
+                    );
+                    let use_basic_rich = grade_and_fx_body.is_none()
+                        && title.kind == TitleKind::Basic
                         && title.style.alignment == nle_core::TextAlignment::Center
                         && title.style.position_x.is_none()
                         && title.style.position_y.is_none()
@@ -602,6 +626,18 @@ pub fn write_drp_file(
                             "EffectFiltersBA",
                             motion_hex.as_deref().unwrap_or(""),
                         );
+                        if let Some(body) = grade_and_fx_body {
+                            let ver_table = build_version_table_xml(&body);
+                            node = replace_or_insert_block(
+                                &node,
+                                "pLmVerTable",
+                                &ver_table,
+                                "</Sm2TiVideoClip>",
+                            );
+                            if !lumetri_slice.is_empty() {
+                                total_grades += 1;
+                            }
+                        }
                         if !clip.enabled {
                             let base_flags: u32 = extract_tag_inner(&node, "Flags")
                                 .and_then(|s| s.trim().parse().ok())

@@ -116,7 +116,7 @@ pub fn write_kdenlive_file(
         .metadata
         .get("pixel_aspect_ratio")
         .and_then(|s| s.parse::<f64>().ok())
-        .filter(|&v| v.is_finite() && v > 0.0);
+        .filter(|&v| v.is_finite() && (0.05..=20.0).contains(&v));
 
     let root_dir_str = output_path
         .parent()
@@ -163,6 +163,7 @@ pub fn write_kdenlive_file(
         fps: Rational,
         duration_frames: i64,
         audio_channels: u32,
+        audio_stream_channels: Vec<u32>,
         audio_sample_rate: u32,
         media_kind: MediaKind,
         folder_id: String,
@@ -257,6 +258,7 @@ pub fn write_kdenlive_file(
             },
             duration_frames: asset.duration_frames.max(250),
             audio_channels: asset.audio_channels,
+            audio_stream_channels: asset.audio_stream_channels.clone(),
             audio_sample_rate: if asset.audio_sample_rate > 0 {
                 asset.audio_sample_rate
             } else {
@@ -350,6 +352,7 @@ pub fn write_kdenlive_file(
                     } else {
                         2
                     },
+                    audio_stream_channels: Vec::new(),
                     audio_sample_rate: 48_000,
                     media_kind: clip.media_kind,
                     folder_id,
@@ -382,8 +385,8 @@ pub fn write_kdenlive_file(
     // <profile>
     let (sar_n, sar_d) = ratio_from_par(profile_par.unwrap_or(1.0));
     let (dar_n, dar_d) = reduced_ratio(
-        (profile_w as i64) * sar_n,
-        (profile_h as i64) * sar_d,
+        (profile_w as i64).saturating_mul(sar_n),
+        (profile_h as i64).saturating_mul(sar_d),
     );
     let colorspace_num = match project
         .color_config
@@ -410,7 +413,10 @@ pub fn write_kdenlive_file(
         .max()
         .unwrap_or(250)
         .max(250);
-    let black_out = format_mlt_clock(max_dur_frames + (profile_fps.as_f64().round() as i64 * 300), profile_fps);
+    let black_out = format_mlt_clock(
+        max_dur_frames.saturating_add((profile_fps.as_f64().round() as i64).saturating_mul(300)),
+        profile_fps,
+    );
     xml.push_str(&format!(
         " <producer id=\"producer0\" in=\"00:00:00.000\" out=\"{black_out}\">\n\
          \x20 <property name=\"length\">2147483647</property>\n\
@@ -1279,14 +1285,14 @@ pub fn write_kdenlive_file(
 
     // ── Emit Master Bin Chains for main_bin ──────────────────────────────────
     for b in &bin_assets {
-        let out_clock = format_mlt_clock((b.duration_frames - 1).max(0), b.fps);
+        let prof_dur = nle_core::convert_frames(b.duration_frames, b.fps, profile_fps).max(1);
+        let out_clock = format_mlt_clock(prof_dur.saturating_sub(1), profile_fps);
         xml.push_str(&format!(
             " <chain id=\"{}\" out=\"{out_clock}\">\n",
             b.chain_id
         ));
         xml.push_str(&format!(
-            "  <property name=\"length\">{}</property>\n",
-            b.duration_frames
+            "  <property name=\"length\">{prof_dur}</property>\n",
         ));
         xml.push_str("  <property name=\"eof\">pause</property>\n");
         xml.push_str(&format!(
@@ -1392,7 +1398,7 @@ pub fn write_kdenlive_file(
             b.height,
             b.audio_channels,
             b.audio_sample_rate,
-            &[],
+            &b.audio_stream_channels,
         );
         xml.push_str(" </chain>\n");
     }
@@ -1478,7 +1484,8 @@ pub fn write_kdenlive_file(
         ));
     }
     for b in &bin_assets {
-        let out_clock = format_mlt_clock((b.duration_frames - 1).max(0), b.fps);
+        let prof_dur = nle_core::convert_frames(b.duration_frames, b.fps, profile_fps).max(1);
+        let out_clock = format_mlt_clock(prof_dur.saturating_sub(1), profile_fps);
         xml.push_str(&format!(
             "  <entry in=\"00:00:00.000\" out=\"{out_clock}\" producer=\"{}\"/>\n",
             b.chain_id
@@ -1748,6 +1755,39 @@ fn emit_timewarp_producer(
         xml.push_str("  <property name=\"vstream\">0</property>\n");
         xml.push_str("  <property name=\"set.test_audio\">1</property>\n");
         xml.push_str("  <property name=\"set.test_image\">1</property>\n");
+    }
+    if let Some(a) = matched_asset {
+        if a.width > 0 && a.height > 0 {
+            xml.push_str(&format!(
+                "  <property name=\"meta.media.width\">{}</property>\n",
+                a.width
+            ));
+            xml.push_str(&format!(
+                "  <property name=\"meta.media.height\">{}</property>\n",
+                a.height
+            ));
+        }
+        xml.push_str(&format!(
+            "  <property name=\"meta.media.frame_rate_num\">{}</property>\n",
+            a.frame_rate.num
+        ));
+        xml.push_str(&format!(
+            "  <property name=\"meta.media.frame_rate_den\">{}</property>\n",
+            a.frame_rate.den
+        ));
+        emit_stream_meta_props(
+            xml,
+            a.media_kind,
+            a.width,
+            a.height,
+            a.audio_channels.max(audio_channel),
+            if a.audio_sample_rate > 0 {
+                a.audio_sample_rate
+            } else {
+                48_000
+            },
+            &a.audio_stream_channels,
+        );
     }
     xml.push_str(" </producer>\n");
 }

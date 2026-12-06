@@ -200,6 +200,7 @@ pub fn read_avid_project(path: &Path) -> NleResult<Project> {
         sequences: Vec::new(),
         metadata,
         custom_metadata_schema: BTreeMap::new(),
+        custom_metadata_types: BTreeMap::new(),
     };
 
     let mut global_media_by_id: HashMap<String, usize> = HashMap::new();
@@ -289,6 +290,9 @@ pub fn read_avid_project(path: &Path) -> NleResult<Project> {
             parent_id: staged.parent_id,
             media_paths: bin_media_paths,
             sequence_ids: bin_seq_ids,
+            label_name: None,
+            label_preset_index: None,
+            metadata: BTreeMap::new(),
             custom_metadata: BTreeMap::new(),
         });
     }
@@ -328,12 +332,16 @@ pub fn parse_avb_bytes(data: &[u8], bin_name: &str) -> NleResult<Project> {
             parent_id: None,
             media_paths,
             sequence_ids: seq_ids,
+            label_name: None,
+            label_preset_index: None,
+            metadata: BTreeMap::new(),
             custom_metadata: BTreeMap::new(),
         }],
         media_assets: parsed.media_assets,
         sequences: parsed.sequences,
         metadata,
         custom_metadata_schema: BTreeMap::new(),
+        custom_metadata_types: BTreeMap::new(),
     })
 }
 
@@ -359,6 +367,9 @@ fn ensure_folder_bins(
                 parent_id: parent.clone(),
                 media_paths: Vec::new(),
                 sequence_ids: Vec::new(),
+                label_name: None,
+                label_preset_index: None,
+                metadata: BTreeMap::new(),
                 custom_metadata: BTreeMap::new(),
             });
             folder_bin_ids.insert(accum.clone(), id.clone());
@@ -845,6 +856,11 @@ fn resolve_master_clip_asset(
         data_levels: nle_core::DataLevels::Auto,
         pixel_aspect_ratio: None,
         rotation_deg: None,
+        label_name: None,
+        label_preset_index: None,
+        mark_in: None,
+        mark_out: None,
+        markers: Vec::new(),
         metadata: BTreeMap::new(),
         custom_metadata: BTreeMap::new(),
     }

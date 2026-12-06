@@ -19,7 +19,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
-use nle_core::{EffectCategory, NleFormat};
+use nle_core::{EffectCategory, FcpNoteMapping, NleFormat};
 use nle_effects::{
     CrossNlePluginSummary, CustomMappingRule, InstalledPluginRegistry, KnownNleItem, MappingAction,
     builtin_effect_catalog_ref, known_items_for_nle,
@@ -315,6 +315,24 @@ impl SelectItem for PolicyOption {
     }
 }
 
+#[derive(Clone)]
+struct FcpNoteMappingOption {
+    mapping: FcpNoteMapping,
+    label: &'static str,
+}
+
+impl SelectItem for FcpNoteMappingOption {
+    type Value = FcpNoteMapping;
+
+    fn title(&self) -> SharedString {
+        SharedString::from(self.label)
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.mapping
+    }
+}
+
 fn target_options() -> Vec<TargetOption> {
     SUPPORTED_TARGETS
         .iter()
@@ -327,6 +345,21 @@ fn policy_options() -> Vec<PolicyOption> {
         .iter()
         .map(|&(policy, label)| PolicyOption { policy, label })
         .collect()
+}
+
+fn fcp_note_mapping_options() -> Vec<FcpNoteMappingOption> {
+    [
+        FcpNoteMapping::Description,
+        FcpNoteMapping::Comments,
+        FcpNoteMapping::LogNote,
+        FcpNoteMapping::Combine,
+    ]
+    .into_iter()
+    .map(|mapping| FcpNoteMappingOption {
+        mapping,
+        label: mapping.display_name(),
+    })
+    .collect()
 }
 
 pub struct SettingsView {
@@ -345,6 +378,7 @@ pub struct SettingsView {
 
     default_target_select: Entity<SelectState<Vec<TargetOption>>>,
     default_policy_select: Entity<SelectState<Vec<PolicyOption>>>,
+    fcp_note_mapping_select: Entity<SelectState<Vec<FcpNoteMappingOption>>>,
     relink_from_input: Entity<InputState>,
     relink_to_input: Entity<InputState>,
 
@@ -396,6 +430,20 @@ impl SettingsView {
             SelectState::new(
                 policy_items,
                 Some(IndexPath::default().row(policy_row)),
+                window,
+                cx,
+            )
+        });
+
+        let fcp_note_items = fcp_note_mapping_options();
+        let fcp_note_row = fcp_note_items
+            .iter()
+            .position(|o| o.mapping == initial.default_fcp_note_mapping)
+            .unwrap_or(0);
+        let fcp_note_mapping_select = cx.new(|cx| {
+            SelectState::new(
+                fcp_note_items,
+                Some(IndexPath::default().row(fcp_note_row)),
                 window,
                 cx,
             )
@@ -535,6 +583,16 @@ impl SettingsView {
             },
         );
 
+        let fcp_note_sub = cx.subscribe_in(
+            &fcp_note_mapping_select,
+            window,
+            |this, _, event: &SelectEvent<Vec<FcpNoteMappingOption>>, _, cx| {
+                if let SelectEvent::Confirm(Some(mapping)) = event {
+                    this.mutate_settings(cx, |s| s.default_fcp_note_mapping = *mapping);
+                }
+            },
+        );
+
         let from_sub = cx.subscribe_in(
             &relink_from_input,
             window,
@@ -580,6 +638,7 @@ impl SettingsView {
             save_seq: 0,
             default_target_select,
             default_policy_select,
+            fcp_note_mapping_select,
             relink_from_input,
             relink_to_input,
             map_source_nle: NleFormat::PremierePro,
@@ -599,6 +658,7 @@ impl SettingsView {
             _subscriptions: vec![
                 target_sub,
                 policy_sub,
+                fcp_note_sub,
                 from_sub,
                 to_sub,
                 map_source_sub,
@@ -737,6 +797,9 @@ impl SettingsView {
         });
         self.default_policy_select.update(cx, |state, cx| {
             state.set_selected_value(&defaults.default_effect_policy, window, cx);
+        });
+        self.fcp_note_mapping_select.update(cx, |state, cx| {
+            state.set_selected_value(&defaults.default_fcp_note_mapping, window, cx);
         });
         self.relink_from_input.update(cx, |state, cx| {
             state.set_value("", window, cx);
@@ -1023,6 +1086,13 @@ impl SettingsView {
                         let val = *checked;
                         this.mutate_settings(cx, |s| s.default_extract_bundle_media = val);
                     })),
+            ))
+            .child(self.render_setting_row(
+                "Final Cut Pro Notes Mapping",
+                "Choose which editorial logging field maps to/from Final Cut Pro's single editable Notes field.",
+                div()
+                    .w(px(290.))
+                    .child(Select::new(&self.fcp_note_mapping_select)),
             )),
         )
     }

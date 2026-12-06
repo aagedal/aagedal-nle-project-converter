@@ -1069,6 +1069,7 @@ pub fn apply_effect_decisions(
                                 ),
                                 color: "Yellow".to_string(),
                                 scope: MarkerScope::Sequence,
+                                ..Default::default()
                             });
                             summary.markers_injected += 1;
                         }
@@ -1091,6 +1092,7 @@ pub fn apply_effect_decisions(
                                 ),
                                 color: "Purple".to_string(),
                                 scope: MarkerScope::Sequence,
+                                ..Default::default()
                             });
                             summary.markers_injected += 1;
                         }
@@ -1120,6 +1122,7 @@ pub fn apply_effect_decisions(
                                 ),
                                 color: "Yellow".to_string(),
                                 scope: MarkerScope::Sequence,
+                                ..Default::default()
                             });
                             summary.markers_injected += 1;
                         }
@@ -1141,6 +1144,7 @@ pub fn apply_effect_decisions(
                                 ),
                                 color: "Purple".to_string(),
                                 scope: MarkerScope::Sequence,
+                                ..Default::default()
                             });
                             summary.markers_injected += 1;
                         }
@@ -1204,6 +1208,7 @@ pub fn apply_effect_decisions(
                                         ),
                                         color: "Orange".to_string(),
                                         scope: MarkerScope::Sequence,
+                                        ..Default::default()
                                     });
                                     summary.markers_injected += 1;
                                 }
@@ -1287,6 +1292,7 @@ pub fn apply_effect_decisions(
                                         comment,
                                         color: "Cyan".to_string(),
                                         scope: MarkerScope::Sequence,
+                                        ..Default::default()
                                     });
                                     summary.markers_injected += 1;
                                 }
@@ -1334,6 +1340,7 @@ pub fn apply_effect_decisions(
                                         comment,
                                         color: "Purple".to_string(),
                                         scope: MarkerScope::Sequence,
+                                        ..Default::default()
                                     });
                                     summary.markers_injected += 1;
                                 }
@@ -1375,6 +1382,7 @@ pub fn apply_effect_decisions(
                                     comment,
                                     color: "Red".to_string(),
                                     scope: MarkerScope::Sequence,
+                                    ..Default::default()
                                 });
                                 summary.markers_injected += 1;
                             }
@@ -1443,6 +1451,7 @@ pub fn apply_effect_decisions(
                                     ),
                                     color: "Orange".to_string(),
                                     scope: MarkerScope::Sequence,
+                                    ..Default::default()
                                 });
                                 summary.markers_injected += 1;
                             }
@@ -1526,6 +1535,7 @@ pub fn apply_effect_decisions(
                                 ),
                                 color: "Purple".to_string(),
                                 scope: MarkerScope::Sequence,
+                                ..Default::default()
                             });
                             summary.markers_injected += 1;
                         }
@@ -1559,6 +1569,7 @@ pub fn apply_effect_decisions(
                                 ),
                                 color: "Red".to_string(),
                                 scope: MarkerScope::Sequence,
+                                ..Default::default()
                             });
                             summary.markers_injected += 1;
                         }

@@ -13,8 +13,9 @@ use crate::binary::{
 use crate::grade::{build_grade_and_effects_body, build_version_table_xml};
 use crate::state::{
     append_lockable_blobs, build_sequence_setup_blob, clip_item_lockable_blob_xml,
-    configure_project_color_blob, media_metadata_lockable_blob_xml, patch_project_setup_defaults,
-    premiere_label_to_resolve_color, sequence_lockable_blob_xml,
+    configure_project_color_blob, label_preset_to_resolve_folder_color,
+    media_metadata_lockable_blob_xml, mp_item_lockable_blob_xml,
+    patch_project_setup_defaults, premiere_label_to_resolve_color, sequence_lockable_blob_xml,
 };
 use crate::timemap::{
     STILL_SOURCE_IN, build_freeze_timemap, build_media_timemap, build_speed_ramp_timemap,
@@ -76,7 +77,9 @@ pub fn write_drp_file(
     let project = project_cow.as_ref();
 
     let selected_sequences = collect_target_sequences(project, &options.selected_sequence_ids);
-    if selected_sequences.is_empty() {
+    let has_media_pool_only =
+        selected_sequences.is_empty() && options.include_unused_media && !project.media_assets.is_empty();
+    if selected_sequences.is_empty() && !has_media_pool_only {
         return Err(NleError::InvalidFormat(
             "No sequences selected to convert into DaVinci Resolve .drp".into(),
         ));
@@ -312,10 +315,24 @@ pub fn write_drp_file(
                 .copied()
                 .find(|s| s.total_clip_count() > 0)
         })
-        .unwrap_or(selected_sequences[0]);
-    let default_w = primary_seq.width;
-    let default_h = primary_seq.height;
-    let default_fps_int = primary_seq.frame_rate.timebase().max(1) as u32;
+        .or_else(|| selected_sequences.first().copied());
+    let (default_w, default_h, default_fps) = if let Some(pseq) = primary_seq {
+        (pseq.width, pseq.height, pseq.frame_rate)
+    } else if let Some(v_asset) = project
+        .media_assets
+        .iter()
+        .find(|a| a.media_kind == MediaKind::Video && a.width > 0 && a.height > 0)
+    {
+        let fps = if v_asset.frame_rate.num > 0 && v_asset.frame_rate.den > 0 {
+            v_asset.frame_rate
+        } else {
+            nle_core::Rational::FPS_25
+        };
+        (v_asset.width, v_asset.height, fps)
+    } else {
+        (1920, 1080, nle_core::Rational::FPS_25)
+    };
+    let default_fps_int = default_fps.timebase().max(1) as u32;
 
     for seq in &selected_sequences {
         let sids = &seq_resolve_ids[seq.id.as_str()];
@@ -755,6 +772,9 @@ pub fn write_drp_file(
                         clip,
                         matched_asset,
                         true,
+                        options.include_markers,
+                        options.include_clip_colors,
+                        project.source_format == NleFormat::PremierePro,
                         &mp_video_tpl,
                         &mp_still_tpl,
                         &mp_audio_tpls,
@@ -1096,6 +1116,9 @@ pub fn write_drp_file(
                         clip,
                         matched_asset,
                         video_backed,
+                        options.include_markers,
+                        options.include_clip_colors,
+                        project.source_format == NleFormat::PremierePro,
                         &mp_video_tpl,
                         &mp_still_tpl,
                         &mp_audio_tpls,
@@ -1738,6 +1761,9 @@ pub fn write_drp_file(
                 &pkey,
                 asset,
                 is_video,
+                options.include_markers,
+                options.include_clip_colors,
+                project.source_format == NleFormat::PremierePro,
                 &mp_video_tpl,
                 &mp_still_tpl,
                 &mp_audio_tpls,
@@ -1891,8 +1917,25 @@ pub fn write_drp_file(
                 .map(|kids| inject_child_folders_into_blob(folder_blob, kids))
                 .unwrap_or_else(|| folder_blob.to_string());
 
+            let color_tag = if options.include_clip_colors {
+                if let Some(tag) = b
+                    .label_name
+                    .as_deref()
+                    .filter(|s| s.starts_with("FOLDER_COLOR_"))
+                {
+                    tag
+                } else if let Some(preset) = b.label_preset_index
+                    && !(project.source_format == NleFormat::PremierePro && preset == 7)
+                {
+                    label_preset_to_resolve_folder_color(preset)
+                } else {
+                    "FOLDER_COLOR_NONE"
+                }
+            } else {
+                "FOLDER_COLOR_NONE"
+            };
             let bin_xml = format!(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!--DbAppVer=\"21.0.2.0004\" DbPrjVer=\"17\"-->\n<Sm2MpFolder DbId=\"{folder_id}\"><FieldsBlob>{this_blob}</FieldsBlob><Name>{}</Name><MpFolder>{parent_folder_id}</MpFolder><UniqueMediaPoolItemId>{}</UniqueMediaPoolItemId><MediaVec>{moved_xml}</MediaVec><MediaPool>{media_pool_id}</MediaPool><Folded>true</Folded><ColorTag>FOLDER_COLOR_NONE</ColorTag><LockSysId/><DbSavedTime>0</DbSavedTime></Sm2MpFolder>\n",
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!--DbAppVer=\"21.0.2.0004\" DbPrjVer=\"17\"-->\n<Sm2MpFolder DbId=\"{folder_id}\"><FieldsBlob>{this_blob}</FieldsBlob><Name>{}</Name><MpFolder>{parent_folder_id}</MpFolder><UniqueMediaPoolItemId>{}</UniqueMediaPoolItemId><MediaVec>{moved_xml}</MediaVec><MediaPool>{media_pool_id}</MediaPool><Folded>true</Folded><ColorTag>{color_tag}</ColorTag><LockSysId/><DbSavedTime>0</DbSavedTime></Sm2MpFolder>\n",
                 xml_escape(&b.name),
                 Uuid::new_v4(),
             );
@@ -1963,7 +2006,7 @@ pub fn write_drp_file(
         default_w,
         default_h,
         default_fps_int,
-        primary_seq.frame_rate.as_f64(),
+        default_fps.as_f64(),
         &project.color_config,
     )?;
 
@@ -2343,6 +2386,9 @@ fn ensure_media_pool_item(
     clip: &Clip,
     asset: Option<&nle_core::MediaAsset>,
     is_video: bool,
+    include_markers: bool,
+    include_clip_colors: bool,
+    skip_default_premiere_labels: bool,
     mp_video_tpl: &str,
     mp_still_tpl: &str,
     mp_audio_tpls: &AudioPoolTemplates<'_>,
@@ -2448,6 +2494,25 @@ fn ensure_media_pool_item(
     {
         lockable_blobs.push(blob);
     }
+    let mp_markers = if include_markers {
+        asset.map(|a| a.markers.as_slice()).unwrap_or(&[])
+    } else {
+        &[]
+    };
+    let mp_color = if include_clip_colors {
+        asset
+            .and_then(|a| a.label_preset_index)
+            .filter(|&preset| {
+                !(skip_default_premiere_labels
+                    && ((is_video && preset == 1) || (!is_video && preset == 2)))
+            })
+            .and_then(premiere_label_to_resolve_color)
+    } else {
+        None
+    };
+    if let Some(blob) = mp_item_lockable_blob_xml(&item_id, mp_markers, mp_color) {
+        lockable_blobs.push(blob);
+    }
 
     media_pool_entries.push((
         pkey.to_string(),
@@ -2461,6 +2526,9 @@ fn ensure_media_pool_asset(
     pkey: &str,
     asset: &nle_core::MediaAsset,
     is_video: bool,
+    include_markers: bool,
+    include_clip_colors: bool,
+    skip_default_premiere_labels: bool,
     mp_video_tpl: &str,
     mp_still_tpl: &str,
     mp_audio_tpls: &AudioPoolTemplates<'_>,
@@ -2548,6 +2616,25 @@ fn ensure_media_pool_asset(
     {
         lockable_blobs.push(blob);
     }
+    let mp_markers = if include_markers {
+        asset.markers.as_slice()
+    } else {
+        &[]
+    };
+    let mp_color = if include_clip_colors {
+        asset
+            .label_preset_index
+            .filter(|&preset| {
+                !(skip_default_premiere_labels
+                    && ((is_video && preset == 1) || (!is_video && preset == 2)))
+            })
+            .and_then(premiere_label_to_resolve_color)
+    } else {
+        None
+    };
+    if let Some(blob) = mp_item_lockable_blob_xml(&item_id, mp_markers, mp_color) {
+        lockable_blobs.push(blob);
+    }
 
     media_pool_entries.push((
         pkey.to_string(),
@@ -2568,11 +2655,28 @@ fn apply_mp_asset_extras(
     file_name: &str,
     is_audio: bool,
 ) -> String {
-    if let Some(a) = asset
-        && !a.audio_track_mappings.is_empty()
-    {
-        let vat_hex = encode_virtual_audio_tracks_map(&a.audio_track_mappings);
-        node = set_child_text(&node, "VirtualAudioTracksBA", &vat_hex);
+    if let Some(a) = asset {
+        if !a.audio_track_mappings.is_empty() {
+            let vat_hex = encode_virtual_audio_tracks_map(&a.audio_track_mappings);
+            node = set_child_text(&node, "VirtualAudioTracksBA", &vat_hex);
+        }
+        // Source clip Mark In / Mark Out (Resolve MarkOutVideo/MarkOutAudio is inclusive).
+        let mark_in_str = a
+            .mark_in
+            .filter(|&v| v >= 0)
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+        let mark_out_str = a
+            .mark_out
+            .filter(|&v| v > 0)
+            .map(|v| v.saturating_sub(1).to_string())
+            .unwrap_or_default();
+        if !is_audio {
+            node = set_child_text(&node, "MarkInVideo", &mark_in_str);
+            node = set_child_text(&node, "MarkOutVideo", &mark_out_str);
+        }
+        node = set_child_text(&node, "MarkInAudio", &mark_in_str);
+        node = set_child_text(&node, "MarkOutAudio", &mark_out_str);
     }
 
     let custom_name = clip_display_name

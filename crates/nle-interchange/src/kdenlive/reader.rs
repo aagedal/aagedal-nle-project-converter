@@ -188,6 +188,9 @@ pub(crate) fn parse_kdenlive_str_with_base(
                         parent_id,
                         media_paths: Vec::new(),
                         sequence_ids: Vec::new(),
+                        label_name: None,
+                        label_preset_index: None,
+                        metadata: BTreeMap::new(),
                         custom_metadata: BTreeMap::new(),
                     },
                 );
@@ -371,6 +374,7 @@ pub(crate) fn parse_kdenlive_str_with_base(
         sequences,
         metadata: project_metadata,
         custom_metadata_schema: BTreeMap::new(),
+        custom_metadata_types: BTreeMap::new(),
     };
     if !open_sequence_uuids.is_empty() {
         project.set_open_sequence_ids(&open_sequence_uuids);
@@ -1310,6 +1314,11 @@ fn register_media_asset(
         data_levels: pinfo.data_levels,
         pixel_aspect_ratio: pinfo.pixel_aspect_ratio,
         rotation_deg: pinfo.rotation_deg,
+        label_name: None,
+        label_preset_index: None,
+        mark_in: None,
+        mark_out: None,
+        markers: Vec::new(),
         metadata: pinfo.metadata.clone(),
         custom_metadata: BTreeMap::new(),
     };
@@ -4118,6 +4127,7 @@ fn parse_markers_json(
             comment,
             color,
             scope,
+            ..Default::default()
         });
     }
     out

@@ -915,7 +915,9 @@ fn build_sequence(
         .filter(|&v| v >= 0)
         .map(|v| v as i64);
 
-    let mut start_tc_frame = 0_i64;
+    let mut start_tc_frame = extract_mob_start_tc(doc, seq_mob)
+        .map(|(tc, _, _)| tc.max(0))
+        .unwrap_or(0);
     let frame_rate = Rational::from_fps_approx(fps_f64);
     let mut video_tracks: Vec<(usize, Track)> = Vec::new();
     let mut audio_tracks: Vec<(usize, Track)> = Vec::new();
@@ -1094,7 +1096,17 @@ fn unwrap_segment_inner(
                         visited,
                         depth + 1,
                     )
-                })?;
+                })
+                .unwrap_or(UnwrappedSegment {
+                    length: len,
+                    sclp: None,
+                    title: None,
+                    lumetri_effects: Vec::new(),
+                    effects: Vec::new(),
+                    volume_db: 0.0,
+                    volume_keyframes: Vec::new(),
+                    pan: 0.0,
+                });
             inner.length = len.max(inner.length);
             inner.volume_db = audio.volume_db;
             inner.volume_keyframes = audio.volume_keyframes;

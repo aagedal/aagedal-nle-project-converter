@@ -465,4 +465,176 @@ FCM: NON-DROP FRAME
         let _ = fs::remove_file(&out);
         assert!(edl_out.contains("BLUE    Gap comment |C:ResolveColorBlue |M:GapNote |D:5"));
     }
+
+    #[test]
+    fn edl_aud_channels_tab_fadeout_gap_m2_dissolve_and_stereo_aa_slot() {
+        // 1. NONE + tab-separated AUD\t3\t4 sets non-zero audio_channels on A3/A4 tracks and asset
+        //    and freeze-frame M2 000.0 entering a dissolve keeps source_in unshifted
+        let edl = "\
+TITLE: EDLReviewFixes
+FCM: NON-DROP FRAME
+
+001  A001     NONE  C        00:00:00:00 00:00:02:00 00:00:00:00 00:00:02:00
+AUD\t3\t4
+* FROM CLIP NAME: Boom34.wav
+
+002  B001     V     C        00:00:00:00 00:00:02:00 00:00:00:00 00:00:02:00
+002  B002     V     D    020 00:00:05:00 00:00:05:00 00:00:02:00 00:00:04:00
+M2   B002     000.0                      00:00:05:00
+";
+        let proj = parse_edl_str(edl, "EDLReviewFixes").expect("parse edl");
+        let boom_asset = proj
+            .media_assets
+            .iter()
+            .find(|a| a.name == "Boom34.wav")
+            .expect("Boom34 asset");
+        assert!(boom_asset.audio_channels >= 2);
+        assert!(proj.sequences[0].audio_tracks.iter().all(|t| t.audio_channels >= 1));
+        let freeze_clip = &proj.sequences[0].video_tracks[0].clips[1];
+        assert!((freeze_clip.speed_percent).abs() < 0.01);
+        assert_eq!(
+            freeze_clip.source_in_frame, 125,
+            "freeze-frame entering a dissolve must not shift source_in_frame by half dissolve"
+        );
+
+        // 2. Writer: Fade-Out before gap must NOT trim Clip 0, and stereo A1 (AA) + A2 must emit A3 (not colliding A2)
+        let fps = Rational::FPS_25;
+        let p = Project {
+            name: "FadeGapAndAA".into(),
+            sequences: vec![Sequence {
+                id: "s1".into(),
+                name: "Main".into(),
+                kind: SequenceKind::Timeline,
+                width: 1920,
+                height: 1080,
+                frame_rate: fps,
+                duration_frames: 300,
+                start_tc_frame: 0,
+                mark_in: None,
+                mark_out: None,
+                video_tracks: vec![Track {
+                    index: 1,
+                    name: "V1".into(),
+                    kind: TrackKind::Video,
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 0,
+                    output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
+                    clips: vec![
+                        Clip {
+                            id: "c1".into(),
+                            name: "Shot1".into(),
+                            start_frame: 0,
+                            end_frame: 100,
+                            source_in_frame: 0,
+                            source_out_frame: 100,
+                            source_fps: fps,
+                            ..Default::default()
+                        },
+                        Clip {
+                            id: "c2".into(),
+                            name: "Shot2".into(),
+                            start_frame: 200,
+                            end_frame: 300,
+                            source_in_frame: 0,
+                            source_out_frame: 100,
+                            source_fps: fps,
+                            ..Default::default()
+                        },
+                    ],
+                    transitions: vec![Transition {
+                        name: "Cross Dissolve".into(),
+                        effect_id: "Cross Dissolve".into(),
+                        start_frame: 80,
+                        end_frame: 100,
+                        alignment: "end".into(),
+                        parameters: BTreeMap::new(),
+                    }],
+                    markers: Vec::new(),
+                }],
+                audio_tracks: vec![
+                    Track {
+                        index: 1,
+                        name: "A1".into(),
+                        kind: TrackKind::Audio,
+                        enabled: true,
+                        locked: false,
+                        muted: false,
+                        solo: false,
+                        audio_channels: 2,
+                        output_bus_id: None,
+                        extra_output_bus_ids: Vec::new(),
+                        send_bus_ids: Vec::new(),
+                        volume_db: 0.0,
+                        pan: 0.0,
+                        clips: vec![Clip {
+                            id: "a1".into(),
+                            name: "StereoDial".into(),
+                            media_kind: MediaKind::Audio,
+                            start_frame: 0,
+                            end_frame: 50,
+                            source_in_frame: 0,
+                            source_out_frame: 50,
+                            source_fps: fps,
+                            ..Default::default()
+                        }],
+                        transitions: Vec::new(),
+                        markers: Vec::new(),
+                    },
+                    Track {
+                        index: 2,
+                        name: "A2".into(),
+                        kind: TrackKind::Audio,
+                        enabled: true,
+                        locked: false,
+                        muted: false,
+                        solo: false,
+                        audio_channels: 1,
+                        output_bus_id: None,
+                        extra_output_bus_ids: Vec::new(),
+                        send_bus_ids: Vec::new(),
+                        volume_db: 0.0,
+                        pan: 0.0,
+                        clips: vec![Clip {
+                            id: "a2".into(),
+                            name: "MonoSfx".into(),
+                            media_kind: MediaKind::Audio,
+                            start_frame: 0,
+                            end_frame: 50,
+                            source_in_frame: 0,
+                            source_out_frame: 50,
+                            source_fps: fps,
+                            ..Default::default()
+                        }],
+                        transitions: Vec::new(),
+                        markers: Vec::new(),
+                    },
+                ],
+                subtitle_tracks: Vec::new(),
+                audio_buses: Vec::new(),
+                markers: Vec::new(),
+                metadata: BTreeMap::new(),
+            }],
+            ..Default::default()
+        };
+        let out = std::env::temp_dir().join(format!("nle_edl_fade_gap_aa_{}.edl", std::process::id()));
+        write_edl_file(&p, &out, &ConversionOptions::default()).expect("write edl");
+        let text = fs::read_to_string(&out).unwrap();
+        let _ = fs::remove_file(&out);
+        // Shot1 must run to 00:00:04:00 (frame 100), not truncated to 00:00:03:05 (frame 80)
+        assert!(
+            text.contains("00:00:00:00 00:00:04:00 00:00:00:00 00:00:04:00"),
+            "fade-out before gap must not drop frames 80..100:\n{text}"
+        );
+        // Stereo track 1 uses AA (channels 1-2), so track 2 must use A3 (not colliding A2)
+        assert!(text.contains(" AA "), "expected AA for stereo track 1:\n{text}");
+        assert!(text.contains(" A3 "), "expected A3 for track 2 after AA:\n{text}");
+        assert!(!text.contains(" A2 "), "track 2 must not collide on A2 after AA:\n{text}");
+    }
 }

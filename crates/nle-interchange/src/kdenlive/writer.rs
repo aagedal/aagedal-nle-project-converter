@@ -725,6 +725,8 @@ pub fn write_kdenlive_file(
                                 && !is_freeze
                                 && ((clip.speed_percent - 100.0).abs() > 0.05 || clip.reversed);
 
+                            let asset_dur_seq =
+                                ((asset_dur as f64) * fps_scale).round().max(1.0) as i64;
                             if is_speed_ramp || is_freeze {
                                 // Emit <chain> with <link> timeremap
                                 let cid = format!("chain{next_chain_idx}");
@@ -759,7 +761,7 @@ pub fn write_kdenlive_file(
                                 } else {
                                     "0"
                                 };
-                                let chain_dur = dur.max(asset_dur);
+                                let chain_dur = dur.max(asset_dur_seq);
                                 emit_media_chain(
                                     &mut xml,
                                     &cid,
@@ -789,11 +791,12 @@ pub fn write_kdenlive_file(
                                 let warped_in = if spd > 0.0 {
                                     (in_seq_f as f64 / abs_spd).round() as i64
                                 } else {
-                                    ((asset_dur.saturating_sub(out_seq_f)).max(0) as f64 / abs_spd)
+                                    ((asset_dur_seq.saturating_sub(out_seq_f)).max(0) as f64
+                                        / abs_spd)
                                         .round() as i64
                                 };
                                 let warped_out = (warped_in + dur - 1).max(warped_in);
-                                let warped_len = ((asset_dur as f64 / abs_spd).ceil() as i64)
+                                let warped_len = ((asset_dur_seq as f64 / abs_spd).ceil() as i64)
                                     .max(warped_out + 1)
                                     .max(1);
                                 emit_timewarp_producer(
@@ -810,6 +813,7 @@ pub fn write_kdenlive_file(
                                     clip.enabled,
                                     clip.audio_channel,
                                     asset_kind,
+                                    matched_asset,
                                 );
                                 (pid, warped_in, warped_out, kid)
                             } else {
@@ -817,7 +821,7 @@ pub fn write_kdenlive_file(
                                 let cid = format!("chain{next_chain_idx}");
                                 next_chain_idx += 1;
                                 let tout = (in_seq_f + dur - 1).max(in_seq_f);
-                                let chain_dur = asset_dur.max(tout + 1);
+                                let chain_dur = asset_dur_seq.max(tout + 1);
                                 emit_media_chain(
                                     &mut xml,
                                     &cid,
@@ -1381,7 +1385,15 @@ pub fn write_kdenlive_file(
                 xml_escape(&markers_json)
             ));
         }
-        emit_stream_meta_props(&mut xml, b.media_kind, b.width, b.height, b.audio_channels, b.audio_sample_rate);
+        emit_stream_meta_props(
+            &mut xml,
+            b.media_kind,
+            b.width,
+            b.height,
+            b.audio_channels,
+            b.audio_sample_rate,
+            &[],
+        );
         xml.push_str(" </chain>\n");
     }
 
@@ -1564,7 +1576,7 @@ fn emit_media_chain(
     ));
 
     if track_kind == TrackKind::Audio {
-        let astream = audio_channel.saturating_sub(1);
+        let astream = resolve_audio_stream_idx(audio_channel, matched_asset);
         let audio_index = if asset_kind == MediaKind::Audio {
             astream
         } else {
@@ -1634,6 +1646,7 @@ fn emit_media_chain(
             } else {
                 48_000
             },
+            &a.audio_stream_channels,
         );
     }
 
@@ -1666,6 +1679,7 @@ fn emit_timewarp_producer(
     clip_enabled: bool,
     audio_channel: u32,
     asset_kind: MediaKind,
+    matched_asset: Option<&MediaAsset>,
 ) {
     let out_clock = format_mlt_clock((warped_len - 1).max(0), fps);
     let res = format!("{speed:.6}:{path}");
@@ -1698,7 +1712,7 @@ fn emit_timewarp_producer(
         "  <property name=\"kdenlive:control_uuid\">{control_uuid}</property>\n"
     ));
     if track_kind == TrackKind::Audio {
-        let astream = audio_channel.saturating_sub(1);
+        let astream = resolve_audio_stream_idx(audio_channel, matched_asset);
         let audio_index = if asset_kind == MediaKind::Audio {
             astream
         } else {
@@ -1860,6 +1874,31 @@ fn emit_title_producer(
     ));
 }
 
+/// Map a 1-based canonical `audio_channel` to a 0-based FFmpeg/MLT audio stream index (`astream`)
+/// using `matched_asset.audio_stream_channels` when known so channels within a single stereo/multi-channel
+/// stream don't point past the available FFmpeg streams.
+fn resolve_audio_stream_idx(audio_channel: u32, matched_asset: Option<&MediaAsset>) -> u32 {
+    let ch1 = audio_channel.max(1);
+    if let Some(asset) = matched_asset {
+        if !asset.audio_stream_channels.is_empty() {
+            let mut offset = 0u32;
+            for (s_idx, &ch_count) in asset.audio_stream_channels.iter().enumerate() {
+                let width = ch_count.max(1);
+                if ch1 <= offset.saturating_add(width) {
+                    return s_idx as u32;
+                }
+                offset = offset.saturating_add(width);
+            }
+            return asset.audio_stream_channels.len().saturating_sub(1) as u32;
+        }
+        // Single stream asset (no explicit multi-stream breakdown): channel lies within stream 0
+        if asset.audio_channels >= ch1 {
+            return 0;
+        }
+    }
+    audio_channel.saturating_sub(1)
+}
+
 fn emit_stream_meta_props(
     xml: &mut String,
     media_kind: MediaKind,
@@ -1867,10 +1906,19 @@ fn emit_stream_meta_props(
     height: u32,
     audio_channels: u32,
     sample_rate: u32,
+    audio_stream_channels: &[u32],
 ) {
-    let has_v = matches!(media_kind, MediaKind::Video | MediaKind::Image) || (width > 0 && height > 0 && media_kind != MediaKind::Audio);
+    let has_v = matches!(media_kind, MediaKind::Video | MediaKind::Image)
+        || (width > 0 && height > 0 && media_kind != MediaKind::Audio);
     let mut stream_idx = 0usize;
-    let total_streams = (if has_v { 1 } else { 0 }) + if audio_channels > 0 { 1 } else { 0 };
+    let audio_streams: Vec<u32> = if !audio_stream_channels.is_empty() {
+        audio_stream_channels.iter().map(|&c| c.max(1)).collect()
+    } else if audio_channels > 0 {
+        vec![audio_channels]
+    } else {
+        Vec::new()
+    };
+    let total_streams = (if has_v { 1 } else { 0 }) + audio_streams.len();
     if total_streams == 0 {
         return;
     }
@@ -1891,16 +1939,17 @@ fn emit_stream_meta_props(
         }
         stream_idx += 1;
     }
-    if audio_channels > 0 {
+    for ch in audio_streams {
         xml.push_str(&format!(
             "  <property name=\"meta.media.{stream_idx}.stream.type\">audio</property>\n"
         ));
         xml.push_str(&format!(
-            "  <property name=\"meta.media.{stream_idx}.codec.channels\">{audio_channels}</property>\n"
+            "  <property name=\"meta.media.{stream_idx}.codec.channels\">{ch}</property>\n"
         ));
         xml.push_str(&format!(
             "  <property name=\"meta.media.{stream_idx}.codec.sample_rate\">{sample_rate}</property>\n"
         ));
+        stream_idx += 1;
     }
 }
 
@@ -2526,7 +2575,7 @@ fn build_qtblend_anchor(clip: &Clip, entry_in_f: i64, seq_fps: Rational) -> Stri
             let offset = (k.time_sec * fps_f).round().clamp(-1e12, 1e12) as i64;
             let abs_f = entry_in_f.saturating_add(offset).max(0);
             let ax = k.x + 0.5;
-            let ay = 0.5 - k.y;
+            let ay = 0.5 + k.y;
             format!("{}={ax:.4} {ay:.4}", format_mlt_clock(abs_f, seq_fps))
         })
         .collect();
@@ -2539,7 +2588,7 @@ fn build_qtblend_anchor(clip: &Clip, entry_in_f: i64, seq_fps: Rational) -> Stri
             0.5
         };
         let ay = if clip.motion.anchor_y.is_finite() {
-            0.5 - clip.motion.anchor_y
+            0.5 + clip.motion.anchor_y
         } else {
             0.5
         };

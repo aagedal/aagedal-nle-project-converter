@@ -345,7 +345,16 @@ pub fn apply_custom_mapping_rules(
         if already_present {
             continue;
         }
-        let key = pattern.to_ascii_lowercase();
+        let raw_key = pattern.to_ascii_lowercase();
+        let key = if plan
+            .effects
+            .iter()
+            .any(|g| g.category != EffectCategory::Transition && g.key == raw_key)
+        {
+            format!("transition:{raw_key}")
+        } else {
+            raw_key
+        };
         let known_match = known_source_transitions.iter().find(|item| {
             item.match_pattern.eq_ignore_ascii_case(pattern)
                 || item.display_name.eq_ignore_ascii_case(pattern)
@@ -1474,7 +1483,7 @@ pub fn apply_effect_decisions(
                     return true;
                 }
                 let action = explicit_action.unwrap_or(MappingAction::PlaceMarkerOnly);
-                let dur = (tr.end_frame - tr.start_frame).max(1);
+                let dur = tr.end_frame.saturating_sub(tr.start_frame).max(1);
 
                 match action {
                     MappingAction::NativeConvert => true,
@@ -3292,5 +3301,110 @@ mod tests {
         apply_effect_decisions(&mut proj, &plan, &decisions, false);
         assert!(proj.sequences[0].video_tracks[0].clips[0].effects.is_empty());
         assert_eq!(proj.sequences[0].video_tracks[0].transitions.len(), 1);
+    }
+
+    #[test]
+    fn synthesized_standard_transition_rule_disambiguates_clip_effect_key_and_extreme_bounds() {
+        let mut proj = Project {
+            source_format: NleFormat::PremierePro,
+            sequences: vec![Sequence {
+                id: "s1".into(),
+                name: "Seq".into(),
+                kind: SequenceKind::Timeline,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 100,
+                start_tc_frame: 0,
+                mark_in: None,
+                mark_out: None,
+                video_tracks: vec![Track {
+                    index: 1,
+                    kind: TrackKind::Video,
+                    name: "V1".into(),
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 0,
+                    output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
+                    clips: vec![Clip {
+                        name: "ClipA".into(),
+                        start_frame: 0,
+                        end_frame: 100,
+                        effects: vec![EffectInstance {
+                            id: "fx1".into(),
+                            display_name: "Push".into(),
+                            match_name: "Push".into(),
+                            category: EffectCategory::Distort,
+                            media_kind: TrackKind::Video,
+                            enabled: true,
+                            is_intrinsic: false,
+                            is_animated: false,
+                            parameters: Vec::new(),
+                            masks: Vec::new(),
+                        }],
+                        ..Default::default()
+                    }],
+                    transitions: vec![Transition {
+                        name: "Push".into(),
+                        effect_id: "Push".into(),
+                        start_frame: i64::MIN,
+                        end_frame: 10,
+                        alignment: "center".into(),
+                        parameters: BTreeMap::new(),
+                    }],
+                    markers: Vec::new(),
+                }],
+                audio_tracks: Vec::new(),
+                subtitle_tracks: Vec::new(),
+                audio_buses: Vec::new(),
+                markers: Vec::new(),
+                metadata: Default::default(),
+            }],
+            ..Default::default()
+        };
+
+        let mut plan = analyze_project_effects(&proj, &[], NleFormat::DaVinciResolve);
+        let rules = vec![CustomMappingRule {
+            id: "r1".into(),
+            source_nle: NleFormat::PremierePro,
+            target_nle: NleFormat::DaVinciResolve,
+            is_transition: true,
+            source_pattern: "Push".into(),
+            action: MappingAction::PlaceMarkerOnly,
+            note: String::new(),
+        }];
+        apply_custom_mapping_rules(&mut plan, &rules);
+
+        let fx_group = plan
+            .effects
+            .iter()
+            .find(|g| g.category != EffectCategory::Transition && g.match_name == "Push")
+            .expect("clip effect group must exist");
+        let tr_group = plan
+            .effects
+            .iter()
+            .find(|g| g.category == EffectCategory::Transition && g.match_name == "Push")
+            .expect("synthesized transition group must exist");
+        assert_ne!(fx_group.key, tr_group.key);
+        assert_eq!(tr_group.key, "transition:push");
+
+        let mut decisions = UserEffectDecisions::default();
+        decisions
+            .actions
+            .insert(fx_group.key.clone(), MappingAction::Skip);
+        decisions
+            .actions
+            .insert(tr_group.key.clone(), tr_group.default_action.clone());
+        // Must not panic on i64::MIN..10 transition duration subtraction
+        apply_effect_decisions(&mut proj, &plan, &decisions, true);
+        assert!(proj.sequences[0].video_tracks[0].clips[0].effects.is_empty());
+        assert_eq!(proj.sequences[0].markers.len(), 1);
+        assert_eq!(proj.sequences[0].markers[0].duration_frames, i64::MAX);
     }
 }

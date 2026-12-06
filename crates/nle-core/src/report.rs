@@ -577,7 +577,9 @@ impl TimelineClipInspection {
         let (source_in_tc, source_out_tc) = if clip.source_kind.is_synthetic() {
             (None, None)
         } else {
-            let base_tc = asset.map(|a| a.source_tc_frame).unwrap_or(0);
+            let base_tc = asset
+                .map(|a| crate::time::convert_frames(a.source_tc_frame, a.frame_rate, src_fps))
+                .unwrap_or(0);
             (
                 Some(frames_to_timecode(
                     base_tc.saturating_add(clip.source_in_frame),
@@ -1766,5 +1768,90 @@ mod tests {
             "/Volumes/DriveB/Clip1.mov",
         ]);
         assert_eq!(p1, p2);
+    }
+
+    #[test]
+    fn mixed_fps_asset_source_tc_is_converted_to_clip_source_fps() {
+        let asset = MediaAsset {
+            id: "a1".into(),
+            name: "Camera50p.mov".into(),
+            path: "/media/Camera50p.mov".into(),
+            proxy_path: None,
+            media_kind: MediaKind::Video,
+            width: 1920,
+            height: 1080,
+            frame_rate: Rational::FPS_50,
+            duration_frames: 500,
+            source_tc_frame: 180_000, // 01:00:00:00 @ 50fps
+            source_tc_string: "01:00:00:00".into(),
+            audio_channels: 2,
+            audio_sample_rate: 48_000,
+            audio_stream_channels: Vec::new(),
+            audio_track_mappings: Vec::new(),
+            color_space: None,
+            video_codec: None,
+            audio_codec: None,
+            alpha_mode: AlphaMode::Default,
+            data_levels: DataLevels::Auto,
+            pixel_aspect_ratio: None,
+            rotation_deg: None,
+            metadata: BTreeMap::new(),
+            custom_metadata: BTreeMap::new(),
+        };
+        let audio_clip = Clip {
+            name: "Camera50p.mov".into(),
+            media_id: "a1".into(),
+            media_path: "/media/Camera50p.mov".into(),
+            start_frame: 0,
+            end_frame: 25,
+            source_in_frame: 25,  // +1s @ 25fps
+            source_out_frame: 50, // +2s @ 25fps
+            source_fps: Rational::FPS_25,
+            ..Default::default()
+        };
+        let seq = Sequence {
+            id: "seq-mixed-tc".into(),
+            name: "Main".into(),
+            kind: SequenceKind::Timeline,
+            width: 1920,
+            height: 1080,
+            frame_rate: Rational::FPS_25,
+            duration_frames: 25,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: Vec::new(),
+            audio_tracks: vec![Track {
+                index: 1,
+                kind: TrackKind::Audio,
+                name: "A1".into(),
+                enabled: true,
+                locked: false,
+                muted: false,
+                solo: false,
+                audio_channels: 2,
+                output_bus_id: None,
+                extra_output_bus_ids: Vec::new(),
+                send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
+                clips: vec![audio_clip],
+                transitions: Vec::new(),
+                markers: Vec::new(),
+            }],
+            subtitle_tracks: Vec::new(),
+            audio_buses: Vec::new(),
+            markers: Vec::new(),
+            metadata: BTreeMap::new(),
+        };
+        let proj = Project {
+            media_assets: vec![asset],
+            sequences: vec![seq],
+            ..Default::default()
+        };
+        let inspected = TimelineInspection::from_project(&proj, &[]);
+        let c = &inspected[0].audio_tracks[0].clips[0];
+        assert_eq!(c.source_in_tc.as_deref(), Some("01:00:01:00"));
+        assert_eq!(c.source_out_tc.as_deref(), Some("01:00:02:00"));
     }
 }

@@ -1819,13 +1819,10 @@ impl SettingsView {
                                                         .label(preset)
                                                         .on_click(cx.listener(
                                                             move |this, _, window, cx| {
-                                                                this.map_target_input.update(
+                                                                this.apply_target_suggestion(
+                                                                    preset.to_string(),
+                                                                    window,
                                                                     cx,
-                                                                    |inp, cx| {
-                                                                        inp.set_value(
-                                                                            preset, window, cx,
-                                                                        );
-                                                                    },
                                                                 );
                                                             },
                                                         ))

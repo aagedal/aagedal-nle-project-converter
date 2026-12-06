@@ -597,6 +597,7 @@ fn extract_clip_project_item_metadata(
 
         // Read ClipLoggingInfo fields (ClipName, TapeName, Description, LogNote, Comment, Scene, Shot, TC, duration)
         let mut log_fps: Option<Rational> = None;
+        let mut log_sample_rate: Option<u32> = None;
         let mut log_mip_ticks: Option<i64> = None;
         let mut log_mop_ticks: Option<i64> = None;
         let mut log_clip_name: Option<String> = None;
@@ -627,9 +628,11 @@ fn extract_clip_project_item_metadata(
                 .and_then(|s| s.trim().parse::<i64>().ok())
                 .filter(|&v| v > 0 && v < 9_000_000_000_000_000_000)
             {
-                let rate = Rational::from_adobe_frame_ticks(mfr);
-                if rate.as_f64() <= 1000.0 {
-                    log_fps = Some(rate);
+                let approx_hz = ADOBE_TICKS_PER_SECOND as f64 / mfr as f64;
+                if approx_hz > 1000.0 {
+                    log_sample_rate = Some(approx_hz.round().clamp(8_000.0, 384_000.0) as u32);
+                } else {
+                    log_fps = Some(Rational::from_adobe_frame_ticks(mfr));
                 }
             }
             log_mip_ticks = child_text(cli, "MediaInPoint").and_then(|s| s.trim().parse::<i64>().ok());
@@ -693,6 +696,9 @@ fn extract_clip_project_item_metadata(
                 && !has_explicit_fps
             {
                 asset.frame_rate = f;
+            }
+            if let Some(sr) = log_sample_rate {
+                asset.audio_sample_rate = sr;
             }
             let effective_fps = if asset.frame_rate.num > 0 && asset.frame_rate.den > 0 {
                 asset.frame_rate
@@ -1036,7 +1042,13 @@ fn find_media_for_clip<'a, 'input>(
     let media_ref = source
         .children()
         .find(|n| n.has_tag_name("MediaSource") || n.has_tag_name("Media"))
-        .and_then(|ms| ms.children().find(|n| n.has_tag_name("Media")))?;
+        .and_then(|ms| {
+            if ms.has_tag_name("Media") {
+                Some(ms)
+            } else {
+                ms.children().find(|n| n.has_tag_name("Media"))
+            }
+        })?;
     let media = resolve_node(media_ref, by_id, by_uid)?;
     let path = child_text(media, "FilePath")
         .filter(|s| !s.is_empty())
@@ -2329,11 +2341,11 @@ fn parse_clip(
                     .and_then(|s| s.trim().parse::<i64>().ok())
                     .filter(|&v| v > 0 && v < 9_000_000_000_000_000_000)
                 {
-                    let rate = Rational::from_adobe_frame_ticks(mfr_ticks);
-                    if rate.as_f64() > 1000.0 {
-                        sample_rate = rate.as_f64().round() as u32;
+                    let approx_hz = ADOBE_TICKS_PER_SECOND as f64 / mfr_ticks as f64;
+                    if approx_hz > 1000.0 {
+                        sample_rate = approx_hz.round().clamp(8_000.0, 384_000.0) as u32;
                     } else {
-                        source_fps = rate;
+                        source_fps = Rational::from_adobe_frame_ticks(mfr_ticks);
                     }
                 }
                 let mip =

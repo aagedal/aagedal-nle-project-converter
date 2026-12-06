@@ -4530,4 +4530,231 @@ mod tests {
         assert!((adj_clip.motion.crop_bottom - 20.0).abs() < 0.05);
         let _ = &mut proj;
     }
+
+    #[test]
+    fn premiere_audio_rate_crop_softness_ellipse_rotation_freeze_and_channel_routing() {
+        use nle_core::*;
+        use std::collections::BTreeMap;
+        // 1. Standalone audio clip in 25fps sequence keeps source_fps=25 and sample_rate from MediaFrameRate
+        let sample_xml = sample_prproj_xml();
+        let parsed = parse_prproj_xml(&sample_xml, "Sample_AudioRate").expect("parse sample");
+        let audio_clip = parsed.sequences[0]
+            .audio_tracks
+            .iter()
+            .flat_map(|t| t.clips.iter())
+            .find(|c| c.name.contains("Dialogue_Lav"))
+            .expect("Dialogue_Lav audio clip");
+        assert_eq!(
+            audio_clip.source_fps, parsed.sequences[0].frame_rate,
+            "standalone audio clip should keep sequence fps rather than defaulting to 30fps"
+        );
+        let audio_asset = parsed
+            .media_assets
+            .iter()
+            .find(|a| a.path.contains("Dialogue_Lav"))
+            .expect("Dialogue_Lav asset");
+        assert_eq!(audio_asset.audio_sample_rate, 48_000);
+
+        // 2. Roundtrip inward negative crop_softness, rotated Ellipse mask, freeze frame,
+        //    Windows/POSIX mismatched path casing, and explicit audio_source_channels [(1,2),(1,1)]
+        let fps = Rational::FPS_25;
+        let proj = Project {
+            name: "PremiereReviewFixes".into(),
+            source_format: NleFormat::PremierePro,
+            media_assets: vec![MediaAsset {
+                id: "m1".into(),
+                name: "ClipA.mov".into(),
+                path: "C:\\Media\\ClipA.mov".into(),
+                proxy_path: None,
+                audio_stream_channels: vec![2],
+                audio_track_mappings: Vec::new(),
+                media_kind: MediaKind::Video,
+                width: 1920,
+                height: 1080,
+                frame_rate: fps,
+                duration_frames: 250,
+                source_tc_frame: 0,
+                source_tc_string: "00:00:00:00".into(),
+                audio_channels: 2,
+                audio_sample_rate: 48_000,
+                color_space: None,
+                video_codec: None,
+                audio_codec: None,
+                alpha_mode: AlphaMode::Default,
+                data_levels: DataLevels::Auto,
+                pixel_aspect_ratio: None,
+                rotation_deg: None,
+                metadata: BTreeMap::new(),
+                custom_metadata: BTreeMap::new(),
+            }],
+            sequences: vec![Sequence {
+                id: "s1".into(),
+                name: "Main".into(),
+                kind: SequenceKind::Timeline,
+                width: 1920,
+                height: 1080,
+                frame_rate: fps,
+                duration_frames: 100,
+                start_tc_frame: 0,
+                mark_in: None,
+                mark_out: None,
+                video_tracks: vec![Track {
+                    index: 1,
+                    name: "V1".into(),
+                    kind: TrackKind::Video,
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 0,
+                    output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
+                    clips: vec![
+                        Clip {
+                            id: "adj".into(),
+                            name: "AdjCrop".into(),
+                            source_kind: ClipSourceKind::AdjustmentLayer,
+                            start_frame: 0,
+                            end_frame: 50,
+                            source_in_frame: 0,
+                            source_out_frame: 50,
+                            source_fps: fps,
+                            motion: MotionTransform {
+                                crop_left: 10.0,
+                                crop_softness: -25.0,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                        Clip {
+                            id: "freeze-mask".into(),
+                            name: "FreezeMasked".into(),
+                            media_path: "c:/media/clipa.mov".into(),
+                            start_frame: 50,
+                            end_frame: 100,
+                            source_in_frame: 25,
+                            source_out_frame: 26,
+                            source_in_ticks: Some(fps.frames_to_adobe_ticks(25)),
+                            source_out_ticks: Some(fps.frames_to_adobe_ticks(25) + 1),
+                            source_fps: fps,
+                            speed_percent: 0.0,
+                            effects: vec![EffectInstance {
+                                id: "blur".into(),
+                                match_name: "AE.ADBE Gaussian Blur 2".into(),
+                                display_name: "Gaussian Blur".into(),
+                                category: EffectCategory::Blur,
+                                media_kind: TrackKind::Video,
+                                enabled: true,
+                                is_intrinsic: false,
+                                is_animated: false,
+                                parameters: Vec::new(),
+                                masks: vec![MaskLayer {
+                                    name: "RotEllipse".into(),
+                                    blend_mode: MaskBlendMode::Add,
+                                    inverted: false,
+                                    enabled: true,
+                                    opacity: 100.0,
+                                    feather: 0.0,
+                                    expansion: 0.0,
+                                    geometry: MaskGeometry::Ellipse {
+                                        center_x: 0.5,
+                                        center_y: 0.5,
+                                        radius_x: 0.25,
+                                        radius_y: 0.15,
+                                        rotation_deg: 35.0,
+                                    },
+                                    keyframes: Vec::new(),
+                                }],
+                            }],
+                            ..Default::default()
+                        },
+                    ],
+                    transitions: Vec::new(),
+                    markers: Vec::new(),
+                }],
+                audio_tracks: vec![Track {
+                    index: 1,
+                    name: "A1".into(),
+                    kind: TrackKind::Audio,
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 2,
+                    output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
+                    clips: vec![Clip {
+                        id: "aud-swapped".into(),
+                        name: "ClipA.mov".into(),
+                        media_id: "m1".into(),
+                        media_path: "c:/media/clipa.mov".into(),
+                        media_kind: MediaKind::Audio,
+                        start_frame: 0,
+                        end_frame: 50,
+                        source_in_frame: 0,
+                        source_out_frame: 50,
+                        source_fps: fps,
+                        audio_channel: 0,
+                        audio_source_channels: vec![(1, 2), (1, 1)],
+                        ..Default::default()
+                    }],
+                    transitions: Vec::new(),
+                    markers: Vec::new(),
+                }],
+                subtitle_tracks: Vec::new(),
+                audio_buses: Vec::new(),
+                markers: Vec::new(),
+                metadata: BTreeMap::new(),
+            }],
+            ..Default::default()
+        };
+
+        let (xml, _rep) =
+            build_prproj_xml(&proj, &ConversionOptions::default()).expect("build prproj");
+        // Normalized path keys must not synthesize a duplicate stub MediaAsset
+        assert_eq!(
+            xml.matches("<FilePath>C:\\Media\\ClipA.mov</FilePath>").count()
+                + xml.matches("<FilePath>c:/media/clipa.mov</FilePath>").count(),
+            1,
+            "expected only 1 Media FilePath for ClipA (no duplicate stub for mixed-slash/case path)"
+        );
+        // Freeze frame must emit OutPoint = InPoint + round(dur_ticks * 0.005), not InPoint + 1
+        let expected_in = fps.frames_to_adobe_ticks(25);
+        let expected_span =
+            ((fps.frames_to_adobe_ticks(50) as f64) * 0.005).round() as i64;
+        assert!(
+            xml.contains(&format!("<OutPoint>{}</OutPoint>", expected_in + expected_span)),
+            "freeze frame should compute OutPoint from 0.005 playback speed span"
+        );
+        // Swapped stereo audio_source_channels [(1,2), (1,1)] must emit SecondaryContent channels 1 then 0
+        let rt = parse_prproj_xml(&xml, "RT").expect("parse prproj");
+        let rt_adj = &rt.sequences[0].video_tracks[0].clips[0];
+        assert!(
+            (rt_adj.motion.crop_softness - (-25.0)).abs() < 0.05,
+            "expected inward crop_softness -25.0, got {}",
+            rt_adj.motion.crop_softness
+        );
+        let rt_mask = &rt.sequences[0].video_tracks[0].clips[1].effects[0].masks[0];
+        match rt_mask.geometry {
+            MaskGeometry::Ellipse { rotation_deg, .. } => {
+                assert!(
+                    (rotation_deg - 35.0).abs() < 0.5,
+                    "expected ellipse rotation_deg ~35.0, got {rotation_deg}"
+                );
+            }
+            ref other => panic!("expected Ellipse geometry, got {other:?}"),
+        }
+        let rt_aud = &rt.sequences[0].audio_tracks[0].clips[0];
+        assert_eq!(
+            rt_aud.audio_source_channels,
+            vec![(1, 2), (1, 1)],
+            "explicit swapped stereo channels should roundtrip"
+        );
+    }
 }

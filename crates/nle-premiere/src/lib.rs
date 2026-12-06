@@ -4757,4 +4757,227 @@ mod tests {
             "explicit swapped stereo channels should roundtrip"
         );
     }
+
+    #[test]
+    fn writer_deduplicates_seq_bin_submix_ids_preserves_effective_ch_and_skips_synthetic_time_remap()
+    {
+        use nle_core::*;
+        use std::collections::BTreeMap;
+        let fps = Rational::FPS_25;
+        let asset = MediaAsset {
+            id: "m-mono-src".into(),
+            name: "Audio.wav".into(),
+            path: "/media/Audio.wav".into(),
+            proxy_path: None,
+            media_kind: MediaKind::Audio,
+            width: 0,
+            height: 0,
+            frame_rate: fps,
+            duration_frames: 100,
+            source_tc_frame: 0,
+            source_tc_string: "00:00:00:00".into(),
+            audio_channels: 1, // reports 1, but placed clip requests channel 2
+            audio_sample_rate: 48_000,
+            audio_stream_channels: Vec::new(),
+            audio_track_mappings: Vec::new(),
+            color_space: None,
+            video_codec: None,
+            audio_codec: None,
+            alpha_mode: AlphaMode::Default,
+            data_levels: DataLevels::Auto,
+            pixel_aspect_ratio: None,
+            rotation_deg: None,
+            metadata: BTreeMap::new(),
+            custom_metadata: BTreeMap::new(),
+        };
+
+        let synth_title = Clip {
+            id: "t1".into(),
+            name: "Adjustment".into(),
+            source_kind: ClipSourceKind::AdjustmentLayer,
+            media_kind: MediaKind::Video,
+            start_frame: 0,
+            end_frame: 50,
+            source_in_frame: 0,
+            source_out_frame: 50,
+            source_fps: fps,
+            speed_keyframes: vec![
+                SpeedKeyframe {
+                    timeline_sec: 0.0,
+                    source_sec: 0.0,
+                    ease_in_sec: 0.0,
+                    ease_out_sec: 0.0,
+                },
+                SpeedKeyframe {
+                    timeline_sec: 1.0,
+                    source_sec: 0.5,
+                    ease_in_sec: 0.0,
+                    ease_out_sec: 0.0,
+                },
+                SpeedKeyframe {
+                    timeline_sec: 2.0,
+                    source_sec: 2.0,
+                    ease_in_sec: 0.0,
+                    ease_out_sec: 0.0,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let seq1 = Sequence {
+            id: "dup-seq".into(),
+            name: "Seq One".into(),
+            kind: SequenceKind::Timeline,
+            width: 1920,
+            height: 1080,
+            frame_rate: fps,
+            duration_frames: 50,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![Track {
+                index: 1,
+                name: "V1".into(),
+                kind: TrackKind::Video,
+                enabled: true,
+                locked: false,
+                muted: false,
+                solo: false,
+                audio_channels: 0,
+                output_bus_id: None,
+                extra_output_bus_ids: Vec::new(),
+                send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
+                clips: vec![synth_title],
+                transitions: Vec::new(),
+                markers: Vec::new(),
+            }],
+            audio_tracks: vec![Track {
+                index: 1,
+                name: "A1".into(),
+                kind: TrackKind::Audio,
+                enabled: true,
+                locked: false,
+                muted: false,
+                solo: false,
+                audio_channels: 2,
+                output_bus_id: Some("submix-a".into()),
+                extra_output_bus_ids: Vec::new(),
+                send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
+                clips: vec![Clip {
+                    id: "c-aud".into(),
+                    name: "Audio.wav".into(),
+                    media_id: "m-mono-src".into(),
+                    media_path: "/media/Audio.wav".into(),
+                    media_kind: MediaKind::Audio,
+                    start_frame: 0,
+                    end_frame: 50,
+                    source_in_frame: 0,
+                    source_out_frame: 50,
+                    source_fps: fps,
+                    audio_channel: 2,
+                    ..Default::default()
+                }],
+                transitions: Vec::new(),
+                markers: Vec::new(),
+            }],
+            subtitle_tracks: Vec::new(),
+            audio_buses: vec![
+                // Non-main bus with parent_bus_id=None BEFORE actual main bus, plus duplicate submix ID
+                AudioBus {
+                    id: "submix-a".into(),
+                    name: "SFX Submix".into(),
+                    channels: 2,
+                    is_main: false,
+                    parent_bus_id: None,
+                },
+                AudioBus {
+                    id: "submix-a".into(),
+                    name: "SFX Submix Dup".into(),
+                    channels: 2,
+                    is_main: false,
+                    parent_bus_id: None,
+                },
+                AudioBus {
+                    id: "main-bus".into(),
+                    name: "Master".into(),
+                    channels: 2,
+                    is_main: true,
+                    parent_bus_id: None,
+                },
+            ],
+            markers: Vec::new(),
+            metadata: BTreeMap::new(),
+        };
+        let mut seq2 = seq1.clone();
+        seq2.name = "Seq Two".into();
+        seq2.video_tracks[0].clips.clear();
+        seq2.audio_tracks[0].clips.clear();
+
+        let proj = Project {
+            name: "DupAndEdge".into(),
+            media_assets: vec![asset],
+            sequences: vec![seq1, seq2],
+            bins: vec![
+                ProjectBin {
+                    id: "550e8400-e29b-41d4-a716-446655440000".into(),
+                    name: "BinLower".into(),
+                    parent_id: None,
+                    media_paths: Vec::new(),
+                    sequence_ids: Vec::new(),
+                    custom_metadata: BTreeMap::new(),
+                },
+                ProjectBin {
+                    id: "550E8400-E29B-41D4-A716-446655440000".into(),
+                    name: "BinUpper".into(),
+                    parent_id: None,
+                    media_paths: Vec::new(),
+                    sequence_ids: Vec::new(),
+                    custom_metadata: BTreeMap::new(),
+                },
+            ],
+            ..Default::default()
+        };
+
+        let (xml, rep) =
+            build_prproj_xml(&proj, &ConversionOptions::default()).expect("build prproj");
+        // Synthetic title must not emit orphaned TimeRemapping or SPEED_RAMP_NATIVE
+        assert!(!xml.contains("<TimeRemapping "));
+        assert!(!rep.messages.iter().any(|m| m.code == "SPEED_RAMP_NATIVE"));
+
+        // Every ObjectID and ObjectUID in the generated XML must be unique
+        let doc = roxmltree::Document::parse(&xml).expect("valid xml");
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut seen_uids = std::collections::HashSet::new();
+        for node in doc.descendants().filter(|n| n.is_element()) {
+            if let Some(id) = node.attribute("ObjectID") {
+                assert!(seen_ids.insert(id), "duplicate ObjectID {id}");
+            }
+            if let Some(uid) = node.attribute("ObjectUID") {
+                assert!(seen_uids.insert(uid), "duplicate ObjectUID {uid}");
+            }
+        }
+
+        // Round-trip: both duplicate-ID sequences exist, main bus is Master, submix is SFX Submix (deduplicated)
+        let rt = parse_prproj_xml(&xml, "RT").expect("parse prproj");
+        assert_eq!(rt.sequences.len(), 2);
+        assert_eq!(
+            rt.media_assets
+                .iter()
+                .find(|a| a.path == "/media/Audio.wav")
+                .expect("audio asset")
+                .audio_channels,
+            2
+        );
+        let submix_names: Vec<&str> = rt.sequences[0]
+            .audio_buses
+            .iter()
+            .filter(|b| !b.is_main)
+            .map(|b| b.name.as_str())
+            .collect();
+        assert_eq!(submix_names, vec!["SFX Submix"]);
+    }
 }

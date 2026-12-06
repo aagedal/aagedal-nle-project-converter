@@ -3589,6 +3589,9 @@ impl PremiereKeyframeCtx {
             return (0, false);
         };
         let tol = ADOBE_TICKS_PER_SECOND / 2;
+        let local_max_ticks = ((self.clip_dur_sec * self.speed_factor.max(1e-4) + 0.5)
+            * ADOBE_TICKS_PER_SECOND as f64)
+            .round() as i64;
         if self.out_ticks > self.in_ticks
             && first >= self.in_ticks.saturating_sub(tol)
             && last <= self.out_ticks.saturating_add(tol)
@@ -3599,6 +3602,13 @@ impl PremiereKeyframeCtx {
             && last <= self.end_ticks.saturating_add(tol)
         {
             (self.start_ticks, true)
+        } else if self.out_ticks > self.in_ticks
+            && self.in_ticks > 0
+            && last >= self.in_ticks.saturating_sub(tol)
+            && first <= self.out_ticks.saturating_add(tol)
+            && !(first >= 0 && last <= local_max_ticks)
+        {
+            (self.in_ticks, false)
         } else if (first as f64 / ADOBE_TICKS_PER_SECOND as f64) > self.clip_dur_sec * 1.05 {
             (first, false)
         } else {
@@ -5169,4 +5179,45 @@ fn extract_premiere_marker_color(details: &serde_json::Value) -> Option<String> 
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_ticks_handles_trimmed_clips_with_off_clip_keyframes() {
+        let t = ADOBE_TICKS_PER_SECOND;
+        // Tail-trimmed: timeline [0..10s], source [5..15s], keyframes at source [5s, 10s, 16s]
+        let ctx_tail = PremiereKeyframeCtx {
+            start_ticks: 0,
+            end_ticks: 10 * t,
+            in_ticks: 5 * t,
+            out_ticks: 15 * t,
+            speed_factor: 1.0,
+            clip_dur_sec: 10.0,
+        };
+        let (origin, is_tl) = ctx_tail.normalize_ticks(&[5 * t, 10 * t, 16 * t]);
+        assert_eq!((origin, is_tl), (5 * t, false));
+        assert!((ctx_tail.ticks_to_local_sec(5 * t, origin, is_tl) - 0.0).abs() < 1e-6);
+        assert!((ctx_tail.ticks_to_local_sec(10 * t, origin, is_tl) - 5.0).abs() < 1e-6);
+
+        // Head-trimmed: timeline [0..10s], source [20..30s], keyframes at source [18s, 25s, 28s]
+        let ctx_head = PremiereKeyframeCtx {
+            start_ticks: 0,
+            end_ticks: 10 * t,
+            in_ticks: 20 * t,
+            out_ticks: 30 * t,
+            speed_factor: 1.0,
+            clip_dur_sec: 10.0,
+        };
+        let (origin_h, is_tl_h) = ctx_head.normalize_ticks(&[18 * t, 25 * t, 28 * t]);
+        assert_eq!((origin_h, is_tl_h), (20 * t, false));
+        assert!((ctx_head.ticks_to_local_sec(25 * t, origin_h, is_tl_h) - 5.0).abs() < 1e-6);
+        assert!((ctx_head.ticks_to_local_sec(28 * t, origin_h, is_tl_h) - 8.0).abs() < 1e-6);
+
+        // 0-based local keyframes [0s, 5s, 10s] must still remain 0-based
+        let (origin_local, is_tl_local) = ctx_tail.normalize_ticks(&[0, 5 * t, 10 * t]);
+        assert_eq!((origin_local, is_tl_local), (0, false));
+    }
 }

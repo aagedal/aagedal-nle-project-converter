@@ -237,6 +237,7 @@ pub fn parse_aaf_bytes(bytes: &[u8], default_name: &str) -> NleResult<Project> {
         sequences,
         metadata,
         custom_metadata_schema: BTreeMap::new(),
+        custom_metadata_types: BTreeMap::new(),
     })
 }
 
@@ -1441,6 +1442,11 @@ impl<'a> AafBuildCtx<'a> {
             data_levels: DataLevels::Auto,
             pixel_aspect_ratio: src.pixel_aspect_ratio,
             rotation_deg: None,
+            label_name: None,
+            label_preset_index: None,
+            mark_in: None,
+            mark_out: None,
+            markers: Vec::new(),
             metadata,
             custom_metadata: BTreeMap::new(),
         };
@@ -1515,6 +1521,7 @@ impl<'a> AafBuildCtx<'a> {
                 comment: body,
                 color,
                 scope: MarkerScope::Sequence,
+                ..Default::default()
             });
         }
     }

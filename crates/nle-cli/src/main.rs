@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use nle_core::{
-    ConversionOptions, ConversionReport, NleFormat, Project, ProjectInspection, SequenceKind,
-    TimelineInspection, flatten_nested_and_multicam_clips,
+    ConversionOptions, ConversionReport, FcpNoteMapping, NleFormat, Project, ProjectInspection,
+    SequenceKind, TimelineInspection, flatten_nested_and_multicam_clips,
 };
 use nle_draft::{
     CompileOptions, DraftSpec, FallbackProber, InitDraftOptions, InitSortOrder, MediaManifest,
@@ -29,6 +29,29 @@ enum SchemaKindArg {
     Nleproject,
     /// JSON Schema for PatchSpec (`nle-convert patch`)
     Patch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum FcpNoteMappingArg {
+    /// Map Final Cut Pro Notes to/from Description (default)
+    Description,
+    /// Map Final Cut Pro Notes to/from Comments
+    Comments,
+    /// Map Final Cut Pro Notes to/from Log Note
+    LogNote,
+    /// Combine Description, Comments, and Log Note into labeled lines for FCP (and split back on import)
+    Combine,
+}
+
+impl From<FcpNoteMappingArg> for FcpNoteMapping {
+    fn from(value: FcpNoteMappingArg) -> Self {
+        match value {
+            FcpNoteMappingArg::Description => FcpNoteMapping::Description,
+            FcpNoteMappingArg::Comments => FcpNoteMapping::Comments,
+            FcpNoteMappingArg::LogNote => FcpNoteMapping::LogNote,
+            FcpNoteMappingArg::Combine => FcpNoteMapping::Combine,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -164,6 +187,9 @@ enum Commands {
         /// Target Adobe Premiere Pro version when writing `.prproj` (e.g. 2026, 2025, 2024, 2023, CS6, or v43)
         #[arg(long)]
         premiere_version: Option<String>,
+        /// How Final Cut Pro's single editable Notes field maps to/from Description, Comments, or Log Note
+        #[arg(long, value_enum, default_value_t = FcpNoteMappingArg::Description)]
+        fcp_note_mapping: FcpNoteMappingArg,
         /// Emit machine-readable JSON ConversionReport output
         #[arg(long)]
         json: bool,
@@ -286,6 +312,9 @@ enum Commands {
         /// Target Adobe Premiere Pro version when writing `.prproj` (e.g. 2026, 2025, 2024, 2023, CS6, or v43)
         #[arg(long)]
         premiere_version: Option<String>,
+        /// How Final Cut Pro's single editable Notes field maps to/from Description, Comments, or Log Note
+        #[arg(long, value_enum, default_value_t = FcpNoteMappingArg::Description)]
+        fcp_note_mapping: FcpNoteMappingArg,
         /// Emit machine-readable JSON output (DraftReport + optional ConversionReport)
         #[arg(long)]
         json: bool,
@@ -630,6 +659,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             no_fx_markers,
             in_place,
             premiere_version,
+            fcp_note_mapping,
             json,
         } => {
             if !in_place && paths_refer_to_same_file(&input, &output) {
@@ -704,6 +734,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 flatten_nested_and_multicam: flatten_nested,
                 relink_rules,
                 premiere_target_version,
+                fcp_note_mapping: fcp_note_mapping.into(),
             };
 
             let report = nle_pipeline::convert_project_owned(
@@ -1262,6 +1293,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 flatten_nested_and_multicam: false,
                 relink_rules: Vec::new(),
                 premiere_target_version: None,
+                fcp_note_mapping: FcpNoteMapping::Description,
             };
 
             let conv_report = if fmt == NleFormat::NleProject {
@@ -1447,6 +1479,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             no_clip_colors,
             dump_ir,
             premiere_version,
+            fcp_note_mapping,
             json,
         } => {
             if !validate_only && output.is_none() {
@@ -1619,6 +1652,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 flatten_nested_and_multicam: false,
                 relink_rules: Vec::new(),
                 premiere_target_version,
+                fcp_note_mapping: fcp_note_mapping.into(),
             };
 
             if let Some(parent) = out_path.parent()

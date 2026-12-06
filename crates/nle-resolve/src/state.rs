@@ -52,9 +52,60 @@ pub fn resolve_color_to_premiere_label(resolve_color: u32) -> Option<u8> {
     }
 }
 
+/// Resolve `Sm2MpFolder/<ColorTag>` -> `(label_name, preset_index)` (ignoring `FOLDER_COLOR_NONE`).
+pub fn resolve_folder_color_to_label(color_tag: &str) -> Option<(String, u8)> {
+    let tag = color_tag.trim();
+    if tag.is_empty() || tag.eq_ignore_ascii_case("FOLDER_COLOR_NONE") {
+        return None;
+    }
+    let preset = match tag.to_ascii_uppercase().as_str() {
+        "FOLDER_COLOR_ORANGE" => 13,
+        "FOLDER_COLOR_APRICOT" => 10,
+        "FOLDER_COLOR_YELLOW" => 9,
+        "FOLDER_COLOR_LIME" => 8,
+        "FOLDER_COLOR_OLIVE" => 3,
+        "FOLDER_COLOR_GREEN" => 12,
+        "FOLDER_COLOR_TEAL" => 14,
+        "FOLDER_COLOR_NAVY" => 6,
+        "FOLDER_COLOR_BLUE" => 5,
+        "FOLDER_COLOR_PURPLE" => 7,
+        "FOLDER_COLOR_VIOLET" => 2,
+        "FOLDER_COLOR_PINK" => 4,
+        "FOLDER_COLOR_TAN" => 1,
+        "FOLDER_COLOR_BEIGE" => 11,
+        "FOLDER_COLOR_BROWN" => 0,
+        "FOLDER_COLOR_CHOCOLATE" => 15,
+        _ => return Some((tag.to_string(), 7)),
+    };
+    Some((tag.to_string(), preset))
+}
+
+/// Canonical label preset index (`0..=15`) -> Resolve `Sm2MpFolder/<ColorTag>`.
+pub fn label_preset_to_resolve_folder_color(preset: u8) -> &'static str {
+    match premiere_label_to_resolve_color(preset) {
+        Some(1) => "FOLDER_COLOR_ORANGE",
+        Some(2) => "FOLDER_COLOR_APRICOT",
+        Some(3) => "FOLDER_COLOR_YELLOW",
+        Some(4) => "FOLDER_COLOR_LIME",
+        Some(5) => "FOLDER_COLOR_OLIVE",
+        Some(6) => "FOLDER_COLOR_GREEN",
+        Some(7) => "FOLDER_COLOR_TEAL",
+        Some(8) => "FOLDER_COLOR_NAVY",
+        Some(9) => "FOLDER_COLOR_BLUE",
+        Some(10) => "FOLDER_COLOR_PURPLE",
+        Some(11) => "FOLDER_COLOR_VIOLET",
+        Some(12) => "FOLDER_COLOR_PINK",
+        Some(13) => "FOLDER_COLOR_TAN",
+        Some(14) => "FOLDER_COLOR_BEIGE",
+        Some(15) => "FOLDER_COLOR_BROWN",
+        Some(16) => "FOLDER_COLOR_CHOCOLATE",
+        _ => "FOLDER_COLOR_NONE",
+    }
+}
+
 fn marker_color_bits(color: &str) -> u64 {
     match color.to_ascii_lowercase().as_str() {
-        "cyan" => 4,
+        "cyan" | "teal" => 4,
         "green" => 8,
         "yellow" => 16,
         "red" => 32,
@@ -66,9 +117,9 @@ fn marker_color_bits(color: &str) -> u64 {
         "sky" => 4096,
         "mint" => 8192,
         "lemon" => 16384,
-        "sand" => 32768,
+        "sand" | "orange" => 32768,
         "cocoa" => 65536,
-        "cream" => 131072,
+        "cream" | "white" => 131072,
         _ => 2, // Blue default
     }
 }
@@ -195,10 +246,17 @@ fn decode_marker_entry(entry_bytes: &[u8], scope: MarkerScope) -> Option<Marker>
     let body_fields = decode_protobuf(&body_bytes).ok()?;
 
     let mut color = "Blue".to_string();
+    let mut keywords: Vec<String> = Vec::new();
     let mut strings: Vec<String> = Vec::new();
     for bf in body_fields {
         match (bf.number, bf.value) {
             (1, ProtoValue::Varint(bits)) => color = marker_color_from_bits(bits),
+            (2, ProtoValue::Bytes(b)) => {
+                let kw = String::from_utf8_lossy(&b).trim().to_string();
+                if !kw.is_empty() && !keywords.contains(&kw) {
+                    keywords.push(kw);
+                }
+            }
             (3, ProtoValue::Bytes(b)) => {
                 strings.push(String::from_utf8_lossy(&b).into_owned());
             }
@@ -221,6 +279,8 @@ fn decode_marker_entry(entry_bytes: &[u8], scope: MarkerScope) -> Option<Marker>
         comment,
         color,
         scope,
+        keywords,
+        ..Default::default()
     })
 }
 
@@ -255,6 +315,12 @@ fn encode_markers_proto_field(markers: &[Marker]) -> Vec<u8> {
                     }
                 }
                 existing.duration_frames = existing.duration_frames.max(m.duration_frames);
+                for kw in &m.keywords {
+                    let trimmed = kw.trim();
+                    if !trimmed.is_empty() && !existing.keywords.iter().any(|k| k == trimmed) {
+                        existing.keywords.push(trimmed.to_string());
+                    }
+                }
             })
             .or_insert_with(|| Marker { frame, ..m.clone() });
     }
@@ -268,6 +334,12 @@ fn encode_markers_proto_field(markers: &[Marker]) -> Vec<u8> {
         let mut body = Vec::new();
         write_varint(8, &mut body);
         write_varint(color_bits, &mut body);
+        for kw in &m.keywords {
+            let trimmed = kw.trim();
+            if !trimmed.is_empty() {
+                body.extend_from_slice(&length_field(2, trimmed.as_bytes()));
+            }
+        }
         body.extend_from_slice(&length_field(3, m.comment.as_bytes()));
         body.extend_from_slice(&length_field(3, dur.to_string().as_bytes()));
         body.extend_from_slice(&length_field(3, m.name.as_bytes()));
@@ -375,22 +447,37 @@ pub fn resolve_meta_enum_to_name(enum_id: u64) -> Option<&'static str> {
         77 => Some("Good Take"),
         78 => Some("Shoot Day"),
         80 => Some("Camera #"),
+        81 => Some("Roll/Card"),
+        82 => Some("Reel Number"),
+        83 => Some("Clip Number"),
+        85 => Some("Episode #"),
+        86 => Some("Episode Name"),
         88 => Some("Location"),
+        89 => Some("Unit Name"),
+        93 => Some("Rating"),
         96 => Some("Camera Manufacturer"),
         97 => Some("Camera Type"),
         98 => Some("Camera Serial #"),
         100 => Some("Camera Notes"),
         104 => Some("Camera FPS"),
+        105 => Some("Shutter Type"),
         107 => Some("ISO"),
         108 => Some("White Balance Kelvin"),
+        109 => Some("White Balance Tint"),
         110 => Some("Camera Model"),
         112 => Some("Camera Firmware"),
         113 => Some("Color Space"),
         115 => Some("LUT Used"),
         116 => Some("Lens Type"),
+        117 => Some("Lens Number"),
+        118 => Some("Lens Notes"),
         134 => Some("Shutter Angle"),
         135 => Some("Shutter"),
+        144 => Some("PAR Notes"),
         146 => Some("Aspect Ratio"),
+        147 => Some("Gamma Notes"),
+        148 => Some("Color Space Notes"),
+        157 => Some("Colorist Notes"),
         211 => Some("Audio Notes"),
         304 => Some("Production Name"),
         336 => Some("Director"),
@@ -412,22 +499,37 @@ pub fn name_to_resolve_meta_enum(name: &str) -> Option<u64> {
         "good take" | "good" => Some(77),
         "shoot day" => Some(78),
         "camera #" | "camera" => Some(80),
+        "roll/card" | "roll" | "camera roll" => Some(81),
+        "reel number" | "reel #" => Some(82),
+        "clip number" | "clip #" => Some(83),
+        "episode #" | "episode number" => Some(85),
+        "episode name" | "episode" => Some(86),
         "location" => Some(88),
+        "unit name" | "unit" => Some(89),
+        "rating" | "star rating" => Some(93),
         "camera manufacturer" => Some(96),
         "camera type" => Some(97),
         "camera serial #" => Some(98),
         "camera notes" => Some(100),
         "camera fps" => Some(104),
+        "shutter type" => Some(105),
         "iso" => Some(107),
         "white balance kelvin" => Some(108),
+        "white balance tint" => Some(109),
         "camera model" => Some(110),
         "camera firmware" => Some(112),
         "color space" => Some(113),
         "lut used" => Some(115),
         "lens type" => Some(116),
+        "lens number" | "lens #" => Some(117),
+        "lens notes" => Some(118),
         "shutter angle" => Some(134),
         "shutter" => Some(135),
-        "aspect ratio" => Some(146),
+        "par notes" => Some(144),
+        "aspect ratio" | "aspect ratio notes" => Some(146),
+        "gamma notes" => Some(147),
+        "color space notes" => Some(148),
+        "colorist notes" => Some(157),
         "audio notes" => Some(211),
         "production name" => Some(304),
         "director" => Some(336),
@@ -479,8 +581,15 @@ pub fn media_metadata_lockable_blob_xml(
                 v.clone()
             };
             std_by_enum.entry(eid).or_insert(encoded);
-        } else if k.eq_ignore_ascii_case("log note") && !std_by_enum.contains_key(&65) {
-            std_by_enum.insert(65, v.clone());
+        } else if k.eq_ignore_ascii_case("log note") {
+            std_by_enum.entry(65).or_insert_with(|| v.clone());
+            extra_third_party
+                .entry("Column.Intrinsic.LogNote".to_string())
+                .or_insert_with(|| v.clone());
+        } else if k.eq_ignore_ascii_case("hide") {
+            extra_third_party
+                .entry("Column.PropertyBool.Hide".to_string())
+                .or_insert_with(|| v.clone());
         } else if k.eq_ignore_ascii_case("tape name") {
             // Native Resolve MAM/Premiere interop convention for tape/reel name in ThirdPartyMetadata.
             extra_third_party
@@ -608,6 +717,19 @@ fn decode_bt_metadata_inner(
                             if !val.is_empty() {
                                 std_meta.entry("Tape Name".to_string()).or_insert(val);
                             }
+                        } else if key == "Column.Intrinsic.LogNote" {
+                            if !val.is_empty() {
+                                if std_meta.get("Comments").map(String::as_str)
+                                    == Some(val.as_str())
+                                {
+                                    std_meta.remove("Comments");
+                                }
+                                std_meta.entry("Log Note".to_string()).or_insert(val);
+                            }
+                        } else if key == "Column.PropertyBool.Hide" {
+                            if !val.is_empty() {
+                                std_meta.entry("Hide".to_string()).or_insert(val);
+                            }
                         } else {
                             custom_meta.insert(key, val);
                         }
@@ -660,37 +782,60 @@ pub fn decode_media_metadata_blob(
     (std_meta, custom_meta)
 }
 
-/// Decode Resolve `Sm2MpItemLockableBlob` `FieldsBlob` hex (`f3` metadata blob + `f5` clip color)
-/// attached to MediaPool items such as `Sm2MpMulticamClip`, `Sm2MpCompoundClip`, or `Sm2MpVideoClip`.
-pub fn decode_mp_item_lockable_blob(
-    fields_blob_hex: &str,
-) -> (BTreeMap<String, String>, BTreeMap<String, String>, Option<u32>) {
+/// Decoded contents of a Resolve `Sm2MpItemLockableBlob` (`std_meta`, `custom_meta`,
+/// `clip_color`, `source_clip_markers`).
+pub type MpItemLockableBlobData = (
+    BTreeMap<String, String>,
+    BTreeMap<String, String>,
+    Option<u32>,
+    Vec<Marker>,
+);
+
+/// Decode Resolve `Sm2MpItemLockableBlob` `FieldsBlob` hex (`f2` source clip markers +
+/// `f3` metadata blob + `f5` clip color) attached to MediaPool items such as
+/// `Sm2MpMulticamClip`, `Sm2MpCompoundClip`, `Sm2MpVideoClip`, or `Sm2MpAudioClip`.
+pub fn decode_mp_item_lockable_blob(fields_blob_hex: &str) -> MpItemLockableBlobData {
     let mut std_meta = BTreeMap::new();
     let mut custom_meta = BTreeMap::new();
     let mut clip_color: Option<u32> = None;
+    let mut markers: Vec<Marker> = Vec::new();
 
     let Ok(raw) = hex_decode(fields_blob_hex) else {
-        return (std_meta, custom_meta, clip_color);
+        return (std_meta, custom_meta, clip_color, markers);
     };
     let Ok(entries) = decode_keyed_fields(&raw) else {
-        return (std_meta, custom_meta, clip_color);
+        return (std_meta, custom_meta, clip_color, markers);
     };
     let Some(blob_data) = entries
         .into_iter()
         .find(|(k, _, _)| k == "BlobData")
         .map(|(_, _, v)| v)
     else {
-        return (std_meta, custom_meta, clip_color);
+        return (std_meta, custom_meta, clip_color, markers);
     };
     let Ok(proto_bytes) = decode_wrapper_bytes(&blob_data) else {
-        return (std_meta, custom_meta, clip_color);
+        return (std_meta, custom_meta, clip_color, markers);
     };
     let Ok(top_fields) = decode_protobuf(&proto_bytes) else {
-        return (std_meta, custom_meta, clip_color);
+        return (std_meta, custom_meta, clip_color, markers);
     };
 
     for f in top_fields {
         match (f.number, f.value) {
+            (2, ProtoValue::Bytes(container_bytes)) => {
+                if let Ok(c_fields) = decode_protobuf(&container_bytes) {
+                    for cf in c_fields {
+                        if cf.number != 2 {
+                            continue;
+                        }
+                        if let ProtoValue::Bytes(entry_bytes) = cf.value
+                            && let Some(m) = decode_marker_entry(&entry_bytes, MarkerScope::Clip)
+                        {
+                            markers.push(m);
+                        }
+                    }
+                }
+            }
             (3, ProtoValue::Bytes(wrapped)) => {
                 decode_bt_metadata_inner(&wrapped, &mut std_meta, &mut custom_meta);
             }
@@ -704,7 +849,38 @@ pub fn decode_mp_item_lockable_blob(
         }
     }
 
-    (std_meta, custom_meta, clip_color)
+    markers.sort_by_key(|m| m.frame);
+    (std_meta, custom_meta, clip_color, markers)
+}
+
+/// Encode Resolve 21.2 `Sm2MpItemLockableBlob` XML for a Media Pool item's source clip markers
+/// (`f2`) and/or clip color (`f5`).
+/// `mp_item_db_id` must be the `DbId` of the `<Sm2MpVideoClip>` / `<Sm2MpAudioClip>`.
+pub fn mp_item_lockable_blob_xml(
+    mp_item_db_id: &str,
+    markers: &[Marker],
+    resolve_color: Option<u32>,
+) -> Option<String> {
+    let color = resolve_color.filter(|&c| c > 0);
+    if mp_item_db_id.is_empty() || (markers.is_empty() && color.is_none()) {
+        return None;
+    }
+    let mut proto = Vec::new();
+    if !markers.is_empty() {
+        proto.extend_from_slice(&encode_markers_proto_field(markers));
+    }
+    if let Some(rc) = color {
+        proto.extend_from_slice(&encode_protobuf(&[ProtoField::varint(
+            5,
+            (rc as u64) * 2,
+        )]));
+    }
+    let hex = wrap_lockable_blob_hex(&proto);
+    let blob_id = Uuid::new_v4();
+    let owner = nle_core::xml_escape(mp_item_db_id);
+    Some(format!(
+        "<Element><Sm2MpItemLockableBlob DbId=\"{blob_id}\"><FieldsBlob>{hex}</FieldsBlob><BlobOwner>{owner}</BlobOwner><DbSavedTime>0</DbSavedTime></Sm2MpItemLockableBlob></Element>"
+    ))
 }
 
 /// Locate the byte range of the inner hex content of the first `<FieldsBlob>...</FieldsBlob>`

@@ -44,9 +44,9 @@ Legend: **R/W** = Read & Write · **R** = Read only · **W** = Write only · **P
 
 | Feature | Premiere Pro (`.prproj`) | DaVinci Resolve (`.drp`) | Final Cut Pro (`.fcpbundle` / `.fcpxml`) | Avid Media Composer (`.avp` / `.avb`) | Kdenlive (`.kdenlive`) | FCP7 XML (`.xml`) | OTIO (`.otio`) | EDL (`.edl`) | AAF (`.aaf`) |
 |---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
-| Standard clip metadata (Description, Comments, Scene, Shot, Take, Good Take, Keywords, Tape Name, etc.) | R/W | R/W | R (`.fcpbundle`) | Partial | Partial (`kdenlive:description`, `meta.attr.*`) | R/W (`logginginfo`) | — | R/W (`Tape Name` / reel) | Partial |
+| Standard clip metadata (Description, Comments, Log Note, Scene, Shot, Take, Good Take, Hide, Rating, Keywords, Tape Name, Camera/Lens/Colorist notes, etc.) | R/W (`ClipLoggingInfo` + `Column.PropertyBool.*`) | R/W (`BtMetadataLockableBlob` + bin/clip colors) | R/W (`.fcpbundle` & `.fcpxml` `<note>`/`<keyword>`/`<rating>`/`<metadata>`, configurable `FcpNoteMapping`) | Partial | Partial (`kdenlive:description`, `meta.attr.*`) | R/W (`logginginfo`) | — | R/W (`Tape Name` / reel) | Partial |
 | Linked proxy media & custom clip display names | R/W (`<IsProxy>`) | R/W (`FieldsBlob` proxy + label) | R/W (`<media-rep kind="proxy-media">`) | — | R/W (`kdenlive:proxy` / `originalurl`) | — | — | — | — |
-| Custom / third-party MAM metadata | R/W (`Project.Metadata.Schema`) | R/W (`ThirdPartyMetadata`) | Intentionally omitted | Intentionally omitted | Intentionally omitted | Intentionally omitted | Intentionally omitted | Intentionally omitted | Intentionally omitted |
+| Custom / third-party MAM & user project metadata (typed `text`/`integer`/`real`/`boolean`, clips & bins) | R/W (`Project.Metadata.Schema` + `_<ascii>_` tag escaping) | R/W (`ThirdPartyMetadata` + type inference) | Intentionally omitted | Intentionally omitted | Intentionally omitted | Intentionally omitted | Intentionally omitted | Intentionally omitted | Intentionally omitted |
 | Interpret Footage: FPS override & Start TC override | R/W | R/W | R | R (TC) | R/W | R/W | R/W | R/W (TC) | R/W (TC) |
 | Pixel Aspect Ratio (PAR) override | R/W (`OriginalPAR`) | R/W | R | R (`CDCI`) | — | — | — | — | R (`AspectRatio`) |
 | Alpha Mode (`None`, `Straight`, `Premultiplied`) | R/W | R/W (`Radiometry f6`) | R | — | — | — | — | — | — |
@@ -64,7 +64,8 @@ Legend: **R/W** = Read & Write · **R** = Read only · **W** = Write only · **P
 | Optional flatten pass (`--flatten-nested` / GUI toggle) | Yes | Yes | Yes | Yes | Auto-flat | Auto-flat | Auto-flat | Auto-flat | Optional |
 | Video & audio transitions (Cross Dissolve, Dip/Fade To Color, Wipe, Slide, Push, Constant Power/Gain, Exponential Fade, Audio Crossfade) | R/W | R/W | R/W | R (`EFF2_BLEND_DISSOLVE` / `BLEND_AUDIO_DISSOLVE`) | R/W *(track & same-track mix)* | R/W | R/W | R/W | R/W |
 | Video & audio clip fade handles (`fade_in_frames` / `fade_out_frames`) | R/W *(transition synthesis)* | R/W (Filters `72` / `124`) | R/W (`fadeIn`/`fadeOut`) | — | R/W (`fadein`/`fadeout`/`fade_*_black`) | R/W | R (`Resolve_OTIO` faders) | — | R (`Filler`↔`Transition`) |
-| Sequence, track & clip markers (name, comment, duration, color) | R/W (`DVAMarker`) | R/W (`LockableBlob`) | R/W | — | R/W *(guides & clip markers)* | R/W | R/W | R/W (`* LOC:` / Resolve pipe) | R/W (`EventMobSlot`) |
+| Sequence, track & timeline clip markers (name, comment, duration, color, types, keywords) | R/W (`DVAMarker`, ABGR colors, Chapter/WebLink/CuePoint) | R/W (`LockableBlob` + marker keywords) | R/W (`FFAnchoredTimeMarker`, `<marker>`/`<chapter-marker>`) | — | R/W *(guides & clip markers)* | R/W | R/W | R/W (`* LOC:` / Resolve pipe) | R/W (`EventMobSlot`) |
+| Source clip markers & Source Mark In / Mark Out | R/W (`MasterClip` `<MarkerOwner>` + `<InPoint>`/`<OutPoint>`) | R/W (`Sm2MpItemLockableBlob f2` + `MarkInVideo`/`MarkOutVideo`, 50i/60i field scaling) | R/W (`.fcpbundle` `FFAnchoredTimeMarker` / `FFAnchoredSelectionMarker` / `FFAnchoredFavoriteMarker` / `FFAnchoredKeywordMarker`; `.fcpxml` event `<asset-clip>` `<marker>`/`<chapter-marker>`/`<keyword>`) | — | — | — | — | — | — |
 | Clip label colors | R/W | R/W | — | — | R/W (`kdenlive:tags`) | R/W | — | R/W (`* RESOLVE COLOR:`) | — |
 
 ### 4. Transform, Compositing & Keyframe Curves

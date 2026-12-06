@@ -449,6 +449,14 @@ pub fn convert_project_owned(
 
     apply_relink_rules(&mut project, &options.relink_rules);
 
+    if project.source_format == NleFormat::FinalCutPro
+        && options.fcp_note_mapping != nle_core::FcpNoteMapping::Description
+    {
+        for asset in &mut project.media_assets {
+            options.fcp_note_mapping.apply_from_fcp(&mut asset.metadata);
+        }
+    }
+
     if options.flatten_nested_and_multicam {
         let flat = flatten_nested_and_multicam_clips(&mut project);
         pre_messages.extend(flat.messages);
@@ -459,6 +467,9 @@ pub fn convert_project_owned(
     // (`inject_effect_review_markers`) so disabling timeline markers never silently drops review markers.
     let preserve_source_markers = options.include_markers;
     if !preserve_source_markers && options.inject_effect_review_markers {
+        for asset in &mut project.media_assets {
+            asset.markers.clear();
+        }
         for seq in &mut project.sequences {
             seq.markers.clear();
             for tr in seq

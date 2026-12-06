@@ -1,5 +1,5 @@
 use gpui_kit::Global;
-use nle_core::NleFormat;
+use nle_core::{FcpNoteMapping, NleFormat};
 use nle_effects::CustomMappingRule;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -48,6 +48,8 @@ pub struct AppSettings {
     pub default_inject_fx_markers: bool,
     pub default_flatten_nested: bool,
     pub default_extract_bundle_media: bool,
+    #[serde(default)]
+    pub default_fcp_note_mapping: FcpNoteMapping,
 
     // Default media path relinker rules
     pub auto_fill_relink: bool,
@@ -77,6 +79,7 @@ impl Default for AppSettings {
             default_inject_fx_markers: true,
             default_flatten_nested: false,
             default_extract_bundle_media: true,
+            default_fcp_note_mapping: FcpNoteMapping::Description,
             auto_fill_relink: true,
             default_relink_from: String::new(),
             default_relink_to: String::new(),

@@ -240,6 +240,7 @@ mod tests {
                                 comment: "Slow down here".into(),
                                 color: "Green".into(),
                                 scope: MarkerScope::Clip,
+                                ..Default::default()
                             }],
                             ..Default::default()
                         },
@@ -299,6 +300,7 @@ mod tests {
                     comment: "Notes".into(),
                     color: "Blue".into(),
                     scope: MarkerScope::Sequence,
+                    ..Default::default()
                 }],
                 metadata: BTreeMap::new(),
             }],

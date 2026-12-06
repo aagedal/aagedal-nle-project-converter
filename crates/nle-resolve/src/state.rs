@@ -582,9 +582,7 @@ pub fn media_metadata_lockable_blob_xml(
             };
             std_by_enum.entry(eid).or_insert(encoded);
         } else if k.eq_ignore_ascii_case("log note") {
-            if !std_by_enum.contains_key(&65) {
-                std_by_enum.insert(65, v.clone());
-            }
+            std_by_enum.entry(65).or_insert_with(|| v.clone());
             extra_third_party
                 .entry("Column.Intrinsic.LogNote".to_string())
                 .or_insert_with(|| v.clone());
@@ -784,17 +782,19 @@ pub fn decode_media_metadata_blob(
     (std_meta, custom_meta)
 }
 
-/// Decode Resolve `Sm2MpItemLockableBlob` `FieldsBlob` hex (`f2` source clip markers +
-/// `f3` metadata blob + `f5` clip color) attached to MediaPool items such as
-/// `Sm2MpMulticamClip`, `Sm2MpCompoundClip`, `Sm2MpVideoClip`, or `Sm2MpAudioClip`.
-pub fn decode_mp_item_lockable_blob(
-    fields_blob_hex: &str,
-) -> (
+/// Decoded contents of a Resolve `Sm2MpItemLockableBlob` (`std_meta`, `custom_meta`,
+/// `clip_color`, `source_clip_markers`).
+pub type MpItemLockableBlobData = (
     BTreeMap<String, String>,
     BTreeMap<String, String>,
     Option<u32>,
     Vec<Marker>,
-) {
+);
+
+/// Decode Resolve `Sm2MpItemLockableBlob` `FieldsBlob` hex (`f2` source clip markers +
+/// `f3` metadata blob + `f5` clip color) attached to MediaPool items such as
+/// `Sm2MpMulticamClip`, `Sm2MpCompoundClip`, `Sm2MpVideoClip`, or `Sm2MpAudioClip`.
+pub fn decode_mp_item_lockable_blob(fields_blob_hex: &str) -> MpItemLockableBlobData {
     let mut std_meta = BTreeMap::new();
     let mut custom_meta = BTreeMap::new();
     let mut clip_color: Option<u32> = None;

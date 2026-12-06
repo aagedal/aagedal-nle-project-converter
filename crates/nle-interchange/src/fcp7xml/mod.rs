@@ -107,6 +107,9 @@ mod tests {
                 parent_id: None,
                 media_paths: vec![],
                 sequence_ids: vec!["s1".into()],
+                label_name: None,
+                label_preset_index: None,
+                metadata: BTreeMap::new(),
                 custom_metadata: BTreeMap::new(),
             }],
             sequences: vec![mk_seq("s1", "Reel_1", true), mk_seq("s2", "Reel_2", false)],
@@ -189,6 +192,11 @@ mod tests {
                 data_levels: DataLevels::Auto,
                 pixel_aspect_ratio: None,
                 rotation_deg: None,
+                label_name: None,
+                label_preset_index: None,
+                mark_in: None,
+                mark_out: None,
+                markers: Vec::new(),
                 metadata: BTreeMap::new(),
                 custom_metadata: BTreeMap::new(),
             }],
@@ -265,6 +273,7 @@ mod tests {
                                 comment: "Trim slightly".into(),
                                 color: "Green".into(),
                                 scope: MarkerScope::Clip,
+                                ..Default::default()
                             }],
                             ..Default::default()
                         },
@@ -375,6 +384,7 @@ mod tests {
                     comment: "Check audio".into(),
                     color: "Red".into(),
                     scope: MarkerScope::Sequence,
+                    ..Default::default()
                 }],
                 metadata: BTreeMap::new(),
             }],

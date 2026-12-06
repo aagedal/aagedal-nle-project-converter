@@ -1,3 +1,4 @@
+use crate::escape_premiere_prop_tag;
 use crate::text::{
     PREMIERE_TITLE_BOX_H, PREMIERE_TITLE_BOX_W, encode_premiere_formatted_text_b64_with_hash,
     premiere_binary_hash, premiere_binary_hash_b64,
@@ -6,11 +7,12 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use nle_core::{
     ADOBE_TICKS_PER_SECOND, AUDIO_SILENCE_DB, AlphaMode, BlendMode, Clip, ClipSourceKind,
-    ConversionMessage, ConversionOptions, ConversionReport, DataLevels, LumetriData, Marker,
-    MediaAsset, MediaKind, MotionTransform, NleError, NleFormat, NleResult, PointKeyframe, Project,
-    ProjectWriter, Rational, RetimeInterpolation, ScalarKeyframe, Sequence, SequenceKind, Severity,
-    SpeedKeyframe, SubtitleTrack, TitleData, TitleKind, Track, TrackKind, Transition,
-    clamped_speed_ease_handles, flatten_nested_and_multicam_clips,
+    ConversionMessage, ConversionOptions, ConversionReport, CustomMetadataType, DataLevels,
+    LumetriData, Marker, MediaAsset, MediaKind, MotionTransform, NleError, NleFormat, NleResult,
+    PointKeyframe, Project, ProjectBin, ProjectWriter, Rational, RetimeInterpolation,
+    ScalarKeyframe, Sequence, SequenceKind, Severity, SpeedKeyframe, SubtitleTrack, TitleData,
+    TitleKind, Track, TrackKind, Transition, clamped_speed_ease_handles,
+    flatten_nested_and_multicam_clips,
 };
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -103,7 +105,9 @@ pub fn build_prproj_xml(
     let project = project_cow.as_ref();
 
     let sequences = nle_core::collect_target_sequences(project, &options.selected_sequence_ids);
-    if sequences.is_empty() {
+    let has_media_pool_only =
+        sequences.is_empty() && options.include_unused_media && !project.media_assets.is_empty();
+    if sequences.is_empty() && !has_media_pool_only {
         return Err(NleError::InvalidFormat(
             "No sequences available to export to Premiere Pro (.prproj)".into(),
         ));
@@ -308,19 +312,19 @@ impl<'a> PrprojBuilder<'a> {
         let mut custom_schema = project.custom_metadata_schema.clone();
         for asset in &project.media_assets {
             for key in asset.custom_metadata.keys() {
-                if is_valid_xml_tag_name(key) {
+                if is_valid_xml_tag_name(&escape_premiere_prop_tag(key)) {
                     custom_schema
                         .entry(key.clone())
-                        .or_insert_with(|| key.replace('.', " "));
+                        .or_insert_with(|| key.replace(['.', '_'], " "));
                 }
             }
         }
         for bin in &project.bins {
             for key in bin.custom_metadata.keys() {
-                if is_valid_xml_tag_name(key) {
+                if is_valid_xml_tag_name(&escape_premiere_prop_tag(key)) {
                     custom_schema
                         .entry(key.clone())
-                        .or_insert_with(|| key.replace('.', " "));
+                        .or_insert_with(|| key.replace(['.', '_'], " "));
                 }
             }
         }
@@ -337,6 +341,7 @@ impl<'a> PrprojBuilder<'a> {
             primary_fps,
             &open_seq_uids,
             &custom_schema,
+            &project.custom_metadata_types,
         );
 
         // 3. Emit Media assets + MasterClips + ClipProjectItems
@@ -438,6 +443,11 @@ impl<'a> PrprojBuilder<'a> {
                         data_levels: DataLevels::Auto,
                         pixel_aspect_ratio: None,
                         rotation_deg: nle_core::probe_mov_mp4_rotation(&clip.media_path),
+                        label_name: None,
+                        label_preset_index: None,
+                        mark_in: None,
+                        mark_out: None,
+                        markers: Vec::new(),
                         metadata: BTreeMap::new(),
                         custom_metadata: BTreeMap::new(),
                     });
@@ -554,6 +564,7 @@ impl<'a> PrprojBuilder<'a> {
         Ok(report)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_project_scaffold(
         &mut self,
         root_bin_uid: &str,
@@ -562,6 +573,7 @@ impl<'a> PrprojBuilder<'a> {
         primary_fps: Rational,
         open_seq_uids: &[String],
         custom_schema: &BTreeMap<String, String>,
+        custom_types: &BTreeMap<String, CustomMetadataType>,
     ) {
         let proj_settings_id = self.alloc_id();
         let movie_cs_id = self.alloc_id();
@@ -588,9 +600,14 @@ impl<'a> PrprojBuilder<'a> {
                 "<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n<xmp_definitions>\n\t<xmp_schema namespace=\"http://ns.adobe.com/premierePrivateProjectMetaData/1.0/\" prefix=\"premierePrivateProjectMetaData\" label=\"$$$/Premiere/PrivateProProjectMetaData_label=Premiere Project Metadata\">\n",
             );
             for (name, label) in custom_schema {
-                if is_valid_xml_tag_name(name) {
+                if is_valid_xml_tag_name(&escape_premiere_prop_tag(name)) {
+                    let ty = custom_types
+                        .get(name)
+                        .copied()
+                        .unwrap_or(CustomMetadataType::Text)
+                        .as_premiere_type();
                     xmp.push_str(&format!(
-                        "\t\t<xmp_property category=\"external\" name=\"{}\" type=\"text\" label=\"{}\" />\n",
+                        "\t\t<xmp_property category=\"external\" name=\"{}\" type=\"{ty}\" label=\"{}\" />\n",
                         xml_escape(name),
                         xml_escape(label)
                     ));
@@ -973,8 +990,13 @@ impl<'a> PrprojBuilder<'a> {
             None
         };
 
-        // Shared empty Markers container for this MasterClip
-        let markers_id = self.emit_markers(&[], fps);
+        // Shared Markers container for this MasterClip (source clip markers)
+        let source_markers = if self.options.include_markers {
+            asset.markers.as_slice()
+        } else {
+            &[]
+        };
+        let markers_id = self.emit_markers(source_markers, fps);
 
         // ClipLoggingInfo
         let log_id = self.alloc_id();
@@ -982,14 +1004,25 @@ impl<'a> PrprojBuilder<'a> {
         let media_out_ticks = start_tc_ticks.saturating_add(dur_ticks);
         let log_rate = if is_video { frame_ticks } else { sample_ticks };
         let mut extra_log = String::new();
-        if let Some(desc) = asset.metadata.get("Description").filter(|s| !s.is_empty()) {
-            extra_log.push_str(&format!(
-                "\t\t<Description>{}</Description>\n",
-                xml_escape(desc)
-            ));
-        }
-        if let Some(tape) = asset.metadata.get("Tape Name").filter(|s| !s.is_empty()) {
-            extra_log.push_str(&format!("\t\t<TapeName>{}</TapeName>\n", xml_escape(tape)));
+        for (canon, xml_tag) in [
+            ("Description", "Description"),
+            ("Comments", "Comment"),
+            ("Log Note", "LogNote"),
+            ("Tape Name", "TapeName"),
+            ("Scene", "Scene"),
+            ("Shot", "ShotTake"),
+        ] {
+            if let Some(val) = asset
+                .metadata
+                .get(canon)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
+                extra_log.push_str(&format!(
+                    "\t\t<{xml_tag}>{}</{xml_tag}>\n",
+                    xml_escape(val)
+                ));
+            }
         }
         self.push(format!(
             "\t<ClipLoggingInfo ObjectID=\"{log_id}\" ClassID=\"77ab7fdd-dcdf-465d-9906-7a330ca1e738\" Version=\"10\">\n\
@@ -1002,6 +1035,65 @@ impl<'a> PrprojBuilder<'a> {
              \t</ClipLoggingInfo>"
         ));
 
+        let resolved_label_idx = asset.label_preset_index.unwrap_or(if is_video { 1 } else { 2 });
+        let resolved_label_name = asset
+            .label_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("BE.Prefs.LabelColors.{resolved_label_idx}"));
+        let resolved_label_color = premiere_label_color_int(resolved_label_idx);
+        let clip_label_node = format!(
+            "\t\t\t<Node Version=\"1\">\n\
+             \t\t\t\t<Properties Version=\"1\">\n\
+             \t\t\t\t\t<asl.clip.label.color>{resolved_label_color}</asl.clip.label.color>\n\
+             \t\t\t\t\t<asl.clip.label.name>{}</asl.clip.label.name>\n\
+             \t\t\t\t</Properties>\n\
+             \t\t\t</Node>\n",
+            xml_escape(&resolved_label_name)
+        );
+        let audio_lang_prop = asset
+            .metadata
+            .get("Language")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|lang| {
+                format!(
+                    "\t\t\t\t\t<BE.Text.LanguageIdentifier>{}</BE.Text.LanguageIdentifier>\n",
+                    xml_escape(lang)
+                )
+            })
+            .unwrap_or_default();
+        let audio_clip_node = format!(
+            "\t\t\t<Node Version=\"1\">\n\
+             \t\t\t\t<Properties Version=\"1\">\n\
+             \t\t\t\t\t<asl.clip.label.color>{resolved_label_color}</asl.clip.label.color>\n\
+             \t\t\t\t\t<asl.clip.label.name>{}</asl.clip.label.name>\n\
+             {audio_lang_prop}\
+             \t\t\t\t</Properties>\n\
+             \t\t\t</Node>\n",
+            xml_escape(&resolved_label_name)
+        );
+
+        // Source clip Mark In / Mark Out on MasterClip's VideoClip & AudioClip.
+        // Still images keep 0..dur_ticks (default 5s duration); video/audio omit InPoint/OutPoint
+        // when unmarked so Premiere doesn't display spurious full-clip In/Out bars.
+        let mut master_in_out_xml = String::new();
+        if asset.media_kind == MediaKind::Image {
+            master_in_out_xml.push_str(&format!(
+                "\t\t\t<InPoint>0</InPoint>\n\t\t\t<OutPoint>{dur_ticks}</OutPoint>\n"
+            ));
+        } else {
+            if let Some(mi) = asset.mark_in.filter(|&v| v >= 0) {
+                let in_ticks = fps.frames_to_adobe_ticks(mi);
+                master_in_out_xml.push_str(&format!("\t\t\t<InPoint>{in_ticks}</InPoint>\n"));
+            }
+            if let Some(mo) = asset.mark_out.filter(|&v| v > 0) {
+                let out_ticks = fps.frames_to_adobe_ticks(mo);
+                master_in_out_xml.push_str(&format!("\t\t\t<OutPoint>{out_ticks}</OutPoint>\n"));
+            }
+        }
+
         // MasterClip clips + audio channel groups
         let mut master_clips: Vec<u64> = Vec::new();
         if let Some(vms_id) = video_source_id {
@@ -1009,12 +1101,12 @@ impl<'a> PrprojBuilder<'a> {
             self.push(format!(
                 "\t<VideoClip ObjectID=\"{vc_id}\" ClassID=\"9308dbef-2440-4acb-9ab2-953b9a4e82ec\" Version=\"11\">\n\
                  \t\t<Clip Version=\"18\">\n\
+                 {clip_label_node}\
                  \t\t\t<MarkerOwner Version=\"1\"><Markers ObjectRef=\"{markers_id}\" /></MarkerOwner>\n\
                  \t\t\t<Source ObjectRef=\"{vms_id}\" />\n\
                  \t\t\t<ClipID>{}</ClipID>\n\
                  \t\t\t<InUse>false</InUse>\n\
-                 \t\t\t<InPoint>0</InPoint>\n\
-                 \t\t\t<OutPoint>{dur_ticks}</OutPoint>\n\
+                 {master_in_out_xml}\
                  \t\t</Clip>\n\
                  \t</VideoClip>",
                 Uuid::new_v4()
@@ -1036,12 +1128,12 @@ impl<'a> PrprojBuilder<'a> {
             self.push(format!(
                 "\t<AudioClip ObjectID=\"{ac_id}\" ClassID=\"b8830d03-de02-41ee-84ec-fe566dc70cd9\" Version=\"8\">\n\
                  \t\t<Clip Version=\"18\">\n\
+                 {audio_clip_node}\
                  \t\t\t<MarkerOwner Version=\"1\"><Markers ObjectRef=\"{markers_id}\" /></MarkerOwner>\n\
                  \t\t\t<Source ObjectRef=\"{ams_id}\" />\n\
                  \t\t\t<ClipID>{}</ClipID>\n\
                  \t\t\t<InUse>false</InUse>\n\
-                 \t\t\t<InPoint>0</InPoint>\n\
-                 \t\t\t<OutPoint>{dur_ticks}</OutPoint>\n\
+                 {master_in_out_xml}\
                  \t\t</Clip>\n\
                  \t\t<SecondaryContents Version=\"1\">\n\
                  {sec_xml}\
@@ -1115,30 +1207,11 @@ impl<'a> PrprojBuilder<'a> {
         ));
         self.push(mc_xml);
 
-        let default_label = if is_video {
-            "BE.Prefs.LabelColors.1"
-        } else {
-            "BE.Prefs.LabelColors.2"
-        };
         let mut cpi_props = format!(
-            "\t\t\t\t\t<Column.PropertyText.Label>{default_label}</Column.PropertyText.Label>\n"
+            "\t\t\t\t\t<Column.PropertyText.Label>{}</Column.PropertyText.Label>\n",
+            xml_escape(&resolved_label_name)
         );
-        for (k, v) in &asset.metadata {
-            if v.is_empty() {
-                continue;
-            }
-            if let Some(col_tag) = canonical_meta_to_premiere_column_tag(k) {
-                cpi_props.push_str(&format!(
-                    "\t\t\t\t\t<{col_tag}>{}</{col_tag}>\n",
-                    xml_escape(v)
-                ));
-            }
-        }
-        for (k, v) in &asset.custom_metadata {
-            if !v.is_empty() && is_valid_xml_tag_name(k) {
-                cpi_props.push_str(&format!("\t\t\t\t\t<{k}>{}</{k}>\n", xml_escape(v)));
-            }
-        }
+        append_premiere_item_metadata_props(&asset.metadata, &asset.custom_metadata, true, &mut cpi_props);
         self.push(format!(
             "\t<ClipProjectItem ObjectUID=\"{clip_project_item_uid}\" ClassID=\"cb4e0ed7-aca1-4171-8525-e3658dec06dd\" Version=\"1\">\n\
              \t\t<ProjectItem Version=\"1\">\n\
@@ -5836,26 +5909,58 @@ impl<'a> PrprojBuilder<'a> {
             } else {
                 0
             };
-            let color_argb = marker_color_to_premiere_argb(&m.color);
+            let color_abgr = marker_color_to_premiere_argb(&m.color);
             let mut inner = serde_json::Map::new();
-            inner.insert(
-                "mComment".into(),
-                serde_json::Value::String(m.comment.clone()),
-            );
+            let comment_text = if m.keywords.is_empty() {
+                m.comment.clone()
+            } else {
+                let kw_line = format!("Keywords: {}", m.keywords.join(", "));
+                if m.comment.is_empty() {
+                    kw_line
+                } else if m.comment.contains(&kw_line) {
+                    m.comment.clone()
+                } else {
+                    format!("{}\n{kw_line}", m.comment)
+                }
+            };
+            if !comment_text.is_empty() {
+                inner.insert(
+                    "mComment".into(),
+                    serde_json::Value::String(comment_text),
+                );
+            }
             if dur_ticks > 0 {
                 inner.insert(
                     "mDuration".into(),
                     serde_json::json!({ "ticks": dur_ticks }),
                 );
             }
-            if let Some(argb) = color_argb {
+            let mut cue_list: Vec<serde_json::Value> = Vec::new();
+            for (k, v) in &m.extra {
+                if let Some(cue_key) = k.strip_prefix("cue:") {
+                    cue_list.push(serde_json::json!({
+                        "mKey": cue_key,
+                        "mValue": v,
+                    }));
+                }
+            }
+            if let Some(abgr) = color_abgr {
+                cue_list.push(serde_json::json!({
+                    "mKey": format!("keywordExtDVAv1_{}", Uuid::new_v4()),
+                    "mValue": format!("{{\"color\":{abgr}}}"),
+                }));
+            }
+            if !cue_list.is_empty() {
+                inner.insert("mCuePointList".into(), serde_json::Value::Array(cue_list));
+            }
+            if let Some(cpt) = m.extra.get("cue_point_type").filter(|s| !s.is_empty()) {
                 inner.insert(
-                    "mCuePointList".into(),
-                    serde_json::json!([{
-                        "mKey": "keywordExtDVAv1_7fc50e95-a1ef-424b-a023-702927446d80",
-                        "mValue": format!("{{\"color\":{argb}}}")
-                    }]),
+                    "mCuePointType".into(),
+                    serde_json::Value::String(cpt.clone()),
                 );
+            }
+            if let Some(loc) = m.extra.get("location").filter(|s| !s.is_empty()) {
+                inner.insert("mLocation".into(), serde_json::Value::String(loc.clone()));
             }
             inner.insert(
                 "mMarkerID".into(),
@@ -5866,7 +5971,13 @@ impl<'a> PrprojBuilder<'a> {
                 "mStartTime".into(),
                 serde_json::json!({ "ticks": start_ticks }),
             );
-            inner.insert("mType".into(), serde_json::Value::String("Comment".into()));
+            if let Some(target) = m.extra.get("target").filter(|s| !s.is_empty()) {
+                inner.insert("mTarget".into(), serde_json::Value::String(target.clone()));
+            }
+            inner.insert(
+                "mType".into(),
+                serde_json::Value::String(m.marker_type.as_premiere_type().into()),
+            );
             let payload = serde_json::json!({ "DVAMarker": inner }).to_string();
 
             let mid = self.alloc_id();
@@ -5986,7 +6097,7 @@ impl<'a> PrprojBuilder<'a> {
                         items.push(sh.clip_project_item_uid.clone());
                     }
                 }
-                self.emit_bin_item(&buid, &bin.name, &items, &bin.custom_metadata);
+                self.emit_bin_item(&buid, bin, &items);
                 report.bins_created += 1;
             }
         }
@@ -6040,31 +6151,31 @@ impl<'a> PrprojBuilder<'a> {
         ));
     }
 
-    fn emit_bin_item(
-        &mut self,
-        uid: &str,
-        name: &str,
-        item_uids: &[String],
-        custom_metadata: &BTreeMap<String, String>,
-    ) {
+    fn emit_bin_item(&mut self, uid: &str, bin: &ProjectBin, item_uids: &[String]) {
         let mut items_xml = String::new();
         for (i, child_uid) in item_uids.iter().enumerate() {
             items_xml.push_str(&format!(
                 "\t\t\t\t<Item Index=\"{i}\" ObjectURef=\"{child_uid}\" />\n"
             ));
         }
+        let bin_label = bin
+            .label_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.to_string())
+            .or_else(|| {
+                bin.label_preset_index
+                    .map(|idx| format!("BE.Prefs.LabelColors.{idx}"))
+            })
+            .unwrap_or_else(|| "BE.Prefs.LabelColors.7".to_string());
         let mut extra_props = String::new();
-        for (k, v) in custom_metadata {
-            if !v.is_empty() && is_valid_xml_tag_name(k) {
-                extra_props.push_str(&format!("\t\t\t\t\t<{k}>{}</{k}>\n", xml_escape(v)));
-            }
-        }
+        append_premiere_item_metadata_props(&bin.metadata, &bin.custom_metadata, false, &mut extra_props);
         self.push(format!(
             "\t<BinProjectItem ObjectUID=\"{uid}\" ClassID=\"dbfd6653-24da-480e-a35e-ba45e9504e4b\" Version=\"1\">\n\
              \t\t<ProjectItem Version=\"1\">\n\
              \t\t\t<Node Version=\"1\">\n\
              \t\t\t\t<Properties Version=\"1\">\n\
-             \t\t\t\t\t<Column.PropertyText.Label>BE.Prefs.LabelColors.7</Column.PropertyText.Label>\n\
+             \t\t\t\t\t<Column.PropertyText.Label>{}</Column.PropertyText.Label>\n\
              {extra_props}\
              \t\t\t\t</Properties>\n\
              \t\t\t</Node>\n\
@@ -6076,7 +6187,8 @@ impl<'a> PrprojBuilder<'a> {
              \t\t\t</Items>\n\
              \t\t</ProjectItemContainer>\n\
              \t</BinProjectItem>",
-            xml_escape(name)
+            xml_escape(&bin_label),
+            xml_escape(&bin.name)
         ));
     }
 }
@@ -6218,19 +6330,76 @@ fn premiere_label_color_int(preset_idx: u8) -> u32 {
 }
 
 fn marker_color_to_premiere_argb(color: &str) -> Option<u32> {
+    // Premiere Pro 2026 DVAMarker colors are 0xFF_BB_GG_RR (ABGR);
+    // Green is Premiere's default marker color when omitted from mCuePointList.
     let val = match color.to_ascii_lowercase().as_str() {
-        "green" => 4285640049,
-        "red" => 4291314231,
-        "purple" | "lavender" | "fuchsia" => 4289825711,
-        "orange" | "sand" => 4293496637,
-        "yellow" | "lemon" | "cream" => 4293774903,
+        "green" => return None,
+        "red" => 4281740498,
+        "purple" | "lavender" | "fuchsia" | "pink" | "rose" => 4289825711,
+        "orange" | "sand" => 4280578025,
+        "yellow" | "lemon" | "cream" => 4281049552,
         "white" => 4294967295,
-        "blue" | "sky" => 4282552534,
-        "cyan" | "mint" => 4283018442,
-        "pink" | "rose" => 4293418162,
+        "blue" | "sky" => 4294741314,
+        "cyan" | "mint" | "teal" => 4292277273,
         _ => return None,
     };
     Some(val)
+}
+
+fn is_truthy_meta_flag(val: &str) -> bool {
+    matches!(
+        val.trim().to_ascii_lowercase().as_str(),
+        "true" | "1" | "yes"
+    )
+}
+
+fn append_premiere_item_metadata_props(
+    std_meta: &BTreeMap<String, String>,
+    custom_meta: &BTreeMap<String, String>,
+    is_clip: bool,
+    out: &mut String,
+) {
+    for (k, v) in std_meta {
+        let trimmed = v.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match k.trim().to_ascii_lowercase().as_str() {
+            "good take" | "good" => {
+                if is_truthy_meta_flag(trimmed) {
+                    out.push_str("\t\t\t\t\t<Column.PropertyBool.Good>true</Column.PropertyBool.Good>\n");
+                }
+            }
+            "hide" => {
+                if is_truthy_meta_flag(trimmed) {
+                    out.push_str("\t\t\t\t\t<Column.PropertyBool.Hide>true</Column.PropertyBool.Hide>\n");
+                }
+            }
+            // For clips, Description/LogNote/Scene/ShotTake/TapeName live natively in <ClipLoggingInfo>.
+            // For bins (which have no ClipLoggingInfo), emit Column.PropertyText.* if present.
+            "description" | "log note" | "scene" | "shot" | "tape name" if is_clip => {}
+            _ => {
+                if let Some(col_tag) = canonical_meta_to_premiere_column_tag(k) {
+                    out.push_str(&format!(
+                        "\t\t\t\t\t<{col_tag}>{}</{col_tag}>\n",
+                        xml_escape(trimmed)
+                    ));
+                }
+            }
+        }
+    }
+    for (k, v) in custom_meta {
+        if v.is_empty() {
+            continue;
+        }
+        let escaped_tag = escape_premiere_prop_tag(k);
+        if is_valid_xml_tag_name(&escaped_tag) {
+            out.push_str(&format!(
+                "\t\t\t\t\t<{escaped_tag}>{}</{escaped_tag}>\n",
+                xml_escape(v)
+            ));
+        }
+    }
 }
 
 fn canonical_meta_to_premiere_column_tag(key: &str) -> Option<&'static str> {
@@ -6244,9 +6413,11 @@ fn canonical_meta_to_premiere_column_tag(key: &str) -> Option<&'static str> {
         "keywords" => Some("Column.PropertyText.Keywords"),
         "client" => Some("Column.PropertyText.Client"),
         "tape name" => Some("Column.PropertyText.TapeName"),
-        "good take" => Some("Column.PropertyText.Good"),
         "angle" => Some("Column.PropertyText.CameraAngle"),
         "camera #" => Some("Column.PropertyText.CameraLabel"),
+        "sound roll" => Some("Column.PropertyText.SoundRoll"),
+        "roll/card" => Some("Column.PropertyText.FilmCameraRoll"),
+        "lut used" => Some("Column.PropertyText.Lut"),
         _ => None,
     }
 }

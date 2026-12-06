@@ -253,6 +253,11 @@ pub(crate) fn compile_draft_with_context(
             data_levels: Default::default(),
             pixel_aspect_ratio: entry.pixel_aspect_ratio,
             rotation_deg: entry.rotation_deg,
+            label_name: None,
+            label_preset_index: None,
+            mark_in: None,
+            mark_out: None,
+            markers: Vec::new(),
             metadata: entry.metadata.clone(),
             custom_metadata: BTreeMap::new(),
         };
@@ -650,6 +655,7 @@ pub(crate) fn compile_draft_with_context(
         sequences: compiled_sequences,
         metadata: BTreeMap::new(),
         custom_metadata_schema: BTreeMap::new(),
+        custom_metadata_types: BTreeMap::new(),
     };
 
     if report.error_count > 0 || (options.strict && report.warning_count > 0) {
@@ -2477,6 +2483,7 @@ fn compile_spine_clip(
                     comment: String::new(),
                     color: sc.color.as_deref().unwrap_or("blue").to_string(),
                     scope: MarkerScope::Clip,
+                    ..Default::default()
                 });
             }
             for (m_pos, m) in sc.markers.iter().enumerate() {
@@ -3025,6 +3032,7 @@ fn compile_audio_track_clip(
             comment: String::new(),
             color: ac.color.clone().unwrap_or_else(|| "blue".into()),
             scope: MarkerScope::Clip,
+            ..Default::default()
         });
     }
     for (m_pos, m) in ac.markers.iter().enumerate() {
@@ -3871,6 +3879,7 @@ fn apply_video_styling(
             comment: String::new(),
             color: color.unwrap_or("blue").to_string(),
             scope: MarkerScope::Clip,
+            ..Default::default()
         });
     }
 }
@@ -4093,6 +4102,7 @@ fn resolve_marker(
         comment: m.comment.clone().unwrap_or_default(),
         color: m.color.clone().unwrap_or_else(|| "blue".to_string()),
         scope,
+        ..Default::default()
     })
 }
 
@@ -4345,6 +4355,9 @@ fn build_project_bins(
                         .map(|&i| records[i].asset.path.clone())
                         .collect(),
                     sequence_ids: Vec::new(),
+                    label_name: None,
+                    label_preset_index: None,
+                    metadata: BTreeMap::new(),
                     custom_metadata: BTreeMap::new(),
                 });
             }
@@ -4382,6 +4395,9 @@ fn build_project_bins(
                             parent_id: parent_bin_id.clone(),
                             media_paths: Vec::new(),
                             sequence_ids: Vec::new(),
+                            label_name: None,
+                            label_preset_index: None,
+                            metadata: BTreeMap::new(),
                             custom_metadata: BTreeMap::new(),
                         });
                         folder_to_id.insert(cur_key.clone(), new_id.clone());
@@ -4404,6 +4420,9 @@ fn build_project_bins(
                         parent_id: None,
                         media_paths: root_media,
                         sequence_ids: Vec::new(),
+                        label_name: None,
+                        label_preset_index: None,
+                        metadata: BTreeMap::new(),
                         custom_metadata: BTreeMap::new(),
                     },
                 );
@@ -4442,6 +4461,9 @@ fn add_sequence_bins(bins: &mut Vec<ProjectBin>, sequences: &[Sequence]) {
             parent_id: None,
             media_paths: Vec::new(),
             sequence_ids: mc_ids,
+            label_name: None,
+            label_preset_index: None,
+            metadata: BTreeMap::new(),
             custom_metadata: BTreeMap::new(),
         });
     }
@@ -4457,6 +4479,9 @@ fn add_sequence_bins(bins: &mut Vec<ProjectBin>, sequences: &[Sequence]) {
             parent_id: None,
             media_paths: Vec::new(),
             sequence_ids: cp_ids,
+            label_name: None,
+            label_preset_index: None,
+            metadata: BTreeMap::new(),
             custom_metadata: BTreeMap::new(),
         });
     }
@@ -4472,6 +4497,9 @@ fn add_sequence_bins(bins: &mut Vec<ProjectBin>, sequences: &[Sequence]) {
             parent_id: None,
             media_paths: Vec::new(),
             sequence_ids: tl_ids,
+            label_name: None,
+            label_preset_index: None,
+            metadata: BTreeMap::new(),
             custom_metadata: BTreeMap::new(),
         });
     }
@@ -4523,6 +4551,9 @@ fn flatten_custom_bin(
         parent_id,
         media_paths,
         sequence_ids,
+        label_name: None,
+        label_preset_index: None,
+        metadata: BTreeMap::new(),
         custom_metadata: BTreeMap::new(),
     });
     for child in &spec.children {

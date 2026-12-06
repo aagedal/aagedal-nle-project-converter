@@ -4,7 +4,8 @@ use super::audio::{
 use super::time::{FcpTime, file_url_to_path, parse_frame_duration_to_fps};
 use nle_core::{
     AlphaMode, AudioBus, BlendMode, Clip, ClipSourceKind, ColorConfig, CornerPin, DataLevels, EffectCategory,
-    EffectInstance, EffectParameter, LumetriData, Marker, MarkerScope, MaskBlendMode, MaskGeometry,
+    EffectInstance, EffectParameter, LumetriData, Marker, MarkerScope, MarkerType, MaskBlendMode,
+    MaskGeometry,
     MaskKeyframe, MaskLayer, MediaAsset, MediaKind, MotionTransform, NleError, NleFormat,
     NleResult, PointKeyframe, Project, ProjectBin, ProjectReader, Rational, RetimeInterpolation,
     ScalarKeyframe, Sequence, SequenceKind, SolidColorData, SpeedKeyframe, SubtitleCue,
@@ -243,6 +244,7 @@ pub fn parse_fcpxml_str(xml: &str, default_name: &str) -> NleResult<Project> {
         sequences,
         metadata,
         custom_metadata_schema: BTreeMap::new(),
+        custom_metadata_types: BTreeMap::new(),
     })
 }
 
@@ -284,6 +286,7 @@ struct AssetInfo {
     audio_channels: u32,
     audio_stream_channels: Vec<u32>,
     audio_sample_rate: u32,
+    markers: Vec<Marker>,
     metadata: BTreeMap<String, String>,
 }
 
@@ -332,6 +335,11 @@ impl AssetInfo {
             } else {
                 None
             },
+            label_name: None,
+            label_preset_index: None,
+            mark_in: None,
+            mark_out: None,
+            markers: self.markers.clone(),
             metadata: self.metadata.clone(),
             custom_metadata: BTreeMap::new(),
         }
@@ -608,6 +616,7 @@ impl ParseContext {
             audio_channels,
             audio_stream_channels,
             audio_sample_rate,
+            markers: Vec::new(),
             metadata,
         };
         self.asset_order.push(res_id.to_string());
@@ -781,7 +790,7 @@ impl ParseContext {
                     }
                 }
                 "asset-clip" | "clip" | "sync-clip" => {
-                    // Browser clip inside the event: attach keywords/metadata onto asset and record in bin
+                    // Browser clip inside the event: attach notes, ratings, keywords, metadata & display name onto asset and record in bin
                     let ref_id = child.attribute("ref").or_else(|| {
                         child
                             .children()
@@ -792,13 +801,101 @@ impl ParseContext {
                             .and_then(|n| n.attribute("ref"))
                     });
                     if let Some(rid) = ref_id {
+                        let clip_name = child
+                            .attribute("name")
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        let clip_note = child
+                            .children()
+                            .find(|n| n.is_element() && n.has_tag_name("note"))
+                            .and_then(|n| n.text())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        let clip_meta = parse_fcp_metadata(child);
+                        let mut is_favorite = false;
+                        let mut is_rejected = false;
+                        for r in child
+                            .children()
+                            .filter(|n| n.is_element() && n.has_tag_name("rating"))
+                        {
+                            match r.attribute("value").map(|s| s.trim().to_ascii_lowercase()) {
+                                Some(ref v) if v == "favorite" => is_favorite = true,
+                                Some(ref v) if v == "rejected" => is_rejected = true,
+                                _ => {}
+                            }
+                        }
                         let keywords: Vec<String> = child
                             .children()
                             .filter(|n| n.is_element() && n.has_tag_name("keyword"))
                             .filter_map(|n| n.attribute("value"))
                             .map(|s| s.to_string())
                             .collect();
+                        let clip_start_attr = child.attribute("start").and_then(FcpTime::parse);
+                        let raw_markers: Vec<(bool, Option<FcpTime>, FcpTime, String, String, String)> = child
+                            .children()
+                            .filter(|n| {
+                                n.is_element()
+                                    && matches!(n.tag_name().name(), "marker" | "chapter-marker")
+                            })
+                            .map(|m| {
+                                let is_ch = m.has_tag_name("chapter-marker");
+                                let ms = m.attribute("start").and_then(FcpTime::parse);
+                                let md = m
+                                    .attribute("duration")
+                                    .and_then(FcpTime::parse)
+                                    .unwrap_or(FcpTime::ZERO);
+                                let mname = m
+                                    .attribute("value")
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or(if is_ch { "Chapter" } else { "Marker" })
+                                    .to_string();
+                                let mnote = m.attribute("note").unwrap_or("").to_string();
+                                let mcolor = if is_ch {
+                                    "Orange"
+                                } else {
+                                    match m.attribute("completed") {
+                                        Some("0") => "Red",
+                                        Some("1") => "Green",
+                                        _ => "Blue",
+                                    }
+                                }
+                                .to_string();
+                                (is_ch, ms, md, mname, mnote, mcolor)
+                            })
+                            .collect();
                         if let Some(asset) = self.assets.get_mut(rid) {
+                            if let Some(cn) = clip_name {
+                                let norm_path = asset.path.replace('\\', "/");
+                                let file_name = std::path::Path::new(&norm_path)
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("");
+                                if asset.name.is_empty()
+                                    || (asset.name == file_name && cn != file_name)
+                                {
+                                    asset.name = cn;
+                                }
+                            }
+                            if let Some(note) = clip_note {
+                                asset.metadata.insert("Description".to_string(), note);
+                            }
+                            for (k, v) in clip_meta {
+                                asset.metadata.entry(k).or_insert(v);
+                            }
+                            if is_favorite {
+                                asset
+                                    .metadata
+                                    .entry("Good Take".to_string())
+                                    .or_insert_with(|| "true".to_string());
+                            }
+                            if is_rejected {
+                                asset
+                                    .metadata
+                                    .entry("Hide".to_string())
+                                    .or_insert_with(|| "true".to_string());
+                            }
                             if !keywords.is_empty() {
                                 let existing =
                                     asset.metadata.entry("Keywords".to_string()).or_default();
@@ -810,6 +907,36 @@ impl ParseContext {
                                         existing.push_str(&kw);
                                     }
                                 }
+                            }
+                            if !raw_markers.is_empty() {
+                                let asset_fps = asset.effective_format(&self.formats).fps;
+                                let origin = clip_start_attr.unwrap_or(asset.start);
+                                for (is_ch, ms, md, mname, mnote, mcolor) in raw_markers {
+                                    let frame = ms
+                                        .map(|s| (s - origin).to_frames(asset_fps).max(0))
+                                        .unwrap_or(0);
+                                    let duration_frames = md.to_frames(asset_fps).max(1);
+                                    let dup = asset.markers.iter().any(|e| {
+                                        e.frame == frame && e.name == mname && e.comment == mnote
+                                    });
+                                    if !dup {
+                                        asset.markers.push(Marker {
+                                            frame,
+                                            duration_frames,
+                                            name: mname,
+                                            comment: mnote,
+                                            color: mcolor,
+                                            scope: MarkerScope::Clip,
+                                            marker_type: if is_ch {
+                                                MarkerType::Chapter
+                                            } else {
+                                                MarkerType::Comment
+                                            },
+                                            ..Default::default()
+                                        });
+                                    }
+                                }
+                                asset.markers.sort_by_key(|m| m.frame);
                             }
                             if !asset.path.is_empty() && seen_paths.insert(asset.path.clone()) {
                                 media_paths.push(asset.path.clone());
@@ -840,6 +967,9 @@ impl ParseContext {
             parent_id: None,
             media_paths,
             sequence_ids,
+            label_name: None,
+            label_preset_index: None,
+            metadata: BTreeMap::new(),
             custom_metadata: BTreeMap::new(),
         });
     }
@@ -3878,6 +4008,12 @@ impl ParseContext {
                 comment,
                 color,
                 scope: MarkerScope::Sequence,
+                marker_type: if tag == "chapter-marker" {
+                    MarkerType::Chapter
+                } else {
+                    MarkerType::Comment
+                },
+                ..Default::default()
             });
         }
     }
@@ -4567,7 +4703,7 @@ fn parse_fcp_metadata(node: Node<'_, '_>) -> BTreeMap<String, String> {
             "com.apple.proapps.studio.scene" => Some("Scene"),
             "com.apple.proapps.studio.shot" => Some("Shot"),
             "com.apple.proapps.studio.take" => Some("Take"),
-            "com.apple.proapps.mio.cameraName" => Some("Camera #"),
+            "com.apple.proapps.mio.cameraName" | "com.apple.proapps.cameraName" => Some("Camera #"),
             "com.apple.proapps.mio.cameraAngle" => Some("Angle"),
             "com.apple.proapps.spotlight.kMDItemFinderComment" => Some("Comments"),
             "com.apple.proapps.share.description" | "com.apple.proapps.studio.notes" => {

@@ -387,6 +387,7 @@ fn apply_patch_to_project_inner(
                         comment: m_spec.comment.clone().unwrap_or_default(),
                         color: m_spec.color.clone().unwrap_or_else(|| "blue".into()),
                         scope: MarkerScope::Sequence,
+                        ..Default::default()
                     });
                     report.markers_added += 1;
                 }
@@ -1583,6 +1584,11 @@ mod tests {
                 data_levels: DataLevels::Auto,
                 pixel_aspect_ratio: None,
                 rotation_deg: None,
+                label_name: None,
+                label_preset_index: None,
+                mark_in: None,
+                mark_out: None,
+                markers: Vec::new(),
                 metadata: BTreeMap::new(),
                 custom_metadata: BTreeMap::new(),
             }],

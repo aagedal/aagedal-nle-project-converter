@@ -192,6 +192,11 @@ mod tests {
                     data_levels: DataLevels::Auto,
                     pixel_aspect_ratio: None,
                     rotation_deg: None,
+                    label_name: None,
+                    label_preset_index: None,
+                    mark_in: None,
+                    mark_out: None,
+                    markers: Vec::new(),
                     metadata: asset1_meta,
                     custom_metadata: custom_meta,
                 },
@@ -218,6 +223,11 @@ mod tests {
                     data_levels: DataLevels::Auto,
                     pixel_aspect_ratio: None,
                     rotation_deg: None,
+                    label_name: None,
+                    label_preset_index: None,
+                    mark_in: None,
+                    mark_out: None,
+                    markers: Vec::new(),
                     metadata: BTreeMap::new(),
                     custom_metadata: BTreeMap::new(),
                 },
@@ -244,6 +254,11 @@ mod tests {
                     data_levels: DataLevels::Auto,
                     pixel_aspect_ratio: None,
                     rotation_deg: None,
+                    label_name: None,
+                    label_preset_index: None,
+                    mark_in: None,
+                    mark_out: None,
+                    markers: Vec::new(),
                     metadata: BTreeMap::new(),
                     custom_metadata: BTreeMap::new(),
                 },
@@ -513,12 +528,14 @@ mod tests {
                         comment: "Verify skin tones".into(),
                         color: "Red".into(),
                         scope: MarkerScope::Sequence,
+                        ..Default::default()
                     }],
                     metadata: BTreeMap::new(),
                 },
             ],
             metadata: BTreeMap::new(),
             custom_metadata_schema: BTreeMap::new(),
+            custom_metadata_types: BTreeMap::new(),
         };
 
         let opts = ConversionOptions {
@@ -645,6 +662,7 @@ mod tests {
             comment: "".into(),
             color: "Blue".into(),
             scope: MarkerScope::Clip,
+            ..Default::default()
         });
 
         let mut nested_ref = make_clip("c-nested", "Sub_B_Roll", "seq-sub", "", 100, 150, 0, 50);
@@ -677,6 +695,11 @@ mod tests {
                     data_levels: DataLevels::Auto,
                     pixel_aspect_ratio: None,
                     rotation_deg: None,
+                    label_name: None,
+                    label_preset_index: None,
+                    mark_in: None,
+                    mark_out: None,
+                    markers: Vec::new(),
                     metadata: BTreeMap::new(),
                     custom_metadata: BTreeMap::new(),
                 },
@@ -703,6 +726,11 @@ mod tests {
                     data_levels: DataLevels::Auto,
                     pixel_aspect_ratio: None,
                     rotation_deg: None,
+                    label_name: None,
+                    label_preset_index: None,
+                    mark_in: None,
+                    mark_out: None,
+                    markers: Vec::new(),
                     metadata: BTreeMap::new(),
                     custom_metadata: BTreeMap::new(),
                 },
@@ -971,6 +999,11 @@ mod tests {
                 data_levels: nle_core::DataLevels::Auto,
                 pixel_aspect_ratio: None,
                 rotation_deg: None,
+                label_name: None,
+                label_preset_index: None,
+                mark_in: None,
+                mark_out: None,
+                markers: Vec::new(),
                 metadata: BTreeMap::new(),
                 custom_metadata: BTreeMap::new(),
             }],
@@ -1016,6 +1049,7 @@ mod tests {
             }],
             metadata: BTreeMap::new(),
             custom_metadata_schema: BTreeMap::new(),
+            custom_metadata_types: BTreeMap::new(),
         };
 
         let opts = ConversionOptions::default();
@@ -1415,6 +1449,11 @@ mod tests {
                     data_levels: DataLevels::Auto,
                     pixel_aspect_ratio: None,
                     rotation_deg: None,
+                    label_name: None,
+                    label_preset_index: None,
+                    mark_in: None,
+                    mark_out: None,
+                    markers: Vec::new(),
                     metadata: BTreeMap::new(),
                     custom_metadata: BTreeMap::new(),
                 },
@@ -1441,6 +1480,11 @@ mod tests {
                     data_levels: DataLevels::Auto,
                     pixel_aspect_ratio: None,
                     rotation_deg: None,
+                    label_name: None,
+                    label_preset_index: None,
+                    mark_in: None,
+                    mark_out: None,
+                    markers: Vec::new(),
                     metadata: BTreeMap::new(),
                     custom_metadata: BTreeMap::new(),
                 },
@@ -1586,6 +1630,11 @@ mod tests {
                 data_levels: DataLevels::Auto,
                 pixel_aspect_ratio: None,
                 rotation_deg: None,
+                label_name: None,
+                label_preset_index: None,
+                mark_in: None,
+                mark_out: None,
+                markers: Vec::new(),
                 metadata: BTreeMap::new(),
                 custom_metadata: BTreeMap::new(),
             }],
@@ -1840,6 +1889,11 @@ mod tests {
             data_levels: DataLevels::Auto,
             pixel_aspect_ratio: None,
             rotation_deg: None,
+            label_name: None,
+            label_preset_index: None,
+            mark_in: None,
+            mark_out: None,
+            markers: Vec::new(),
             metadata: BTreeMap::new(),
             custom_metadata: BTreeMap::new(),
         });
@@ -2335,6 +2389,11 @@ mod tests {
                 data_levels: DataLevels::Auto,
                 pixel_aspect_ratio: None,
                 rotation_deg: None,
+                label_name: None,
+                label_preset_index: None,
+                mark_in: None,
+                mark_out: None,
+                markers: Vec::new(),
                 metadata: BTreeMap::new(),
                 custom_metadata: BTreeMap::new(),
             }],
@@ -2627,6 +2686,11 @@ mod tests {
             data_levels: DataLevels::Auto,
             pixel_aspect_ratio: None,
             rotation_deg: None,
+            label_name: None,
+            label_preset_index: None,
+            mark_in: None,
+            mark_out: None,
+            markers: Vec::new(),
             metadata: BTreeMap::new(),
             custom_metadata: BTreeMap::new(),
         };
@@ -2960,6 +3024,11 @@ mod tests {
                 data_levels: DataLevels::Auto,
                 pixel_aspect_ratio: None,
                 rotation_deg: None,
+                label_name: None,
+                label_preset_index: None,
+                mark_in: None,
+                mark_out: None,
+                markers: Vec::new(),
                 metadata: BTreeMap::new(),
                 custom_metadata: BTreeMap::new(),
             }],
@@ -3167,5 +3236,233 @@ mod tests {
         assert_eq!(title.fade_in_frames, 10);
         assert_eq!(title.fade_out_frames, 15);
         let _ = &mut proj;
+    }
+
+    #[test]
+    fn fcpxml_roundtrips_browser_notes_ratings_keywords_and_fcp_note_mapping_modes() {
+        use nle_core::FcpNoteMapping;
+
+        let asset = MediaAsset {
+            id: "a1".into(),
+            name: "Interview_01.mov".into(),
+            path: "/Volumes/Media/Interview_01.mov".into(),
+            proxy_path: None,
+            media_kind: MediaKind::Video,
+            width: 1920,
+            height: 1080,
+            frame_rate: Rational::FPS_25,
+            duration_frames: 250,
+            source_tc_frame: 0,
+            source_tc_string: "00:00:00:00".into(),
+            audio_channels: 2,
+            audio_sample_rate: 48_000,
+            audio_stream_channels: Vec::new(),
+            audio_track_mappings: Vec::new(),
+            color_space: None,
+            video_codec: None,
+            audio_codec: None,
+            alpha_mode: AlphaMode::Default,
+            data_levels: DataLevels::Auto,
+            pixel_aspect_ratio: None,
+            rotation_deg: None,
+            label_name: None,
+            label_preset_index: None,
+            mark_in: None,
+            mark_out: None,
+            markers: Vec::new(),
+            metadata: BTreeMap::from([
+                ("Description".into(), "Main description".into()),
+                ("Comments".into(), "Editor comment".into()),
+                ("Log Note".into(), "Log note text".into()),
+                ("Scene".into(), "12".into()),
+                ("Shot".into(), "3A".into()),
+                ("Camera #".into(), "Cam A".into()),
+                ("Angle".into(), "Wide".into()),
+                ("Tape Name".into(), "REEL_01".into()),
+                ("Keywords".into(), "interview, daylight; hero".into()),
+                ("Good Take".into(), "true".into()),
+                ("Hide".into(), "true".into()),
+            ]),
+            custom_metadata: BTreeMap::new(),
+        };
+        let proj = Project {
+            name: "FcpMetaTest".into(),
+            source_format: NleFormat::PremierePro,
+            media_assets: vec![asset],
+            sequences: Vec::new(), // 0-sequence media-only project
+            ..Project::default()
+        };
+
+        // 1. Default mode: Description -> <note>, Good Take -> favorite, Hide -> rejected, Keywords -> <keyword>
+        let out_def = std::env::temp_dir().join(format!(
+            "nle_fcpxml_meta_def_{}.fcpxml",
+            std::process::id()
+        ));
+        let opts_def = ConversionOptions {
+            target_format: NleFormat::FinalCutPro,
+            fcp_note_mapping: FcpNoteMapping::Description,
+            ..Default::default()
+        };
+        write_fcpxml_file(&proj, &out_def, &opts_def).expect("write fcpxml default");
+        let xml_def = std::fs::read_to_string(&out_def).unwrap();
+        assert!(xml_def.contains("<note>Main description</note>"));
+        assert!(xml_def.contains("value=\"favorite\""));
+        assert!(xml_def.contains("value=\"rejected\""));
+        assert!(xml_def.contains("value=\"interview\""));
+        let rt_def = read_fcpxml_file(&out_def).expect("read fcpxml default");
+        let _ = std::fs::remove_file(&out_def);
+        let a_def = &rt_def.media_assets[0];
+        assert_eq!(
+            a_def.metadata.get("Description").map(String::as_str),
+            Some("Main description")
+        );
+        assert_eq!(
+            a_def.metadata.get("Good Take").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(a_def.metadata.get("Hide").map(String::as_str), Some("true"));
+        assert_eq!(
+            a_def.metadata.get("Keywords").map(String::as_str),
+            Some("interview, daylight, hero")
+        );
+
+        // 2. Combine mode: combines Description + Comments + Log Note into <note> and splits back on import
+        let out_comb = std::env::temp_dir().join(format!(
+            "nle_fcpxml_meta_comb_{}.fcpxml",
+            std::process::id()
+        ));
+        let opts_comb = ConversionOptions {
+            target_format: NleFormat::FinalCutPro,
+            fcp_note_mapping: FcpNoteMapping::Combine,
+            ..Default::default()
+        };
+        write_fcpxml_file(&proj, &out_comb, &opts_comb).expect("write fcpxml combine");
+        let mut rt_comb = read_fcpxml_file(&out_comb).expect("read fcpxml combine");
+        let _ = std::fs::remove_file(&out_comb);
+        FcpNoteMapping::Combine.apply_from_fcp(&mut rt_comb.media_assets[0].metadata);
+        let a_comb = &rt_comb.media_assets[0];
+        assert_eq!(
+            a_comb.metadata.get("Description").map(String::as_str),
+            Some("Main description")
+        );
+        assert_eq!(
+            a_comb.metadata.get("Comments").map(String::as_str),
+            Some("Editor comment")
+        );
+        assert_eq!(
+            a_comb.metadata.get("Log Note").map(String::as_str),
+            Some("Log note text")
+        );
+    }
+
+    #[test]
+    fn fcpxml_roundtrips_browser_source_clip_markers_chapters_and_marker_keywords() {
+        use nle_core::{
+            AlphaMode, ConversionOptions, DataLevels, Marker, MarkerScope, MarkerType, MediaAsset,
+            MediaKind, NleFormat, Project, Rational,
+        };
+        use std::collections::BTreeMap;
+
+        let proj = Project {
+            name: "FcpSourceMarkers".into(),
+            source_format: NleFormat::DaVinciResolve,
+            media_assets: vec![MediaAsset {
+                id: "fcp-sm-1".into(),
+                name: "Broll.mov".into(),
+                path: "/Volumes/Media/Broll.mov".into(),
+                proxy_path: None,
+                media_kind: MediaKind::Video,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 500,
+                source_tc_frame: 90_000,
+                source_tc_string: "01:00:00:00".into(),
+                audio_channels: 2,
+                audio_sample_rate: 48_000,
+                audio_stream_channels: vec![2],
+                audio_track_mappings: Vec::new(),
+                color_space: None,
+                video_codec: None,
+                audio_codec: None,
+                alpha_mode: AlphaMode::Default,
+                data_levels: DataLevels::Auto,
+                pixel_aspect_ratio: None,
+                rotation_deg: None,
+                label_name: None,
+                label_preset_index: None,
+                mark_in: None,
+                mark_out: None,
+                markers: vec![
+                    Marker {
+                        frame: 50,
+                        duration_frames: 25,
+                        name: "Hero Beat".into(),
+                        comment: "Great light".into(),
+                        color: "Blue".into(),
+                        scope: MarkerScope::Clip,
+                        keywords: vec!["golden hour".into()],
+                        ..Default::default()
+                    },
+                    Marker {
+                        frame: 120,
+                        duration_frames: 1,
+                        name: "Act Break".into(),
+                        comment: "Chapter note".into(),
+                        color: "Orange".into(),
+                        scope: MarkerScope::Clip,
+                        marker_type: MarkerType::Chapter,
+                        ..Default::default()
+                    },
+                    Marker {
+                        frame: 200,
+                        duration_frames: 1,
+                        name: "Fix Mic".into(),
+                        comment: String::new(),
+                        color: "Red".into(),
+                        scope: MarkerScope::Clip,
+                        ..Default::default()
+                    },
+                ],
+                metadata: BTreeMap::new(),
+                custom_metadata: BTreeMap::new(),
+            }],
+            sequences: Vec::new(),
+            ..Default::default()
+        };
+
+        let out = std::env::temp_dir().join(format!(
+            "nle_fcpxml_src_markers_{}.fcpxml",
+            std::process::id()
+        ));
+        let opts = ConversionOptions {
+            target_format: NleFormat::FinalCutPro,
+            include_unused_media: true,
+            include_markers: true,
+            ..Default::default()
+        };
+        write_fcpxml_file(&proj, &out, &opts).expect("write fcpxml source markers");
+        let xml = std::fs::read_to_string(&out).unwrap();
+        assert!(xml.contains("<chapter-marker "));
+        assert!(xml.contains("value=\"golden hour\""));
+        assert!(xml.contains("completed=\"0\""));
+
+        let rt = read_fcpxml_file(&out).expect("read fcpxml source markers");
+        let _ = std::fs::remove_file(&out);
+        let a = &rt.media_assets[0];
+        assert_eq!(a.markers.len(), 3);
+        assert_eq!(a.markers[0].frame, 50);
+        assert_eq!(a.markers[0].duration_frames, 25);
+        assert_eq!(a.markers[0].name, "Hero Beat");
+        assert_eq!(a.markers[0].comment, "Great light");
+        assert_eq!(a.markers[1].frame, 120);
+        assert_eq!(a.markers[1].marker_type, MarkerType::Chapter);
+        assert_eq!(a.markers[1].color, "Orange");
+        assert_eq!(a.markers[2].frame, 200);
+        assert_eq!(a.markers[2].color, "Red");
+        assert_eq!(
+            a.metadata.get("Keywords").map(String::as_str),
+            Some("golden hour")
+        );
     }
 }

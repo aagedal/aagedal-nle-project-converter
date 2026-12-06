@@ -510,6 +510,11 @@ pub fn parse_edl_str(raw: &str, default_name: &str) -> NleResult<Project> {
                 data_levels: DataLevels::Auto,
                 pixel_aspect_ratio: None,
                 rotation_deg: None,
+                label_name: None,
+                label_preset_index: None,
+                mark_in: None,
+                mark_out: None,
+                markers: Vec::new(),
                 metadata: meta,
                 custom_metadata: BTreeMap::new(),
             };
@@ -618,6 +623,7 @@ pub fn parse_edl_str(raw: &str, default_name: &str) -> NleResult<Project> {
             comment: m.comment,
             color: m.color,
             scope: MarkerScope::Sequence,
+            ..Default::default()
         })
         .collect();
 
@@ -658,6 +664,7 @@ pub fn parse_edl_str(raw: &str, default_name: &str) -> NleResult<Project> {
         sequences: vec![seq],
         metadata,
         custom_metadata_schema: BTreeMap::new(),
+        custom_metadata_types: BTreeMap::new(),
     })
 }
 

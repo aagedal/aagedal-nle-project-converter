@@ -48,6 +48,11 @@ mod tests {
                     data_levels: DataLevels::Auto,
                     pixel_aspect_ratio: None,
                     rotation_deg: None,
+                    label_name: None,
+                    label_preset_index: None,
+                    mark_in: None,
+                    mark_out: None,
+                    markers: Vec::new(),
                     metadata: asset1_meta,
                     custom_metadata: BTreeMap::new(),
                 },
@@ -74,6 +79,11 @@ mod tests {
                     data_levels: DataLevels::Auto,
                     pixel_aspect_ratio: None,
                     rotation_deg: None,
+                    label_name: None,
+                    label_preset_index: None,
+                    mark_in: None,
+                    mark_out: None,
+                    markers: Vec::new(),
                     metadata: BTreeMap::new(),
                     custom_metadata: BTreeMap::new(),
                 },
@@ -195,6 +205,7 @@ mod tests {
                     comment: "Remove boom mic".into(),
                     color: "Red".into(),
                     scope: MarkerScope::Sequence,
+                    ..Default::default()
                 }],
                 metadata: BTreeMap::new(),
             }],
@@ -449,6 +460,7 @@ FCM: NON-DROP FRAME
             comment: "Gap comment".into(),
             color: "  ".into(),
             scope: MarkerScope::Sequence,
+            ..Default::default()
         });
         let out = std::env::temp_dir().join(format!("nle_edl_gap_marker_{}.edl", std::process::id()));
         let _ = write_edl_file(

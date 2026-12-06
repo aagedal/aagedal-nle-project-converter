@@ -34,6 +34,9 @@ mod tests {
                 parent_id: None,
                 media_paths: vec!["/Media/A001.mov".into()],
                 sequence_ids: vec!["seq-1".into()],
+                label_name: None,
+                label_preset_index: None,
+                metadata: BTreeMap::new(),
                 custom_metadata: BTreeMap::new(),
             }],
             media_assets: vec![MediaAsset {
@@ -59,6 +62,11 @@ mod tests {
                 data_levels: DataLevels::Auto,
                 pixel_aspect_ratio: None,
                 rotation_deg: None,
+                label_name: None,
+                label_preset_index: None,
+                mark_in: None,
+                mark_out: None,
+                markers: Vec::new(),
                 metadata: BTreeMap::from([
                     ("Description".into(), "Studio interview A-cam".into()),
                     ("Comments".into(), "Best take".into()),
@@ -230,11 +238,13 @@ mod tests {
                     comment: "Lumetri translated".into(),
                     color: "Purple".into(),
                     scope: MarkerScope::Sequence,
+                    ..Default::default()
                 }],
                 metadata: BTreeMap::new(),
             }],
             metadata: BTreeMap::new(),
             custom_metadata_schema: BTreeMap::new(),
+            custom_metadata_types: BTreeMap::new(),
         };
 
         let out_path = std::env::temp_dir().join("aagedal_nle_roundtrip_test.drp");
@@ -454,6 +464,7 @@ mod tests {
                 comment: "Detail A".into(),
                 color: "Purple".into(),
                 scope: MarkerScope::Sequence,
+                ..Default::default()
             },
             Marker {
                 frame: 10,
@@ -462,6 +473,7 @@ mod tests {
                 comment: "Detail B".into(),
                 color: "Purple".into(),
                 scope: MarkerScope::Sequence,
+                ..Default::default()
             },
         ];
         let hex = state::encode_timeline_markers(&markers);
@@ -559,6 +571,11 @@ mod tests {
                 data_levels: DataLevels::Auto,
                 pixel_aspect_ratio: None,
                 rotation_deg: None,
+                label_name: None,
+                label_preset_index: None,
+                mark_in: None,
+                mark_out: None,
+                markers: Vec::new(),
                 metadata: BTreeMap::new(),
                 custom_metadata: BTreeMap::new(),
             }],
@@ -855,6 +872,11 @@ mod tests {
                 alpha_mode: AlphaMode::default(),
                 data_levels: DataLevels::default(),
                 rotation_deg: Some(0),
+                label_name: None,
+                label_preset_index: None,
+                mark_in: None,
+                mark_out: None,
+                markers: Vec::new(),
                 metadata: BTreeMap::new(),
                 custom_metadata: BTreeMap::new(),
             }],
@@ -1071,6 +1093,11 @@ mod tests {
                     data_levels: DataLevels::Auto,
                     pixel_aspect_ratio: None,
                     rotation_deg: None,
+                    label_name: None,
+                    label_preset_index: None,
+                    mark_in: None,
+                    mark_out: None,
+                    markers: Vec::new(),
                     metadata: BTreeMap::new(),
                     custom_metadata: BTreeMap::new(),
                 },
@@ -1097,6 +1124,11 @@ mod tests {
                     data_levels: DataLevels::Auto,
                     pixel_aspect_ratio: None,
                     rotation_deg: None,
+                    label_name: None,
+                    label_preset_index: None,
+                    mark_in: None,
+                    mark_out: None,
+                    markers: Vec::new(),
                     metadata: BTreeMap::new(),
                     custom_metadata: BTreeMap::new(),
                 },
@@ -1123,6 +1155,11 @@ mod tests {
                     data_levels: DataLevels::Auto,
                     pixel_aspect_ratio: None,
                     rotation_deg: None,
+                    label_name: None,
+                    label_preset_index: None,
+                    mark_in: None,
+                    mark_out: None,
+                    markers: Vec::new(),
                     metadata: BTreeMap::new(),
                     custom_metadata: BTreeMap::new(),
                 },
@@ -1149,6 +1186,11 @@ mod tests {
                     data_levels: DataLevels::Auto,
                     pixel_aspect_ratio: None,
                     rotation_deg: None,
+                    label_name: None,
+                    label_preset_index: None,
+                    mark_in: None,
+                    mark_out: None,
+                    markers: Vec::new(),
                     metadata: BTreeMap::new(),
                     custom_metadata: BTreeMap::new(),
                 },
@@ -1362,6 +1404,11 @@ mod tests {
                 data_levels: DataLevels::Auto,
                 pixel_aspect_ratio: None,
                 rotation_deg: None,
+                label_name: None,
+                label_preset_index: None,
+                mark_in: None,
+                mark_out: None,
+                markers: Vec::new(),
                 metadata: BTreeMap::new(),
                 custom_metadata: BTreeMap::new(),
             }],
@@ -1435,6 +1482,7 @@ mod tests {
                                 comment: "Letterbox crop check".into(),
                                 color: "Green".into(),
                                 scope: MarkerScope::Clip,
+                                ..Default::default()
                             }],
                             ..Default::default()
                         },
@@ -1545,6 +1593,11 @@ mod tests {
             data_levels: levels,
             pixel_aspect_ratio: None,
             rotation_deg: None,
+            label_name: None,
+            label_preset_index: None,
+            mark_in: None,
+            mark_out: None,
+            markers: Vec::new(),
             metadata: BTreeMap::new(),
             custom_metadata: BTreeMap::new(),
         };
@@ -1711,6 +1764,11 @@ mod tests {
                     data_levels: DataLevels::Auto,
                     pixel_aspect_ratio: None,
                     rotation_deg: None,
+                    label_name: None,
+                    label_preset_index: None,
+                    mark_in: None,
+                    mark_out: None,
+                    markers: Vec::new(),
                     metadata: BTreeMap::new(),
                     custom_metadata: BTreeMap::new(),
                 },
@@ -1737,6 +1795,11 @@ mod tests {
                     data_levels: DataLevels::Auto,
                     pixel_aspect_ratio: None,
                     rotation_deg: None,
+                    label_name: None,
+                    label_preset_index: None,
+                    mark_in: None,
+                    mark_out: None,
+                    markers: Vec::new(),
                     metadata: BTreeMap::new(),
                     custom_metadata: BTreeMap::new(),
                 },
@@ -1967,6 +2030,9 @@ mod tests {
                     parent_id: Some("bin-b".into()),
                     media_paths: vec!["/Volumes/Share$/Shot_$100.mov".into()],
                     sequence_ids: vec![],
+                    label_name: None,
+                    label_preset_index: None,
+                    metadata: BTreeMap::new(),
                     custom_metadata: BTreeMap::new(),
                 },
                 ProjectBin {
@@ -1975,6 +2041,9 @@ mod tests {
                     parent_id: Some("bin-a".into()), // cycle A <-> B must not stack overflow
                     media_paths: vec![],
                     sequence_ids: vec![],
+                    label_name: None,
+                    label_preset_index: None,
+                    metadata: BTreeMap::new(),
                     custom_metadata: BTreeMap::new(),
                 },
             ],
@@ -2001,6 +2070,11 @@ mod tests {
                 data_levels: DataLevels::Auto,
                 pixel_aspect_ratio: None,
                 rotation_deg: None,
+                label_name: None,
+                label_preset_index: None,
+                mark_in: None,
+                mark_out: None,
+                markers: Vec::new(),
                 metadata: BTreeMap::new(),
                 custom_metadata: BTreeMap::new(),
             }],
@@ -2142,6 +2216,11 @@ mod tests {
                 data_levels: DataLevels::Auto,
                 pixel_aspect_ratio: None,
                 rotation_deg: None,
+                label_name: None,
+                label_preset_index: None,
+                mark_in: None,
+                mark_out: None,
+                markers: Vec::new(),
                 metadata: BTreeMap::new(),
                 custom_metadata: BTreeMap::new(),
             }],
@@ -2422,6 +2501,11 @@ mod tests {
             data_levels: nle_core::DataLevels::Auto,
             pixel_aspect_ratio: None,
             rotation_deg: None,
+            label_name: None,
+            label_preset_index: None,
+            mark_in: None,
+            mark_out: None,
+            markers: Vec::new(),
             metadata: meta,
             custom_metadata: custom,
         };
@@ -2577,6 +2661,7 @@ mod tests {
             sequences: vec![seq],
             metadata: BTreeMap::new(),
             custom_metadata_schema: BTreeMap::new(),
+            custom_metadata_types: BTreeMap::new(),
         };
 
         let tmp = std::env::temp_dir().join(format!(
@@ -2944,6 +3029,11 @@ mod tests {
                     data_levels: DataLevels::Auto,
                     pixel_aspect_ratio: None,
                     rotation_deg: None,
+                    label_name: None,
+                    label_preset_index: None,
+                    mark_in: None,
+                    mark_out: None,
+                    markers: Vec::new(),
                     metadata: BTreeMap::new(),
                     custom_metadata: BTreeMap::new(),
                 },
@@ -2970,6 +3060,11 @@ mod tests {
                     data_levels: DataLevels::Auto,
                     pixel_aspect_ratio: None,
                     rotation_deg: None,
+                    label_name: None,
+                    label_preset_index: None,
+                    mark_in: None,
+                    mark_out: None,
+                    markers: Vec::new(),
                     metadata: BTreeMap::new(),
                     custom_metadata: BTreeMap::new(),
                 },
@@ -3070,6 +3165,11 @@ mod tests {
                     data_levels: DataLevels::Auto,
                     pixel_aspect_ratio: None,
                     rotation_deg: Some(180),
+                    label_name: None,
+                    label_preset_index: None,
+                    mark_in: None,
+                    mark_out: None,
+                    markers: Vec::new(),
                     metadata: BTreeMap::new(),
                     custom_metadata: BTreeMap::new(),
                 },
@@ -3096,6 +3196,11 @@ mod tests {
                     data_levels: DataLevels::Auto,
                     pixel_aspect_ratio: None,
                     rotation_deg: Some(90),
+                    label_name: None,
+                    label_preset_index: None,
+                    mark_in: None,
+                    mark_out: None,
+                    markers: Vec::new(),
                     metadata: BTreeMap::new(),
                     custom_metadata: BTreeMap::new(),
                 },
@@ -3248,6 +3353,9 @@ mod tests {
                     parent_id: Some("b2".into()),
                     media_paths: vec!["/Media/Clip.mov".into()],
                     sequence_ids: Vec::new(),
+                    label_name: None,
+                    label_preset_index: None,
+                    metadata: BTreeMap::new(),
                     custom_metadata: BTreeMap::new(),
                 },
                 ProjectBin {
@@ -3256,6 +3364,9 @@ mod tests {
                     parent_id: Some("b1".into()),
                     media_paths: Vec::new(),
                     sequence_ids: Vec::new(),
+                    label_name: None,
+                    label_preset_index: None,
+                    metadata: BTreeMap::new(),
                     custom_metadata: BTreeMap::new(),
                 },
             ],
@@ -3282,6 +3393,11 @@ mod tests {
                 data_levels: DataLevels::Auto,
                 pixel_aspect_ratio: None,
                 rotation_deg: None,
+                label_name: None,
+                label_preset_index: None,
+                mark_in: None,
+                mark_out: None,
+                markers: Vec::new(),
                 metadata: BTreeMap::new(),
                 custom_metadata: BTreeMap::new(),
             }],
@@ -3416,6 +3532,11 @@ mod tests {
                     data_levels: nle_core::DataLevels::Auto,
                     pixel_aspect_ratio: None,
                     rotation_deg: None,
+                    label_name: None,
+                    label_preset_index: None,
+                    mark_in: None,
+                    mark_out: None,
+                    markers: Vec::new(),
                     metadata: BTreeMap::new(),
                     custom_metadata: BTreeMap::new(),
                 },
@@ -3442,6 +3563,11 @@ mod tests {
                     data_levels: nle_core::DataLevels::Auto,
                     pixel_aspect_ratio: None,
                     rotation_deg: None,
+                    label_name: None,
+                    label_preset_index: None,
+                    mark_in: None,
+                    mark_out: None,
+                    markers: Vec::new(),
                     metadata: BTreeMap::new(),
                     custom_metadata: BTreeMap::new(),
                 },
@@ -3581,6 +3707,11 @@ mod tests {
                 data_levels: DataLevels::Auto,
                 pixel_aspect_ratio: None,
                 rotation_deg: None,
+                label_name: None,
+                label_preset_index: None,
+                mark_in: None,
+                mark_out: None,
+                markers: Vec::new(),
                 metadata: BTreeMap::new(),
                 custom_metadata: BTreeMap::new(),
             }],
@@ -3891,6 +4022,11 @@ mod tests {
                 data_levels: DataLevels::Auto,
                 pixel_aspect_ratio: None,
                 rotation_deg: None,
+                label_name: None,
+                label_preset_index: None,
+                mark_in: None,
+                mark_out: None,
+                markers: Vec::new(),
                 metadata: BTreeMap::new(),
                 custom_metadata: BTreeMap::new(),
             }],
@@ -3943,6 +4079,7 @@ mod tests {
             }],
             metadata: BTreeMap::new(),
             custom_metadata_schema: BTreeMap::new(),
+            custom_metadata_types: BTreeMap::new(),
         };
 
         let out = std::env::temp_dir().join(format!(
@@ -4074,6 +4211,11 @@ mod tests {
                     data_levels: DataLevels::Auto,
                     pixel_aspect_ratio: None,
                     rotation_deg: None,
+                    label_name: None,
+                    label_preset_index: None,
+                    mark_in: None,
+                    mark_out: None,
+                    markers: Vec::new(),
                     metadata: BTreeMap::new(),
                     custom_metadata: BTreeMap::new(),
                 },
@@ -4100,6 +4242,11 @@ mod tests {
                     data_levels: DataLevels::Auto,
                     pixel_aspect_ratio: Some(par_16_9),
                     rotation_deg: None,
+                    label_name: None,
+                    label_preset_index: None,
+                    mark_in: None,
+                    mark_out: None,
+                    markers: Vec::new(),
                     metadata: BTreeMap::new(),
                     custom_metadata: BTreeMap::new(),
                 },
@@ -4177,6 +4324,7 @@ mod tests {
             }],
             metadata: BTreeMap::new(),
             custom_metadata_schema: BTreeMap::new(),
+            custom_metadata_types: BTreeMap::new(),
         };
 
         let out = std::env::temp_dir().join(format!(
@@ -4306,6 +4454,11 @@ mod tests {
                     data_levels: DataLevels::Auto,
                     pixel_aspect_ratio: None,
                     rotation_deg: None,
+                    label_name: None,
+                    label_preset_index: None,
+                    mark_in: None,
+                    mark_out: None,
+                    markers: Vec::new(),
                     metadata: BTreeMap::new(),
                     custom_metadata: BTreeMap::new(),
                 },
@@ -4332,6 +4485,11 @@ mod tests {
                     data_levels: DataLevels::Auto,
                     pixel_aspect_ratio: None,
                     rotation_deg: None,
+                    label_name: None,
+                    label_preset_index: None,
+                    mark_in: None,
+                    mark_out: None,
+                    markers: Vec::new(),
                     metadata: BTreeMap::new(),
                     custom_metadata: BTreeMap::new(),
                 },
@@ -4358,6 +4516,11 @@ mod tests {
                     data_levels: DataLevels::Auto,
                     pixel_aspect_ratio: None,
                     rotation_deg: None,
+                    label_name: None,
+                    label_preset_index: None,
+                    mark_in: None,
+                    mark_out: None,
+                    markers: Vec::new(),
                     metadata: BTreeMap::new(),
                     custom_metadata: BTreeMap::new(),
                 },
@@ -4384,6 +4547,11 @@ mod tests {
                     data_levels: DataLevels::Auto,
                     pixel_aspect_ratio: None,
                     rotation_deg: None,
+                    label_name: None,
+                    label_preset_index: None,
+                    mark_in: None,
+                    mark_out: None,
+                    markers: Vec::new(),
                     metadata: BTreeMap::new(),
                     custom_metadata: BTreeMap::new(),
                 },
@@ -4505,6 +4673,7 @@ mod tests {
             }],
             metadata: BTreeMap::new(),
             custom_metadata_schema: BTreeMap::new(),
+            custom_metadata_types: BTreeMap::new(),
         };
 
         let out = std::env::temp_dir().join(format!(
@@ -4628,6 +4797,11 @@ mod tests {
                 data_levels: DataLevels::Auto,
                 pixel_aspect_ratio: None,
                 rotation_deg: None,
+                label_name: None,
+                label_preset_index: None,
+                mark_in: None,
+                mark_out: None,
+                markers: Vec::new(),
                 metadata: BTreeMap::new(),
                 custom_metadata: BTreeMap::new(),
             }],
@@ -4903,6 +5077,11 @@ mod tests {
                 data_levels: DataLevels::Auto,
                 pixel_aspect_ratio: None,
                 rotation_deg: None,
+                label_name: None,
+                label_preset_index: None,
+                mark_in: None,
+                mark_out: None,
+                markers: Vec::new(),
                 metadata: BTreeMap::new(),
                 custom_metadata: BTreeMap::new(),
             }],
@@ -4995,6 +5174,11 @@ mod tests {
                 data_levels: DataLevels::Auto,
                 pixel_aspect_ratio: None,
                 rotation_deg: None,
+                label_name: None,
+                label_preset_index: None,
+                mark_in: None,
+                mark_out: None,
+                markers: Vec::new(),
                 metadata: BTreeMap::new(),
                 custom_metadata: BTreeMap::new(),
             }],
@@ -5119,6 +5303,11 @@ mod tests {
                 data_levels: DataLevels::Auto,
                 pixel_aspect_ratio: None,
                 rotation_deg: None,
+                label_name: None,
+                label_preset_index: None,
+                mark_in: None,
+                mark_out: None,
+                markers: Vec::new(),
                 metadata: BTreeMap::new(),
                 custom_metadata: BTreeMap::new(),
             }],
@@ -5234,6 +5423,11 @@ mod tests {
                 data_levels: DataLevels::Auto,
                 pixel_aspect_ratio: None,
                 rotation_deg: None,
+                label_name: None,
+                label_preset_index: None,
+                mark_in: None,
+                mark_out: None,
+                markers: Vec::new(),
                 metadata: BTreeMap::new(),
                 custom_metadata: BTreeMap::new(),
             }],
@@ -5375,6 +5569,11 @@ mod tests {
                 data_levels: DataLevels::Auto,
                 pixel_aspect_ratio: None,
                 rotation_deg: None,
+                label_name: None,
+                label_preset_index: None,
+                mark_in: None,
+                mark_out: None,
+                markers: Vec::new(),
                 metadata: BTreeMap::new(),
                 custom_metadata: BTreeMap::new(),
             }],
@@ -5495,6 +5694,11 @@ mod tests {
             data_levels: DataLevels::Auto,
             pixel_aspect_ratio: None,
             rotation_deg: None,
+            label_name: None,
+            label_preset_index: None,
+            mark_in: None,
+            mark_out: None,
+            markers: Vec::new(),
             metadata: BTreeMap::new(),
             custom_metadata: BTreeMap::new(),
         };
@@ -5521,6 +5725,11 @@ mod tests {
             data_levels: DataLevels::Auto,
             pixel_aspect_ratio: None,
             rotation_deg: None,
+            label_name: None,
+            label_preset_index: None,
+            mark_in: None,
+            mark_out: None,
+            markers: Vec::new(),
             metadata: BTreeMap::new(),
             custom_metadata: BTreeMap::new(),
         };
@@ -5951,6 +6160,11 @@ mod tests {
             data_levels: DataLevels::Auto,
             pixel_aspect_ratio: None,
             rotation_deg: None,
+            label_name: None,
+            label_preset_index: None,
+            mark_in: None,
+            mark_out: None,
+            markers: Vec::new(),
             metadata: BTreeMap::new(),
             custom_metadata: BTreeMap::new(),
         };
@@ -6047,5 +6261,253 @@ mod tests {
             rt.sequences[0].video_tracks[0].clips[0].media_path,
             "/Volumes/Media/ShotA.mov"
         );
+    }
+
+    #[test]
+    fn roundtrips_resolve_extended_metadata_enums_colors_and_media_only_drp() {
+        use nle_core::CustomMetadataType;
+
+        let asset = MediaAsset {
+            id: "a1".into(),
+            name: "Shot_A.mov".into(),
+            path: "/Volumes/Media/Shot_A.mov".into(),
+            proxy_path: None,
+            media_kind: MediaKind::Video,
+            width: 1920,
+            height: 1080,
+            frame_rate: Rational::FPS_25,
+            duration_frames: 100,
+            source_tc_frame: 0,
+            source_tc_string: "00:00:00:00".into(),
+            audio_channels: 2,
+            audio_sample_rate: 48_000,
+            audio_stream_channels: Vec::new(),
+            audio_track_mappings: Vec::new(),
+            color_space: None,
+            video_codec: Some("hvc1".into()),
+            audio_codec: None,
+            alpha_mode: AlphaMode::Default,
+            data_levels: DataLevels::Auto,
+            pixel_aspect_ratio: None,
+            rotation_deg: None,
+            label_name: Some("BE.Prefs.LabelColors.13".into()),
+            label_preset_index: Some(13), // Orange
+            mark_in: None,
+            mark_out: None,
+            markers: Vec::new(),
+            metadata: BTreeMap::from([
+                ("Description".into(), "Wide shot".into()),
+                ("Log Note".into(), "Check boom shadow".into()),
+                ("Hide".into(), "true".into()),
+                ("Roll/Card".into(), "A001".into()),
+                ("Reel Number".into(), "4".into()),
+                ("Clip Number".into(), "214".into()),
+                ("Episode #".into(), "24".into()),
+                ("Episode Name".into(), "James Farm".into()),
+                ("Unit Name".into(), "B-team".into()),
+                ("Rating".into(), "4".into()),
+                ("Lens Number".into(), "Lens #3".into()),
+                ("Lens Notes".into(), "Anamorphic".into()),
+                ("PAR Notes".into(), "PAR notes".into()),
+                ("Gamma Notes".into(), "Gamma note".into()),
+                ("Color Space Notes".into(), "Rec709".into()),
+                ("Colorist Notes".into(), "Warm shadows".into()),
+            ]),
+            custom_metadata: BTreeMap::from([
+                ("Custom_Integer_Property".into(), "17".into()),
+                ("Custom_Real_Property".into(), "0.58".into()),
+                ("Custom_Boolean_Property".into(), "true".into()),
+                ("Custom_Text_Property".into(), "Testing".into()),
+            ]),
+        };
+        let bin = ProjectBin {
+            id: "b1".into(),
+            name: "Camera_A".into(),
+            parent_id: None,
+            media_paths: vec!["/Volumes/Media/Shot_A.mov".into()],
+            sequence_ids: Vec::new(),
+            label_name: Some("FOLDER_COLOR_BLUE".into()),
+            label_preset_index: Some(5),
+            metadata: BTreeMap::new(),
+            custom_metadata: BTreeMap::new(),
+        };
+        let proj = Project {
+            name: "ResolveMediaOnlyMeta".into(),
+            source_format: NleFormat::DaVinciResolve,
+            bins: vec![bin],
+            media_assets: vec![asset],
+            sequences: Vec::new(), // 0-sequence media-only logging project
+            ..Project::default()
+        };
+
+        let out = std::env::temp_dir().join(format!(
+            "nle_resolve_extended_meta_{}.drp",
+            std::process::id()
+        ));
+        let rep = write_drp_file(&proj, &out, &ConversionOptions::default()).expect("write drp");
+        assert_eq!(rep.sequences_converted, 0);
+        let rt = read_drp_file(&out).expect("read drp");
+        let _ = std::fs::remove_file(&out);
+
+        assert_eq!(
+            rt.custom_metadata_types.get("Custom_Integer_Property"),
+            Some(&CustomMetadataType::Integer)
+        );
+        assert_eq!(
+            rt.custom_metadata_types.get("Custom_Real_Property"),
+            Some(&CustomMetadataType::Real)
+        );
+        assert_eq!(
+            rt.custom_metadata_types.get("Custom_Boolean_Property"),
+            Some(&CustomMetadataType::Boolean)
+        );
+        let rt_bin = rt.bins.iter().find(|b| b.name == "Camera_A").expect("bin");
+        assert_eq!(rt_bin.label_name.as_deref(), Some("FOLDER_COLOR_BLUE"));
+        assert_eq!(rt_bin.label_preset_index, Some(5));
+
+        let rt_asset = rt
+            .media_assets
+            .iter()
+            .find(|a| a.path == "/Volumes/Media/Shot_A.mov")
+            .expect("asset");
+        assert_eq!(rt_asset.label_preset_index, Some(13));
+        // Log Note must round-trip cleanly without leaving a duplicate Comments entry
+        assert_eq!(
+            rt_asset.metadata.get("Log Note").map(String::as_str),
+            Some("Check boom shadow")
+        );
+        assert_eq!(rt_asset.metadata.get("Comments"), None);
+        for (k, v) in [
+            ("Description", "Wide shot"),
+            ("Hide", "true"),
+            ("Roll/Card", "A001"),
+            ("Reel Number", "4"),
+            ("Clip Number", "214"),
+            ("Episode #", "24"),
+            ("Episode Name", "James Farm"),
+            ("Unit Name", "B-team"),
+            ("Rating", "4"),
+            ("Lens Number", "Lens #3"),
+            ("Lens Notes", "Anamorphic"),
+            ("PAR Notes", "PAR notes"),
+            ("Gamma Notes", "Gamma note"),
+            ("Color Space Notes", "Rec709"),
+            ("Colorist Notes", "Warm shadows"),
+        ] {
+            assert_eq!(
+                rt_asset.metadata.get(k).map(String::as_str),
+                Some(v),
+                "metadata key {k} mismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn roundtrips_resolve_source_clip_markers_keywords_colors_and_mark_in_out() {
+        let project = Project {
+            name: "ResolveSourceMarkers".into(),
+            source_format: NleFormat::DaVinciResolve,
+            media_assets: vec![MediaAsset {
+                id: "mp-sm-1".into(),
+                name: "Interview.mov".into(),
+                path: "/Volumes/Media/Interview.mov".into(),
+                proxy_path: None,
+                media_kind: MediaKind::Video,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 2500,
+                source_tc_frame: 90_000,
+                source_tc_string: "01:00:00:00".into(),
+                audio_channels: 2,
+                audio_sample_rate: 48_000,
+                audio_stream_channels: vec![2],
+                audio_track_mappings: Vec::new(),
+                color_space: None,
+                video_codec: Some("hvc1".into()),
+                audio_codec: Some("Linear PCM".into()),
+                alpha_mode: AlphaMode::Default,
+                data_levels: DataLevels::Auto,
+                pixel_aspect_ratio: None,
+                rotation_deg: None,
+                label_name: Some("BE.Prefs.LabelColors.13".into()),
+                label_preset_index: Some(13),
+                mark_in: Some(120),
+                mark_out: Some(640),
+                markers: vec![
+                    Marker {
+                        frame: 120,
+                        duration_frames: 350,
+                        name: "Duration Marker".into(),
+                        comment: "Overlaps next marker".into(),
+                        color: "Pink".into(),
+                        scope: MarkerScope::Clip,
+                        keywords: vec!["hero".into(), "interview".into()],
+                        ..Default::default()
+                    },
+                    Marker {
+                        frame: 260,
+                        duration_frames: 1,
+                        name: "Orange Mapped To Sand".into(),
+                        comment: "Check framing".into(),
+                        color: "Orange".into(),
+                        scope: MarkerScope::Clip,
+                        keywords: vec!["framing".into()],
+                        ..Default::default()
+                    },
+                    Marker {
+                        frame: 500,
+                        duration_frames: 1,
+                        name: "White Mapped To Cream".into(),
+                        comment: String::new(),
+                        color: "White".into(),
+                        scope: MarkerScope::Clip,
+                        ..Default::default()
+                    },
+                ],
+                metadata: BTreeMap::new(),
+                custom_metadata: BTreeMap::new(),
+            }],
+            sequences: Vec::new(),
+            ..Default::default()
+        };
+
+        let out = std::env::temp_dir().join(format!(
+            "nle_resolve_src_markers_{}.drp",
+            std::process::id()
+        ));
+        let opts = ConversionOptions {
+            target_format: NleFormat::DaVinciResolve,
+            include_unused_media: true,
+            include_markers: true,
+            include_clip_colors: true,
+            ..Default::default()
+        };
+        ResolveWriter
+            .write_file(&project, &out, &opts)
+            .expect("write drp with source clip markers");
+        let rt = ResolveReader
+            .read_file(&out)
+            .expect("read drp with source clip markers");
+        let _ = std::fs::remove_file(&out);
+
+        let a = rt
+            .media_assets
+            .iter()
+            .find(|a| a.path == "/Volumes/Media/Interview.mov")
+            .expect("asset");
+        assert_eq!(a.label_preset_index, Some(13));
+        assert_eq!(a.mark_in, Some(120));
+        assert_eq!(a.mark_out, Some(640));
+        assert_eq!(a.markers.len(), 3);
+        assert_eq!(a.markers[0].frame, 120);
+        assert_eq!(a.markers[0].duration_frames, 350);
+        assert_eq!(a.markers[0].color, "Pink");
+        assert_eq!(a.markers[0].keywords, vec!["hero", "interview"]);
+        assert_eq!(a.markers[1].frame, 260);
+        assert_eq!(a.markers[1].color, "Sand");
+        assert_eq!(a.markers[1].keywords, vec!["framing"]);
+        assert_eq!(a.markers[2].frame, 500);
+        assert_eq!(a.markers[2].color, "Cream");
     }
 }

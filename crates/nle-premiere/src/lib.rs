@@ -27,6 +27,76 @@ pub use fixture::{sample_prproj_xml, write_sample_prproj};
 pub use reader::{PremiereReader, parse_prproj_xml, read_prproj_file};
 pub use writer::{PremiereWriter, build_prproj_xml, write_prproj_file};
 
+/// Unescape Premiere Pro `<Node><Properties>` XML tag escapes like `_95_` (`_`) and `_45_` (`-`).
+///
+/// Premiere encodes characters outside `[A-Za-z0-9.]` inside `<Properties>` element tag names
+/// as `_{decimal_ascii}_` (e.g. `Custom_Integer_Property` → `Custom_95_Integer_95_Property`).
+pub(crate) fn unescape_premiere_prop_tag(tag: &str) -> String {
+    let bytes = tag.as_bytes();
+    let mut out = String::with_capacity(tag.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'_' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() && j - (i + 1) < 3 {
+                j += 1;
+            }
+            if j > i + 1
+                && j < bytes.len()
+                && bytes[j] == b'_'
+                && let Ok(code) = tag[i + 1..j].parse::<u8>()
+                && (32..=126).contains(&code)
+            {
+                out.push(code as char);
+                i = j + 1;
+                continue;
+            }
+        }
+        let ch = tag[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Escape a custom metadata property key for Premiere Pro `<Node><Properties>` XML tags.
+///
+/// Matches Premiere Pro 2026 (`MetadataSample.prproj`): keeps `[A-Za-z0-9.]` as-is
+/// (e.g. `External.Item.Id`) and escapes `_` → `_95_`, `-` → `_45_`, space → `_32_`, etc.
+pub(crate) fn escape_premiere_prop_tag(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 8);
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '.' {
+            out.push(ch);
+        } else if ch.is_ascii() {
+            out.push_str(&format!("_{}_", ch as u8));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Strip Adobe's `$$$/.../path=Display Label` localization wrapper when present.
+pub(crate) fn unwrap_adobe_localized_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("$$$/")
+        && let Some((_, label)) = trimmed.split_once('=')
+        && !label.trim().is_empty()
+    {
+        return label.trim().to_string();
+    }
+    trimmed.to_string()
+}
+
+/// Parse a Premiere label string like `"BE.Prefs.LabelColors.7"` into its `0..=15` preset index.
+pub(crate) fn parse_premiere_label_preset(raw: &str) -> Option<u8> {
+    let trimmed = raw.trim();
+    let suffix = trimmed.strip_prefix("BE.Prefs.LabelColors.")?;
+    let idx: u8 = suffix.parse().ok()?;
+    (idx <= 15).then_some(idx)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -345,6 +415,9 @@ mod tests {
                     parent_id: None,
                     media_paths: vec!["/Media/ÖgonKrålærepø.mov".into()],
                     sequence_ids: vec![],
+                    label_name: None,
+                    label_preset_index: None,
+                    metadata: BTreeMap::new(),
                     custom_metadata: BTreeMap::from([(
                         "External.Folder.Id".into(),
                         "folder-01".into(),
@@ -356,6 +429,9 @@ mod tests {
                     parent_id: None,
                     media_paths: vec![],
                     sequence_ids: vec!["seq-main".into(), "seq-mc".into()],
+                    label_name: None,
+                    label_preset_index: None,
+                    metadata: BTreeMap::new(),
                     custom_metadata: BTreeMap::new(),
                 },
             ],
@@ -382,6 +458,11 @@ mod tests {
                 data_levels: DataLevels::Auto,
                 pixel_aspect_ratio: Some(1.3333),
                 rotation_deg: None,
+                label_name: None,
+                label_preset_index: None,
+                mark_in: None,
+                mark_out: None,
+                markers: Vec::new(),
                 metadata: BTreeMap::from([
                     ("Description".into(), "Field interview".into()),
                     ("Comments".into(), "Keep audio".into()),
@@ -669,6 +750,7 @@ mod tests {
                         comment: "Check dissolve & multicam".into(),
                         color: "Purple".into(),
                         scope: MarkerScope::Sequence,
+                        ..Default::default()
                     }],
                     metadata: BTreeMap::new(),
                 },
@@ -679,6 +761,7 @@ mod tests {
                 ("External.Artifact".into(), "External Artifact".into()),
                 ("External.Folder.Id".into(), "External Folder ID".into()),
             ]),
+            custom_metadata_types: BTreeMap::new(),
         };
 
         let out_path = std::env::temp_dir().join("aagedal_nle_prproj_writer_rt.prproj");
@@ -846,6 +929,11 @@ mod tests {
                 data_levels: DataLevels::Auto,
                 pixel_aspect_ratio: Some(1.3333),
                 rotation_deg: None,
+                label_name: None,
+                label_preset_index: None,
+                mark_in: None,
+                mark_out: None,
+                markers: Vec::new(),
                 metadata: BTreeMap::new(),
                 custom_metadata: BTreeMap::new(),
             }],
@@ -912,6 +1000,7 @@ mod tests {
                             comment: "Fix in mix".into(),
                             color: "Red".into(),
                             scope: MarkerScope::Clip,
+                            ..Default::default()
                         }],
                         ..Default::default()
                     }],
@@ -928,6 +1017,7 @@ mod tests {
                     comment: "Start".into(),
                     color: "Purple".into(),
                     scope: MarkerScope::Sequence,
+                    ..Default::default()
                 }],
                 metadata: BTreeMap::new(),
             }],
@@ -988,6 +1078,11 @@ mod tests {
                 data_levels: DataLevels::Auto,
                 pixel_aspect_ratio: None,
                 rotation_deg: None,
+                label_name: None,
+                label_preset_index: None,
+                mark_in: None,
+                mark_out: None,
+                markers: Vec::new(),
                 metadata: BTreeMap::new(),
                 custom_metadata: BTreeMap::new(),
             }],
@@ -1177,6 +1272,11 @@ mod tests {
                 data_levels: DataLevels::Auto,
                 pixel_aspect_ratio: None,
                 rotation_deg: None,
+                label_name: None,
+                label_preset_index: None,
+                mark_in: None,
+                mark_out: None,
+                markers: Vec::new(),
                 metadata: BTreeMap::new(),
                 custom_metadata: BTreeMap::new(),
             }],
@@ -1512,6 +1612,11 @@ mod tests {
                 data_levels: DataLevels::Auto,
                 pixel_aspect_ratio: None,
                 rotation_deg: None,
+                label_name: None,
+                label_preset_index: None,
+                mark_in: None,
+                mark_out: None,
+                markers: Vec::new(),
                 metadata: BTreeMap::new(),
                 custom_metadata: BTreeMap::new(),
             }],
@@ -1977,6 +2082,11 @@ mod tests {
             data_levels: nle_core::DataLevels::Auto,
             pixel_aspect_ratio: Some(4.0 / 3.0),
             rotation_deg: None,
+            label_name: None,
+            label_preset_index: None,
+            mark_in: None,
+            mark_out: None,
+            markers: Vec::new(),
             metadata: BTreeMap::new(),
             custom_metadata: BTreeMap::new(),
         };
@@ -2165,6 +2275,7 @@ mod tests {
             sequences: vec![seq],
             metadata: BTreeMap::new(),
             custom_metadata_schema: BTreeMap::new(),
+            custom_metadata_types: BTreeMap::new(),
         };
 
         let (xml, _report) =
@@ -2378,6 +2489,7 @@ mod tests {
             sequences: vec![seq],
             metadata: BTreeMap::new(),
             custom_metadata_schema: BTreeMap::new(),
+            custom_metadata_types: BTreeMap::new(),
         };
         let (xml, _) = build_prproj_xml(&proj, &ConversionOptions::default()).expect("build");
         // Simulate a user lowering AE.ADBE Geometry2 Opacity (ParameterID=8) to 65% in Premiere.
@@ -2425,6 +2537,11 @@ mod tests {
             data_levels: nle_core::DataLevels::Auto,
             pixel_aspect_ratio: None,
             rotation_deg: None,
+            label_name: None,
+            label_preset_index: None,
+            mark_in: None,
+            mark_out: None,
+            markers: Vec::new(),
             metadata: meta,
             custom_metadata: BTreeMap::new(),
         };
@@ -2557,6 +2674,7 @@ mod tests {
             sequences: vec![seq],
             metadata: BTreeMap::new(),
             custom_metadata_schema: BTreeMap::new(),
+            custom_metadata_types: BTreeMap::new(),
         };
 
         let (xml, _report) = build_prproj_xml(&proj, &ConversionOptions::default()).expect("build");
@@ -2726,6 +2844,11 @@ mod tests {
                     data_levels: DataLevels::Auto,
                     pixel_aspect_ratio: None,
                     rotation_deg: Some(180),
+                    label_name: None,
+                    label_preset_index: None,
+                    mark_in: None,
+                    mark_out: None,
+                    markers: Vec::new(),
                     metadata: BTreeMap::new(),
                     custom_metadata: BTreeMap::new(),
                 },
@@ -2752,6 +2875,11 @@ mod tests {
                     data_levels: DataLevels::Auto,
                     pixel_aspect_ratio: None,
                     rotation_deg: Some(90),
+                    label_name: None,
+                    label_preset_index: None,
+                    mark_in: None,
+                    mark_out: None,
+                    markers: Vec::new(),
                     metadata: BTreeMap::new(),
                     custom_metadata: BTreeMap::new(),
                 },
@@ -2910,6 +3038,9 @@ mod tests {
                     parent_id: Some("bin-b".into()),
                     media_paths: vec!["/Media/Clip.mov".into()],
                     sequence_ids: Vec::new(),
+                    label_name: None,
+                    label_preset_index: None,
+                    metadata: BTreeMap::new(),
                     custom_metadata: BTreeMap::new(),
                 },
                 ProjectBin {
@@ -2918,6 +3049,9 @@ mod tests {
                     parent_id: None,
                     media_paths: Vec::new(),
                     sequence_ids: Vec::new(),
+                    label_name: None,
+                    label_preset_index: None,
+                    metadata: BTreeMap::new(),
                     custom_metadata: BTreeMap::new(),
                 },
                 ProjectBin {
@@ -2926,6 +3060,9 @@ mod tests {
                     parent_id: Some("dup-bin".into()), // cycle back to dup-bin
                     media_paths: Vec::new(),
                     sequence_ids: Vec::new(),
+                    label_name: None,
+                    label_preset_index: None,
+                    metadata: BTreeMap::new(),
                     custom_metadata: BTreeMap::new(),
                 },
             ],
@@ -2952,6 +3089,11 @@ mod tests {
                 data_levels: DataLevels::Auto,
                 pixel_aspect_ratio: Some(f64::NAN),
                 rotation_deg: None,
+                label_name: None,
+                label_preset_index: None,
+                mark_in: None,
+                mark_out: None,
+                markers: Vec::new(),
                 metadata: BTreeMap::new(),
                 custom_metadata: BTreeMap::new(),
             }],
@@ -3075,6 +3217,11 @@ mod tests {
                 data_levels: DataLevels::Auto,
                 pixel_aspect_ratio: None,
                 rotation_deg: None,
+                label_name: None,
+                label_preset_index: None,
+                mark_in: None,
+                mark_out: None,
+                markers: Vec::new(),
                 metadata: BTreeMap::new(),
                 custom_metadata: BTreeMap::new(),
             }],
@@ -3679,6 +3826,11 @@ mod tests {
                 data_levels: DataLevels::Auto,
                 pixel_aspect_ratio: None,
                 rotation_deg: None,
+                label_name: None,
+                label_preset_index: None,
+                mark_in: None,
+                mark_out: None,
+                markers: Vec::new(),
                 metadata: BTreeMap::new(),
                 custom_metadata: BTreeMap::new(),
             }],
@@ -3962,6 +4114,11 @@ mod tests {
                 data_levels: DataLevels::Auto,
                 pixel_aspect_ratio: None,
                 rotation_deg: None,
+                label_name: None,
+                label_preset_index: None,
+                mark_in: None,
+                mark_out: None,
+                markers: Vec::new(),
                 metadata: BTreeMap::new(),
                 custom_metadata: BTreeMap::new(),
             }],
@@ -4063,6 +4220,11 @@ mod tests {
                 data_levels: DataLevels::Auto,
                 pixel_aspect_ratio: None,
                 rotation_deg: None,
+                label_name: None,
+                label_preset_index: None,
+                mark_in: None,
+                mark_out: None,
+                markers: Vec::new(),
                 metadata: BTreeMap::new(),
                 custom_metadata: BTreeMap::new(),
             }],
@@ -4286,6 +4448,11 @@ mod tests {
                     data_levels: DataLevels::Auto,
                     pixel_aspect_ratio: None,
                     rotation_deg: None,
+                    label_name: None,
+                    label_preset_index: None,
+                    mark_in: None,
+                    mark_out: None,
+                    markers: Vec::new(),
                     metadata: BTreeMap::new(),
                     custom_metadata: BTreeMap::new(),
                 },
@@ -4312,6 +4479,11 @@ mod tests {
                     data_levels: DataLevels::Auto,
                     pixel_aspect_ratio: None,
                     rotation_deg: None,
+                    label_name: None,
+                    label_preset_index: None,
+                    mark_in: None,
+                    mark_out: None,
+                    markers: Vec::new(),
                     metadata: BTreeMap::new(),
                     custom_metadata: BTreeMap::new(),
                 },
@@ -4584,6 +4756,11 @@ mod tests {
                 data_levels: DataLevels::Auto,
                 pixel_aspect_ratio: None,
                 rotation_deg: None,
+                label_name: None,
+                label_preset_index: None,
+                mark_in: None,
+                mark_out: None,
+                markers: Vec::new(),
                 metadata: BTreeMap::new(),
                 custom_metadata: BTreeMap::new(),
             }],
@@ -4787,6 +4964,11 @@ mod tests {
             data_levels: DataLevels::Auto,
             pixel_aspect_ratio: None,
             rotation_deg: None,
+            label_name: None,
+            label_preset_index: None,
+            mark_in: None,
+            mark_out: None,
+            markers: Vec::new(),
             metadata: BTreeMap::new(),
             custom_metadata: BTreeMap::new(),
         };
@@ -4928,6 +5110,9 @@ mod tests {
                     parent_id: None,
                     media_paths: Vec::new(),
                     sequence_ids: Vec::new(),
+                    label_name: None,
+                    label_preset_index: None,
+                    metadata: BTreeMap::new(),
                     custom_metadata: BTreeMap::new(),
                 },
                 ProjectBin {
@@ -4936,6 +5121,9 @@ mod tests {
                     parent_id: None,
                     media_paths: Vec::new(),
                     sequence_ids: Vec::new(),
+                    label_name: None,
+                    label_preset_index: None,
+                    metadata: BTreeMap::new(),
                     custom_metadata: BTreeMap::new(),
                 },
             ],
@@ -4979,5 +5167,331 @@ mod tests {
             .map(|b| b.name.as_str())
             .collect();
         assert_eq!(submix_names, vec!["SFX Submix"]);
+    }
+
+    #[test]
+    fn roundtrips_premiere_logging_bool_columns_typed_custom_schema_bins_and_media_only() {
+        use nle_core::{
+            AlphaMode, ConversionOptions, CustomMetadataType, DataLevels, MediaAsset, MediaKind,
+            NleFormat, Project, ProjectBin, Rational,
+        };
+        use std::collections::BTreeMap;
+
+        // Verify Premiere tag escape / unescape & Adobe localized label unwrapping helpers directly
+        assert_eq!(
+            escape_premiere_prop_tag("Custom_Integer_Property"),
+            "Custom_95_Integer_95_Property"
+        );
+        assert_eq!(
+            unescape_premiere_prop_tag("Custom_95_Integer_95_Property"),
+            "Custom_Integer_Property"
+        );
+        assert_eq!(escape_premiere_prop_tag("External.Item.Id"), "External.Item.Id");
+        assert_eq!(
+            unwrap_adobe_localized_label(
+                "$$$/custom_xmp_schemas/Premiere20Project20Metadata/property_name/Custom20Text20Property=Custom Text Property"
+            ),
+            "Custom Text Property"
+        );
+
+        let proj = Project {
+            name: "MediaOnlyMeta".into(),
+            source_format: NleFormat::PremierePro,
+            bins: vec![ProjectBin {
+                id: "b1".into(),
+                name: "Dailies".into(),
+                parent_id: None,
+                media_paths: vec!["/Media/Shot01.mov".into()],
+                sequence_ids: Vec::new(),
+                label_name: Some("BE.Prefs.LabelColors.4".into()),
+                label_preset_index: Some(4),
+                metadata: BTreeMap::from([("Hide".into(), "true".into())]),
+                custom_metadata: BTreeMap::from([
+                    ("Custom_Text_Property".into(), "Testing".into()),
+                    ("Custom_Integer_Property".into(), "20".into()),
+                ]),
+            }],
+            media_assets: vec![MediaAsset {
+                id: "m1".into(),
+                name: "Shot01.mov".into(),
+                path: "/Media/Shot01.mov".into(),
+                proxy_path: None,
+                media_kind: MediaKind::Video,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 250,
+                source_tc_frame: 0,
+                source_tc_string: "00:00:00:00".into(),
+                audio_channels: 2,
+                audio_sample_rate: 48_000,
+                audio_stream_channels: Vec::new(),
+                audio_track_mappings: Vec::new(),
+                color_space: None,
+                video_codec: None,
+                audio_codec: None,
+                alpha_mode: AlphaMode::Default,
+                data_levels: DataLevels::Auto,
+                pixel_aspect_ratio: None,
+                rotation_deg: None,
+                label_name: Some("BE.Prefs.LabelColors.9".into()),
+                label_preset_index: Some(9),
+                mark_in: None,
+                mark_out: None,
+                markers: Vec::new(),
+                metadata: BTreeMap::from([
+                    ("Description".into(), "Hero exterior".into()),
+                    ("Log Note".into(), "Slight wind noise".into()),
+                    ("Scene".into(), "16".into()),
+                    ("Shot".into(), "5".into()),
+                    ("Good Take".into(), "true".into()),
+                    ("Hide".into(), "true".into()),
+                    ("Language".into(), "nb-no".into()),
+                ]),
+                custom_metadata: BTreeMap::from([
+                    ("Custom_Text_Property".into(), "Custom text here".into()),
+                    ("Custom_Integer_Property".into(), "17".into()),
+                    ("Custom_Real_Property".into(), "0.34".into()),
+                    ("Custom_Boolean_Property".into(), "true".into()),
+                ]),
+            }],
+            sequences: Vec::new(), // 0-sequence media-only logging project
+            custom_metadata_schema: BTreeMap::from([
+                ("Custom_Text_Property".into(), "Custom Text Property".into()),
+                (
+                    "Custom_Integer_Property".into(),
+                    "Custom Integer Property".into(),
+                ),
+                ("Custom_Real_Property".into(), "Custom Real Property".into()),
+                (
+                    "Custom_Boolean_Property".into(),
+                    "Custom Boolean Property".into(),
+                ),
+            ]),
+            custom_metadata_types: BTreeMap::from([
+                (
+                    "Custom_Integer_Property".into(),
+                    CustomMetadataType::Integer,
+                ),
+                ("Custom_Real_Property".into(), CustomMetadataType::Real),
+                (
+                    "Custom_Boolean_Property".into(),
+                    CustomMetadataType::Boolean,
+                ),
+            ]),
+            ..Project::default()
+        };
+
+        let opts = ConversionOptions {
+            target_format: NleFormat::PremierePro,
+            ..Default::default()
+        };
+        let (xml, rep) = build_prproj_xml(&proj, &opts).expect("build media-only prproj");
+        assert_eq!(rep.sequences_converted, 0);
+        assert!(xml.contains("<ShotTake>5</ShotTake>"));
+        assert!(xml.contains("<Scene>16</Scene>"));
+        assert!(xml.contains("<LogNote>Slight wind noise</LogNote>"));
+        assert!(xml.contains("<Column.PropertyBool.Good>true</Column.PropertyBool.Good>"));
+        assert!(xml.contains("<Column.PropertyBool.Hide>true</Column.PropertyBool.Hide>"));
+        assert!(xml.contains("<Custom_95_Integer_95_Property>17</Custom_95_Integer_95_Property>"));
+        assert!(xml.contains("type=&quot;integer&quot;"));
+        assert!(xml.contains("type=&quot;real&quot;"));
+        assert!(xml.contains("type=&quot;boolean&quot;"));
+
+        let rt = parse_prproj_xml(&xml, "RT").expect("parse media-only prproj");
+        assert_eq!(
+            rt.custom_metadata_types.get("Custom_Integer_Property"),
+            Some(&CustomMetadataType::Integer)
+        );
+        assert_eq!(
+            rt.custom_metadata_types.get("Custom_Real_Property"),
+            Some(&CustomMetadataType::Real)
+        );
+        assert_eq!(
+            rt.custom_metadata_types.get("Custom_Boolean_Property"),
+            Some(&CustomMetadataType::Boolean)
+        );
+        let rt_bin = rt.bins.iter().find(|b| b.name == "Dailies").expect("bin");
+        assert_eq!(rt_bin.label_preset_index, Some(4));
+        assert_eq!(rt_bin.metadata.get("Hide").map(String::as_str), Some("true"));
+        assert_eq!(
+            rt_bin
+                .custom_metadata
+                .get("Custom_Integer_Property")
+                .map(String::as_str),
+            Some("20")
+        );
+        let rt_asset = rt
+            .media_assets
+            .iter()
+            .find(|a| a.path == "/Media/Shot01.mov")
+            .expect("asset");
+        assert_eq!(rt_asset.label_preset_index, Some(9));
+        assert_eq!(
+            rt_asset.metadata.get("Description").map(String::as_str),
+            Some("Hero exterior")
+        );
+        assert_eq!(
+            rt_asset.metadata.get("Log Note").map(String::as_str),
+            Some("Slight wind noise")
+        );
+        assert_eq!(rt_asset.metadata.get("Scene").map(String::as_str), Some("16"));
+        assert_eq!(rt_asset.metadata.get("Shot").map(String::as_str), Some("5"));
+        assert_eq!(
+            rt_asset.metadata.get("Good Take").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            rt_asset.metadata.get("Hide").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            rt_asset.metadata.get("Language").map(String::as_str),
+            Some("nb-no")
+        );
+        assert_eq!(
+            rt_asset
+                .custom_metadata
+                .get("Custom_Real_Property")
+                .map(String::as_str),
+            Some("0.34")
+        );
+    }
+
+    #[test]
+    fn roundtrips_premiere_source_clip_markers_abgr_colors_types_and_mark_in_out() {
+        use nle_core::{
+            AlphaMode, ConversionOptions, DataLevels, Marker, MarkerScope, MarkerType, MediaAsset,
+            MediaKind, NleFormat, Project, Rational,
+        };
+        use std::collections::BTreeMap;
+
+        let proj = Project {
+            name: "PremiereSourceMarkers".into(),
+            source_format: NleFormat::PremierePro,
+            media_assets: vec![MediaAsset {
+                id: "m-sm-1".into(),
+                name: "MasterShot.mov".into(),
+                path: "/Media/MasterShot.mov".into(),
+                proxy_path: None,
+                media_kind: MediaKind::Video,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 1500,
+                source_tc_frame: 90_000,
+                source_tc_string: "01:00:00:00".into(),
+                audio_channels: 2,
+                audio_sample_rate: 48_000,
+                audio_stream_channels: vec![2],
+                audio_track_mappings: Vec::new(),
+                color_space: None,
+                video_codec: None,
+                audio_codec: None,
+                alpha_mode: AlphaMode::Default,
+                data_levels: DataLevels::Auto,
+                pixel_aspect_ratio: None,
+                rotation_deg: None,
+                label_name: None,
+                label_preset_index: None,
+                mark_in: Some(93),
+                mark_out: Some(320),
+                markers: vec![
+                    Marker {
+                        frame: 100,
+                        duration_frames: 1,
+                        name: "Chapter Point".into(),
+                        comment: "Act 1".into(),
+                        color: "Orange".into(),
+                        scope: MarkerScope::Clip,
+                        marker_type: MarkerType::Chapter,
+                        ..Default::default()
+                    },
+                    Marker {
+                        frame: 200,
+                        duration_frames: 75,
+                        name: "Default Green".into(),
+                        comment: String::new(),
+                        color: "Green".into(),
+                        scope: MarkerScope::Clip,
+                        ..Default::default()
+                    },
+                    Marker {
+                        frame: 300,
+                        duration_frames: 1,
+                        name: "Web Link".into(),
+                        comment: String::new(),
+                        color: "Red".into(),
+                        scope: MarkerScope::Clip,
+                        marker_type: MarkerType::WebLink,
+                        extra: BTreeMap::from([
+                            ("location".into(), "https://example.com".into()),
+                            ("target".into(), "_blank".into()),
+                        ]),
+                        ..Default::default()
+                    },
+                    Marker {
+                        frame: 400,
+                        duration_frames: 1,
+                        name: "Cue Nav".into(),
+                        comment: "Cue note".into(),
+                        color: "Blue".into(),
+                        scope: MarkerScope::Clip,
+                        marker_type: MarkerType::CuePoint,
+                        extra: BTreeMap::from([
+                            ("cue_point_type".into(), "Navigation".into()),
+                            ("cue:ParamA".into(), "ValueA".into()),
+                        ]),
+                        ..Default::default()
+                    },
+                ],
+                metadata: BTreeMap::new(),
+                custom_metadata: BTreeMap::new(),
+            }],
+            sequences: Vec::new(),
+            ..Default::default()
+        };
+
+        let opts = ConversionOptions {
+            target_format: NleFormat::PremierePro,
+            include_unused_media: true,
+            include_markers: true,
+            ..Default::default()
+        };
+        let (xml, _rep) = build_prproj_xml(&proj, &opts).expect("build prproj");
+        // Verify real Premiere Pro 2026 ABGR integers (Red=4281740498, Blue=4294741314, Orange=4280578025)
+        assert!(xml.contains("4281740498"), "Red ABGR missing");
+        assert!(xml.contains("4294741314"), "Blue ABGR missing");
+        assert!(xml.contains("4280578025"), "Orange ABGR missing");
+
+        let rt = parse_prproj_xml(&xml, "RT").expect("parse prproj");
+        let a = rt
+            .media_assets
+            .iter()
+            .find(|a| a.path == "/Media/MasterShot.mov")
+            .expect("asset");
+        assert_eq!(a.mark_in, Some(93));
+        assert_eq!(a.mark_out, Some(320));
+        assert_eq!(a.markers.len(), 4);
+        assert_eq!(a.markers[0].marker_type, MarkerType::Chapter);
+        assert_eq!(a.markers[0].color, "Orange");
+        assert_eq!(a.markers[1].color, "Green");
+        assert_eq!(a.markers[1].duration_frames, 75);
+        assert_eq!(a.markers[2].marker_type, MarkerType::WebLink);
+        assert_eq!(a.markers[2].color, "Red");
+        assert_eq!(
+            a.markers[2].extra.get("location").map(String::as_str),
+            Some("https://example.com")
+        );
+        assert_eq!(a.markers[3].marker_type, MarkerType::CuePoint);
+        assert_eq!(a.markers[3].color, "Blue");
+        assert_eq!(
+            a.markers[3].extra.get("cue_point_type").map(String::as_str),
+            Some("Navigation")
+        );
+        assert_eq!(
+            a.markers[3].extra.get("cue:ParamA").map(String::as_str),
+            Some("ValueA")
+        );
     }
 }

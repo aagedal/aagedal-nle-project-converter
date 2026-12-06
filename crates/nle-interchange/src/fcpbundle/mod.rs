@@ -12,7 +12,7 @@ use crate::fcpxml::time::FcpTime;
 use bplist::{PlistValue, parse_bplist_nskeyed};
 use nle_core::{
     AiMaskKind, AlphaMode, AudioBus, BlendMode, Clip, ClipSourceKind, ColorConfig, DataLevels,
-    EffectCategory, EffectInstance, EffectParameter, LumetriData, Marker, MarkerScope,
+    EffectCategory, EffectInstance, EffectParameter, LumetriData, Marker, MarkerScope, MarkerType,
     MaskBlendMode, MaskGeometry, MaskKeyframe, MaskLayer, MediaAsset, MediaKind, MotionTransform,
     NleError, NleFormat, NleResult, Project, ProjectBin, ProjectReader, Rational,
     RetimeInterpolation, ScalarKeyframe, Sequence, SequenceKind, SolidColorData, SpeedKeyframe,
@@ -105,6 +105,7 @@ pub fn read_fcpbundle_file(path: &Path) -> NleResult<Project> {
     struct EventContext {
         event_name: String,
         bin_media_paths: Vec<String>,
+        referenced_media_ids: Vec<String>,
         bin_seq_ids: Vec<String>,
         project_dirs: Vec<PathBuf>,
     }
@@ -112,6 +113,9 @@ pub fn read_fcpbundle_file(path: &Path) -> NleResult<Project> {
     // Pass A: discover all Event assets + Event/subdir Compound & Multicam definitions
     // across every Event first so cross-event references resolve regardless of Event order.
     let mut event_contexts: Vec<EventContext> = Vec::with_capacity(event_dirs.len());
+    let mut all_event_meta_by_id: HashMap<String, BTreeMap<String, String>> = HashMap::new();
+    let mut all_event_markers_by_id: HashMap<String, Vec<Marker>> = HashMap::new();
+    let mut all_event_marks_by_id: HashMap<String, (Option<i64>, Option<i64>)> = HashMap::new();
     for event_dir in &event_dirs {
         let event_name = event_dir
             .file_name()
@@ -120,10 +124,44 @@ pub fn read_fcpbundle_file(path: &Path) -> NleResult<Project> {
             .to_string();
 
         let event_db_path = event_dir.join("CurrentVersion.fcpevent");
-        let (event_assets, event_containers) =
-            read_event_assets_and_containers(&event_db_path, event_dir, &role_map)?;
+        let ev_read = read_event_assets_and_containers(&event_db_path, event_dir, &role_map)?;
+        for (mid, meta) in ev_read.meta_by_media_id {
+            let entry = all_event_meta_by_id.entry(mid).or_default();
+            for (k, v) in meta {
+                if k == "Keywords" {
+                    let existing = entry.entry(k).or_default();
+                    for kw in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        if !existing
+                            .split(',')
+                            .any(|e| e.trim().eq_ignore_ascii_case(kw))
+                        {
+                            if !existing.is_empty() {
+                                existing.push_str(", ");
+                            }
+                            existing.push_str(kw);
+                        }
+                    }
+                } else {
+                    entry.entry(k).or_insert(v);
+                }
+            }
+        }
+        for (mid, markers) in ev_read.markers_by_media_id {
+            let entry = all_event_markers_by_id.entry(mid).or_default();
+            for m in markers {
+                let dup = entry
+                    .iter()
+                    .any(|e| e.frame == m.frame && e.name == m.name && e.comment == m.comment);
+                if !dup {
+                    entry.push(m);
+                }
+            }
+        }
+        for (mid, marks) in ev_read.marks_by_media_id {
+            all_event_marks_by_id.entry(mid).or_insert(marks);
+        }
         let mut bin_media_paths = Vec::new();
-        for a in event_assets {
+        for a in ev_read.assets {
             if !a.path.is_empty() && !bin_media_paths.contains(&a.path) {
                 bin_media_paths.push(a.path.clone());
             }
@@ -133,7 +171,7 @@ pub fn read_fcpbundle_file(path: &Path) -> NleResult<Project> {
             assets_by_id.insert(a.id.clone(), a);
         }
         let mut bin_seq_ids = Vec::new();
-        for (keys, def) in event_containers {
+        for (keys, def) in ev_read.containers {
             let sid = def.sequence().id.clone();
             if !bin_seq_ids.contains(&sid) {
                 bin_seq_ids.push(sid.clone());
@@ -212,9 +250,71 @@ pub fn read_fcpbundle_file(path: &Path) -> NleResult<Project> {
         event_contexts.push(EventContext {
             event_name,
             bin_media_paths,
+            referenced_media_ids: ev_read.referenced_media_ids,
             bin_seq_ids,
             project_dirs,
         });
+    }
+
+    // Merge FFAnchoredCollection & FFMediaRep metadata, source clip markers, and selection marks
+    // collected across all events onto their resolved FFAsset entries, and include cross-event
+    // referenced media in each event's bin.
+    for (mid, meta) in all_event_meta_by_id {
+        if let Some(asset) = assets_by_id.get_mut(&mid) {
+            for (k, v) in meta {
+                if k == "Keywords" {
+                    let existing = asset.metadata.entry(k).or_default();
+                    for kw in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        if !existing
+                            .split(',')
+                            .any(|e| e.trim().eq_ignore_ascii_case(kw))
+                        {
+                            if !existing.is_empty() {
+                                existing.push_str(", ");
+                            }
+                            existing.push_str(kw);
+                        }
+                    }
+                } else {
+                    asset.metadata.entry(k).or_insert(v);
+                }
+            }
+        }
+    }
+    for (mid, mut markers) in all_event_markers_by_id {
+        if let Some(asset) = assets_by_id.get_mut(&mid) {
+            markers.sort_by_key(|m| m.frame);
+            for m in markers {
+                let dup = asset
+                    .markers
+                    .iter()
+                    .any(|e| e.frame == m.frame && e.name == m.name && e.comment == m.comment);
+                if !dup {
+                    asset.markers.push(m);
+                }
+            }
+            asset.markers.sort_by_key(|m| m.frame);
+        }
+    }
+    for (mid, (mi, mo)) in all_event_marks_by_id {
+        if let Some(asset) = assets_by_id.get_mut(&mid) {
+            if asset.mark_in.is_none() {
+                asset.mark_in = mi;
+            }
+            if asset.mark_out.is_none() {
+                asset.mark_out = mo;
+            }
+        }
+    }
+    for ctx in &mut event_contexts {
+        for mid in &ctx.referenced_media_ids {
+            if let Some(asset) = assets_by_id.get(mid)
+                && !asset.path.is_empty()
+                && !ctx.bin_media_paths.contains(&asset.path)
+            {
+                ctx.bin_media_paths.push(asset.path.clone());
+            }
+        }
     }
 
     // Pass B: read project timelines across all Events (resolving compound & multicam references).
@@ -262,6 +362,9 @@ pub fn read_fcpbundle_file(path: &Path) -> NleResult<Project> {
             parent_id: None,
             media_paths: ctx.bin_media_paths,
             sequence_ids: ctx.bin_seq_ids,
+            label_name: None,
+            label_preset_index: None,
+            metadata: BTreeMap::new(),
             custom_metadata: BTreeMap::new(),
         });
     }
@@ -302,6 +405,7 @@ pub fn read_fcpbundle_file(path: &Path) -> NleResult<Project> {
         sequences,
         metadata,
         custom_metadata_schema: BTreeMap::new(),
+        custom_metadata_types: BTreeMap::new(),
     })
 }
 
@@ -326,6 +430,9 @@ struct BundleAsset {
     audio_sample_rate: u32,
     color_space: Option<String>,
     pixel_aspect_ratio: Option<f64>,
+    mark_in: Option<i64>,
+    mark_out: Option<i64>,
+    markers: Vec<Marker>,
     metadata: BTreeMap<String, String>,
 }
 
@@ -404,6 +511,11 @@ impl BundleAsset {
             data_levels: DataLevels::Auto,
             pixel_aspect_ratio: self.pixel_aspect_ratio,
             rotation_deg: None,
+            label_name: None,
+            label_preset_index: None,
+            mark_in: self.mark_in,
+            mark_out: self.mark_out,
+            markers: self.markers.clone(),
             metadata: self.metadata.clone(),
             custom_metadata: BTreeMap::new(),
         }
@@ -534,18 +646,60 @@ impl EventGraph {
     }
 }
 
-type EventAssetsAndContainers = (Vec<BundleAsset>, Vec<(Vec<String>, BundleContainerDef)>);
+struct EventReadResult {
+    assets: Vec<BundleAsset>,
+    containers: Vec<(Vec<String>, BundleContainerDef)>,
+    meta_by_media_id: HashMap<String, BTreeMap<String, String>>,
+    markers_by_media_id: HashMap<String, Vec<Marker>>,
+    marks_by_media_id: HashMap<String, (Option<i64>, Option<i64>)>,
+    referenced_media_ids: Vec<String>,
+}
+
+fn extract_fcp_metadata_dict(md: &PlistValue, out: &mut BTreeMap<String, String>) {
+    for (plist_key, canon) in [
+        ("reel", "Tape Name"),
+        ("scene", "Scene"),
+        ("shot", "Shot"),
+        ("take", "Take"),
+        ("cameraName", "Camera #"),
+        ("com.apple.proapps.cameraName", "Camera #"),
+        ("angle", "Angle"),
+        ("cameraAngle", "Angle"),
+        ("notes", "Description"),
+    ] {
+        if let Some(v) = md
+            .get(plist_key)
+            .and_then(PlistValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.entry(canon.to_string()).or_insert_with(|| v.to_string());
+        }
+    }
+    // IPTC StarRating (e.g. still images in FFMediaRep metadata) -> canonical Rating ("1".."5").
+    if let Some(rating) = md
+        .get("{IPTC}.StarRating")
+        .and_then(|v| v.as_f64().or_else(|| v.as_i64().map(|i| i as f64)))
+        && rating.is_finite()
+        && rating >= 0.5
+    {
+        let stars = rating.round().clamp(1.0, 5.0) as u8;
+        out.entry("Rating".to_string())
+            .or_insert_with(|| stars.to_string());
+    }
+}
 
 fn read_event_assets_and_containers(
     event_db_path: &Path,
     event_dir: &Path,
     role_map: &HashMap<String, String>,
-) -> NleResult<EventAssetsAndContainers> {
+) -> NleResult<EventReadResult> {
     let graph = EventGraph::load(event_db_path)?;
 
-    // Map md5Seed -> resolved path from FFMediaRep (split original vs proxy)
+    // Map md5Seed -> resolved path & FFMediaRep metadata (e.g. com.apple.proapps.cameraName, IPTC StarRating)
     let mut rep_paths: HashMap<String, String> = HashMap::new();
     let mut proxy_rep_paths: HashMap<String, String> = HashMap::new();
+    let mut meta_by_media_id: HashMap<String, BTreeMap<String, String>> = HashMap::new();
     for node in graph.nodes.values() {
         if node.ztype != "FFMediaRep" {
             continue;
@@ -556,6 +710,9 @@ fn read_event_assets_and_containers(
         let Some(md5) = pl.get("md5Seed").and_then(PlistValue::as_str) else {
             continue;
         };
+        if let Some(md) = pl.get("metadata") {
+            extract_fcp_metadata_dict(md, meta_by_media_id.entry(md5.to_string()).or_default());
+        }
         let rep_type = pl.get("repType").and_then(PlistValue::as_str).unwrap_or("");
         let is_original = rep_type == "originalMediaRep" || rep_type.is_empty();
         let is_proxy = rep_type == "proxyMediaRep";
@@ -596,18 +753,260 @@ fn read_event_assets_and_containers(
         None
     };
 
-    // Collect videoProps from FFAnchoredCollection nodes in the event (for assets whose videoFormatName is empty, e.g. vertical iPhone clips!)
-    let mut props_by_name: HashMap<String, (u32, u32, Rational, Option<String>)> = HashMap::new();
+    // Map lowercased event keyword names to their original display casing from FFMediaEventKeyword.
+    let mut keyword_casing: HashMap<String, String> = HashMap::new();
     for node in graph.nodes.values() {
-        if node.ztype == "FFAnchoredCollection"
-            && let Some(pl) = &node.plist
-            && let (Some(name), Some(vp)) = (
-                pl.get("displayName").and_then(PlistValue::as_str),
-                pl.get("videoProps"),
-            )
+        if node.ztype == "FFMediaEventKeyword"
+            && let Some(kw) = node
+                .plist
+                .as_ref()
+                .and_then(|p| p.get("name"))
+                .and_then(PlistValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            keyword_casing
+                .entry(kw.to_ascii_lowercase())
+                .or_insert_with(|| kw.to_string());
+        }
+    }
+
+    // Collect videoProps, user-editable clip metadata, source clip markers (FFAnchoredTimeMarker),
+    // Favorite/Rejected ratings (FFAnchoredFavoriteMarker), Keywords (FFAnchoredKeywordMarker),
+    // and selection In/Out ranges (FFAnchoredSelectionMarker) from FFAnchoredCollection nodes.
+    let mut props_by_name: HashMap<String, (u32, u32, Rational, Option<String>)> = HashMap::new();
+    let mut markers_by_media_id: HashMap<String, Vec<Marker>> = HashMap::new();
+    let mut marks_by_media_id: HashMap<String, (Option<i64>, Option<i64>)> = HashMap::new();
+    let mut referenced_media_ids: Vec<String> = Vec::new();
+    for node in graph.nodes.values() {
+        if node.ztype == "FFAssetRef"
+            && let Some(mid) = node
+                .plist
+                .as_ref()
+                .and_then(|p| p.get("mediaIdentifier"))
+                .and_then(PlistValue::as_str)
+                .filter(|s| !s.is_empty())
+            && !referenced_media_ids.iter().any(|existing| existing == mid)
+        {
+            referenced_media_ids.push(mid.to_string());
+        }
+        if node.ztype != "FFAnchoredCollection" {
+            continue;
+        }
+        let Some(pl) = &node.plist else {
+            continue;
+        };
+        if pl
+            .get("isProject")
+            .and_then(PlistValue::as_bool)
+            .unwrap_or(false)
+            || pl
+                .get("isMultiAngle")
+                .and_then(PlistValue::as_bool)
+                .unwrap_or(false)
+        {
+            continue;
+        }
+        let mut clip_fps = Rational::FPS_25;
+        if let Some(vp) = pl.get("videoProps")
             && let Some(parsed) = parse_video_props(vp)
         {
-            props_by_name.insert(name.to_string(), parsed);
+            clip_fps = parsed.2;
+            if let Some(name) = pl.get("displayName").and_then(PlistValue::as_str) {
+                props_by_name.insert(name.to_string(), parsed);
+            }
+        }
+
+        // Trace containedItems -> FFAnchoredMediaComponent -> media -> FFAssetRef (mediaIdentifier)
+        let mut linked_media_ids: Vec<String> = Vec::new();
+        let mut clip_origin: Option<FcpTime> = None;
+        let mut clip_dur: Option<FcpTime> = None;
+        for comp_pk in graph.named_child_items(node.pk, "containedItems") {
+            if clip_origin.is_none()
+                && let Some(cnode) = graph.nodes.get(&comp_pk)
+                && let Some((s, d)) = cnode
+                    .plist
+                    .as_ref()
+                    .and_then(|p| p.get("clippedRange"))
+                    .and_then(PlistValue::as_str)
+                    .and_then(parse_fcp_range)
+            {
+                clip_origin = Some(s);
+                clip_dur = Some(d);
+            }
+            for media_pk in graph.named_child_items(comp_pk, "media") {
+                if let Some(mnode) = graph.nodes.get(&media_pk)
+                    && let Some(mid) = mnode
+                        .plist
+                        .as_ref()
+                        .and_then(|p| p.get("mediaIdentifier").or_else(|| p.get("md5String")))
+                        .and_then(PlistValue::as_str)
+                        .filter(|s| !s.is_empty())
+                    && !linked_media_ids.iter().any(|x| x == mid)
+                {
+                    linked_media_ids.push(mid.to_string());
+                }
+            }
+        }
+        if linked_media_ids.is_empty() {
+            continue;
+        }
+
+        let origin = clip_origin
+            .or_else(|| {
+                pl.get("unclippedStart")
+                    .and_then(PlistValue::as_str)
+                    .and_then(FcpTime::parse)
+            })
+            .unwrap_or(FcpTime::ZERO);
+
+        let mut extracted = BTreeMap::new();
+        if let Some(md) = pl.get("metadata") {
+            extract_fcp_metadata_dict(md, &mut extracted);
+        }
+
+        // Extract anchored source clip markers, ratings, keywords, and selection marks.
+        let mut clip_markers: Vec<Marker> = Vec::new();
+        extract_bundle_markers(
+            &graph,
+            node.pk,
+            origin,
+            FcpTime::ZERO,
+            clip_fps,
+            MarkerScope::Clip,
+            &mut clip_markers,
+        );
+        let mut has_favorite = false;
+        let mut has_reject = false;
+        let mut clip_keywords: Vec<String> = Vec::new();
+        let mut clip_selection: Option<(Option<i64>, Option<i64>)> = None;
+        let clip_dur_frames = clip_dur
+            .map(|d| d.to_frames(clip_fps).max(0))
+            .unwrap_or(0);
+
+        for apk in graph.named_child_items(node.pk, "anchoredItems") {
+            let Some(anode) = graph.nodes.get(&apk) else {
+                continue;
+            };
+            let Some(apl) = &anode.plist else {
+                continue;
+            };
+            match anode.ztype.as_str() {
+                "FFAnchoredFavoriteMarker" => {
+                    let cat = apl
+                        .get("metadata")
+                        .and_then(|m| m.get("category"))
+                        .and_then(PlistValue::as_str)
+                        .or_else(|| apl.get("displayName").and_then(PlistValue::as_str))
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase();
+                    if cat == "favorite" {
+                        has_favorite = true;
+                    } else if cat == "reject" || cat == "rejected" {
+                        has_reject = true;
+                    }
+                }
+                "FFAnchoredKeywordMarker" => {
+                    if let Some(kws) = apl
+                        .get("metadata")
+                        .and_then(|m| m.get("keywords"))
+                        .and_then(PlistValue::as_array)
+                    {
+                        for kw_val in kws {
+                            if let Some(raw_kw) = kw_val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                                let display_kw = keyword_casing
+                                    .get(&raw_kw.to_ascii_lowercase())
+                                    .cloned()
+                                    .unwrap_or_else(|| raw_kw.to_string());
+                                if !clip_keywords
+                                    .iter()
+                                    .any(|k| k.eq_ignore_ascii_case(&display_kw))
+                                {
+                                    clip_keywords.push(display_kw);
+                                }
+                            }
+                        }
+                    }
+                }
+                "FFAnchoredSelectionMarker" => {
+                    if let Some(dur_t) = apl
+                        .get("duration")
+                        .and_then(PlistValue::as_str)
+                        .and_then(FcpTime::parse)
+                    {
+                        let sel_start = apl
+                            .get("anchorPair")
+                            .and_then(PlistValue::as_str)
+                            .and_then(parse_fcp_range)
+                            .map(|(_, parent_anchor)| parent_anchor)
+                            .unwrap_or(origin);
+                        let mi = (sel_start - origin).to_frames(clip_fps).max(0);
+                        let sel_dur = dur_t.to_frames(clip_fps).max(0);
+                        let mo = mi + sel_dur;
+                        let is_full_clip = mi == 0
+                            && (clip_dur_frames == 0 || (mo - clip_dur_frames).abs() <= 1);
+                        if sel_dur > 0 && !is_full_clip {
+                            clip_selection = Some((Some(mi), Some(mo)));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if has_favorite {
+            extracted
+                .entry("Good Take".to_string())
+                .or_insert_with(|| "true".to_string());
+        }
+        if has_reject && !has_favorite {
+            extracted
+                .entry("Hide".to_string())
+                .or_insert_with(|| "true".to_string());
+        }
+        if !clip_keywords.is_empty() {
+            extracted
+                .entry("Keywords".to_string())
+                .or_insert_with(|| clip_keywords.join(", "));
+        }
+
+        for mid in linked_media_ids {
+            if !extracted.is_empty() {
+                let entry = meta_by_media_id.entry(mid.clone()).or_default();
+                for (k, v) in &extracted {
+                    if k == "Keywords" {
+                        let existing = entry.entry(k.clone()).or_default();
+                        for kw in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                            if !existing
+                                .split(',')
+                                .any(|e| e.trim().eq_ignore_ascii_case(kw))
+                            {
+                                if !existing.is_empty() {
+                                    existing.push_str(", ");
+                                }
+                                existing.push_str(kw);
+                            }
+                        }
+                    } else {
+                        entry.entry(k.clone()).or_insert_with(|| v.clone());
+                    }
+                }
+            }
+            if !clip_markers.is_empty() {
+                let entry = markers_by_media_id.entry(mid.clone()).or_default();
+                for m in &clip_markers {
+                    let dup = entry
+                        .iter()
+                        .any(|e| e.frame == m.frame && e.name == m.name && e.comment == m.comment);
+                    if !dup {
+                        entry.push(m.clone());
+                    }
+                }
+            }
+            if let Some(sel) = clip_selection {
+                marks_by_media_id.entry(mid).or_insert(sel);
+            }
         }
     }
 
@@ -784,24 +1183,18 @@ fn read_event_assets_and_containers(
         };
 
         let mut asset_meta = BTreeMap::new();
-        for (plist_key, canon) in [
-            ("reel", "Tape Name"),
-            ("scene", "Scene"),
-            ("shot", "Shot"),
-            ("take", "Take"),
-            ("cameraName", "Camera #"),
-            ("cameraAngle", "Angle"),
-            ("notes", "Comments"),
-        ] {
-            if let Some(v) = pl
-                .get(plist_key)
-                .and_then(PlistValue::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                asset_meta.insert(canon.to_string(), v.to_string());
-            }
+        if let Some(ev_meta) = meta_by_media_id.get(&id) {
+            asset_meta.extend(ev_meta.clone());
         }
+        if let Some(md) = pl.get("metadata") {
+            extract_fcp_metadata_dict(md, &mut asset_meta);
+        }
+        extract_fcp_metadata_dict(pl, &mut asset_meta);
+
+        let mut asset_markers = markers_by_media_id.get(&id).cloned().unwrap_or_default();
+        asset_markers.sort_by_key(|m| m.frame);
+        let (asset_mark_in, asset_mark_out) =
+            marks_by_media_id.get(&id).copied().unwrap_or((None, None));
 
         out.push(BundleAsset {
             id,
@@ -821,6 +1214,9 @@ fn read_event_assets_and_containers(
             audio_sample_rate,
             color_space,
             pixel_aspect_ratio,
+            mark_in: asset_mark_in,
+            mark_out: asset_mark_out,
+            markers: asset_markers,
             metadata: asset_meta,
         });
     }
@@ -829,7 +1225,14 @@ fn read_event_assets_and_containers(
         out.iter().map(|a| (a.id.clone(), a.clone())).collect();
     let containers = extract_graph_container_defs(&graph, None, &local_assets, role_map);
 
-    Ok((out, containers))
+    Ok(EventReadResult {
+        assets: out,
+        containers,
+        meta_by_media_id,
+        markers_by_media_id,
+        marks_by_media_id,
+        referenced_media_ids,
+    })
 }
 
 fn read_standalone_subdir_containers(
@@ -2197,6 +2600,7 @@ fn parse_bundle_item(
                     comment: format!("Final Cut Pro Generator: {display_name}"),
                     color: "Cyan".to_string(),
                     scope: MarkerScope::Sequence,
+                    ..Default::default()
                 });
             }
             walk_bundle_anchored_items(
@@ -3873,6 +4277,7 @@ fn extract_bundle_markers(
 ) {
     let mut marker_pks = graph.named_child_items(parent_pk, "markers");
     marker_pks.extend(graph.named_child_items(parent_pk, "metadata"));
+    marker_pks.extend(graph.named_child_items(parent_pk, "anchoredItems"));
 
     for mpk in marker_pks {
         let Some(node) = graph.nodes.get(&mpk) else {
@@ -3880,31 +4285,54 @@ fn extract_bundle_markers(
         };
         if !matches!(
             node.ztype.as_str(),
-            "FFMarker" | "FFChapterMarker" | "FFToDoMarker" | "FFAnchoredMarker"
+            "FFMarker"
+                | "FFChapterMarker"
+                | "FFToDoMarker"
+                | "FFAnchoredMarker"
+                | "FFAnchoredTimeMarker"
         ) {
             continue;
         }
         let Some(pl) = &node.plist else {
             continue;
         };
-        let (m_start, m_dur) = pl
-            .get("range")
-            .or_else(|| pl.get("clippedRange"))
-            .and_then(PlistValue::as_str)
-            .and_then(parse_fcp_range)
-            .unwrap_or_else(|| {
-                let s = pl
-                    .get("start")
-                    .and_then(PlistValue::as_str)
-                    .and_then(FcpTime::parse)
-                    .unwrap_or(origin);
-                let d = pl
-                    .get("duration")
-                    .and_then(PlistValue::as_str)
-                    .and_then(FcpTime::parse)
-                    .unwrap_or(FcpTime::ZERO);
-                (s, d)
-            });
+        let (m_start, m_dur) = if node.ztype == "FFAnchoredTimeMarker" {
+            let s = pl
+                .get("anchorPair")
+                .and_then(PlistValue::as_str)
+                .and_then(parse_fcp_range)
+                .map(|(_, parent_anchor)| parent_anchor)
+                .or_else(|| {
+                    pl.get("start")
+                        .and_then(PlistValue::as_str)
+                        .and_then(FcpTime::parse)
+                })
+                .unwrap_or(origin);
+            let d = pl
+                .get("duration")
+                .and_then(PlistValue::as_str)
+                .and_then(FcpTime::parse)
+                .unwrap_or(FcpTime::ZERO);
+            (s, d)
+        } else {
+            pl.get("range")
+                .or_else(|| pl.get("clippedRange"))
+                .and_then(PlistValue::as_str)
+                .and_then(parse_fcp_range)
+                .unwrap_or_else(|| {
+                    let s = pl
+                        .get("start")
+                        .and_then(PlistValue::as_str)
+                        .and_then(FcpTime::parse)
+                        .unwrap_or(origin);
+                    let d = pl
+                        .get("duration")
+                        .and_then(PlistValue::as_str)
+                        .and_then(FcpTime::parse)
+                        .unwrap_or(FcpTime::ZERO);
+                    (s, d)
+                })
+        };
 
         let rel_time = if scope == MarkerScope::Sequence {
             m_start - tc_offset
@@ -3923,23 +4351,31 @@ fn extract_bundle_markers(
         let comment = pl
             .get("note")
             .or_else(|| pl.get("comment"))
+            .or_else(|| pl.get("metadata").and_then(|m| m.get("notes")))
             .and_then(PlistValue::as_str)
             .unwrap_or("")
             .to_string();
-        let color = match node.ztype.as_str() {
-            "FFChapterMarker" => "Orange",
-            "FFToDoMarker" => {
-                if pl
-                    .get("completed")
-                    .and_then(PlistValue::as_bool)
-                    .unwrap_or(false)
-                {
-                    "Green"
-                } else {
-                    "Red"
-                }
-            }
-            _ => "Blue",
+        let is_chapter = node.ztype == "FFChapterMarker"
+            || pl
+                .get("isChapter")
+                .and_then(PlistValue::as_bool)
+                .unwrap_or(false);
+        let is_todo = node.ztype == "FFToDoMarker"
+            || pl
+                .get("isTodo")
+                .and_then(PlistValue::as_bool)
+                .unwrap_or(false);
+        let is_completed = pl
+            .get("isCompleted")
+            .or_else(|| pl.get("completed"))
+            .and_then(PlistValue::as_bool)
+            .unwrap_or(false);
+        let color = if is_chapter {
+            "Orange"
+        } else if is_todo {
+            if is_completed { "Green" } else { "Red" }
+        } else {
+            "Blue"
         }
         .to_string();
 
@@ -3950,6 +4386,12 @@ fn extract_bundle_markers(
             comment,
             color,
             scope,
+            marker_type: if is_chapter {
+                MarkerType::Chapter
+            } else {
+                MarkerType::Comment
+            },
+            ..Default::default()
         });
     }
 }

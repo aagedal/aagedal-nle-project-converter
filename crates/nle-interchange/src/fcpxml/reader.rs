@@ -1162,7 +1162,7 @@ impl ParseContext {
             .find(|n| n.is_element() && n.has_tag_name("conform-rate"))
             .filter(|cr| cr.attribute("scaleEnabled") != Some("0"))
             .and_then(|cr| cr.attribute("srcFrameRate").and_then(|s| s.parse::<f64>().ok()))
-            .filter(|&sf| sf > 0.0 && tb.seq_fps.as_f64() > 0.0)
+            .filter(|&sf| sf.is_finite() && sf > 0.0 && tb.seq_fps.as_f64() > 0.0)
             .map(|src_fps| src_fps / tb.seq_fps.as_f64())
             .filter(|&s| (s - 1.0).abs() > 1e-4)
             .unwrap_or(1.0);
@@ -3029,7 +3029,7 @@ impl ParseContext {
             .find(|n| n.is_element() && n.has_tag_name("conform-rate"))
             .filter(|cr| cr.attribute("scaleEnabled") != Some("0"))
             .and_then(|cr| cr.attribute("srcFrameRate").and_then(|s| s.parse::<f64>().ok()))
-            .filter(|&sf| sf > 0.0 && seq_fps.as_f64() > 0.0)
+            .filter(|&sf| sf.is_finite() && sf > 0.0 && seq_fps.as_f64() > 0.0)
             .map(|src_fps| {
                 let scaled_sec = clip_local_start.as_seconds() * (src_fps / seq_fps.as_f64());
                 FcpTime::new((scaled_sec * 10_000.0).round() as i128, 10_000)
@@ -3123,7 +3123,7 @@ impl ParseContext {
                             "position" => {
                                 let kfs = parse_fcpxml_point_keyframes(
                                     param,
-                                    clip_local_start,
+                                    kf_local_start,
                                     clip_dur_sec,
                                     |fx, fy| ((fx / 100.0) / aspect, fy / 100.0),
                                 );
@@ -3139,7 +3139,7 @@ impl ParseContext {
                             "scale" => {
                                 let kfs = parse_fcpxml_point_keyframes(
                                     param,
-                                    clip_local_start,
+                                    kf_local_start,
                                     clip_dur_sec,
                                     |sx, sy| (sx * 100.0, sy * 100.0),
                                 );
@@ -3182,9 +3182,9 @@ impl ParseContext {
                             "rotation" => {
                                 let kfs = parse_fcpxml_scalar_keyframes(
                                     param,
-                                    clip_local_start,
+                                    kf_local_start,
                                     clip_dur_sec,
-                                    |s| s.trim().parse::<f64>().ok().map(|r| -r),
+                                    |s| s.trim().parse::<f64>().ok().filter(|v| v.is_finite()).map(|r| -r),
                                 );
                                 if let Some(first) = kfs.first() {
                                     motion.rotation = first.value;
@@ -3197,7 +3197,7 @@ impl ParseContext {
                             "anchor" => {
                                 let kfs = parse_fcpxml_point_keyframes(
                                     param,
-                                    clip_local_start,
+                                    kf_local_start,
                                     clip_dur_sec,
                                     |ax, ay| ((ax / 100.0) / aspect, -(ay / 100.0)),
                                 );
@@ -3259,12 +3259,13 @@ impl ParseContext {
                                 "left" => {
                                     let kfs = parse_fcpxml_scalar_keyframes(
                                         param,
-                                        clip_local_start,
+                                        kf_local_start,
                                         clip_dur_sec,
                                         |s| {
                                             s.trim()
                                                 .parse::<f64>()
                                                 .ok()
+                                                .filter(|v| v.is_finite())
                                                 .map(|v| (v / aspect).clamp(0.0, 100.0))
                                         },
                                     );
@@ -3279,12 +3280,13 @@ impl ParseContext {
                                 "right" => {
                                     let kfs = parse_fcpxml_scalar_keyframes(
                                         param,
-                                        clip_local_start,
+                                        kf_local_start,
                                         clip_dur_sec,
                                         |s| {
                                             s.trim()
                                                 .parse::<f64>()
                                                 .ok()
+                                                .filter(|v| v.is_finite())
                                                 .map(|v| (v / aspect).clamp(0.0, 100.0))
                                         },
                                     );
@@ -3299,12 +3301,13 @@ impl ParseContext {
                                 "top" => {
                                     let kfs = parse_fcpxml_scalar_keyframes(
                                         param,
-                                        clip_local_start,
+                                        kf_local_start,
                                         clip_dur_sec,
                                         |s| {
                                             s.trim()
                                                 .parse::<f64>()
                                                 .ok()
+                                                .filter(|v| v.is_finite())
                                                 .map(|v| v.clamp(0.0, 100.0))
                                         },
                                     );
@@ -3319,12 +3322,13 @@ impl ParseContext {
                                 "bottom" => {
                                     let kfs = parse_fcpxml_scalar_keyframes(
                                         param,
-                                        clip_local_start,
+                                        kf_local_start,
                                         clip_dur_sec,
                                         |s| {
                                             s.trim()
                                                 .parse::<f64>()
                                                 .ok()
+                                                .filter(|v| v.is_finite())
                                                 .map(|v| v.clamp(0.0, 100.0))
                                         },
                                     );
@@ -3374,12 +3378,13 @@ impl ParseContext {
                             }
                             let kfs = parse_fcpxml_scalar_keyframes(
                                 param,
-                                clip_local_start,
+                                kf_local_start,
                                 clip_dur_sec,
                                 |s| {
                                     s.trim()
                                         .parse::<f64>()
                                         .ok()
+                                        .filter(|v| v.is_finite())
                                         .map(|v| (v * 100.0).clamp(0.0, 100.0))
                                 },
                             );
@@ -3473,7 +3478,7 @@ impl ParseContext {
                         if pname == "amount" || pname == "pan" || pname.is_empty() {
                             let kfs = parse_fcpxml_scalar_keyframes(
                                 param,
-                                clip_local_start,
+                                kf_local_start,
                                 clip_dur_sec,
                                 |s| {
                                     s.trim()
@@ -3622,8 +3627,8 @@ impl ParseContext {
                         .attribute("inverted")
                         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                         .unwrap_or(false);
-                    if is_inverted && parsed_masks.len() == 1 {
-                        parsed_masks[0].inverted = !parsed_masks[0].inverted;
+                    if is_inverted && !parsed_masks.is_empty() {
+                        parsed_masks = super::color::invert_masks_for_outside_grade(&parsed_masks);
                     }
                     let inner_filters: Vec<Node<'_, '_>> = child
                         .children()
@@ -4128,11 +4133,28 @@ fn parse_retiming_and_source_range(
     }
 
     let reversed = dv < 0.0;
-    let speed = ((dv.abs() / dt.abs()) * 100.0).clamp(0.1, 10_000.0);
-    let v_min = if v0 <= v1 { v0 } else { v1 };
-    let v_max = if v0 <= v1 { v1 } else { v0 };
+    let total_path_dv: f64 = pts
+        .windows(2)
+        .map(|w| (w[1].1 - w[0].1).as_f64().abs())
+        .sum();
+    let eff_dv = if speed_keyframes.len() > 2 && total_path_dv > dv.abs() {
+        total_path_dv
+    } else {
+        dv.abs()
+    };
+    let speed = ((eff_dv / dt.abs()) * 100.0).clamp(0.1, 10_000.0);
+    let mut v_min = pts[0].1;
+    let mut v_max = pts[0].1;
+    for &(_, v, _, _) in &pts[1..] {
+        if v < v_min {
+            v_min = v;
+        }
+        if v > v_max {
+            v_max = v;
+        }
+    }
     let src_in = (v_min - asset_start).to_frames(src_fps).max(0);
-    let src_out = (v_max - asset_start).to_frames(src_fps).max(src_in + 1);
+    let src_out = (v_max - asset_start).to_frames(src_fps).max(src_in.saturating_add(1));
 
     (speed, reversed, src_in, src_out, speed_keyframes)
 }
@@ -4604,7 +4626,9 @@ fn parse_fcpxml_mask_shape(
                 }
             }
             ("curvature", _) | (_, "159") => {
-                if let Ok(c) = val.trim_end_matches('%').parse::<f64>() {
+                if let Ok(c) = val.trim_end_matches('%').parse::<f64>()
+                    && c.is_finite()
+                {
                     curvature = if val.ends_with('%') || c > 1.0 {
                         (c / 100.0).clamp(0.0, 1.0)
                     } else {
@@ -4613,7 +4637,9 @@ fn parse_fcpxml_mask_shape(
                 }
             }
             ("feather", _) | (_, "102") => {
-                if let Ok(f) = val.parse::<f64>() {
+                if let Ok(f) = val.parse::<f64>()
+                    && f.is_finite()
+                {
                     feather_px = f.max(0.0);
                 }
             }
@@ -4643,11 +4669,13 @@ fn parse_fcpxml_mask_shape(
                 }
             }
             ("rotation", _) | (_, "202") => {
-                if let Ok(r) = val.parse::<f64>() {
+                if let Ok(r) = val.parse::<f64>()
+                    && r.is_finite()
+                {
                     rot_deg = -r;
                 }
                 let kfs = parse_fcpxml_scalar_keyframes(p, clip_local_start, clip_dur_sec, |s| {
-                    s.parse::<f64>().ok().map(|r| -r)
+                    s.parse::<f64>().ok().filter(|v| v.is_finite()).map(|r| -r)
                 });
                 if kfs.len() > 1 {
                     rot_kfs = kfs;

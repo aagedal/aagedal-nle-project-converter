@@ -4230,8 +4230,9 @@ fn parse_ozml_rational_time_sec(s: &str) -> Option<f64> {
     let mut parts = s.split_whitespace();
     let num: f64 = parts.next()?.parse().ok()?;
     let den: f64 = parts.next()?.parse().ok()?;
-    if den.abs() > 1e-9 {
-        Some(num / den)
+    if num.is_finite() && den.is_finite() && den.abs() > 1e-9 {
+        let q = num / den;
+        q.is_finite().then_some(q)
     } else {
         None
     }
@@ -4461,8 +4462,25 @@ fn parse_fcp_shape_mask_ozml(
 
     let mut keyframes = Vec::new();
     if times.len() > 1 {
-        let base_t = clip_start_sec.min(times[0]);
-        for t in times {
+        let max_t = times.last().copied().unwrap_or(0.0);
+        let is_clip_abs = clip_start_sec > 1e-3 && max_t >= clip_start_sec - 1e-3;
+        let base_t = if is_clip_abs { clip_start_sec } else { 0.0 };
+        let mut effective_times: Vec<f64> = Vec::with_capacity(times.len() + 1);
+        if is_clip_abs {
+            let has_before = times.iter().any(|&t| t < base_t - 1e-3);
+            let has_at_base = times.iter().any(|&t| (t - base_t).abs() <= 1e-3);
+            if has_before && !has_at_base {
+                effective_times.push(base_t);
+            }
+            for t in times {
+                if t >= base_t - 1e-3 {
+                    effective_times.push(t);
+                }
+            }
+        } else {
+            effective_times = times;
+        }
+        for t in effective_times {
             let px = sample_ozml_curve(&pos_x_kfs, t, pos_x);
             let py = sample_ozml_curve(&pos_y_kfs, t, pos_y);
             let sx = sample_ozml_curve(&scale_x_kfs, t, scale_x);

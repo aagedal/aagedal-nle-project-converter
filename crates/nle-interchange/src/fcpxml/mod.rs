@@ -2600,4 +2600,212 @@ mod tests {
             ac.volume_db
         );
     }
+
+    #[test]
+    fn fcpxml_stereo_audio_compound_tcstart_boomerang_timemap_and_multimask_demorgan() {
+        let fps = Rational::FPS_25;
+        let audio_asset = MediaAsset {
+            id: "aud-st".into(),
+            name: "music.wav".into(),
+            path: "/media/music.wav".into(),
+            proxy_path: None,
+            audio_stream_channels: vec![2],
+            audio_track_mappings: Vec::new(),
+            media_kind: MediaKind::Audio,
+            width: 0,
+            height: 0,
+            frame_rate: fps,
+            duration_frames: 250,
+            source_tc_frame: 0,
+            source_tc_string: "00:00:00:00".into(),
+            audio_channels: 2,
+            audio_sample_rate: 48_000,
+            color_space: None,
+            video_codec: None,
+            audio_codec: None,
+            alpha_mode: AlphaMode::Default,
+            data_levels: DataLevels::Auto,
+            pixel_aspect_ratio: None,
+            rotation_deg: None,
+            metadata: BTreeMap::new(),
+            custom_metadata: BTreeMap::new(),
+        };
+        let comp_seq = Sequence {
+            id: "comp-tc".into(),
+            name: "CompTC".into(),
+            kind: SequenceKind::CompoundClip,
+            width: 1920,
+            height: 1080,
+            frame_rate: fps,
+            duration_frames: 100,
+            start_tc_frame: 90_000, // 01:00:00:00 (3600s)
+            mark_in: None,
+            mark_out: None,
+            video_tracks: Vec::new(),
+            audio_tracks: Vec::new(),
+            subtitle_tracks: Vec::new(),
+            audio_buses: Vec::new(),
+            markers: Vec::new(),
+            metadata: BTreeMap::new(),
+        };
+        let main_seq = Sequence {
+            id: "main-tc".into(),
+            name: "MainTC".into(),
+            kind: SequenceKind::Timeline,
+            width: 1920,
+            height: 1080,
+            frame_rate: fps,
+            duration_frames: 100,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![Track {
+                index: 1,
+                kind: TrackKind::Video,
+                name: "V1".into(),
+                enabled: true,
+                locked: false,
+                muted: false,
+                solo: false,
+                audio_channels: 0,
+                output_bus_id: None,
+                extra_output_bus_ids: Vec::new(),
+                send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
+                clips: vec![Clip {
+                    id: "c-ref".into(),
+                    name: "CompTC".into(),
+                    media_id: "comp-tc".into(),
+                    media_kind: MediaKind::Video,
+                    source_kind: ClipSourceKind::CompoundClip,
+                    start_frame: 0,
+                    end_frame: 50,
+                    source_in_frame: 25, // +1s into compound -> 3601s
+                    source_out_frame: 75,
+                    source_fps: fps,
+                    enabled: true,
+                    ..Default::default()
+                }],
+                transitions: Vec::new(),
+                markers: Vec::new(),
+            }],
+            audio_tracks: vec![Track {
+                index: 1,
+                kind: TrackKind::Audio,
+                name: "A1".into(),
+                enabled: true,
+                locked: false,
+                muted: false,
+                solo: false,
+                audio_channels: 2,
+                output_bus_id: None,
+                extra_output_bus_ids: Vec::new(),
+                send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
+                clips: vec![Clip {
+                    id: "c-music".into(),
+                    name: "music.wav".into(),
+                    media_id: "aud-st".into(),
+                    media_path: "/media/music.wav".into(),
+                    media_kind: MediaKind::Audio,
+                    source_kind: ClipSourceKind::Media,
+                    start_frame: 0,
+                    end_frame: 50,
+                    source_in_frame: 0,
+                    source_out_frame: 50,
+                    source_fps: fps,
+                    audio_channel: 1,
+                    enabled: true,
+                    ..Default::default()
+                }],
+                transitions: Vec::new(),
+                markers: Vec::new(),
+            }],
+            subtitle_tracks: Vec::new(),
+            audio_buses: Vec::new(),
+            markers: Vec::new(),
+            metadata: BTreeMap::new(),
+        };
+        let proj = Project {
+            name: "FcpFix".into(),
+            source_format: NleFormat::FinalCutPro,
+            media_assets: vec![audio_asset],
+            sequences: vec![comp_seq, main_seq],
+            ..Default::default()
+        };
+        let out = std::env::temp_dir().join(format!("nle_fcpxml_fixes_{}.fcpxml", std::process::id()));
+        write_fcpxml_file(&proj, &out, &ConversionOptions::default()).expect("write fcpxml");
+        let xml = std::fs::read_to_string(&out).unwrap();
+        // 1. Standalone stereo <audio> must NOT emit mono srcCh="1"
+        assert!(
+            !xml.contains("srcCh=\"1\""),
+            "stereo standalone <audio> should not collapse to mono srcCh=\"1\":\n{xml}"
+        );
+        // 2. <ref-clip> start includes compound tcStart (3600s + 1s = 3601s) and round-trips source_in_frame=25
+        let rt = read_fcpxml_file(&out).expect("read fcpxml");
+        let _ = std::fs::remove_file(&out);
+        let main_rt = rt
+            .sequences
+            .iter()
+            .find(|s| s.kind == SequenceKind::Timeline)
+            .unwrap();
+        assert_eq!(main_rt.video_tracks[0].clips[0].source_in_frame, 25);
+        assert_eq!(main_rt.audio_tracks[0].audio_channels, 2);
+
+        // 3. Boomerang <timeMap> (0s->10s, 2s->15s, 4s->10s) preserves [10s..15s] = [250..375]
+        let boom_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<fcpxml version="1.11">
+  <resources>
+    <format id="r1" frameDuration="1/25s" width="1920" height="1080"/>
+    <asset id="r2" name="B.mov" start="0s" duration="20s" hasVideo="1" format="r1">
+      <media-rep kind="original-media" src="file:///media/B.mov"/>
+    </asset>
+  </resources>
+  <library><event name="E"><project name="Boom"><sequence format="r1" duration="4s">
+    <spine>
+      <asset-clip ref="r2" offset="0s" name="Boom" start="10s" duration="4s">
+        <timeMap>
+          <timept time="0s" value="10s" interp="linear"/>
+          <timept time="2s" value="15s" interp="linear"/>
+          <timept time="4s" value="10s" interp="linear"/>
+        </timeMap>
+      </asset-clip>
+    </spine>
+  </sequence></project></event></library>
+</fcpxml>"#;
+        let bp = std::env::temp_dir().join(format!("nle_fcpxml_boom_{}.fcpxml", std::process::id()));
+        std::fs::write(&bp, boom_xml).unwrap();
+        let bproj = read_fcpxml_file(&bp).expect("read boomerang fcpxml");
+        let _ = std::fs::remove_file(&bp);
+        let bc = &bproj.sequences[0].video_tracks[0].clips[0];
+        assert_eq!(bc.source_in_frame, 250);
+        assert_eq!(bc.source_out_frame, 375);
+
+        // 4. Multi-mask De Morgan inversion flips both masks and switches Add -> Intersect
+        let m1 = MaskLayer {
+            name: "A".into(),
+            blend_mode: MaskBlendMode::Add,
+            inverted: false,
+            enabled: true,
+            opacity: 100.0,
+            feather: 0.0,
+            expansion: 0.0,
+            geometry: MaskGeometry::Ellipse {
+                center_x: 0.3,
+                center_y: 0.5,
+                radius_x: 0.1,
+                radius_y: 0.1,
+                rotation_deg: 0.0,
+            },
+            keyframes: Vec::new(),
+        };
+        let mut m2 = m1.clone();
+        m2.name = "B".into();
+        let inv = color::invert_masks_for_outside_grade(&[m1, m2]);
+        assert!(inv[0].inverted);
+        assert!(inv[1].inverted);
+        assert_eq!(inv[1].blend_mode, MaskBlendMode::Intersect);
+    }
 }

@@ -2350,13 +2350,17 @@ impl SettingsView {
     fn render_plugins_section(&self, cx: &mut Context<Self>) -> Div {
         let mono = cx.theme().mono_font_family.clone();
         let all_plugins = self.all_plugins.as_deref().unwrap_or(&[]);
-        let cross_count = all_plugins
-            .iter()
-            .filter(|g| g.installations.len() >= 2)
-            .count();
+        let is_cross_nle = |g: &&CrossNlePluginSummary| -> bool {
+            g.installations.first().is_some_and(|first| {
+                g.installations
+                    .iter()
+                    .any(|i| i.target_nle != first.target_nle)
+            })
+        };
+        let cross_count = all_plugins.iter().filter(is_cross_nle).count();
         let visible: Vec<&CrossNlePluginSummary> = all_plugins
             .iter()
-            .filter(|g| self.show_all_plugins || g.installations.len() >= 2)
+            .filter(|g| self.show_all_plugins || is_cross_nle(g))
             .collect();
 
         let header_controls = h_flex()

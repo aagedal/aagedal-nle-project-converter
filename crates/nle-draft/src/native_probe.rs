@@ -534,8 +534,22 @@ fn format_tmcd_timecode(frame: i64, fps: Rational, drop_frame: bool) -> String {
 fn parse_mvhd_duration(payload: &[u8]) -> Option<f64> {
     let version = *payload.first()?;
     let (timescale, duration) = match version {
-        0 => (read_u32_be(payload, 12)? as f64, read_u32_be(payload, 16)? as f64),
-        1 => (read_u32_be(payload, 20)? as f64, read_u64_be(payload, 24)? as f64),
+        0 => {
+            let ts = read_u32_be(payload, 12)?;
+            let dur = read_u32_be(payload, 16)?;
+            if dur == u32::MAX {
+                return None;
+            }
+            (ts as f64, dur as f64)
+        }
+        1 => {
+            let ts = read_u32_be(payload, 20)?;
+            let dur = read_u64_be(payload, 24)?;
+            if dur == u64::MAX {
+                return None;
+            }
+            (ts as f64, dur as f64)
+        }
         _ => return None,
     };
     if timescale > 0.0 && duration > 0.0 {
@@ -548,8 +562,22 @@ fn parse_mvhd_duration(payload: &[u8]) -> Option<f64> {
 fn parse_mdhd(payload: &[u8]) -> Option<(u32, u64)> {
     let version = *payload.first()?;
     match version {
-        0 => Some((read_u32_be(payload, 12)?, read_u32_be(payload, 16)? as u64)),
-        1 => Some((read_u32_be(payload, 20)?, read_u64_be(payload, 24)?)),
+        0 => {
+            let ts = read_u32_be(payload, 12)?;
+            let dur = read_u32_be(payload, 16)?;
+            if dur == u32::MAX {
+                return None;
+            }
+            Some((ts, dur as u64))
+        }
+        1 => {
+            let ts = read_u32_be(payload, 20)?;
+            let dur = read_u64_be(payload, 24)?;
+            if dur == u64::MAX {
+                return None;
+            }
+            Some((ts, dur))
+        }
         _ => None,
     }
 }

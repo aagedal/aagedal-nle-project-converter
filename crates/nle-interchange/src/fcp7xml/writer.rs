@@ -433,15 +433,16 @@ fn render_sequence_xml(
                 }
             }
             let mut emit_tail_after: Vec<usize> = Vec::new();
-            let next_abuts = next_clip
-                .is_some_and(|nc| (nc.start_frame - clip.end_frame).abs() <= 1);
             for (tri, tr) in track_transitions.iter().enumerate() {
                 if !emitted_tr[tri]
                     && tr.start_frame <= clip.end_frame
                     && tr.end_frame >= clip.end_frame
                 {
                     has_tail_tr = true;
-                    if !next_abuts {
+                    let next_claims_head = next_clip.is_some_and(|nc| {
+                        tr.start_frame <= nc.start_frame && tr.end_frame >= nc.start_frame
+                    });
+                    if !next_claims_head {
                         emit_tail_after.push(tri);
                     }
                 }
@@ -557,15 +558,16 @@ fn render_sequence_xml(
                 }
             }
             let mut emit_tail_after: Vec<usize> = Vec::new();
-            let next_abuts = next_clip
-                .is_some_and(|nc| (nc.start_frame - clip.end_frame).abs() <= 1);
             for (tri, tr) in track_transitions.iter().enumerate() {
                 if !emitted_tr[tri]
                     && tr.start_frame <= clip.end_frame
                     && tr.end_frame >= clip.end_frame
                 {
                     has_tail_tr = true;
-                    if !next_abuts {
+                    let next_claims_head = next_clip.is_some_and(|nc| {
+                        tr.start_frame <= nc.start_frame && tr.end_frame >= nc.start_frame
+                    });
+                    if !next_claims_head {
                         emit_tail_after.push(tri);
                     }
                 }

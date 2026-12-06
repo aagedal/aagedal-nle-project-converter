@@ -53,10 +53,16 @@ pub fn write_aaf_file(
         ));
     }
 
-    // Assign MobIDs to every Sequence (CompositionMob)
-    let mut seq_mob_ids: HashMap<&str, [u8; 32]> = HashMap::new();
+    // Assign MobIDs and first video/audio slot IDs to every Sequence (CompositionMob):
+    // slot 1 = Timecode, slots 2..2+V = Video tracks, slots 2+V.. = Audio tracks.
+    let mut seq_mob_ids: HashMap<&str, ([u8; 32], u32, u32)> = HashMap::new();
     for seq in &export_seqs {
-        seq_mob_ids.insert(seq.id.as_str(), generate_mob_id());
+        let first_video_slot = 2u32;
+        let first_audio_slot = 2u32.saturating_add(seq.video_tracks.len() as u32);
+        seq_mob_ids.insert(
+            seq.id.as_str(),
+            (generate_mob_id(), first_video_slot, first_audio_slot),
+        );
     }
 
     // Collect & deduplicate assets referenced by clips (plus project.media_assets)
@@ -104,29 +110,42 @@ pub fn write_aaf_file(
                 } else {
                     format!("name:{}", clip.name)
                 };
-                asset_mob_by_key.entry(key).or_insert_with(|| {
-                    let idx = asset_entries.len();
-                    asset_entries.push(AssetMobEntry {
-                        id: clip.media_id.clone(),
-                        name: clip.name.clone(),
-                        path: clip.media_path.clone(),
-                        media_kind: clip.media_kind,
-                        width: clip.source_width,
-                        height: clip.source_height,
-                        fps: clip.source_fps,
-                        duration_frames: clip.source_out_frame.max(clip.duration_frames()).max(1),
-                        source_tc_frame: 0,
-                        audio_channels: if track.kind == TrackKind::Audio { 2 } else { 0 },
-                        audio_sample_rate: if track.kind == TrackKind::Audio {
-                            48_000
-                        } else {
-                            0
-                        },
-                        source_mob_id: generate_mob_id(),
-                        master_mob_id: generate_mob_id(),
-                    });
-                    idx
-                });
+                use std::collections::hash_map::Entry;
+                match asset_mob_by_key.entry(key) {
+                    Entry::Occupied(e) => {
+                        if track.kind == TrackKind::Audio {
+                            let entry = &mut asset_entries[*e.get()];
+                            entry.audio_channels = entry.audio_channels.max(2);
+                            entry.audio_sample_rate = entry.audio_sample_rate.max(48_000);
+                        }
+                    }
+                    Entry::Vacant(e) => {
+                        let idx = asset_entries.len();
+                        asset_entries.push(AssetMobEntry {
+                            id: clip.media_id.clone(),
+                            name: clip.name.clone(),
+                            path: clip.media_path.clone(),
+                            media_kind: clip.media_kind,
+                            width: clip.source_width,
+                            height: clip.source_height,
+                            fps: clip.source_fps,
+                            duration_frames: clip
+                                .source_out_frame
+                                .max(clip.duration_frames())
+                                .max(1),
+                            source_tc_frame: 0,
+                            audio_channels: if track.kind == TrackKind::Audio { 2 } else { 0 },
+                            audio_sample_rate: if track.kind == TrackKind::Audio {
+                                48_000
+                            } else {
+                                0
+                            },
+                            source_mob_id: generate_mob_id(),
+                            master_mob_id: generate_mob_id(),
+                        });
+                        e.insert(idx);
+                    }
+                }
             }
         }
     }
@@ -150,7 +169,7 @@ pub fn write_aaf_file(
     let mut total_markers = 0usize;
 
     for seq in &export_seqs {
-        let comp_mob_id = seq_mob_ids[seq.id.as_str()];
+        let (comp_mob_id, _, _) = seq_mob_ids[seq.id.as_str()];
         let (comp_node, vc, ac, mk) = build_composition_mob(
             seq,
             comp_mob_id,
@@ -568,7 +587,7 @@ fn build_timecode_slot(
 fn build_composition_mob(
     seq: &Sequence,
     comp_mob_id: [u8; 32],
-    seq_mob_ids: &HashMap<&str, [u8; 32]>,
+    seq_mob_ids: &HashMap<&str, ([u8; 32], u32, u32)>,
     assets: &[AssetMobEntry],
     asset_by_key: &HashMap<String, usize>,
     asset_by_id: &HashMap<String, usize>,
@@ -645,7 +664,7 @@ fn build_track_slot(
     slot_id: u32,
     track: &Track,
     seq_fps: Rational,
-    seq_mob_ids: &HashMap<&str, [u8; 32]>,
+    seq_mob_ids: &HashMap<&str, ([u8; 32], u32, u32)>,
     assets: &[AssetMobEntry],
     asset_by_key: &HashMap<String, usize>,
     asset_by_id: &HashMap<String, usize>,
@@ -666,10 +685,12 @@ fn build_track_slot(
     let mut components: Vec<CfbStorageNode> = Vec::new();
     let mut cursor = 0i64;
 
-    for (ci, clip) in sorted_clips.iter().enumerate() {
-        // Check if a transition bridges the previous clip and this clip at clip.start_frame
-        // (only when this clip abuts the previous clip at `cursor` within 1 frame)
-        let incoming_tr = if ci > 0 && (clip.start_frame - cursor).abs() <= 1 {
+    for clip in &sorted_clips {
+        if clip.end_frame <= cursor {
+            continue;
+        }
+        // Check if a transition bridges the previous component and this clip at `clip.start_frame == cursor`.
+        let incoming_tr = if !components.is_empty() && clip.start_frame == cursor {
             sorted_tr
                 .iter()
                 .enumerate()
@@ -711,13 +732,10 @@ fn build_track_slot(
                 asset_by_id,
             );
             components.push(comp_node);
-            cursor = clip.end_frame.max(cursor);
+            cursor = cursor.saturating_add(clip.duration_frames().max(1));
             continue;
         }
 
-        if clip.end_frame <= cursor {
-            continue;
-        }
         let overlap_trim = (cursor - clip.start_frame).max(0);
         let eff_start = clip.start_frame.max(cursor);
         if eff_start > cursor {
@@ -780,7 +798,7 @@ fn build_clip_component(
     ddef: &[u8; 16],
     is_video: bool,
     head_overlap: i64,
-    seq_mob_ids: &HashMap<&str, [u8; 32]>,
+    seq_mob_ids: &HashMap<&str, ([u8; 32], u32, u32)>,
     assets: &[AssetMobEntry],
     asset_by_key: &HashMap<String, usize>,
     asset_by_id: &HashMap<String, usize>,
@@ -789,9 +807,13 @@ fn build_clip_component(
     let src_in = (clip.source_in_frame - head_overlap).max(0);
 
     let (target_mob_id, target_slot_id) = if clip.source_kind.is_nested_container()
-        && let Some(&nested_mob_id) = seq_mob_ids.get(clip.media_id.as_str())
+        && let Some(&(nested_mob_id, first_v_slot, first_a_slot)) =
+            seq_mob_ids.get(clip.media_id.as_str())
     {
-        (nested_mob_id, if is_video { 2u32 } else { 3u32 })
+        (
+            nested_mob_id,
+            if is_video { first_v_slot } else { first_a_slot },
+        )
     } else {
         let key = if !clip.media_path.is_empty() {
             clip.media_path.clone()

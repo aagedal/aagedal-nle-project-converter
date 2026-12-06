@@ -1533,4 +1533,60 @@ mod tests {
         assert_eq!(clips[1].start_frame, 50);
         assert_eq!(clips[1].end_frame, 80);
     }
+
+    #[test]
+    fn otio_skips_macosx_entries_and_guards_overflow_and_width_truncation() {
+        // 1. .otioz with __MACOSX/._content.otio before real content.otio reads real content
+        let dir = std::env::temp_dir().join(format!("nle_otio_macosx_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let otioz_path = dir.join("mac.otioz");
+        {
+            let f = std::fs::File::create(&otioz_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("__MACOSX/._content.otio", opts).unwrap();
+            std::io::Write::write_all(&mut zw, &[0x00, 0x05, 0x16, 0x07, 0xFF]).unwrap();
+            zw.start_file("content.otio", opts).unwrap();
+            std::io::Write::write_all(
+                &mut zw,
+                br#"{"OTIO_SCHEMA":"Timeline.1","name":"MacOk","metadata":{"aagedal_nle_converter":{"width":4294967296,"height":1080}},"tracks":{"OTIO_SCHEMA":"Stack.1","children":[]}}"#,
+            )
+            .unwrap();
+            zw.finish().unwrap();
+        }
+        let proj = read_otio_file(&otioz_path).expect("read .otioz skipping __MACOSX");
+        assert_eq!(proj.sequences[0].name, "MacOk");
+        // 2^32 must not truncate to width == 0
+        assert_eq!(proj.sequences[0].width, 1920);
+        assert_eq!(proj.sequences[0].height, 1080);
+
+        // 2. SerializableCollection Stack infers 24fps instead of hardcoding 25fps
+        let coll_json = r#"{
+            "OTIO_SCHEMA": "SerializableCollection.1",
+            "name": "Coll",
+            "children": [{
+                "OTIO_SCHEMA": "Stack.1",
+                "name": "Stack24",
+                "children": [{
+                    "OTIO_SCHEMA": "Track.1",
+                    "kind": "Video",
+                    "children": [{
+                        "OTIO_SCHEMA": "Clip.2",
+                        "name": "C",
+                        "source_range": {
+                            "OTIO_SCHEMA": "TimeRange.1",
+                            "start_time": {"OTIO_SCHEMA": "RationalTime.1", "value": 0.0, "rate": 24.0},
+                            "duration": {"OTIO_SCHEMA": "RationalTime.1", "value": 48.0, "rate": 24.0}
+                        },
+                        "metadata": {"Resolve_OTIO": {"Channels": [{"Source Track ID": 4294967295}]}}
+                    }]
+                }]
+            }]
+        }"#;
+        let coll = parse_otio_str(coll_json, "Coll").expect("parse collection stack");
+        assert_eq!(coll.sequences[0].frame_rate, Rational::FPS_24);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

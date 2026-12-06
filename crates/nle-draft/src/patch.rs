@@ -222,10 +222,16 @@ fn apply_patch_to_project_inner(
 
     let resolved_root = media_root
         .map(Path::to_path_buf)
-        .or_else(|| patch.media_root.as_deref().map(PathBuf::from))
+        .or_else(|| {
+            patch
+                .media_root
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+        })
         .or_else(|| {
             manifest
-                .filter(|m| !m.media_root.is_empty())
+                .filter(|m| !m.media_root.trim().is_empty())
                 .map(|m| PathBuf::from(&m.media_root))
         })
         .unwrap_or_else(|| PathBuf::from("."));
@@ -607,6 +613,29 @@ fn apply_patch_to_project_inner(
                     .chain(target_seq.audio_tracks.iter())
                     .flat_map(|t| t.clips.iter().map(|c| c.id.clone()))
                     .collect();
+                let mut existing_link_ids: BTreeSet<String> = target_seq
+                    .video_tracks
+                    .iter()
+                    .chain(target_seq.audio_tracks.iter())
+                    .flat_map(|t| t.clips.iter().filter_map(|c| c.link_group_id.clone()))
+                    .collect();
+                let mut link_remap: BTreeMap<String, String> = BTreeMap::new();
+                for tr in patch_seq
+                    .video_tracks
+                    .iter()
+                    .chain(patch_seq.audio_tracks.iter())
+                {
+                    for c in &tr.clips {
+                        if let Some(lg) = &c.link_group_id
+                            && !link_remap.contains_key(lg)
+                            && existing_link_ids.contains(lg)
+                        {
+                            let fresh = next_unique_id(lg, &existing_link_ids);
+                            existing_link_ids.insert(fresh.clone());
+                            link_remap.insert(lg.clone(), fresh);
+                        }
+                    }
+                }
 
                 for mut vt in patch_seq.video_tracks {
                     for c in &mut vt.clips {
@@ -614,6 +643,11 @@ fn apply_patch_to_project_inner(
                             c.id = next_unique_id(&c.id, &existing_clip_ids);
                         }
                         existing_clip_ids.insert(c.id.clone());
+                        if let Some(lg) = &mut c.link_group_id
+                            && let Some(remapped) = link_remap.get(lg.as_str())
+                        {
+                            *lg = remapped.clone();
+                        }
                     }
                     report.video_clips_added += vt.clips.len();
                     merge_track_into(
@@ -630,6 +664,11 @@ fn apply_patch_to_project_inner(
                             c.id = next_unique_id(&c.id, &existing_clip_ids);
                         }
                         existing_clip_ids.insert(c.id.clone());
+                        if let Some(lg) = &mut c.link_group_id
+                            && let Some(remapped) = link_remap.get(lg.as_str())
+                        {
+                            *lg = remapped.clone();
+                        }
                     }
                     report.audio_clips_added += at.clips.len();
                     merge_track_into(

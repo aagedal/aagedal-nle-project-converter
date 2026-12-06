@@ -474,6 +474,19 @@ pub fn convert_project_owned(
         }
     }
 
+    // Strip Lumetri/color grades up front when explicitly disabled so writers that emit
+    // `clip.lumetri_effects` unconditionally (e.g. FCPXML) and effect analysis/AI-mask
+    // review markers honor `include_lumetri_grades = false`.
+    if !options.include_lumetri_grades {
+        for seq in &mut project.sequences {
+            for tr in &mut seq.video_tracks {
+                for clip in &mut tr.clips {
+                    clip.lumetri_effects.clear();
+                }
+            }
+        }
+    }
+
     let plan = analyze_project_effects(
         &project,
         &options.selected_sequence_ids,
@@ -739,5 +752,83 @@ mod tests {
             ),
             "mixed-case override must replace lowercase policy entry under EffectPolicy::Skip"
         );
+    }
+
+    #[test]
+    fn include_lumetri_grades_false_strips_grades_for_fcpxml_and_edl() {
+        let dir =
+            std::env::temp_dir().join(format!("nle_pipeline_no_grades_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let xml = nle_premiere::sample_prproj_xml();
+
+        // FCPXML output must not include color correction filters when grades are disabled
+        let project_fcpxml = nle_premiere::parse_prproj_xml(&xml, "NoGrades_FCPXML").unwrap();
+        let out_fcpxml = dir.join("out.fcpxml");
+        convert_project_owned(
+            project_fcpxml,
+            ConversionPipelineParams {
+                output_path: &out_fcpxml,
+                options: ConversionOptions {
+                    target_format: NleFormat::FinalCutPro,
+                    include_lumetri_grades: false,
+                    include_markers: false,
+                    inject_effect_review_markers: false,
+                    ..ConversionOptions::default()
+                },
+                effect_policy: EffectPolicy::Recommended,
+                decision_overrides: None,
+                pre_messages: Vec::new(),
+                source_archive_path: None,
+                extract_bundle_media: false,
+            },
+        )
+        .expect("convert to fcpxml without grades");
+        let fcpxml_text = std::fs::read_to_string(&out_fcpxml).unwrap();
+        assert!(
+            !fcpxml_text.contains("Color Board") && !fcpxml_text.contains("Color Adjustments"),
+            "FCPXML output should not contain Lumetri grade filters when include_lumetri_grades=false"
+        );
+
+        // EDL output with include_lumetri_grades=false should not inject Skipped FX: Lumetri Color markers
+        let mut project_edl = nle_premiere::parse_prproj_xml(&xml, "NoGrades_EDL").unwrap();
+        for seq in &mut project_edl.sequences {
+            for tr in seq
+                .video_tracks
+                .iter_mut()
+                .chain(seq.audio_tracks.iter_mut())
+            {
+                for clip in &mut tr.clips {
+                    clip.effects.clear();
+                    clip.motion = nle_core::MotionTransform::default();
+                }
+                tr.transitions.clear();
+            }
+        }
+        let out_edl = dir.join("out.edl");
+        let report_edl = convert_project_owned(
+            project_edl,
+            ConversionPipelineParams {
+                output_path: &out_edl,
+                options: ConversionOptions {
+                    target_format: NleFormat::Edl,
+                    include_lumetri_grades: false,
+                    include_markers: false,
+                    inject_effect_review_markers: true,
+                    ..ConversionOptions::default()
+                },
+                effect_policy: EffectPolicy::Markers,
+                decision_overrides: None,
+                pre_messages: Vec::new(),
+                source_archive_path: None,
+                extract_bundle_media: false,
+            },
+        )
+        .expect("convert to edl without grades");
+        assert_eq!(
+            report_edl.effect_markers_injected, 0,
+            "disabling include_lumetri_grades must not inject Lumetri skipped-FX markers"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

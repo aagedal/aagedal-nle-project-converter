@@ -2808,4 +2808,125 @@ mod tests {
         assert!(inv[1].inverted);
         assert_eq!(inv[1].blend_mode, MaskBlendMode::Intersect);
     }
+
+    #[test]
+    fn fcpxml_retimed_audio_channel_source_and_subtract_demorgan_roundtrip() {
+        // 1. Retimed 200% <asset-clip duration="4s"> with <audio-channel-source> keeps 4s (100f @ 25fps) audio
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<fcpxml version="1.11">
+  <resources>
+    <format id="r1" name="FFVideoFormat1080p25" frameDuration="1/25s" width="1920" height="1080"/>
+    <asset id="r2" name="Fast" start="0s" duration="20s" hasVideo="1" format="r1" hasAudio="1" audioSources="1" audioChannels="2" audioRate="48000">
+      <media-rep kind="original-media" src="file:///Media/Fast.mov"/>
+    </asset>
+  </resources>
+  <library>
+    <event name="Ev">
+      <project name="RetimedAcs">
+        <sequence format="r1" duration="4s" tcStart="0s" tcFormat="NDF">
+          <spine>
+            <asset-clip ref="r2" offset="0s" name="Fast" start="0s" duration="4s" format="r1">
+              <timeMap>
+                <timept time="0s" value="0s" interp="linear"/>
+                <timept time="4s" value="8s" interp="linear"/>
+              </timeMap>
+              <audio-channel-source srcCh="1, 2" role="dialogue"/>
+            </asset-clip>
+          </spine>
+        </sequence>
+      </project>
+    </event>
+  </library>
+</fcpxml>"#;
+        let proj = parse_fcpxml_str(xml, "RetimedAcs").expect("parse fcpxml");
+        let v = &proj.sequences[0].video_tracks[0].clips[0];
+        let a = &proj.sequences[0].audio_tracks[0].clips[0];
+        assert_eq!((v.start_frame, v.end_frame), (0, 100));
+        assert_eq!(
+            (a.start_frame, a.end_frame),
+            (0, 100),
+            "retimed <audio-channel-source> must not double-divide timeline duration by speed"
+        );
+
+        // 2. De Morgan negation of Subtract: ¬(A \ B) = (¬A) ∪ B (B stays un-inverted)
+        let m1 = MaskLayer {
+            name: "A".into(),
+            blend_mode: MaskBlendMode::Add,
+            inverted: false,
+            enabled: true,
+            opacity: 100.0,
+            feather: 0.0,
+            expansion: 0.0,
+            geometry: MaskGeometry::Ellipse {
+                center_x: 0.4,
+                center_y: 0.5,
+                radius_x: 0.2,
+                radius_y: 0.2,
+                rotation_deg: 0.0,
+            },
+            keyframes: Vec::new(),
+        };
+        let mut m2 = m1.clone();
+        m2.name = "B".into();
+        m2.blend_mode = MaskBlendMode::Subtract;
+        let inv = color::invert_masks_for_outside_grade(&[m1, m2]);
+        assert!(inv[0].inverted);
+        assert!(!inv[1].inverted, "¬(A \\ B) = (¬A) ∪ B must keep B un-inverted");
+        assert_eq!(inv[1].blend_mode, MaskBlendMode::Add);
+
+        // 3. Multi-mask outside grade roundtrip (¬(A ∪ B) = (¬A) ∩ (¬B)) through FCPXML writer -> reader
+        let mut p = proj.clone();
+        p.sequences[0].video_tracks[0].clips[0].lumetri_effects = vec![LumetriData {
+            exposure: Some(0.5),
+            masks: vec![
+                MaskLayer {
+                    name: "M1".into(),
+                    blend_mode: MaskBlendMode::Add,
+                    inverted: true,
+                    enabled: true,
+                    opacity: 100.0,
+                    feather: 0.0,
+                    expansion: 0.0,
+                    geometry: MaskGeometry::Ellipse {
+                        center_x: 0.3,
+                        center_y: 0.5,
+                        radius_x: 0.1,
+                        radius_y: 0.1,
+                        rotation_deg: 0.0,
+                    },
+                    keyframes: Vec::new(),
+                },
+                MaskLayer {
+                    name: "M2".into(),
+                    blend_mode: MaskBlendMode::Intersect,
+                    inverted: true,
+                    enabled: true,
+                    opacity: 100.0,
+                    feather: 0.0,
+                    expansion: 0.0,
+                    geometry: MaskGeometry::Ellipse {
+                        center_x: 0.7,
+                        center_y: 0.5,
+                        radius_x: 0.1,
+                        radius_y: 0.1,
+                        rotation_deg: 0.0,
+                    },
+                    keyframes: Vec::new(),
+                },
+            ],
+            ..Default::default()
+        }];
+        let out_path = std::env::temp_dir().join(format!(
+            "nle_fcpxml_multimask_rt_{}.fcpxml",
+            std::process::id()
+        ));
+        write_fcpxml_file(&p, &out_path, &ConversionOptions::default()).expect("write fcpxml");
+        let rt = read_fcpxml_file(&out_path).expect("read fcpxml");
+        let _ = std::fs::remove_file(&out_path);
+        let rt_masks = &rt.sequences[0].video_tracks[0].clips[0].lumetri_effects[0].masks;
+        assert_eq!(rt_masks.len(), 2);
+        assert!(rt_masks[0].inverted);
+        assert!(rt_masks[1].inverted);
+        assert_eq!(rt_masks[1].blend_mode, MaskBlendMode::Intersect);
+    }
 }

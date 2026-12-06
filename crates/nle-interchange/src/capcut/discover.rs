@@ -229,21 +229,6 @@ pub fn discover_capcut_projects_in_root(root: &Path) -> Vec<CapCutProjectEntry> 
         && let Some(store) = val.get("all_draft_store").and_then(Value::as_array)
     {
         for item in store {
-            if item
-                .get("draft_is_invisible")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                continue;
-            }
-            if item
-                .get("tm_draft_removed")
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
-                > 0
-            {
-                continue;
-            }
             let fold_path_raw = item
                 .get("draft_fold_path")
                 .and_then(Value::as_str)
@@ -272,7 +257,24 @@ pub fn discover_capcut_projects_in_root(root: &Path) -> Vec<CapCutProjectEntry> 
                 continue;
             };
             let key = std::fs::canonicalize(&draft_dir).unwrap_or_else(|_| draft_dir.clone());
+            // Always record `seen_dirs` BEFORE filtering invisible/removed drafts so Pass 2
+            // directory scanning does not re-surface deleted or hidden drafts still on disk.
             if !seen_dirs.insert(key) {
+                continue;
+            }
+            if item
+                .get("draft_is_invisible")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            if item
+                .get("tm_draft_removed")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                > 0
+            {
                 continue;
             }
             if let Some(entry) = inspect_capcut_project_dir(&draft_dir, Some(root), Some(item)) {

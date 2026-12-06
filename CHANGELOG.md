@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0-beta.1] - 2026-12-06
+
+### Added
+- **Cross-NLE Clip & Bin Metadata, Source Clip Markers & FCP Notes Mapping** ([#51](https://github.com/aagedal/aagedal-nle-project-converter/pull/51)):
+  - Extended the canonical IR with typed custom metadata schemas (`CustomMetadataType`: `Text`/`Integer`/`Real`/`Boolean`), bin/clip label colors (`label_name`, `label_preset_index`) and bin metadata, source clip markers & Mark In/Out (`MediaAsset.markers`, `mark_in`, `mark_out`), `MarkerType` (`Comment`, `Chapter`, `Segmentation`, `WebLink`, `CuePoint`), marker `keywords` & `extra`, and `FcpNoteMapping` (`Description`, `Comments`, `LogNote`, `Combine`, wired to CLI `--fcp-note-mapping` and GUI Settings).
+  - Enabled 0-sequence media-only project export across DaVinci Resolve, Adobe Premiere Pro, and Final Cut Pro when `include_unused_media` is enabled.
+  - **Adobe Premiere Pro**: Added full `<ClipLoggingInfo>` read/write (`Description`, `Comment`, `LogNote`, `TapeName`, `Scene`, `ShotTake` while skipping P2 MXF 64-hex SMPTE UMIDs), `Good Take`, `Hide`, clip/bin labels, audio `Language`, typed `<Project.Metadata.Schema>` with Adobe localized label unwrapping & `_<ascii>_` tag escaping, `<MasterClip>` source markers, source `<InPoint>`/`<OutPoint>` (excluding synthetic still ranges), Premiere 2026 ABGR marker colors, and all 5 marker types.
+  - **DaVinci Resolve**: Added 15 verified Resolve 21.2 `BtMetadataLockableBlob` enum fields (Roll/Card, Reel/Clip/Episode/Unit/Lens metadata, Rating, Shutter Type, WB Tint, PAR/Gamma/Color Space/Colorist Notes), `Log Note` & `Hide` round-tripping, Media Pool clip & bin colors (`Sm2MpItemLockableBlob` `f5` / `<Sm2MpFolder><ColorTag>`), source clip markers with repeated keywords and overlapping durations, and interlaced field-rate normalization for `<MarkInVideo>`/`<MarkOutVideo>`.
+  - **Final Cut Pro (`.fcpbundle` & `.fcpxml`)**: Added editable event/clip metadata (`notes`, `reel`, `scene`, `shot`, `take`, `angle`, `cameraName`, star ratings), Favorite ↔ `Good Take` and Rejected ↔ `Hide` markers, keyword markers with restored display casing, `FFAnchoredTimeMarker` / `FFAnchoredSelectionMarker` source markers & Mark In/Out, and DTD-ordered Event Browser `<asset-clip>` `<note>`, `<rating>`, `<keyword>`, `<marker>`, `<chapter-marker>`, and `<metadata>` writing honoring `FcpNoteMapping`.
+- **Desktop GUI Sequence Duration Sort & Non-Empty Selection** ([#49](https://github.com/aagedal/aagedal-nle-project-converter/pull/49)):
+  - Added a duration sort toggle (project order, longest first, shortest first) comparing true seconds across mixed frame rates, a **Non-Empty** quick-select preset (`Cmd/Ctrl+Alt+Shift+A` / menu action), and a dedicated sequence toolbar row with tooltips.
+
+### Fixed
+- **Core, Effects & Pipeline Fidelity** ([#47](https://github.com/aagedal/aagedal-nle-project-converter/pull/47), [#48](https://github.com/aagedal/aagedal-nle-project-converter/pull/48), [#50](https://github.com/aagedal/aagedal-nle-project-converter/pull/50)):
+  - Fixed nested flattening opacity fade-in wipeout, aspect-corrected CW rotation composition, `scale_y_keyframes` propagation, 1-element audio keyframe collapsing, `is_freeze` unsorted keyframes, `NaN` propagation, and `source_tc_frame` mixed-FPS conversion in `TimelineClipInspection`.
+  - Fixed `include_lumetri_grades == false` stripping, `Skip`/`PlaceMarkerOnly` effect filtering, case-insensitive `UserEffectDecisions` overrides, and clip-effect vs. transition key isolation (`transition:` prefixing and `InstalledPluginRegistry` guards).
+- **Adobe Premiere Pro Fidelity** ([#47](https://github.com/aagedal/aagedal-nle-project-converter/pull/47), [#48](https://github.com/aagedal/aagedal-nle-project-converter/pull/48), [#50](https://github.com/aagedal/aagedal-nle-project-converter/pull/50)):
+  - Fixed duplicate `Sequence.id` / bin / submix `ObjectUID` collisions, `<MasterTrack>` `is_main` selection, standalone audio `MediaFrameRate` detection, explicit `audio_source_channels` and mono/5.1 channel preservation, off-clip source keyframes, `static_speed_factor` & parabolic speed ramps, freeze-frame `OutPoint` spans, Adjustment Layer opacity/crop, Essential Graphics off-frame title positions, inward `crop_softness`, ellipse mask rotation, perspective homographies, and `ESP.EnhanceSpeech`.
+- **DaVinci Resolve Fidelity** ([#47](https://github.com/aagedal/aagedal-nle-project-converter/pull/47), [#48](https://github.com/aagedal/aagedal-nle-project-converter/pull/48), [#50](https://github.com/aagedal/aagedal-nle-project-converter/pull/50)):
+  - Fixed truncated `VERSION_TABLE_FIELDS_BLOB`, still image round-tripping, per-clip `Crop`/`Stretch` scaling, Fairlight Adaptive track widths, locked `ZoomY` under animated `ZoomX`, `motion.has_keyframes` post-trim check, empty timeline `SeqRef` resolution, graded/OFX Fusion `Text+` titles, `SolidColor` / `link_groups` handling, and Polygon/Curve/Bezier/Gradient Power Window tracking keyframes and `Int`/`Str` OFX wire types.
+- **Final Cut Pro, Kdenlive, Avid, AAF, CapCut, EDL, OTIO & `.nleproject` Fidelity** ([#47](https://github.com/aagedal/aagedal-nle-project-converter/pull/47), [#48](https://github.com/aagedal/aagedal-nle-project-converter/pull/48), [#50](https://github.com/aagedal/aagedal-nle-project-converter/pull/50)):
+  - Fixed FCPXML retimed audio duration clamping/double-scaling, `srcEnable` on `<ref-clip>`, audio-only `<mc-clip>` phantom video, `enabled="0"` adjustments/masks, `<title>` fades & color grades, De Morgan multi-mask inversion, `.fcpbundle` Spatial Conform, freeze unwrap & speed-keyframe offsets, and FCP7 XML sub-48kHz audio rates, `file://localhost` URLs & 1-frame-gap transitions.
+  - Fixed Kdenlive `anchor_y` sign, `qtblend` percentage opacity, mixed-FPS `timewarp` durations, mix overlap freeze/keyframe/marker trimming, animated `scale_y` (`distort=1`), multi-stream audio, and relative/BOM subtitle sidecars.
+  - Fixed AAF audio descriptor rates, `SourceClip.StartTime` edit rates, big-endian AUIDs & transition trimming; Avid cross-bin MasterClips, `PVOL` fillers, `SEQU` `TCCP` & big-endian UUIDs; CapCut hidden/removed draft filtering & compound/title offsets; EDL combined `B`/`AA/V` dissolve tracking, `AUD` tabs & `M2` handles; OTIO mixed-FPS source TC, `__MACOSX` skipping & `Stack` FPS inference; and `.nleproject` portable relink path normalization.
+- **Draft, MCP, CLI & Desktop GUI** ([#47](https://github.com/aagedal/aagedal-nle-project-converter/pull/47), [#48](https://github.com/aagedal/aagedal-nle-project-converter/pull/48), [#50](https://github.com/aagedal/aagedal-nle-project-converter/pull/50)):
+  - Fixed `nle-draft` `fps_override` TC, reversed J/L cuts, clamped `source_in` duration, explicit track pre-reservation, multicam cuts/transcripts, exact non-25fps BWF `TimeReference` offsets, and ISO 14496-12 unknown-duration sentinels.
+  - Fixed Desktop GUI focus restoration across overlays/Settings/relink rows, effect reanalysis defaults on format switches, folder relink rule merging/shadowing, Cross-NLE plugin filtering, Windows/Linux CapCut `.json` file dialog filter, Settings Quick-pick autocomplete dismissal, `file://localhost` authority stripping, and busy/downgrade guards.
+
+### Security & Hardening
+- Closed Unix trailing-`/` / `/.` symlink containment bypass in `nle-mcp` (`resolve_path_for_containment`), enforced strict JSON argument typing on safety flags, retried `EINTR` on stdio framing, and rejected conflicting `Content-Length` headers / truncated eager allocations ([#47](https://github.com/aagedal/aagedal-nle-project-converter/pull/47), [#48](https://github.com/aagedal/aagedal-nle-project-converter/pull/48), [#50](https://github.com/aagedal/aagedal-nle-project-converter/pull/50)).
+- Added 32 MiB cumulative byte budget to `parse_bplist_dict`, bounded `.fcpbundle` SQLite/WAL reads with bundle-root canonical containment & WAL checksum verification, bounded `.nleprojz` sidecar counts, enforced `LOCAL_MEDIA_PROBE_ROOTS` sandbox checks across Kdenlive/OTIO/NLEProject, hardened `.prproj` downgrade symlink containment, and added saturating integer / finite-float guards across readers and writers ([#47](https://github.com/aagedal/aagedal-nle-project-converter/pull/47), [#48](https://github.com/aagedal/aagedal-nle-project-converter/pull/48), [#50](https://github.com/aagedal/aagedal-nle-project-converter/pull/50)).
+
 ## [0.7.0-beta.1] - 2026-12-05
 
 ### Added
@@ -162,7 +194,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Pure-Rust Final Cut Pro `.fcpbundle` & FCPXML reader and FCPXML 1.11 writer.
   - App icon, keyboard shortcuts, About window, Settings page, macOS `.app`/`.dmg`/`.zip` packaging, and GitHub Actions CI & release workflows.
 
-[Unreleased]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.6.0-beta.1...HEAD
+[Unreleased]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.8.0-beta.1...HEAD
+[0.8.0-beta.1]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.7.0-beta.1...v0.8.0-beta.1
+[0.7.0-beta.1]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.6.0-beta.1...v0.7.0-beta.1
 [0.6.0-beta.1]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.5.0-beta.1...v0.6.0-beta.1
 [0.5.0-beta.1]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.4.0-beta.1...v0.5.0-beta.1
 [0.4.0-beta.1]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.3.0-alpha.1...v0.4.0-beta.1

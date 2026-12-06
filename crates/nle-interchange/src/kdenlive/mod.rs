@@ -2125,9 +2125,9 @@ mod tests {
         assert!(clip.effects.iter().any(|e| e.match_name == "avfilter.huesaturation"));
         assert!(clip.effects.iter().any(|e| e.match_name == "frei0r.bezier_curves"));
 
-        // Percentage rotate_anchor parsed accurately: (25%, 75%) -> (-0.25, -0.25) in +Y-up centered coords
+        // Percentage rotate_anchor parsed accurately: (25%, 75%) -> (-0.25, +0.25) in canonical +Y-down anchor coords
         assert!((clip.motion.anchor_x - (-0.25)).abs() < 1e-4);
-        assert!((clip.motion.anchor_y - (-0.25)).abs() < 1e-4);
+        assert!((clip.motion.anchor_y - 0.25).abs() < 1e-4);
     }
 
     #[test]
@@ -2397,7 +2397,7 @@ mod tests {
         assert!(xml.contains("#f477b4"));
         assert!(xml.contains("<property name=\"disable\">1</property>"));
         assert!(xml.contains("<property name=\"alpha_operation\">sub</property>"));
-        assert!(xml.contains("<property name=\"rotate_anchor\">00:00:00.400=0.6000 0.7000</property>"));
+        assert!(xml.contains("<property name=\"rotate_anchor\">00:00:00.400=0.6000 0.3000</property>"));
         assert!(xml.contains(&format!(
             "<property name=\"kdenlive:docproperties.opensequences\">{seq1_id};{seq2_id}</property>"
         )));
@@ -2459,5 +2459,198 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kdenlive_fixes_trimmed_pre_in_kfs_mixed_fps_reverse_and_audio_stream_mapping() {
+        // 1. Pre-in keyframe on trimmed clip (in=4.0s) must not teleport into the middle of the clip
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<mlt LC_NUMERIC="C" producer="main_bin" version="7.28.0">
+ <profile frame_rate_num="25" frame_rate_den="1" width="1920" height="1080"/>
+ <chain id="c0" out="00:00:10.000">
+  <property name="resource">/media/clip.mov</property>
+  <property name="mlt_service">avformat-novalidate</property>
+  <property name="kdenlive:id">2</property>
+ </chain>
+ <playlist id="pl0">
+  <entry producer="c0" in="00:00:04.000" out="00:00:08.000">
+   <filter id="f_rot">
+    <property name="mlt_service">qtblend</property>
+    <property name="kdenlive_id">qtblend</property>
+    <property name="rotation">00:00:02.000=10;00:00:04.000=20;00:00:06.000=40</property>
+   </filter>
+   <filter id="f_grade_primary">
+    <property name="mlt_service">lift_gamma_gain</property>
+    <property name="kdenlive_id">lift_gamma_gain</property>
+    <property name="gain_r">1.2</property>
+    <property name="gain_g">1.2</property>
+    <property name="gain_b">1.2</property>
+   </filter>
+   <filter id="f_ms">
+    <property name="mlt_service">mask_start</property>
+    <property name="kdenlive_id">mask_start-rotoscoping</property>
+    <property name="filter">rotoscoping</property>
+    <property name="filter.spline">{"0":[[[0.2,0.2],[0.2,0.2],[0.2,0.2]],[[0.8,0.2],[0.8,0.2],[0.8,0.2]],[[0.5,0.8],[0.5,0.8],[0.5,0.8]]]}</property>
+   </filter>
+   <filter id="f_grade_sec">
+    <property name="mlt_service">frei0r.saturat0r</property>
+    <property name="kdenlive_id">frei0r.saturat0r</property>
+    <property name="Saturation">0.25</property>
+   </filter>
+   <filter id="f_ma">
+    <property name="mlt_service">mask_apply</property>
+    <property name="kdenlive_id">mask_apply</property>
+   </filter>
+  </entry>
+ </playlist>
+ <tractor id="t0"><track hide="audio" producer="pl0"/></tractor>
+ <tractor id="{seq-trim}">
+  <property name="kdenlive:uuid">{seq-trim}</property>
+  <property name="kdenlive:clipname">TrimTest</property>
+  <track producer="t0"/>
+ </tractor>
+ <playlist id="main_bin"><entry producer="{seq-trim}"/></playlist>
+</mlt>"#;
+        let proj = parse_kdenlive_str(xml, "TrimTest").expect("parse trimmed kfs");
+        let clip = &proj.sequences[0].video_tracks[0].clips[0];
+        assert_eq!(clip.motion.rotation_keyframes.len(), 2);
+        assert!(clip.motion.rotation_keyframes[0].time_sec.abs() < 1e-3);
+        assert!((clip.motion.rotation_keyframes[0].value - 20.0).abs() < 1e-3);
+        assert!((clip.motion.rotation_keyframes[1].time_sec - 2.0).abs() < 1e-3);
+        assert!((clip.motion.rotation_keyframes[1].value - 40.0).abs() < 1e-3);
+        // Primary unmasked grade stays BEFORE masked secondary grade
+        assert_eq!(clip.lumetri_effects.len(), 2);
+        assert!(clip.lumetri_effects[0].masks.is_empty());
+        assert!(!clip.lumetri_effects[1].masks.is_empty());
+
+        // 2. Mixed-FPS reversed clip (60fps 10s asset on 30fps timeline) + stereo-stream ch2 audio
+        let asset = MediaAsset {
+            id: "a60".into(),
+            name: "cam60.mov".into(),
+            path: "/media/cam60.mov".into(),
+            proxy_path: None,
+            audio_stream_channels: vec![2],
+            audio_track_mappings: Vec::new(),
+            media_kind: MediaKind::Video,
+            width: 1920,
+            height: 1080,
+            frame_rate: Rational::new(60, 1),
+            duration_frames: 600, // 10s at 60fps
+            source_tc_frame: 0,
+            source_tc_string: "00:00:00:00".into(),
+            audio_channels: 2,
+            audio_sample_rate: 48_000,
+            color_space: None,
+            video_codec: None,
+            audio_codec: None,
+            alpha_mode: AlphaMode::Default,
+            data_levels: DataLevels::Auto,
+            pixel_aspect_ratio: None,
+            rotation_deg: None,
+            metadata: BTreeMap::new(),
+            custom_metadata: BTreeMap::new(),
+        };
+        let p2 = Project {
+            name: "MixedFpsRev".into(),
+            source_format: NleFormat::Kdenlive,
+            media_assets: vec![asset],
+            sequences: vec![Sequence {
+                id: "s1".into(),
+                name: "S1".into(),
+                kind: SequenceKind::Timeline,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_30,
+                duration_frames: 150,
+                start_tc_frame: 0,
+                mark_in: None,
+                mark_out: None,
+                video_tracks: vec![Track {
+                    index: 1,
+                    kind: TrackKind::Video,
+                    name: "V1".into(),
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 0,
+                    output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
+                    clips: vec![Clip {
+                        id: "c_rev".into(),
+                        name: "cam60.mov".into(),
+                        media_id: "a60".into(),
+                        media_path: "/media/cam60.mov".into(),
+                        media_kind: MediaKind::Video,
+                        start_frame: 0,
+                        end_frame: 150, // 5s at 30fps
+                        source_in_frame: 0,
+                        source_out_frame: 300, // 5s at 60fps
+                        source_fps: Rational::new(60, 1),
+                        speed_percent: 100.0,
+                        reversed: true,
+                        enabled: true,
+                        ..Default::default()
+                    }],
+                    transitions: Vec::new(),
+                    markers: Vec::new(),
+                }],
+                audio_tracks: vec![Track {
+                    index: 1,
+                    kind: TrackKind::Audio,
+                    name: "A1".into(),
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 1,
+                    output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
+                    clips: vec![Clip {
+                        id: "c_aud2".into(),
+                        name: "cam60.mov".into(),
+                        media_id: "a60".into(),
+                        media_path: "/media/cam60.mov".into(),
+                        media_kind: MediaKind::Audio,
+                        start_frame: 0,
+                        end_frame: 150,
+                        source_in_frame: 0,
+                        source_out_frame: 300,
+                        source_fps: Rational::new(60, 1),
+                        audio_channel: 2, // ch2 inside single stereo stream [2] -> astream=0, audio_index=1
+                        enabled: true,
+                        ..Default::default()
+                    }],
+                    transitions: Vec::new(),
+                    markers: Vec::new(),
+                }],
+                subtitle_tracks: Vec::new(),
+                audio_buses: Vec::new(),
+                markers: Vec::new(),
+                metadata: BTreeMap::new(),
+            }],
+            ..Default::default()
+        };
+        let out_path = std::env::temp_dir().join(format!(
+            "nle_kdenlive_mixed_rev_{}.kdenlive",
+            std::process::id()
+        ));
+        write_kdenlive_file(&p2, &out_path, &ConversionOptions::default()).expect("write kdenlive");
+        let out_xml = std::fs::read_to_string(&out_path).unwrap();
+        let _ = std::fs::remove_file(&out_path);
+        // 10s asset at 30fps = 300f; out_seq_f = 150f -> warped_in = 150f (00:00:05.000), NOT 450f (00:00:15.000)
+        assert!(
+            out_xml.contains("in=\"00:00:05.000\" out=\"00:00:09.967\""),
+            "reversed 60fps->30fps clip should start at 00:00:05.000, xml:\n{out_xml}"
+        );
+        // Channel 2 of single stereo stream [2] must map to astream=0 / audio_index=1, NOT nonexistent audio_index=2
+        assert!(out_xml.contains("<property name=\"astream\">0</property>"));
+        assert!(!out_xml.contains("<property name=\"audio_index\">2</property>"));
     }
 }

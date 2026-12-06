@@ -556,15 +556,6 @@ impl<'a> ResourceRegistry<'a> {
 
     fn ensure_asset_for_clip(&mut self, clip: &Clip) -> String {
         let key = asset_key(&clip.media_path, &clip.name);
-        if let Some(existing) = self.assets.get_mut(&key) {
-            // Only compare source_out_frame (which is in asset FPS, not timeline FPS)
-            let needed_dur = clip.source_out_frame.max(1);
-            if existing.media_kind != MediaKind::Image && needed_dur > existing.duration_frames {
-                existing.duration_frames = needed_dur;
-            }
-            return existing.res_id.clone();
-        }
-
         let matched = self
             .asset_by_id
             .get(clip.media_id.as_str())
@@ -573,7 +564,8 @@ impl<'a> ResourceRegistry<'a> {
 
         if let Some(ma) = matched {
             let rid = self.ensure_asset_from_media_asset(ma);
-            if let Some(existing) = self.assets.get_mut(&key) {
+            let mkey = asset_key(&ma.path, &ma.name);
+            if let Some(existing) = self.assets.get_mut(&mkey) {
                 let needed_dur = clip.source_out_frame.max(1);
                 if existing.media_kind != MediaKind::Image && needed_dur > existing.duration_frames
                 {
@@ -581,6 +573,15 @@ impl<'a> ResourceRegistry<'a> {
                 }
             }
             return rid;
+        }
+
+        if let Some(existing) = self.assets.get_mut(&key) {
+            // Only compare source_out_frame (which is in asset FPS, not timeline FPS)
+            let needed_dur = clip.source_out_frame.max(1);
+            if existing.media_kind != MediaKind::Image && needed_dur > existing.duration_frames {
+                existing.duration_frames = needed_dur;
+            }
+            return existing.res_id.clone();
         }
 
         let is_video = clip.media_kind != MediaKind::Audio || self.used_as_video.contains(&key);
@@ -1677,8 +1678,14 @@ fn write_sequence_element(
     }
 
     // Emit any trailing V1/A1 fade-out transitions at the end of the spine
+    // (only transitions touching the spine tail; mid-clip unmatched transitions would be out-of-order).
+    let last_end = slots.last().map(|s| s.end_frame).unwrap_or(0);
     for (tr_idx, tr) in v1_transitions.iter().enumerate() {
-        if !emitted_v_tr.contains(&tr_idx) {
+        if !emitted_v_tr.contains(&tr_idx)
+            && last_end > 0
+            && tr.start_frame <= last_end
+            && tr.end_frame >= last_end.saturating_sub(1)
+        {
             let paired_audio = a1_transitions.iter().enumerate().find(|(a_idx, atr)| {
                 !emitted_a_tr.contains(a_idx)
                     && ((atr.end_frame - tr.end_frame).abs() <= 1
@@ -1700,7 +1707,11 @@ fn write_sequence_element(
         }
     }
     for (a_idx, atr) in a1_transitions.iter().enumerate() {
-        if !emitted_a_tr.contains(&a_idx) {
+        if !emitted_a_tr.contains(&a_idx)
+            && last_end > 0
+            && atr.start_frame <= last_end
+            && atr.end_frame >= last_end.saturating_sub(1)
+        {
             write_transition_element(
                 TransitionChannels::AudioOnly(atr),
                 tc_start,
@@ -1846,6 +1857,10 @@ fn write_clip_element(
         }
     });
 
+    let is_retimed = (clip.speed_percent - 100.0).abs() > 0.05
+        || clip.reversed
+        || clip.speed_keyframes.len() > 2;
+
     // Compute clamped per-channel source ranges and overall audio envelope for attached audio
     // on <asset-clip> (supports J/L-cut split edits via audioStart/audioDuration + per-channel
     // <audio-channel-source>).
@@ -1853,6 +1868,22 @@ fn write_clip_element(
         Vec::with_capacity(embedded_audio.len());
     if tag == "asset-clip" && !embedded_audio.is_empty() {
         for &emb in embedded_audio {
+            if is_retimed {
+                if emb.clip.start_frame == clip.start_frame && emb.clip.end_frame == clip.end_frame
+                {
+                    channel_ranges.push((emb, local_start, dur));
+                } else {
+                    let raw_start = local_start
+                        + FcpTime::from_frames(
+                            emb.clip.start_frame - clip.start_frame,
+                            seq.frame_rate,
+                        );
+                    let c_dur =
+                        FcpTime::from_frames(emb.clip.duration_frames().max(1), seq.frame_rate);
+                    channel_ranges.push((emb, raw_start, c_dur));
+                }
+                continue;
+            }
             let raw_start = local_start
                 + FcpTime::from_frames(emb.clip.start_frame - clip.start_frame, seq.frame_rate);
             let raw_end =
@@ -1945,9 +1976,20 @@ fn write_clip_element(
     } else {
         ""
     };
+    let src_enable_attr = if tag == "ref-clip" {
+        if is_audio_only {
+            " srcEnable=\"audio\""
+        } else if !has_embedded_audio {
+            " srcEnable=\"video\""
+        } else {
+            ""
+        }
+    } else {
+        ""
+    };
 
     xml.push_str(&format!(
-        "{pad}<{tag} ref=\"{ref_id}\"{lane_attr} offset=\"{}\" name=\"{}\" start=\"{}\" duration=\"{}\"{role_attr}{audio_timing_attrs}{src_ch_attr}{enabled_attr}>\n",
+        "{pad}<{tag} ref=\"{ref_id}\"{lane_attr} offset=\"{}\" name=\"{}\" start=\"{}\" duration=\"{}\"{role_attr}{src_enable_attr}{audio_timing_attrs}{src_ch_attr}{enabled_attr}>\n",
         offset.to_fcpxml_string(),
         xml_escape(&clip.name),
         local_start.to_fcpxml_string(),
@@ -1985,9 +2027,6 @@ fn write_clip_element(
     };
 
     // 1. Retiming (<timeMap>)
-    let is_retimed = (clip.speed_percent - 100.0).abs() > 0.05
-        || clip.reversed
-        || clip.speed_keyframes.len() > 2;
     if is_retimed {
         write_timemap_element(clip, local_start, dur, seq.frame_rate, res, &cpad, xml);
     }

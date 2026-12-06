@@ -163,6 +163,18 @@ fn resolve_path_for_containment(raw: &Path, is_write: bool) -> Result<PathBuf, S
             ));
         }
         resolved.push(comp);
+        if let Ok(meta) = std::fs::symlink_metadata(&resolved)
+            && meta.file_type().is_symlink()
+        {
+            if !resolved.exists() {
+                return Err(format!(
+                    "Dangling symlink in path is not allowed: '{}'",
+                    raw.display()
+                ));
+            }
+            resolved = std::fs::canonicalize(&resolved)
+                .map_err(|e| format!("Failed to resolve '{}': {e}", raw.display()))?;
+        }
     }
     Ok(resolved)
 }
@@ -2518,5 +2530,51 @@ mod tests {
             Some(vec!["A".to_string(), "B".to_string()])
         );
         assert!(string_array_arg(&json!({"sequences": [123]}), "sequences").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_path_for_containment_blocks_trailing_slash_symlink_bypass() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!(
+            "nle_mcp_symlink_trailing_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let sandbox = base.join("sandbox");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&sandbox).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let outside_file = outside.join("secret.drp");
+        std::fs::write(&outside_file, b"secret").unwrap();
+        let live_link = sandbox.join("evil.drp");
+        symlink(&outside_file, &live_link).unwrap();
+
+        let dangling_link = sandbox.join("dangling.json");
+        symlink(outside.join("new.json"), &dangling_link).unwrap();
+
+        let canon_sandbox = std::fs::canonicalize(&sandbox).unwrap();
+
+        // Live file symlink with trailing `/` or `/.` must resolve to outside path (caught by starts_with)
+        for suffix in ["/", "/."] {
+            let attack_live = PathBuf::from(format!("{}{}", live_link.display(), suffix));
+            let resolved = resolve_path_for_containment(&attack_live, true)
+                .expect("live symlink resolves to target");
+            assert!(
+                !resolved.starts_with(&canon_sandbox),
+                "trailing '{suffix}' must not hide symlink target inside sandbox: {}",
+                resolved.display()
+            );
+
+            // Dangling symlink with trailing `/` or `/.` must be rejected outright
+            let attack_dangling = PathBuf::from(format!("{}{}", dangling_link.display(), suffix));
+            assert!(
+                resolve_path_for_containment(&attack_dangling, true).is_err(),
+                "dangling symlink with trailing '{suffix}' must be rejected"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

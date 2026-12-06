@@ -559,7 +559,7 @@ struct ExtractedNodeProps {
 
 fn extract_node_properties_metadata(
     props_node: Node<'_, '_>,
-    custom_schema: &BTreeMap<String, String>,
+    _custom_schema: &BTreeMap<String, String>,
 ) -> ExtractedNodeProps {
     let mut std_meta = BTreeMap::new();
     let mut custom_meta = BTreeMap::new();
@@ -592,11 +592,7 @@ fn extract_node_properties_metadata(
             }
         } else if !tag.starts_with("Column.") {
             let unescaped = unescape_premiere_prop_tag(tag);
-            if custom_schema.contains_key(&unescaped) {
-                custom_meta.insert(unescaped, val.to_string());
-            } else {
-                custom_meta.insert(unescaped, val.to_string());
-            }
+            custom_meta.insert(unescaped, val.to_string());
         }
     }
     ExtractedNodeProps {

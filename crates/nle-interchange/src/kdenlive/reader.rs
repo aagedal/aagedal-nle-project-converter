@@ -270,6 +270,7 @@ pub(crate) fn parse_kdenlive_str_with_base(
         }
         let asset_id = register_media_asset(
             pinfo,
+            profile.frame_rate,
             &mut media_assets,
             &mut asset_id_by_kdenlive_id,
             &mut asset_id_by_path,
@@ -1183,7 +1184,7 @@ fn resolve_resource_path(
     }
     if let Some(base) = project_dir {
         let cand = base.join(trimmed);
-        if cand.exists() {
+        if nle_core::local_media_probe_allowed(&cand) && cand.exists() {
             return cand.to_string_lossy().into_owned();
         }
     }
@@ -1240,6 +1241,7 @@ fn infer_media_kind_from_path(path: &str) -> MediaKind {
 
 fn register_media_asset(
     pinfo: &ProducerInfo,
+    profile_fps: Rational,
     media_assets: &mut Vec<MediaAsset>,
     asset_id_by_kdenlive_id: &mut HashMap<String, String>,
     asset_id_by_path: &mut HashMap<String, String>,
@@ -1265,6 +1267,20 @@ fn register_media_asset(
         .map(|k| format!("kdenlive-asset-{k}"))
         .unwrap_or_else(|| format!("kdenlive-asset-{}", media_assets.len() + 1));
 
+    let raw_native_dur = if pinfo.length_frames > 0 {
+        let base = nle_core::convert_frames(pinfo.length_frames, profile_fps, pinfo.frame_rate);
+        if let Some(spd) = pinfo.warp_speed
+            && spd.is_finite()
+            && spd.abs() > 1e-6
+        {
+            ((base as f64) * spd.abs()).round().max(1.0) as i64
+        } else {
+            base
+        }
+    } else {
+        0
+    };
+
     let asset = MediaAsset {
         id: id.clone(),
         name: pinfo.display_name(),
@@ -1276,7 +1292,7 @@ fn register_media_asset(
         width: pinfo.width,
         height: pinfo.height,
         frame_rate: pinfo.frame_rate,
-        duration_frames: pinfo.length_frames,
+        duration_frames: raw_native_dur,
         source_tc_frame: pinfo.source_tc_frame,
         source_tc_string: pinfo.source_tc_string.clone(),
         audio_channels: pinfo.total_audio_channels,
@@ -2058,7 +2074,8 @@ fn parse_playlist_clips(
                 let in_f = child
                     .attribute("in")
                     .and_then(|s| parse_mlt_time_to_frames(s, seq_fps))
-                    .unwrap_or(0);
+                    .unwrap_or(0)
+                    .max(0);
                 let out_f = child
                     .attribute("out")
                     .and_then(|s| parse_mlt_time_to_frames(s, seq_fps))
@@ -2181,6 +2198,7 @@ fn parse_playlist_clips(
                     } else if pinfo.is_real_media() {
                         let aid = register_media_asset(
                             pinfo,
+                            profile.frame_rate,
                             media_assets,
                             asset_id_by_kdenlive_id,
                             asset_id_by_path,
@@ -2201,7 +2219,8 @@ fn parse_playlist_clips(
                 let fps_ratio = src_fps_f / seq_fps_f;
 
                 let mut source_in_frame = ((in_f as f64) * fps_ratio).round() as i64;
-                let mut source_out_frame = (((out_f + 1) as f64) * fps_ratio).round() as i64;
+                let mut source_out_frame =
+                    ((out_f.saturating_add(1) as f64) * fps_ratio).round() as i64;
                 let mut speed_percent = 100.0_f64;
                 let mut reversed = false;
                 let mut speed_keyframes: Vec<SpeedKeyframe> = Vec::new();
@@ -2216,8 +2235,10 @@ fn parse_playlist_clips(
                     if abs_spd > 1e-6 {
                         if spd > 0.0 {
                             source_in_frame = ((in_f as f64) * abs_spd * fps_ratio).round() as i64;
-                            source_out_frame =
-                                (((out_f + 1) as f64) * abs_spd * fps_ratio).round() as i64;
+                            source_out_frame = ((out_f.saturating_add(1) as f64)
+                                * abs_spd
+                                * fps_ratio)
+                                .round() as i64;
                         } else {
                             // Reverse timewarp: map from end of source media if length known
                             let total_src = ((pinfo.length_frames as f64) * abs_spd * fps_ratio)
@@ -2225,8 +2246,8 @@ fn parse_playlist_clips(
                             let span = ((dur_f as f64) * abs_spd * fps_ratio).round() as i64;
                             let offset_from_end =
                                 ((in_f as f64) * abs_spd * fps_ratio).round() as i64;
-                            source_out_frame = (total_src - offset_from_end).max(span);
-                            source_in_frame = (source_out_frame - span).max(0);
+                            source_out_frame = total_src.saturating_sub(offset_from_end).max(span);
+                            source_in_frame = source_out_frame.saturating_sub(span).max(0);
                         }
                     } else {
                         // Freeze frame (speed == 0)
@@ -2264,7 +2285,7 @@ fn parse_playlist_clips(
                     for bm in bms {
                         if bm.frame >= src_lo && bm.frame <= src_hi {
                             let mut m = bm.clone();
-                            m.frame = bm.frame - src_lo;
+                            m.frame = bm.frame.saturating_sub(src_lo);
                             clip_markers.push(m);
                         }
                     }
@@ -3226,7 +3247,7 @@ fn apply_qtblend_transform(
                     });
 
                     if let Some(op_tok) = nums.get(4)
-                        && let Some(op_val) = parse_dim(op_tok, 1.0)
+                        && let Some(op_val) = parse_dim(op_tok, 100.0)
                     {
                         let op_pct = if op_val <= 1.0 + 1e-6 && !op_tok.ends_with('%') {
                             (op_val * 100.0).clamp(0.0, 100.0)
@@ -4155,7 +4176,9 @@ fn resolve_subtitle_sidecar(
     project_dir: Option<&Path>,
     mlt_root_dir: Option<&Path>,
 ) -> Option<PathBuf> {
-    let canon_project_dir = project_dir.and_then(|d| fs::canonicalize(d).ok())?;
+    let canon_project_dir = project_dir
+        .map(|d| if d.as_os_str().is_empty() { Path::new(".") } else { d })
+        .and_then(|d| fs::canonicalize(d).ok())?;
     let mut candidates: Vec<PathBuf> = Vec::new();
     let trimmed = raw_file.trim();
     if !trimmed.is_empty() {
@@ -4249,7 +4272,7 @@ pub(crate) fn parse_ass_subtitle_layers(
     let mut default_style = TextStyle::default();
     let mut cues_by_layer: BTreeMap<i64, Vec<SubtitleCue>> = BTreeMap::new();
 
-    for raw_line in content.lines() {
+    for raw_line in content.trim_start_matches('\u{feff}').lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with(';') {
             continue;

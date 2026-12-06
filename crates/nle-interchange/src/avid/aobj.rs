@@ -1052,7 +1052,11 @@ pub fn parse_prit(body: &[u8], endian: Endian) -> NleResult<PritObj> {
     let mut r = Reader::new(body, endian);
     let _ver = r.read_chunk_header()?;
     let ub: [u8; 16] = r.read_bytes(16)?.try_into().unwrap();
-    let uuid = uuid::Uuid::from_bytes_le(ub).to_string();
+    let uuid = match endian {
+        Endian::Little => uuid::Uuid::from_bytes_le(ub),
+        Endian::Big => uuid::Uuid::from_bytes(ub),
+    }
+    .to_string();
     let vtype = r.read_u16()?;
     let value = match vtype {
         1 => PritValue::Int(r.read_i32()?),

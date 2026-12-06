@@ -218,6 +218,9 @@ pub fn parse_hms_seconds(raw: &str) -> Option<f64> {
         }
         hours * 3600.0 + minutes * 60.0 + seconds
     };
+    if !total.is_finite() {
+        return None;
+    }
     Some(sign * total)
 }
 
@@ -632,5 +635,7 @@ mod tests {
             .to_seconds(Rational::FPS_25)
             .unwrap();
         assert!((secs - 4.8).abs() < 1e-6);
+        assert!(parse_hms_seconds("1e308:00:00").is_none());
+        assert!(parse_hms_seconds("1e308:00").is_none());
     }
 }

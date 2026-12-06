@@ -5727,4 +5727,201 @@ mod tests {
         assert!(read_drp_file(&bogus_zip).is_err());
         let _ = std::fs::remove_file(&bogus_zip);
     }
+
+    #[test]
+    fn resolve_empty_timeline_graded_title_bezier_keyframes_and_curve_window_kfs() {
+        use nle_core::*;
+        use std::collections::BTreeMap;
+
+        let fps = Rational::FPS_24;
+        // 1. Empty timeline (0 tracks) with custom resolution, fps, start TC, and name
+        let empty_seq = Sequence {
+            id: "empty-1".into(),
+            name: "MarkersOnlyEmpty".into(),
+            kind: SequenceKind::Timeline,
+            width: 3840,
+            height: 2160,
+            frame_rate: fps,
+            duration_frames: 0,
+            start_tc_frame: 86_400,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: Vec::new(),
+            audio_tracks: Vec::new(),
+            subtitle_tracks: Vec::new(),
+            audio_buses: Vec::new(),
+            markers: Vec::new(),
+            metadata: BTreeMap::new(),
+        };
+
+        // 2. Basic centered Title carrying a Lumetri grade with a manually-keyframed Bezier mask
+        let bezier_mask = MaskLayer {
+            name: "AnimBezier".into(),
+            blend_mode: MaskBlendMode::Add,
+            inverted: false,
+            enabled: true,
+            opacity: 100.0,
+            feather: 0.02,
+            expansion: 0.0,
+            geometry: MaskGeometry::Bezier {
+                vertices: vec![
+                    BezierVertex {
+                        x: 0.3,
+                        y: 0.3,
+                        in_x: 0.3,
+                        in_y: 0.3,
+                        out_x: 0.3,
+                        out_y: 0.3,
+                        smooth: false,
+                    },
+                    BezierVertex {
+                        x: 0.7,
+                        y: 0.3,
+                        in_x: 0.7,
+                        in_y: 0.3,
+                        out_x: 0.7,
+                        out_y: 0.3,
+                        smooth: false,
+                    },
+                    BezierVertex {
+                        x: 0.7,
+                        y: 0.7,
+                        in_x: 0.7,
+                        in_y: 0.7,
+                        out_x: 0.7,
+                        out_y: 0.7,
+                        smooth: false,
+                    },
+                    BezierVertex {
+                        x: 0.3,
+                        y: 0.7,
+                        in_x: 0.3,
+                        in_y: 0.7,
+                        out_x: 0.3,
+                        out_y: 0.7,
+                        smooth: false,
+                    },
+                ],
+                closed: true,
+            },
+            keyframes: vec![
+                MaskKeyframe {
+                    time_sec: 0.0,
+                    center_x: 0.5,
+                    center_y: 0.5,
+                    radius_x: 0.2,
+                    radius_y: 0.2,
+                    rotation_deg: 0.0,
+                    feather: Some(0.02),
+                    homography: None,
+                },
+                MaskKeyframe {
+                    time_sec: 2.0,
+                    center_x: 0.65,
+                    center_y: 0.55,
+                    radius_x: 0.2,
+                    radius_y: 0.2,
+                    rotation_deg: 0.0,
+                    feather: Some(0.02),
+                    homography: None,
+                },
+            ],
+        };
+
+        let title_seq = Sequence {
+            id: "title-seq".into(),
+            name: "GradedTitleSeq".into(),
+            kind: SequenceKind::Timeline,
+            width: 1920,
+            height: 1080,
+            frame_rate: Rational::FPS_25,
+            duration_frames: 100,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![Track {
+                index: 1,
+                name: "V1".into(),
+                kind: TrackKind::Video,
+                enabled: true,
+                locked: false,
+                muted: false,
+                solo: false,
+                audio_channels: 0,
+                output_bus_id: None,
+                extra_output_bus_ids: Vec::new(),
+                send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
+                clips: vec![Clip {
+                    id: "t1".into(),
+                    name: "Graded Title".into(),
+                    source_kind: ClipSourceKind::Title,
+                    title_data: Some(TitleData {
+                        text: "Hello Grade".into(),
+                        kind: TitleKind::Basic,
+                        style: Default::default(),
+                    }),
+                    start_frame: 0,
+                    end_frame: 100,
+                    source_in_frame: 0,
+                    source_out_frame: 100,
+                    source_fps: Rational::FPS_25,
+                    lumetri_effects: vec![LumetriData {
+                        exposure: Some(0.75),
+                        masks: vec![bezier_mask],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                transitions: Vec::new(),
+                markers: Vec::new(),
+            }],
+            audio_tracks: Vec::new(),
+            subtitle_tracks: Vec::new(),
+            audio_buses: Vec::new(),
+            markers: Vec::new(),
+            metadata: BTreeMap::new(),
+        };
+
+        let proj = Project {
+            name: "ResolveReviewFixes".into(),
+            source_format: NleFormat::DaVinciResolve,
+            sequences: vec![empty_seq, title_seq],
+            ..Project::default()
+        };
+
+        let out = std::env::temp_dir().join(format!(
+            "nle_resolve_review_fixes_{}.drp",
+            std::process::id()
+        ));
+        write_drp_file(&proj, &out, &ConversionOptions::default()).expect("write drp");
+        let rt = read_drp_file(&out).expect("read drp");
+        let _ = std::fs::remove_file(&out);
+
+        let rt_empty = rt
+            .sequences
+            .iter()
+            .find(|s| s.name == "MarkersOnlyEmpty")
+            .expect("empty timeline metadata should roundtrip via SeqRef");
+        assert_eq!(rt_empty.width, 3840);
+        assert_eq!(rt_empty.height, 2160);
+        assert_eq!(rt_empty.frame_rate, Rational::FPS_24);
+        assert_eq!(rt_empty.start_tc_frame, 86_400);
+
+        let rt_title_seq = rt
+            .sequences
+            .iter()
+            .find(|s| s.name == "GradedTitleSeq")
+            .expect("title sequence");
+        let rt_title = &rt_title_seq.video_tracks[0].clips[0];
+        assert!(
+            !rt_title.lumetri_effects.is_empty(),
+            "Title clip should preserve Lumetri color grade via Fusion Title"
+        );
+        assert!(
+            rt_title.lumetri_effects[0].masks[0].keyframes.len() >= 2,
+            "Bezier mask manual keyframes should roundtrip through DRX"
+        );
+    }
 }

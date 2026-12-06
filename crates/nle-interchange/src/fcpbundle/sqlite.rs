@@ -46,17 +46,9 @@ pub struct SqliteDb {
     table_roots: HashMap<String, u32>,
 }
 
-/// Maximum SQLite database or WAL file size read into memory (256 MiB).
-const MAX_SQLITE_FILE_BYTES: usize = 256 * 1024 * 1024;
-
 impl SqliteDb {
     pub fn open(path: &Path) -> NleResult<Self> {
-        let mut file = fs::File::open(path)?;
-        let bytes = nle_core::read_to_end_bounded(
-            &mut file,
-            MAX_SQLITE_FILE_BYTES,
-            &path.display().to_string(),
-        )?;
+        let bytes = crate::read_file_bytes_bounded(path, &path.display().to_string())?;
         if bytes.len() < 100 || &bytes[0..16] != b"SQLite format 3\0" {
             return Err(NleError::InvalidFormat(format!(
                 "'{}' is not a valid SQLite 3 database",
@@ -74,10 +66,10 @@ impl SqliteDb {
         let reserved = bytes[20] as usize;
         let usable_size = page_size.saturating_sub(reserved);
 
-        // Load committed WAL frames if a sibling `-wal` file exists
+        // Load committed WAL frames if a sibling `-wal` file exists in the same canonical directory
         let mut wal_path = path.as_os_str().to_os_string();
         wal_path.push("-wal");
-        let wal_pages = load_wal_pages(Path::new(&wal_path), page_size);
+        let wal_pages = load_wal_pages(path, Path::new(&wal_path), page_size);
 
         let mut db = Self {
             bytes,
@@ -314,14 +306,18 @@ impl SqliteDb {
     }
 }
 
-fn load_wal_pages(wal_path: &Path, expected_page_size: usize) -> HashMap<u32, Vec<u8>> {
+fn load_wal_pages(db_path: &Path, wal_path: &Path, expected_page_size: usize) -> HashMap<u32, Vec<u8>> {
     let mut committed = HashMap::new();
-    let Ok(mut file) = fs::File::open(wal_path) else {
+    // Require `-wal` to resolve inside the same canonical directory as the database file
+    // (blocks symlink escapes pointing outside the bundle or sandbox roots).
+    let (Ok(canon_db), Ok(canon_wal)) = (fs::canonicalize(db_path), fs::canonicalize(wal_path))
+    else {
         return committed;
     };
-    let Ok(data) =
-        nle_core::read_to_end_bounded(&mut file, MAX_SQLITE_FILE_BYTES, &wal_path.display().to_string())
-    else {
+    if canon_db.parent() != canon_wal.parent() {
+        return committed;
+    }
+    let Ok(data) = crate::read_file_bytes_bounded(&canon_wal, &canon_wal.display().to_string()) else {
         return committed;
     };
     if data.len() < 32 {

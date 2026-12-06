@@ -191,16 +191,20 @@ fn read_param_mat3(val_bytes: &[u8]) -> Option<[f64; 9]> {
         {
             let mfields = decode_protobuf(&mb).ok()?;
             let mut m = [0.0f64; 9];
-            let mut count = 0usize;
+            let mut seen: u16 = 0;
             for mf in mfields {
                 if (1..=9).contains(&mf.number)
                     && let ProtoValue::Fixed32(bits) = mf.value
                 {
-                    m[(mf.number - 1) as usize] = f32::from_le_bytes(bits) as f64;
-                    count += 1;
+                    let v = f32::from_le_bytes(bits) as f64;
+                    if !v.is_finite() {
+                        return None;
+                    }
+                    m[(mf.number - 1) as usize] = v;
+                    seen |= 1u16 << (mf.number - 1);
                 }
             }
-            if count == 9 {
+            if seen == 0x1FF {
                 return Some(m);
             }
         }
@@ -928,16 +932,16 @@ pub(crate) fn parse_node_windows(
             } else if keyframe_snaps.len() > 1 {
                 keyframe_snaps.sort_by_key(|(fr, _)| *fr);
                 for (fr, snap) in &keyframe_snaps {
-                    let s_pan = snap.floats.get(&POLY_PAN).copied().unwrap_or(pan);
-                    let s_tilt = snap.floats.get(&POLY_TILT).copied().unwrap_or(tilt);
+                    let s_pan = snap.floats.get(&pan_id).copied().unwrap_or(pan);
+                    let s_tilt = snap.floats.get(&tilt_id).copied().unwrap_or(tilt);
                     let s_size = snap
                         .floats
-                        .get(&POLY_SIZE)
+                        .get(&size_id)
                         .copied()
                         .unwrap_or(size)
                         .max(1e-4);
                     let s_rot_rad =
-                        snap.floats.get(&POLY_ROTATE).copied().unwrap_or(rot_rad / std::f64::consts::PI)
+                        snap.floats.get(&rot_id).copied().unwrap_or(rot_rad / std::f64::consts::PI)
                             * std::f64::consts::PI;
                     let (d_sin, d_cos) = (s_rot_rad - rot_rad).sin_cos();
                     let d_scale = s_size / size.max(1e-4);
@@ -1821,11 +1825,51 @@ pub(crate) fn encode_window_corrector_fields(
                         false,
                         if homos.is_empty() { None } else { Some(&homos) },
                     );
-                    let c_fields = vec![
+                    let mut c_fields = vec![
                         ProtoField::varint(1, DRX_LINEAR_WINDOW_CORRECTOR_ID),
                         ProtoField::varint(3, 1),
                         ProtoField::bytes(6, encode_protobuf(&[ProtoField::bytes(2, f2_base)])),
                     ];
+                    if homos.is_empty() && mask.keyframes.len() > 1 {
+                        let (cx0, cy0, rx0, ry0, rot0) =
+                            mask.geometry.bounding_center_and_radii_in_frame(frame_w, frame_h);
+                        for kf in &mask.keyframes {
+                            let src_fr =
+                                (clip_in_frame + (kf.time_sec * fps).round() as i64).max(0);
+                            let sx = if rx0 > 1e-6 { kf.radius_x / rx0 } else { 1.0 };
+                            let sy = if ry0 > 1e-6 { kf.radius_y / ry0 } else { 1.0 };
+                            let d_rot = (kf.rotation_deg - rot0).to_radians();
+                            let (sin_r, cos_r) = d_rot.sin_cos();
+                            let mut k_corners = [(0.5, 0.5); 4];
+                            for (i, &(x, y)) in corners.iter().enumerate() {
+                                let dx_px = (x - cx0) * sx * frame_w;
+                                let dy_px = (y - cy0) * sy * frame_h;
+                                let rx_px = dx_px * cos_r - dy_px * sin_r;
+                                let ry_px = dx_px * sin_r + dy_px * cos_r;
+                                k_corners[i] = (
+                                    kf.center_x + rx_px / frame_w.max(1.0),
+                                    kf.center_y + ry_px / frame_h.max(1.0),
+                                );
+                            }
+                            let f2_kf = encode_linear_snapshot(
+                                &k_corners,
+                                kf.feather.unwrap_or(mask.feather),
+                                is_invert,
+                                is_mask,
+                                frame_w,
+                                frame_h,
+                                true,
+                                None,
+                            );
+                            c_fields.push(ProtoField::bytes(
+                                6,
+                                encode_protobuf(&[
+                                    ProtoField::varint(1, (src_fr as u64) * 2),
+                                    ProtoField::bytes(2, f2_kf),
+                                ]),
+                            ));
+                        }
+                    }
                     correctors.push(ProtoField::bytes(1, encode_protobuf(&c_fields)));
                 } else {
                     let (cx, cy, rx, ry, rot_deg) =
@@ -1844,11 +1888,38 @@ pub(crate) fn encode_window_corrector_fields(
                         false,
                         if homos.is_empty() { None } else { Some(&homos) },
                     );
-                    let c_fields = vec![
+                    let mut c_fields = vec![
                         ProtoField::varint(1, DRX_CIRCLE_WINDOW_CORRECTOR_ID),
                         ProtoField::varint(3, 1),
                         ProtoField::bytes(6, encode_protobuf(&[ProtoField::bytes(2, f2_base)])),
                     ];
+                    if homos.is_empty() && mask.keyframes.len() > 1 {
+                        for kf in &mask.keyframes {
+                            let src_fr =
+                                (clip_in_frame + (kf.time_sec * fps).round() as i64).max(0);
+                            let f2_kf = encode_circle_snapshot(
+                                kf.center_x,
+                                kf.center_y,
+                                kf.radius_x,
+                                kf.radius_y,
+                                kf.rotation_deg,
+                                kf.feather.unwrap_or(mask.feather),
+                                is_invert,
+                                is_mask,
+                                frame_w,
+                                frame_h,
+                                true,
+                                None,
+                            );
+                            c_fields.push(ProtoField::bytes(
+                                6,
+                                encode_protobuf(&[
+                                    ProtoField::varint(1, (src_fr as u64) * 2),
+                                    ProtoField::bytes(2, f2_kf),
+                                ]),
+                            ));
+                        }
+                    }
                     correctors.push(ProtoField::bytes(1, encode_protobuf(&c_fields)));
                 }
             }
@@ -2165,4 +2236,34 @@ pub fn build_ofx_and_window_drx_node(
     fields.push(ProtoField::varint(12, ts));
 
     Some(ProtoField::bytes(7, encode_protobuf(&fields)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_param_mat3_rejects_duplicates_and_non_finite() {
+        let dup_mfields: Vec<ProtoField> = (0..9)
+            .map(|_| ProtoField::f32_le(1, 1.0f32))
+            .collect();
+        let dup_blob = encode_protobuf(&[ProtoField::bytes(10, encode_protobuf(&dup_mfields))]);
+        assert!(read_param_mat3(&dup_blob).is_none());
+
+        let nan_mfields: Vec<ProtoField> = (1..=9)
+            .map(|i| {
+                let v = if i == 5 { f32::NAN } else { 1.0f32 };
+                ProtoField::f32_le(i, v)
+            })
+            .collect();
+        let nan_blob = encode_protobuf(&[ProtoField::bytes(10, encode_protobuf(&nan_mfields))]);
+        assert!(read_param_mat3(&nan_blob).is_none());
+
+        let valid_mfields: Vec<ProtoField> = (1..=9)
+            .map(|i| ProtoField::f32_le(i, i as f32))
+            .collect();
+        let valid_blob =
+            encode_protobuf(&[ProtoField::bytes(10, encode_protobuf(&valid_mfields))]);
+        assert!(read_param_mat3(&valid_blob).is_some());
+    }
 }

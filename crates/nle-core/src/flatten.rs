@@ -582,19 +582,24 @@ fn expand_container_clip(
                     (rx + outer_motion.position_x, ry + outer_motion.position_y)
                 };
 
+                let inner_is_uniform = m.scale_y.is_none() && m.scale_y_keyframes.is_empty();
+                let outer_is_uniform =
+                    outer_motion.scale_y.is_none() && outer_motion.scale_y_keyframes.is_empty();
+                let inner_scale_kfs = m.scale_keyframes.clone();
+
                 m.scale *= sx_mul;
                 if let Some(sy) = m.scale_y.as_mut() {
                     *sy *= sy_mul;
                 } else if (sx_mul - sy_mul).abs() > 1e-4 {
                     m.scale_y = Some(inner_base_scale * sy_mul);
                 }
-                if !m.scale_keyframes.is_empty() && !outer_motion.scale_keyframes.is_empty() {
+                if !inner_scale_kfs.is_empty() && !outer_motion.scale_keyframes.is_empty() {
                     m.scale_keyframes = combine_scalar_curves(
-                        &m.scale_keyframes,
+                        &inner_scale_kfs,
                         &outer_motion.scale_keyframes,
                         |a, b| a * (b / 100.0),
                     );
-                } else if !m.scale_keyframes.is_empty() {
+                } else if !inner_scale_kfs.is_empty() {
                     for kf in &mut m.scale_keyframes {
                         kf.value *= sx_mul;
                     }
@@ -609,26 +614,50 @@ fn expand_container_clip(
                         })
                         .collect();
                 }
-                if !m.scale_y_keyframes.is_empty() && !outer_motion.scale_y_keyframes.is_empty() {
-                    m.scale_y_keyframes = combine_scalar_curves(
-                        &m.scale_y_keyframes,
-                        &outer_motion.scale_y_keyframes,
-                        |a, b| a * (b / 100.0),
-                    );
-                } else if !m.scale_y_keyframes.is_empty() {
-                    for kf in &mut m.scale_y_keyframes {
-                        kf.value *= sy_mul;
+                if !inner_is_uniform || !outer_is_uniform {
+                    let inner_y_kfs: &[crate::ScalarKeyframe] = if !m.scale_y_keyframes.is_empty() {
+                        &m.scale_y_keyframes
+                    } else if inner_is_uniform {
+                        &inner_scale_kfs
+                    } else {
+                        &[]
+                    };
+                    let outer_y_kfs: &[crate::ScalarKeyframe] =
+                        if !outer_motion.scale_y_keyframes.is_empty() {
+                            &outer_motion.scale_y_keyframes
+                        } else if outer_is_uniform {
+                            &outer_motion.scale_keyframes
+                        } else {
+                            &[]
+                        };
+                    if !inner_y_kfs.is_empty() && !outer_y_kfs.is_empty() {
+                        m.scale_y_keyframes =
+                            combine_scalar_curves(inner_y_kfs, outer_y_kfs, |a, b| {
+                                a * (b / 100.0)
+                            });
+                    } else if !inner_y_kfs.is_empty() {
+                        m.scale_y_keyframes = inner_y_kfs
+                            .iter()
+                            .map(|kf| crate::ScalarKeyframe {
+                                time_sec: kf.time_sec,
+                                value: kf.value * sy_mul,
+                            })
+                            .collect();
+                    } else if !outer_y_kfs.is_empty() {
+                        let inner_sy = inner_base_scale_y / 100.0;
+                        m.scale_y_keyframes = outer_y_kfs
+                            .iter()
+                            .map(|kf| crate::ScalarKeyframe {
+                                time_sec: kf.time_sec,
+                                value: kf.value * inner_sy,
+                            })
+                            .collect();
                     }
-                } else if !outer_motion.scale_y_keyframes.is_empty() {
-                    let inner_sy = inner_base_scale_y / 100.0;
-                    m.scale_y_keyframes = outer_motion
-                        .scale_y_keyframes
-                        .iter()
-                        .map(|kf| crate::ScalarKeyframe {
-                            time_sec: kf.time_sec,
-                            value: kf.value * inner_sy,
-                        })
-                        .collect();
+                    if m.scale_y.is_none()
+                        && let Some(first) = m.scale_y_keyframes.first()
+                    {
+                        m.scale_y = Some(first.value);
+                    }
                 }
                 let (base_px, base_py) = (m.position_x, m.position_y);
                 if !m.position_keyframes.is_empty() && !outer_motion.position_keyframes.is_empty() {
@@ -1112,6 +1141,12 @@ fn expand_container_clip(
                         |a, b| (a + inner_track_vol_db + b).clamp(crate::AUDIO_SILENCE_DB, 24.0),
                     );
                 }
+                if flat.volume_keyframes.len() == 1 {
+                    flat.volume_db = flat.volume_keyframes[0].value;
+                    flat.volume_keyframes.clear();
+                } else if let Some(first) = flat.volume_keyframes.first() {
+                    flat.volume_db = first.value;
+                }
             } else if !flat.volume_keyframes.is_empty() && total_static_vol_offset.abs() > 1e-4 {
                 for kf in &mut flat.volume_keyframes {
                     kf.value =
@@ -1138,6 +1173,12 @@ fn expand_container_clip(
                         &outer_pan_kfs,
                         |a, b| (a + inner_track_pan + b).clamp(-100.0, 100.0),
                     );
+                }
+                if flat.pan_keyframes.len() == 1 {
+                    flat.pan = flat.pan_keyframes[0].value;
+                    flat.pan_keyframes.clear();
+                } else if let Some(first) = flat.pan_keyframes.first() {
+                    flat.pan = first.value;
                 }
             } else if !flat.pan_keyframes.is_empty() && total_static_pan_offset.abs() > 1e-4 {
                 for kf in &mut flat.pan_keyframes {
@@ -2960,5 +3001,118 @@ mod tests {
         assert!(trimmed_only.rotation_keyframes.is_empty());
         assert!(!trimmed_only.has_keyframes);
         assert!((trimmed_only.rotation - 15.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn flatten_collapses_single_audio_keyframes_and_preserves_uniform_scale_on_nonuniform_y() {
+        let fps = Rational::FPS_25;
+        let mut inner_video = make_media_clip("v-inner", "InnerV", "/a.mov", 0, 100, 0, 100);
+        inner_video.motion.scale = 100.0;
+        inner_video.motion.scale_y = Some(50.0);
+
+        let mut inner_audio = make_media_clip("a-inner", "InnerA", "/a.wav", 50, 100, 0, 50);
+        inner_audio.volume_db = 0.0;
+        inner_audio.pan = 0.0;
+
+        let comp_seq = Sequence {
+            id: "comp-audio-y".into(),
+            name: "Comp".into(),
+            kind: SequenceKind::CompoundClip,
+            width: 1920,
+            height: 1080,
+            frame_rate: fps,
+            duration_frames: 100,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![make_track(1, "V1", TrackKind::Video, vec![inner_video])],
+            audio_tracks: vec![make_track(1, "A1", TrackKind::Audio, vec![inner_audio])],
+            subtitle_tracks: Vec::new(),
+            audio_buses: Vec::new(),
+            markers: Vec::new(),
+            metadata: BTreeMap::new(),
+        };
+
+        let mut outer_video = make_media_clip("v-outer", "OuterV", "", 0, 100, 0, 100);
+        outer_video.source_kind = ClipSourceKind::CompoundClip;
+        outer_video.media_id = "comp-audio-y".into();
+        outer_video.motion.scale = 100.0;
+        outer_video.motion.scale_y = None;
+        outer_video.motion.scale_keyframes = vec![
+            crate::ScalarKeyframe {
+                time_sec: 0.0,
+                value: 100.0,
+            },
+            crate::ScalarKeyframe {
+                time_sec: 4.0,
+                value: 200.0,
+            },
+        ];
+
+        let mut outer_audio = make_media_clip("a-outer", "OuterA", "", 0, 100, 0, 100);
+        outer_audio.source_kind = ClipSourceKind::CompoundClip;
+        outer_audio.media_id = "comp-audio-y".into();
+        outer_audio.volume_db = 0.0;
+        outer_audio.volume_keyframes = vec![
+            crate::ScalarKeyframe {
+                time_sec: 0.0,
+                value: 0.0,
+            },
+            crate::ScalarKeyframe {
+                time_sec: 1.0,
+                value: -12.0,
+            },
+        ];
+        outer_audio.pan = 0.0;
+        outer_audio.pan_keyframes = vec![
+            crate::ScalarKeyframe {
+                time_sec: 0.0,
+                value: 0.0,
+            },
+            crate::ScalarKeyframe {
+                time_sec: 1.0,
+                value: -50.0,
+            },
+        ];
+
+        let main_seq = Sequence {
+            id: "main-audio-y".into(),
+            name: "Main".into(),
+            kind: SequenceKind::Timeline,
+            width: 1920,
+            height: 1080,
+            frame_rate: fps,
+            duration_frames: 100,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![make_track(1, "V1", TrackKind::Video, vec![outer_video])],
+            audio_tracks: vec![make_track(1, "A1", TrackKind::Audio, vec![outer_audio])],
+            subtitle_tracks: Vec::new(),
+            audio_buses: Vec::new(),
+            markers: Vec::new(),
+            metadata: BTreeMap::new(),
+        };
+        let mut proj = Project {
+            sequences: vec![comp_seq, main_seq],
+            ..Default::default()
+        };
+        flatten_nested_and_multicam_clips(&mut proj);
+        let main = proj
+            .sequences
+            .iter()
+            .find(|s| s.id == "main-audio-y")
+            .unwrap();
+        let flat_v = &main.video_tracks[0].clips[0];
+        assert_eq!(flat_v.motion.scale_keyframes.len(), 2);
+        assert_eq!(flat_v.motion.scale_y_keyframes.len(), 2);
+        assert!((flat_v.motion.scale_y_keyframes[0].value - 50.0).abs() < 1e-4);
+        assert!((flat_v.motion.scale_y_keyframes[1].value - 100.0).abs() < 1e-4);
+
+        let flat_a = &main.audio_tracks[0].clips[0];
+        assert!(flat_a.volume_keyframes.is_empty());
+        assert!((flat_a.volume_db - (-12.0)).abs() < 1e-4);
+        assert!(flat_a.pan_keyframes.is_empty());
+        assert!((flat_a.pan - (-50.0)).abs() < 1e-4);
     }
 }

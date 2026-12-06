@@ -675,7 +675,7 @@ impl Fcp7ParseCtx {
         } else if let Some(cut) = next_transition_cut {
             cut
         } else {
-            start_frame + convert_frames(raw_dur, clip_fps, seq_fps).max(1)
+            start_frame.saturating_add(convert_frames(raw_dur, clip_fps, seq_fps).max(1))
         };
         if end_frame <= start_frame {
             return None;
@@ -870,7 +870,7 @@ impl Fcp7ParseCtx {
         let mut source_out_frame = if raw_out >= 0 {
             convert_frames(raw_out, clip_fps, source_fps)
         } else {
-            source_in_frame + convert_frames(tl_dur, seq_fps, source_fps)
+            source_in_frame.saturating_add(convert_frames(tl_dur, seq_fps, source_fps))
         };
 
         // Parse <filter> children (Basic Motion, Crop, Opacity, Audio Levels, Time Remap, and generic effects)
@@ -1109,7 +1109,7 @@ impl Fcp7ParseCtx {
         } else if let Some(cut) = next_transition_cut {
             cut
         } else {
-            start_frame + convert_frames(raw_dur, clip_fps, seq_fps).max(1)
+            start_frame.saturating_add(convert_frames(raw_dur, clip_fps, seq_fps).max(1))
         };
         if end_frame <= start_frame {
             return None;
@@ -1129,7 +1129,7 @@ impl Fcp7ParseCtx {
         let source_out_frame = if raw_out >= 0 {
             convert_frames(raw_out, clip_fps, seq_fps)
         } else {
-            source_in_frame + (end_frame - start_frame)
+            source_in_frame.saturating_add(end_frame.saturating_sub(start_frame))
         };
 
         let mut source_kind = ClipSourceKind::Media;
@@ -1599,7 +1599,10 @@ fn parse_transition_item(
     let (alignment, cut_frame) = match raw_align.trim().to_ascii_lowercase().as_str() {
         "start" | "start-black" => ("start".to_string(), start_frame),
         "end" | "end-black" => ("end".to_string(), end_frame),
-        _ => ("center".to_string(), (start_frame + end_frame) / 2),
+        _ => (
+            "center".to_string(),
+            start_frame.saturating_add(end_frame.saturating_sub(start_frame) / 2),
+        ),
     };
 
     let eff = child_elem(node, "effect");
@@ -1644,7 +1647,11 @@ fn parse_transition_item(
 fn parse_marker(node: Node<'_, '_>, scope: MarkerScope) -> Option<Marker> {
     let in_f = child_i64(node, "in")?;
     let out_f = child_i64(node, "out").unwrap_or(-1);
-    let duration_frames = if out_f > in_f { out_f - in_f } else { 1 };
+    let duration_frames = if out_f > in_f {
+        out_f.saturating_sub(in_f)
+    } else {
+        1
+    };
     let name = child_text(node, "name").unwrap_or_default();
     let comment = child_text(node, "comment").unwrap_or_default();
     let color = child_elem(node, "color")
@@ -1708,7 +1715,9 @@ fn parse_timeremap_filter(
         let val = child_text(param, "value").unwrap_or_default();
         match pid.as_str() {
             "speed" => {
-                if let Ok(s) = val.parse::<f64>() {
+                if let Ok(s) = val.parse::<f64>()
+                    && s.is_finite()
+                {
                     if s < 0.0 {
                         *reversed = true;
                         *speed_percent = s.abs();

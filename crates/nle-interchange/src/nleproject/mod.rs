@@ -292,8 +292,10 @@ fn auto_relink_portable_media(
         let Ok(meta) = std::fs::metadata(&candidate) else {
             continue;
         };
+        if !meta.is_file() {
+            continue;
+        }
         if let Some(expected_size) = pref.file_size_bytes
-            && meta.is_file()
             && meta.len() != expected_size
         {
             continue;
@@ -633,8 +635,10 @@ fn relative_path_between(base: &Path, target: &Path) -> Option<String> {
     if !base.is_absolute() || !target.is_absolute() {
         return None;
     }
-    let b_comps: Vec<Component<'_>> = base.components().collect();
-    let t_comps: Vec<Component<'_>> = target.components().collect();
+    let norm_base = normalize_lexical_path(base);
+    let norm_target = normalize_lexical_path(target);
+    let b_comps: Vec<Component<'_>> = norm_base.components().collect();
+    let t_comps: Vec<Component<'_>> = norm_target.components().collect();
     if b_comps.first() != t_comps.first() {
         return None;
     }
@@ -1058,5 +1062,82 @@ mod tests {
         assert!((at.pan - 35.0).abs() < 1e-6);
         assert_eq!(at.clips[0].fade_in_curve, Some([50.4, -120.0]));
         assert_eq!(at.clips[0].fade_out_curve, Some([58.5, -37.0]));
+    }
+
+    #[test]
+    fn nleproject_relative_path_normalizes_parent_dir_and_rejects_directory_relink() {
+        // 1. Offline path containing `..` normalizes before computing relative path
+        let base = std::env::temp_dir().join("Projects").join("Edit");
+        let target = base.join("..").join("Media").join("Clip.mov");
+        assert_eq!(
+            relative_path_between(&base, &target).as_deref(),
+            Some("../Media/Clip.mov")
+        );
+
+        // 2. Portable relink must never accept a directory even when file_size_bytes is set
+        let dir = std::env::temp_dir().join(format!(
+            "nle_nleproject_dir_relink_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("Media");
+        std::fs::create_dir_all(&sub).unwrap();
+        let proj_path = dir.join("test.nleproject");
+        let proj = Project {
+            name: "DirRelink".into(),
+            media_assets: vec![MediaAsset {
+                id: "m1".into(),
+                name: "Clip.mov".into(),
+                path: "/nonexistent/Clip.mov".into(),
+                proxy_path: None,
+                audio_stream_channels: Vec::new(),
+                audio_track_mappings: Vec::new(),
+                media_kind: MediaKind::Video,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 100,
+                source_tc_frame: 0,
+                source_tc_string: "00:00:00:00".into(),
+                audio_channels: 2,
+                audio_sample_rate: 48_000,
+                color_space: None,
+                video_codec: None,
+                audio_codec: None,
+                alpha_mode: AlphaMode::Default,
+                data_levels: DataLevels::Auto,
+                pixel_aspect_ratio: None,
+                rotation_deg: None,
+                metadata: BTreeMap::new(),
+                custom_metadata: BTreeMap::new(),
+            }],
+            ..Default::default()
+        };
+        let mut media_index = BTreeMap::new();
+        media_index.insert(
+            "m1".into(),
+            PortableMediaRef {
+                relative_path: Some("Media".into()),
+                absolute_path: Some("/nonexistent/Clip.mov".into()),
+                file_size_bytes: Some(12345),
+                bundle_entry: None,
+            },
+        );
+        let env = NleProjectDocument {
+            format: NLEPROJECT_FORMAT_ID.into(),
+            schema_version: NLEPROJECT_SCHEMA_VERSION.into(),
+            generator: "test".into(),
+            origin_format: None,
+            media_index,
+            extensions: BTreeMap::new(),
+            project: proj,
+        };
+        std::fs::write(&proj_path, serde_json::to_string(&env).unwrap()).unwrap();
+        let loaded = read_nleproject_file(&proj_path).expect("read nleproject");
+        assert_eq!(
+            loaded.media_assets[0].path, "/nonexistent/Clip.mov",
+            "directory candidate must not overwrite missing file asset path"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

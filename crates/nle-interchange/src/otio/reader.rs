@@ -34,6 +34,17 @@ pub fn read_otio_file(path: &Path) -> NleResult<Project> {
         .unwrap_or("OpenTimelineIO Project")
         .to_string();
 
+    if fs::symlink_metadata(path).is_ok() && !nle_core::local_media_probe_allowed(path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                ".otio path '{}' is outside allowed root directories",
+                path.display()
+            ),
+        )
+        .into());
+    }
+
     if path.is_dir() {
         let content_path = resolve_otiod_content(path)?;
         let json_str = crate::read_file_string_bounded(&content_path, ".otiod content.otio")?;
@@ -132,6 +143,14 @@ fn normalize_zip_rel_path(raw: &str) -> String {
     raw.replace('\\', "/").trim_start_matches("./").to_string()
 }
 
+fn is_apple_double_zip_entry(norm: &str) -> bool {
+    norm.starts_with("__MACOSX/")
+        || norm
+            .rsplit('/')
+            .next()
+            .is_some_and(|fname| fname.starts_with("._"))
+}
+
 fn is_safe_zip_rel_path(rel: &str) -> bool {
     if rel.is_empty() || rel.starts_with('/') || rel.starts_with("__MACOSX/") {
         return false;
@@ -175,14 +194,19 @@ fn read_otioz_bundle(path: &Path) -> NleResult<OtiozBundle> {
             continue;
         }
         let norm = normalize_zip_rel_path(&name);
-        if norm == "content.otio"
-            || norm.ends_with("/content.otio")
+        if is_apple_double_zip_entry(&norm) {
+            continue;
+        }
+        let is_root_content = norm == "content.otio";
+        let is_nested_content = norm.ends_with("/content.otio");
+        if is_root_content
+            || (is_nested_content && target_name != "content.otio")
             || (target_idx.is_none() && norm.to_ascii_lowercase().ends_with(".otio"))
         {
             target_idx = Some(i);
             target_name = norm.clone();
         }
-        if norm == "version.txt" || norm.ends_with("/version.txt") {
+        if norm == "version.txt" || (norm.ends_with("/version.txt") && version_idx.is_none()) {
             version_idx = Some(i);
         }
         all_file_entries.push(name);
@@ -260,8 +284,13 @@ fn list_otioz_embedded_entries(
             continue;
         }
         let norm = normalize_zip_rel_path(&name);
-        if norm == "content.otio"
-            || norm.ends_with("/content.otio")
+        if is_apple_double_zip_entry(&norm) {
+            continue;
+        }
+        let is_root_content = norm == "content.otio";
+        let is_nested_content = norm.ends_with("/content.otio");
+        if is_root_content
+            || (is_nested_content && target_name != "content.otio")
             || (!has_target && norm.to_ascii_lowercase().ends_with(".otio"))
         {
             has_target = true;
@@ -500,7 +529,7 @@ fn parse_otio_str_with_base(
                                 child,
                                 SequenceKind::Timeline,
                                 &fallback,
-                                Rational::FPS_25,
+                                infer_fps_from_node(child).unwrap_or(Rational::FPS_25),
                                 1920,
                                 1080,
                             );
@@ -946,7 +975,7 @@ impl<'a> OtioParseCtx<'a> {
                             title_data: None,
                         };
                         clips.push(clip);
-                        cursor += dur_frames;
+                        cursor = cursor.saturating_add(dur_frames);
                     }
                     _ => {}
                 }
@@ -1620,8 +1649,8 @@ fn infer_resolution_from_timeline(timeline: &Value) -> (u32, u32) {
         timeline
             .pointer("/metadata/aagedal_nle_converter/height")
             .and_then(Value::as_u64),
-    ) && w >= 64
-        && h >= 64
+    ) && (64..=65536).contains(&w)
+        && (64..=65536).contains(&h)
     {
         return (w as u32, h as u32);
     }
@@ -1962,7 +1991,8 @@ fn parse_clip_metadata(node: &Value) -> OtioClipMeta {
         .and_then(|ch| {
             ch.get("Source Track ID")
                 .and_then(Value::as_u64)
-                .map(|id| (id as u32) + 1)
+                .and_then(|id| u32::try_from(id).ok())
+                .map(|id| id.saturating_add(1))
         });
 
     OtioClipMeta {

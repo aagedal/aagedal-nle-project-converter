@@ -701,12 +701,17 @@ pub fn parse_filter_masks<'a>(
             let dy2 = (transformed_verts[2].y - transformed_verts[0].y) * fh;
             let rx = (dx1.hypot(dy1) * 0.5 / fw).max(1e-4);
             let ry = (dx2.hypot(dy2) * 0.5 / fh).max(1e-4);
+            let rotation_deg = if dx1.hypot(dy1) > 1e-6 {
+                dy1.atan2(dx1).to_degrees()
+            } else {
+                rot_start
+            };
             MaskGeometry::Ellipse {
                 center_x: cx,
                 center_y: cy,
                 radius_x: rx,
                 radius_y: ry,
-                rotation_deg: rot_start,
+                rotation_deg,
             }
         } else if (mask_type == 2 || transformed_verts.iter().all(|v| !v.smooth))
             && transformed_verts.len() == 4
@@ -729,8 +734,9 @@ pub fn parse_filter_masks<'a>(
         let (cx0, cy0, rx0, ry0, rot0) =
             geometry.bounding_center_and_radii_in_frame(frame_w, frame_h);
         let ticks_to_sec = |t: i64| -> f64 {
-            ((t - clip_in_ticks) as f64 / (ADOBE_TICKS_PER_SECOND as f64 * speed_factor.max(1e-4)))
-                .max(0.0)
+            ((t.saturating_sub(clip_in_ticks)) as f64
+                / (ADOBE_TICKS_PER_SECOND as f64 * speed_factor.max(1e-4)))
+            .max(0.0)
         };
 
         // Merge tracked 3×3 matrices (Param 6) and any manual transform keyframes (Params 9/10/12/26/27)
@@ -1051,8 +1057,9 @@ pub fn build_aemask2_subcomponent(
 
     let sec_to_ticks = |sec: f64| -> i64 {
         let sec = finite_or(sec, 0.0);
-        clip_in_ticks
-            + (sec * speed_factor.max(1e-4) * ADOBE_TICKS_PER_SECOND as f64).round() as i64
+        clip_in_ticks.saturating_add(
+            (sec * speed_factor.max(1e-4) * ADOBE_TICKS_PER_SECOND as f64).round() as i64,
+        )
     };
 
     let has_homographies = mask.keyframes.iter().any(|k| k.homography.is_some());

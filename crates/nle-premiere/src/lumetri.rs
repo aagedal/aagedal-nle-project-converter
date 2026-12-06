@@ -727,8 +727,16 @@ fn parse_earliest_keyframe_scalar(raw: &str) -> Option<f64> {
     let mut best: Option<(i64, f64)> = None;
     for seg in raw.split(';').map(str::trim).filter(|s| !s.is_empty()) {
         let mut parts = seg.split(',');
-        let tick = parts.next()?.trim().parse::<i64>().ok()?;
-        let val = parts.next()?.trim().parse::<f64>().ok().filter(|v| v.is_finite())?;
+        let Some(tick) = parts.next().and_then(|s| s.trim().parse::<i64>().ok()) else {
+            continue;
+        };
+        let Some(val) = parts
+            .next()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+        else {
+            continue;
+        };
         if best.is_none_or(|(bt, _)| tick < bt) {
             best = Some((tick, val));
         }
@@ -740,8 +748,12 @@ fn parse_earliest_keyframe_bool(raw: &str) -> Option<bool> {
     let mut best: Option<(i64, bool)> = None;
     for seg in raw.split(';').map(str::trim).filter(|s| !s.is_empty()) {
         let mut parts = seg.split(',');
-        let tick = parts.next()?.trim().parse::<i64>().ok()?;
-        let part = parts.next()?.trim();
+        let Some(tick) = parts.next().and_then(|s| s.trim().parse::<i64>().ok()) else {
+            continue;
+        };
+        let Some(part) = parts.next().map(str::trim) else {
+            continue;
+        };
         let val = if part.eq_ignore_ascii_case("true") {
             true
         } else if part.eq_ignore_ascii_case("false") {

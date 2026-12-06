@@ -62,21 +62,35 @@ pub fn read_fcpbundle_file(path: &Path) -> NleResult<Project> {
     let mut container_seq_order: Vec<String> = Vec::new();
     let mut bins: Vec<ProjectBin> = Vec::new();
     let mut sequences: Vec<Sequence> = Vec::new();
+    if !nle_core::local_media_probe_allowed(path) {
+        return Err(NleError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("Path '{}' is outside allowed media roots", path.display()),
+        )));
+    }
+    let canon_bundle_root = fs::canonicalize(path)?;
+    let within_bundle = |p: &Path| -> bool {
+        fs::canonicalize(p).is_ok_and(|cp| cp.starts_with(&canon_bundle_root))
+    };
+
     let mut primary_color_space: Option<String> = None;
-    let role_map = read_library_role_map(path);
+    let role_map = read_library_role_map(path, &canon_bundle_root);
 
     // Discover Event folders inside the .fcpbundle (directories containing `CurrentVersion.fcpevent`,
     // skipping internal `__Trash`, `__Temp`, `.fcpcache`, `Motion Templates.localized`, etc.)
     let mut event_dirs: Vec<PathBuf> = fs::read_dir(path)?
         .filter_map(|e| e.ok().map(|de| de.path()))
         .filter(|p| {
+            let db_path = p.join("CurrentVersion.fcpevent");
             p.is_dir()
                 && !p
                     .file_name()
                     .and_then(|s| s.to_str())
                     .map(|n| n.starts_with('.') || n.starts_with("__") || n.ends_with(".localized"))
                     .unwrap_or(true)
-                && p.join("CurrentVersion.fcpevent").is_file()
+                && db_path.is_file()
+                && within_bundle(p)
+                && within_bundle(&db_path)
         })
         .collect();
     event_dirs.sort();
@@ -139,6 +153,7 @@ pub fn read_fcpbundle_file(path: &Path) -> NleResult<Project> {
         let mut project_dirs: Vec<PathBuf> = fs::read_dir(event_dir)?
             .filter_map(|e| e.ok().map(|de| de.path()))
             .filter(|p| {
+                let db_path = p.join("CurrentVersion.fcpevent");
                 p.is_dir()
                     && !p
                         .file_name()
@@ -156,7 +171,9 @@ pub fn read_fcpbundle_file(path: &Path) -> NleResult<Project> {
                                 )
                         })
                         .unwrap_or(true)
-                    && p.join("CurrentVersion.fcpevent").is_file()
+                    && db_path.is_file()
+                    && within_bundle(p)
+                    && within_bundle(&db_path)
             })
             .collect();
         project_dirs.sort();
@@ -1371,10 +1388,13 @@ fn index_original_media_stems(event_dir: &Path) -> HashMap<String, String> {
 /// Parse `FFLibrary.roleSetData` inside `<bundle>/CurrentVersion.flexolibrary` into a
 /// `roleUID -> canonical FCP role string` map (e.g. `"music.music-1"`, `"effects.effects-1"`,
 /// `"dialogue.dialogue-2"`, `"Custom Sound Role"`).
-fn read_library_role_map(bundle_path: &Path) -> HashMap<String, String> {
+fn read_library_role_map(bundle_path: &Path, canon_bundle_root: &Path) -> HashMap<String, String> {
     let mut map = HashMap::new();
     let lib_db_path = bundle_path.join("CurrentVersion.flexolibrary");
     if !lib_db_path.is_file() {
+        return map;
+    }
+    if !fs::canonicalize(&lib_db_path).is_ok_and(|cp| cp.starts_with(canon_bundle_root)) {
         return map;
     }
     let Ok(graph) = EventGraph::load(&lib_db_path) else {
@@ -1660,11 +1680,13 @@ fn walk_bundle_spine_items(
                     .to_frames(builder.seq_fps)
                     .max(0);
                 let (tr_start, tr_end, alignment) = match (has_prev, has_next) {
-                    (false, true) => (cut_frame, cut_frame + dur_frames, "start"),
-                    (true, false) => ((cut_frame - dur_frames).max(0), cut_frame, "end"),
+                    (false, true) => (cut_frame, cut_frame.saturating_add(dur_frames), "start"),
+                    (true, false) => (cut_frame.saturating_sub(dur_frames).max(0), cut_frame, "end"),
                     _ => {
-                        let s = (cut_frame - (dur_frames + 1) / 2).max(0);
-                        (s, s + dur_frames, "center")
+                        let s = cut_frame
+                            .saturating_sub(dur_frames.saturating_add(1) / 2)
+                            .max(0);
+                        (s, s.saturating_add(dur_frames), "center")
                     }
                 };
                 // In FCP CoreData, a head overlap transition (`has_prev == false && has_next == true`
@@ -1677,7 +1699,7 @@ fn walk_bundle_spine_items(
                     .and_then(PlistValue::as_i64)
                     .unwrap_or(0);
                 if !has_prev && has_next && overlap_type == 1 {
-                    let half_frames = (dur_frames + 1) / 2;
+                    let half_frames = dur_frames.saturating_add(1) / 2;
                     pending_head_expand_for_next =
                         Some(FcpTime::from_frames(half_frames, builder.seq_fps));
                 }
@@ -1707,7 +1729,7 @@ fn walk_bundle_spine_items(
                         name,
                         effect_id,
                         start_frame: tr_start,
-                        end_frame: tr_end.max(tr_start + 1),
+                        end_frame: tr_end.max(tr_start.saturating_add(1)),
                         alignment: alignment.to_string(),
                         ..Default::default()
                     })
@@ -1716,7 +1738,7 @@ fn walk_bundle_spine_items(
                         name: fallback_name.clone(),
                         effect_id: fallback_name,
                         start_frame: tr_start,
-                        end_frame: tr_end.max(tr_start + 1),
+                        end_frame: tr_end.max(tr_start.saturating_add(1)),
                         alignment: alignment.to_string(),
                         ..Default::default()
                     })
@@ -1739,7 +1761,7 @@ fn walk_bundle_spine_items(
                         name,
                         effect_id,
                         start_frame: tr_start,
-                        end_frame: tr_end.max(tr_start + 1),
+                        end_frame: tr_end.max(tr_start.saturating_add(1)),
                         alignment: alignment.to_string(),
                         ..Default::default()
                     }
@@ -1897,7 +1919,7 @@ fn parse_bundle_item(
             let start_frame = (timeline_offset - tb.tc_start).to_frames(tb.seq_fps).max(0);
             let end_frame = (timeline_offset + clipped_dur - tb.tc_start)
                 .to_frames(tb.seq_fps)
-                .max(start_frame + 1);
+                .max(start_frame.saturating_add(1));
             let fallback_text = pl
                 .get("displayName")
                 .and_then(PlistValue::as_str)
@@ -1934,8 +1956,8 @@ fn parse_bundle_item(
             let start_frame = (timeline_offset - tb.tc_start).to_frames(tb.seq_fps).max(0);
             let end_frame = (timeline_offset + clipped_dur - tb.tc_start)
                 .to_frames(tb.seq_fps)
-                .max(start_frame + 1);
-            let dur_frames = (end_frame - start_frame).max(1);
+                .max(start_frame.saturating_add(1));
+            let dur_frames = end_frame.saturating_sub(start_frame).max(1);
             let display_name = pl
                 .get("displayName")
                 .and_then(PlistValue::as_str)
@@ -2219,13 +2241,14 @@ fn parse_bundle_item(
             let start_frame = (timeline_offset - tb.tc_start).to_frames(tb.seq_fps).max(0);
             let end_frame = (timeline_offset + clipped_dur - tb.tc_start)
                 .to_frames(tb.seq_fps)
-                .max(start_frame + 1);
+                .max(start_frame.saturating_add(1));
 
-            let (mut vp_w, mut vp_h, mut vp_fps) = pl
+            let clip_vp = pl
                 .get("videoProps")
                 .and_then(parse_video_props)
-                .map(|(w, h, f, _)| (w, h, f))
-                .unwrap_or((tb.seq_width, tb.seq_height, tb.seq_fps));
+                .map(|(w, h, f, _)| (w, h, f));
+            let (mut vp_w, mut vp_h, mut vp_fps) =
+                clip_vp.unwrap_or((tb.seq_width, tb.seq_height, tb.seq_fps));
 
             let contained = graph.named_child_items(pk, "containedItems");
 
@@ -2673,7 +2696,7 @@ fn parse_bundle_item(
             stacks.extend(graph.named_child_items(pk, "audioEffects"));
             stacks.extend(extra_effect_stacks);
 
-            let (motion, opacity, blend_mode, volume_db, effects, lumetri_effects) =
+            let (mut motion, opacity, blend_mode, volume_db, effects, lumetri_effects) =
                 extract_bundle_effects(
                     graph,
                     &stacks,
@@ -2727,6 +2750,17 @@ fn parse_bundle_item(
                     container_fps,
                     &retiming,
                 );
+                let rel_speed_kfs =
+                    offset_bundle_speed_keyframes(&retiming.speed_keyframes, tc_base);
+                let conform_mode = extract_bundle_spatial_conform_mode(pl);
+                apply_bundle_spatial_conform(
+                    &mut motion,
+                    conform_mode,
+                    target_seq.width,
+                    target_seq.height,
+                    tb.seq_width,
+                    tb.seq_height,
+                );
                 let emit_video = has_video_comp || !target_seq.video_tracks.is_empty();
                 let emit_audio =
                     has_audio_comp || target_seq.audio_tracks.iter().any(|t| !t.clips.is_empty());
@@ -2761,7 +2795,7 @@ fn parse_bundle_item(
                             source_height: target_seq.height,
                             speed_percent: retiming.speed_percent,
                             reversed: retiming.reversed,
-                            speed_keyframes: retiming.speed_keyframes.clone(),
+                            speed_keyframes: rel_speed_kfs.clone(),
                             retime_interpolation: retiming.retime_interpolation,
                             maintain_audio_pitch: retiming.maintain_audio_pitch,
                             enabled: clip_enabled,
@@ -2816,7 +2850,7 @@ fn parse_bundle_item(
                             source_height: target_seq.height,
                             speed_percent: retiming.speed_percent,
                             reversed: retiming.reversed,
-                            speed_keyframes: retiming.speed_keyframes,
+                            speed_keyframes: rel_speed_kfs,
                             retime_interpolation: retiming.retime_interpolation,
                             maintain_audio_pitch: retiming.maintain_audio_pitch,
                             enabled: clip_enabled,
@@ -2863,9 +2897,13 @@ fn parse_bundle_item(
                 .and_then(|id| assets_by_id.get(id));
 
             let (media_id, media_path, media_kind, asset_start, audio_ch) = if let Some(a) = asset {
-                if vp_w == 0 || vp_h == 0 {
+                if clip_vp.is_none() && a.width > 0 && a.height > 0 {
                     vp_w = a.width;
                     vp_h = a.height;
+                    if a.fps.num > 0 && a.fps.den > 0 {
+                        vp_fps = a.fps;
+                    }
+                } else if clip_vp.is_none() && a.fps.num > 0 && a.fps.den > 0 {
                     vp_fps = a.fps;
                 }
                 (
@@ -2946,6 +2984,17 @@ fn parse_bundle_item(
                 vp_fps,
                 &retiming,
             );
+            let rel_speed_kfs =
+                offset_bundle_speed_keyframes(&retiming.speed_keyframes, asset_start);
+            let conform_mode = extract_bundle_spatial_conform_mode(pl);
+            apply_bundle_spatial_conform(
+                &mut motion,
+                conform_mode,
+                vp_w,
+                vp_h,
+                tb.seq_width,
+                tb.seq_height,
+            );
 
             let emit_video = has_video_comp || (!has_audio_comp && media_kind != MediaKind::Audio);
             let emit_audio = has_audio_comp || asset.map(|a| a.has_audio).unwrap_or(false);
@@ -2999,7 +3048,7 @@ fn parse_bundle_item(
                         source_height: vp_h,
                         speed_percent: eff_speed_percent,
                         reversed: retiming.reversed,
-                        speed_keyframes: retiming.speed_keyframes.clone(),
+                        speed_keyframes: rel_speed_kfs.clone(),
                         retime_interpolation: retiming.retime_interpolation,
                         maintain_audio_pitch: retiming.maintain_audio_pitch,
                         enabled: clip_enabled,
@@ -3172,7 +3221,7 @@ fn parse_bundle_item(
                                 source_height: vp_h,
                                 speed_percent: eff_speed_percent,
                                 reversed: retiming.reversed,
-                                speed_keyframes: retiming.speed_keyframes.clone(),
+                                speed_keyframes: rel_speed_kfs.clone(),
                                 retime_interpolation: retiming.retime_interpolation,
                                 maintain_audio_pitch: retiming.maintain_audio_pitch,
                                 enabled: clip_enabled && comp.enabled,
@@ -3268,7 +3317,7 @@ fn parse_bundle_item(
                             source_height: vp_h,
                             speed_percent: eff_speed_percent,
                             reversed: retiming.reversed,
-                            speed_keyframes: retiming.speed_keyframes,
+                            speed_keyframes: rel_speed_kfs,
                             retime_interpolation: retiming.retime_interpolation,
                             maintain_audio_pitch: retiming.maintain_audio_pitch,
                             enabled: clip_enabled,
@@ -3416,7 +3465,7 @@ fn emit_bundle_multicam_clip(
     let start_frame = (timeline_offset - tb.tc_start).to_frames(tb.seq_fps).max(0);
     let end_frame = (timeline_offset + clipped_dur - tb.tc_start)
         .to_frames(tb.seq_fps)
-        .max(start_frame + 1);
+        .max(start_frame.saturating_add(1));
 
     let mut stacks = graph.named_child_items(owner_pk, "videoEffects");
     stacks.extend(collect_angle_video_effect_stacks(
@@ -3433,14 +3482,15 @@ fn emit_bundle_multicam_clip(
     }
     stacks.extend(graph.named_child_items(owner_pk, "audioEffects"));
     stacks.extend(graph.named_child_items(mc_comp_pk, "effectStack"));
-    let (motion, opacity, blend_mode, volume_db, effects, lumetri_effects) = extract_bundle_effects(
-        graph,
-        &stacks,
-        tb.seq_width,
-        tb.seq_height,
-        clipped_start.as_seconds(),
-        next_id,
-    );
+    let (mut motion, opacity, blend_mode, volume_db, effects, lumetri_effects) =
+        extract_bundle_effects(
+            graph,
+            &stacks,
+            tb.seq_width,
+            tb.seq_height,
+            clipped_start.as_seconds(),
+            next_id,
+        );
     let (fade_in_frames, fade_out_frames) = extract_bundle_fades(owner_pl, tb.seq_fps);
 
     let clip_enabled = !owner_pl
@@ -3450,6 +3500,16 @@ fn emit_bundle_multicam_clip(
     let retiming = extract_bundle_retiming(graph, owner_pk, owner_pl, clipped_start, clipped_dur);
     let (src_in_frame, src_out_frame) =
         resolve_bundle_source_frames(clipped_start, clipped_dur, mc_tc_base, mc_fps, &retiming);
+    let rel_speed_kfs = offset_bundle_speed_keyframes(&retiming.speed_keyframes, mc_tc_base);
+    let conform_mode = extract_bundle_spatial_conform_mode(owner_pl);
+    apply_bundle_spatial_conform(
+        &mut motion,
+        conform_mode,
+        mc_w,
+        mc_h,
+        tb.seq_width,
+        tb.seq_height,
+    );
     let mut clip_markers = Vec::new();
     extract_bundle_markers(
         graph,
@@ -3501,7 +3561,7 @@ fn emit_bundle_multicam_clip(
                 source_height: mc_h,
                 speed_percent: retiming.speed_percent,
                 reversed: retiming.reversed,
-                speed_keyframes: retiming.speed_keyframes.clone(),
+                speed_keyframes: rel_speed_kfs.clone(),
                 retime_interpolation: retiming.retime_interpolation,
                 maintain_audio_pitch: retiming.maintain_audio_pitch,
                 enabled: clip_enabled,
@@ -3560,7 +3620,7 @@ fn emit_bundle_multicam_clip(
                     source_height: mc_h,
                     speed_percent: retiming.speed_percent,
                     reversed: retiming.reversed,
-                    speed_keyframes: retiming.speed_keyframes.clone(),
+                    speed_keyframes: rel_speed_kfs.clone(),
                     retime_interpolation: retiming.retime_interpolation,
                     maintain_audio_pitch: retiming.maintain_audio_pitch,
                     enabled: clip_enabled,
@@ -3894,18 +3954,98 @@ fn resolve_bundle_source_frames(
     let asset_start_sec = asset_start.as_seconds();
     if let Some(hold_sec) = retiming.freeze_hold_sec {
         let h = ((hold_sec - asset_start_sec).max(0.0) * fps_f).round() as i64;
-        return (h, h + 1);
+        return (h, h.saturating_add(1));
     }
     if let Some((s_min, s_max)) = retiming.source_range_sec {
         let s_in = ((s_min - asset_start_sec).max(0.0) * fps_f).round() as i64;
-        let s_out = (((s_max - asset_start_sec).max(0.0) * fps_f).round() as i64).max(s_in + 1);
+        let s_out = (((s_max - asset_start_sec).max(0.0) * fps_f).round() as i64)
+            .max(s_in.saturating_add(1));
         return (s_in, s_out);
     }
     let src_in = (clipped_start - asset_start).to_frames(fps).max(0);
     let src_out = ((clipped_start + clipped_dur) - asset_start)
         .to_frames(fps)
-        .max(src_in + 1);
+        .max(src_in.saturating_add(1));
     (src_in, src_out)
+}
+
+fn offset_bundle_speed_keyframes(kfs: &[SpeedKeyframe], base_start: FcpTime) -> Vec<SpeedKeyframe> {
+    if kfs.is_empty() {
+        return Vec::new();
+    }
+    let base_sec = base_start.as_seconds();
+    kfs.iter()
+        .map(|kf| SpeedKeyframe {
+            timeline_sec: kf.timeline_sec,
+            source_sec: (kf.source_sec - base_sec).max(0.0),
+            ease_in_sec: kf.ease_in_sec,
+            ease_out_sec: kf.ease_out_sec,
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BundleSpatialConform {
+    Fit,
+    Fill,
+    None,
+}
+
+fn extract_bundle_spatial_conform_mode(pl: &PlistValue) -> BundleSpatialConform {
+    if let Some(v) = pl.get("spatialConformType").and_then(PlistValue::as_i64) {
+        return match v {
+            1 => BundleSpatialConform::Fill,
+            2 => BundleSpatialConform::None,
+            _ => BundleSpatialConform::Fit,
+        };
+    }
+    if let Some(s) = pl.get("spatialConformType").and_then(PlistValue::as_str) {
+        return match s.trim().to_ascii_lowercase().as_str() {
+            "fill" => BundleSpatialConform::Fill,
+            "none" => BundleSpatialConform::None,
+            _ => BundleSpatialConform::Fit,
+        };
+    }
+    BundleSpatialConform::Fit
+}
+
+fn apply_bundle_spatial_conform(
+    motion: &mut MotionTransform,
+    mode: BundleSpatialConform,
+    src_w: u32,
+    src_h: u32,
+    seq_w: u32,
+    seq_h: u32,
+) {
+    if mode == BundleSpatialConform::None
+        || src_w == 0
+        || src_h == 0
+        || seq_w == 0
+        || seq_h == 0
+        || (src_w == seq_w && src_h == seq_h)
+    {
+        return;
+    }
+    let rx = seq_w as f64 / src_w as f64;
+    let ry = seq_h as f64 / src_h as f64;
+    let factor = match mode {
+        BundleSpatialConform::Fit => rx.min(ry),
+        BundleSpatialConform::Fill => rx.max(ry),
+        BundleSpatialConform::None => 1.0,
+    };
+    if !factor.is_finite() || factor <= 1e-6 || (factor - 1.0).abs() <= 1e-6 {
+        return;
+    }
+    motion.scale *= factor;
+    if let Some(sy) = motion.scale_y.as_mut() {
+        *sy *= factor;
+    }
+    for kf in &mut motion.scale_keyframes {
+        kf.value *= factor;
+    }
+    for kf in &mut motion.scale_y_keyframes {
+        kf.value *= factor;
+    }
 }
 
 /// Parse Final Cut Pro OZML `FFRetimingVideoEffect` (`FFRetime`) / `FFRetimingAudioEffect`
@@ -8112,5 +8252,45 @@ mod tests {
         let sc2 = parse_ozml_solid_color(ozml_vec).expect("parse vector OZML solid color");
         assert_eq!(sc2.color_rgb, [0, 255, 128]);
         assert!((sc2.alpha - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn fcpbundle_enforces_sandbox_and_normalizes_4k_fit_scale_and_speed_kf_offset() {
+        let dir = std::env::temp_dir().join(format!(
+            "nle_fcpbundle_sandbox_fit_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let allowed = dir.join("allowed");
+        let outside = dir.join("outside");
+        fs::create_dir_all(&allowed).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let outside_bundle = outside.join("Secret.fcpbundle");
+        let outside_ev = outside_bundle.join("Event1");
+        fs::create_dir_all(&outside_ev).unwrap();
+        MockFcpEventDb::new().write_to(&outside_ev.join("CurrentVersion.fcpevent"));
+
+        // 1. Sandbox allowlist blocks reading .fcpbundle outside allowed roots
+        let err = nle_core::with_local_media_probe_roots(vec![allowed.clone()], || {
+            read_fcpbundle_file(&outside_bundle)
+        });
+        assert!(err.is_err(), "sandbox must block .fcpbundle outside allowed roots");
+
+        // 2. Spatial conform scales 4K clip into 1080p at 50% and speed_keyframes subtract asset start TC
+        let mut m = MotionTransform::default();
+        apply_bundle_spatial_conform(&mut m, BundleSpatialConform::Fit, 3840, 2160, 1920, 1080);
+        assert!((m.scale - 50.0).abs() < 1e-4);
+
+        let kfs = vec![SpeedKeyframe {
+            timeline_sec: 0.0,
+            source_sec: 3605.0,
+            ease_in_sec: 0.0,
+            ease_out_sec: 0.0,
+        }];
+        let rel = offset_bundle_speed_keyframes(&kfs, FcpTime::new(3600, 1));
+        assert!((rel[0].source_sec - 5.0).abs() < 1e-4);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

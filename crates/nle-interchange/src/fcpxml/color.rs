@@ -832,7 +832,11 @@ fn parse_ns_pointval(s: &str) -> Option<(f64, f64)> {
 }
 
 fn extract_pae_curve_points(plist: &PlistValue) -> (Vec<(f64, f64)>, f64) {
-    let offset = plist.get("offset").and_then(PlistValue::as_f64).unwrap_or(0.0);
+    let offset = plist
+        .get("offset")
+        .and_then(PlistValue::as_f64)
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
     let mut pts = Vec::new();
     if let Some(arr) = plist.get("points").and_then(PlistValue::as_array) {
         for item in arr {
@@ -1343,13 +1347,23 @@ pub fn invert_masks_for_outside_grade(masks: &[MaskLayer]) -> Vec<MaskLayer> {
         return out;
     }
     for (i, m) in out.iter_mut().enumerate() {
-        m.inverted = !m.inverted;
-        if i > 0 {
-            m.blend_mode = match m.blend_mode {
-                nle_core::MaskBlendMode::Add => nle_core::MaskBlendMode::Intersect,
-                nle_core::MaskBlendMode::Intersect => nle_core::MaskBlendMode::Add,
-                nle_core::MaskBlendMode::Subtract => nle_core::MaskBlendMode::Add,
-            };
+        if i == 0 {
+            m.inverted = !m.inverted;
+        } else {
+            match m.blend_mode {
+                nle_core::MaskBlendMode::Add => {
+                    m.inverted = !m.inverted;
+                    m.blend_mode = nle_core::MaskBlendMode::Intersect;
+                }
+                nle_core::MaskBlendMode::Intersect => {
+                    m.inverted = !m.inverted;
+                    m.blend_mode = nle_core::MaskBlendMode::Add;
+                }
+                nle_core::MaskBlendMode::Subtract => {
+                    // ¬(A ∩ ¬B) = (¬A) ∪ B — keep `m.inverted` unchanged.
+                    m.blend_mode = nle_core::MaskBlendMode::Add;
+                }
+            }
         }
     }
     out

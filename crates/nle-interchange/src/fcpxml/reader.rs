@@ -1148,7 +1148,7 @@ impl ParseContext {
         let start_frame = (timeline_offset - tb.tc_start).to_frames(tb.seq_fps).max(0);
         let end_frame = (timeline_offset + dur_time - tb.tc_start)
             .to_frames(tb.seq_fps)
-            .max(start_frame + 1);
+            .max(start_frame.saturating_add(1));
 
         let clip_name = node
             .attribute("name")
@@ -1391,7 +1391,13 @@ impl ParseContext {
 
                     let comp_tl_offset_sec = timeline_offset.as_seconds()
                         + (comp_start_conf_sec - local_start_conf_sec) / retime_speed;
-                    let comp_tl_dur_sec = (comp_dur_conf_sec / retime_speed).max(0.0);
+                    // When `<timeMap>` is present, `<asset-clip duration>` / `audioDuration` /
+                    // `<audio-channel-source duration>` are already post-retime timeline seconds.
+                    let comp_tl_dur_sec = if has_time_map {
+                        comp_dur_conf_sec.max(0.0)
+                    } else {
+                        (comp_dur_conf_sec / retime_speed).max(0.0)
+                    };
                     let comp_start_frame = ((comp_tl_offset_sec - tb.tc_start.as_seconds())
                         * tb.seq_fps.as_f64())
                     .round()
@@ -1400,7 +1406,7 @@ impl ParseContext {
                         - tb.tc_start.as_seconds())
                         * tb.seq_fps.as_f64())
                     .round()
-                    .max((comp_start_frame + 1) as f64)
+                    .max(comp_start_frame.saturating_add(1) as f64)
                         as i64;
 
                     let comp_unconf_start = FcpTime::new(
@@ -1529,7 +1535,11 @@ impl ParseContext {
             } else {
                 let a_tl_offset_sec = timeline_offset.as_seconds()
                     + (audio_env_start_conf_sec - local_start_conf_sec) / retime_speed;
-                let a_tl_dur_sec = (audio_env_dur_sec / retime_speed).max(0.0);
+                let a_tl_dur_sec = if has_time_map {
+                    audio_env_dur_sec.max(0.0)
+                } else {
+                    (audio_env_dur_sec / retime_speed).max(0.0)
+                };
                 let a_start_frame = if audio_env_start == local_start {
                     start_frame
                 } else {
@@ -1543,7 +1553,7 @@ impl ParseContext {
                     ((a_tl_offset_sec + a_tl_dur_sec - tb.tc_start.as_seconds())
                         * tb.seq_fps.as_f64())
                     .round()
-                    .max((a_start_frame + 1) as f64) as i64
+                    .max(a_start_frame.saturating_add(1) as f64) as i64
                 };
                 let (a_src_in, a_src_out) =
                     if audio_env_start == local_start && audio_env_dur == dur_time {
@@ -1956,7 +1966,7 @@ impl ParseContext {
         let start_frame = (eff_tl_offset - tb.tc_start).to_frames(tb.seq_fps).max(0);
         let end_frame = (eff_tl_offset + eff_dur - tb.tc_start)
             .to_frames(tb.seq_fps)
-            .max(start_frame + 1);
+            .max(start_frame.saturating_add(1));
 
         let clip_name = node
             .attribute("name")
@@ -2285,7 +2295,7 @@ impl ParseContext {
         let start_frame = (timeline_offset - tb.tc_start).to_frames(tb.seq_fps).max(0);
         let end_frame = (timeline_offset + dur_time - tb.tc_start)
             .to_frames(tb.seq_fps)
-            .max(start_frame + 1);
+            .max(start_frame.saturating_add(1));
         let clip_name = node
             .attribute("name")
             .filter(|s| !s.trim().is_empty())
@@ -2466,7 +2476,7 @@ impl ParseContext {
         let start_frame = (timeline_offset - tb.tc_start).to_frames(tb.seq_fps).max(0);
         let end_frame = (timeline_offset + dur_time - tb.tc_start)
             .to_frames(tb.seq_fps)
-            .max(start_frame + 1);
+            .max(start_frame.saturating_add(1));
         let clip_name = node
             .attribute("name")
             .filter(|s| !s.trim().is_empty())
@@ -2741,7 +2751,7 @@ impl ParseContext {
                     media_kind: MediaKind::Video,
                     source_kind: ClipSourceKind::AdjustmentLayer,
                     start_frame,
-                    end_frame: start_frame + dur_frames,
+                    end_frame: start_frame.saturating_add(dur_frames),
                     source_in_frame: 0,
                     source_out_frame: dur_frames,
                     source_fps: tb.seq_fps,
@@ -2778,7 +2788,7 @@ impl ParseContext {
                     media_kind: MediaKind::Video,
                     source_kind: ClipSourceKind::Title,
                     start_frame,
-                    end_frame: start_frame + dur_frames,
+                    end_frame: start_frame.saturating_add(dur_frames),
                     source_in_frame: 0,
                     source_out_frame: dur_frames,
                     source_fps: tb.seq_fps,
@@ -2839,7 +2849,7 @@ impl ParseContext {
         let cue = SubtitleCue {
             id: self.alloc_id("cap"),
             start_frame,
-            end_frame: start_frame + dur_frames,
+            end_frame: start_frame.saturating_add(dur_frames),
             text,
             enabled,
             style_override: None,
@@ -2873,7 +2883,7 @@ impl ParseContext {
         let start_frame = (offset - tb.tc_start).to_frames(tb.seq_fps).max(0);
         let end_frame = (offset + dur - tb.tc_start)
             .to_frames(tb.seq_fps)
-            .max(start_frame + 1);
+            .max(start_frame.saturating_add(1));
 
         let tr_name = node
             .attribute("name")
@@ -4068,7 +4078,7 @@ fn parse_retiming_and_source_range(
     let default_in = (local_start - asset_start).to_frames(src_fps).max(0);
     let default_out = ((local_start + dur_time) - asset_start)
         .to_frames(src_fps)
-        .max(default_in + 1);
+        .max(default_in.saturating_add(1));
 
     let Some(tmap) = node
         .children()

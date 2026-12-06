@@ -907,4 +907,161 @@ mod tests {
             "tail transition ending before 1-frame gap must be emitted right after Clip A, not orphaned after Clip B"
         );
     }
+
+    #[test]
+    fn fcp7xml_preserves_44100_rate_generator_clip_fps_kfs_zero_tr_and_localhost_url() {
+        // 1. Reader: 44100Hz sample rate preserved & generatoritem filter keyframes decoded in clip_fps
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<xmeml version="4">
+  <sequence id="seq-1">
+    <name>Fcp7Fixes</name>
+    <duration>100</duration>
+    <rate><timebase>25</timebase><ntsc>FALSE</ntsc></rate>
+    <media>
+      <video>
+        <format><samplecharacteristics><width>1920</width><height>1080</height></samplecharacteristics></format>
+        <track>
+          <generatoritem id="g1">
+            <name>Title50p</name>
+            <duration>200</duration>
+            <rate><timebase>50</timebase><ntsc>FALSE</ntsc></rate>
+            <start>0</start>
+            <end>200</end>
+            <in>50</in>
+            <out>250</out>
+            <effect><name>Text</name><effectid>Text</effectid><effectcategory>Text</effectcategory></effect>
+            <filter>
+              <enabled>TRUE</enabled>
+              <effect>
+                <name>Opacity</name>
+                <effectid>opacity</effectid>
+                <parameter>
+                  <parameterid>opacity</parameterid>
+                  <value>100</value>
+                  <keyframe><when>50</when><value>0</value></keyframe>
+                  <keyframe><when>100</when><value>100</value></keyframe>
+                </parameter>
+              </effect>
+            </filter>
+          </generatoritem>
+        </track>
+      </video>
+      <audio>
+        <track>
+          <clipitem id="a1">
+            <name>Music.wav</name>
+            <duration>100</duration>
+            <rate><timebase>25</timebase><ntsc>FALSE</ntsc></rate>
+            <start>0</start><end>100</end><in>0</in><out>100</out>
+            <file id="f1">
+              <name>Music.wav</name>
+              <pathurl>file://localhost/Volumes/Audio/Music.wav</pathurl>
+              <media>
+                <audio>
+                  <samplecharacteristics><samplerate>44100</samplerate></samplecharacteristics>
+                  <channelcount>2</channelcount>
+                </audio>
+              </media>
+            </file>
+          </clipitem>
+        </track>
+      </audio>
+    </media>
+  </sequence>
+</xmeml>"#;
+        let parsed = parse_fcp7_xml_str(xml, "Test").expect("parse fcp7");
+        assert_eq!(parsed.media_assets[0].audio_sample_rate, 44_100);
+        let gen_clip = &parsed.sequences[0].video_tracks[0].clips[0];
+        assert_eq!(gen_clip.opacity_keyframes.len(), 2);
+        // when=50 @ 50fps with raw_in=50 => t=0.0s; when=100 @ 50fps => t=1.0s (NOT 2.0s!)
+        assert!((gen_clip.opacity_keyframes[0].time_sec - 0.0).abs() < 1e-4);
+        assert!((gen_clip.opacity_keyframes[1].time_sec - 1.0).abs() < 1e-4);
+
+        // 2. Writer: zero-duration transition filtered & file://localhost URL not double-prefixed
+        let mut proj = Project {
+            name: "ZeroTrAndLocalhost".into(),
+            sequences: vec![Sequence {
+                id: "s1".into(),
+                name: "Main".into(),
+                kind: SequenceKind::Timeline,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 100,
+                start_tc_frame: 0,
+                mark_in: None,
+                mark_out: None,
+                video_tracks: vec![Track {
+                    index: 1,
+                    name: "V1".into(),
+                    kind: TrackKind::Video,
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 0,
+                    output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
+                    clips: vec![
+                        Clip {
+                            id: "c1".into(),
+                            name: "A".into(),
+                            media_path: "file://localhost/Volumes/SSD/A.mov".into(),
+                            start_frame: 0,
+                            end_frame: 50,
+                            source_in_frame: 0,
+                            source_out_frame: 50,
+                            source_fps: Rational::FPS_25,
+                            ..Default::default()
+                        },
+                        Clip {
+                            id: "c2".into(),
+                            name: "B".into(),
+                            media_path: "file://localhost/Volumes/SSD/B.mov".into(),
+                            start_frame: 50,
+                            end_frame: 100,
+                            source_in_frame: 0,
+                            source_out_frame: 50,
+                            source_fps: Rational::FPS_25,
+                            ..Default::default()
+                        },
+                    ],
+                    transitions: vec![Transition {
+                        name: "Zero".into(),
+                        effect_id: "Cross Dissolve".into(),
+                        start_frame: 50,
+                        end_frame: 50,
+                        alignment: "center".into(),
+                        parameters: BTreeMap::new(),
+                    }],
+                    markers: Vec::new(),
+                }],
+                audio_tracks: Vec::new(),
+                subtitle_tracks: Vec::new(),
+                audio_buses: Vec::new(),
+                markers: Vec::new(),
+                metadata: BTreeMap::new(),
+            }],
+            ..Default::default()
+        };
+        let out = std::env::temp_dir().join(format!(
+            "nle_fcp7_zero_tr_localhost_{}.xml",
+            std::process::id()
+        ));
+        write_fcp7_xml_file(&proj, &out, &ConversionOptions::default()).expect("write fcp7");
+        let written = std::fs::read_to_string(&out).unwrap();
+        let _ = std::fs::remove_file(&out);
+        assert!(
+            !written.contains("localhostlocalhost"),
+            "file://localhost URL must not be double-prefixed: {written}"
+        );
+        assert!(
+            !written.contains("<start>-1</start>"),
+            "zero-duration transition must not emit orphaned -1 clip start: {written}"
+        );
+        let _ = &mut proj;
+    }
 }

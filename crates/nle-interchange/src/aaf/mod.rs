@@ -718,4 +718,191 @@ mod tests {
         let pm = codec::PropertyMap::parse(&stream).expect("parse BE PropertyMap");
         assert_eq!(pm.get_auid(0x0101), Some(expected));
     }
+
+    #[test]
+    fn aaf_muxed_video_audio_without_media_asset_creates_audio_slot_and_nested_slot_id() {
+        let fps = Rational::FPS_25;
+        let nested = Sequence {
+            id: "nest-2v".into(),
+            name: "Nest2V".into(),
+            kind: SequenceKind::CompoundClip,
+            width: 1920,
+            height: 1080,
+            frame_rate: fps,
+            duration_frames: 50,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![
+                Track {
+                    index: 1,
+                    name: "V1".into(),
+                    kind: TrackKind::Video,
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 0,
+                    output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
+                    clips: vec![Clip {
+                        id: "nv1".into(),
+                        name: "Mux.mov".into(),
+                        media_path: "/Media/Mux.mov".into(),
+                        start_frame: 0,
+                        end_frame: 50,
+                        source_in_frame: 0,
+                        source_out_frame: 50,
+                        source_fps: fps,
+                        ..Default::default()
+                    }],
+                    transitions: Vec::new(),
+                    markers: Vec::new(),
+                },
+                Track {
+                    index: 2,
+                    name: "V2".into(),
+                    kind: TrackKind::Video,
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 0,
+                    output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
+                    clips: Vec::new(),
+                    transitions: Vec::new(),
+                    markers: Vec::new(),
+                },
+            ],
+            audio_tracks: vec![Track {
+                index: 1,
+                name: "A1".into(),
+                kind: TrackKind::Audio,
+                enabled: true,
+                locked: false,
+                muted: false,
+                solo: false,
+                audio_channels: 2,
+                output_bus_id: None,
+                extra_output_bus_ids: Vec::new(),
+                send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
+                clips: vec![Clip {
+                    id: "na1".into(),
+                    name: "Mux.mov".into(),
+                    media_path: "/Media/Mux.mov".into(),
+                    media_kind: MediaKind::Audio,
+                    start_frame: 0,
+                    end_frame: 50,
+                    source_in_frame: 0,
+                    source_out_frame: 50,
+                    source_fps: fps,
+                    audio_channel: 1,
+                    ..Default::default()
+                }],
+                transitions: Vec::new(),
+                markers: Vec::new(),
+            }],
+            subtitle_tracks: Vec::new(),
+            audio_buses: Vec::new(),
+            markers: Vec::new(),
+            metadata: BTreeMap::new(),
+        };
+        let main = Sequence {
+            id: "main".into(),
+            name: "Main".into(),
+            kind: SequenceKind::Timeline,
+            width: 1920,
+            height: 1080,
+            frame_rate: fps,
+            duration_frames: 50,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![Track {
+                index: 1,
+                name: "V1".into(),
+                kind: TrackKind::Video,
+                enabled: true,
+                locked: false,
+                muted: false,
+                solo: false,
+                audio_channels: 0,
+                output_bus_id: None,
+                extra_output_bus_ids: Vec::new(),
+                send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
+                clips: vec![Clip {
+                    id: "mv1".into(),
+                    name: "Nest2V".into(),
+                    media_id: "nest-2v".into(),
+                    source_kind: ClipSourceKind::CompoundClip,
+                    start_frame: 0,
+                    end_frame: 50,
+                    source_in_frame: 0,
+                    source_out_frame: 50,
+                    source_fps: fps,
+                    ..Default::default()
+                }],
+                transitions: Vec::new(),
+                markers: Vec::new(),
+            }],
+            audio_tracks: vec![Track {
+                index: 1,
+                name: "A1".into(),
+                kind: TrackKind::Audio,
+                enabled: true,
+                locked: false,
+                muted: false,
+                solo: false,
+                audio_channels: 2,
+                output_bus_id: None,
+                extra_output_bus_ids: Vec::new(),
+                send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
+                clips: vec![Clip {
+                    id: "ma1".into(),
+                    name: "Nest2V".into(),
+                    media_id: "nest-2v".into(),
+                    media_kind: MediaKind::Audio,
+                    source_kind: ClipSourceKind::CompoundClip,
+                    start_frame: 0,
+                    end_frame: 50,
+                    source_in_frame: 0,
+                    source_out_frame: 50,
+                    source_fps: fps,
+                    audio_channel: 1,
+                    ..Default::default()
+                }],
+                transitions: Vec::new(),
+                markers: Vec::new(),
+            }],
+            subtitle_tracks: Vec::new(),
+            audio_buses: Vec::new(),
+            markers: Vec::new(),
+            metadata: BTreeMap::new(),
+        };
+        let proj = Project {
+            name: "MuxNested".into(),
+            sequences: vec![nested, main],
+            ..Default::default()
+        };
+        let out = std::env::temp_dir().join(format!("nle_aaf_mux_nested_{}.aaf", std::process::id()));
+        write_aaf_file(&proj, &out, &ConversionOptions::default()).expect("write aaf");
+        let rt = read_aaf_file(&out).expect("read aaf");
+        let _ = std::fs::remove_file(&out);
+        let rt_nest = rt.sequences.iter().find(|s| s.name == "Nest2V").expect("Nest2V");
+        assert_eq!(rt_nest.audio_tracks[0].clips.len(), 1);
+        assert_eq!(rt_nest.audio_tracks[0].clips[0].media_path, "/Media/Mux.mov");
+    }
 }

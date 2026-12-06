@@ -292,8 +292,10 @@ fn render_single_edl_sequence(
                 None
             };
 
-            // Check if a dissolve bridges this clip and the NEXT clip at clip.end_frame
-            let outgoing_tr = if ci + 1 < clips.len() {
+            // Check if a dissolve bridges this clip and an ABUTTING NEXT clip at clip.end_frame
+            let outgoing_tr = if let Some(next_clip) = clips.get(ci + 1)
+                && (next_clip.start_frame - clip.end_frame).abs() <= 1
+            {
                 transitions.iter().copied().find(|tr| {
                     tr.start_frame <= clip.end_frame
                         && tr.end_frame >= clip.end_frame
@@ -342,18 +344,24 @@ fn render_single_edl_sequence(
             let mut src_in = asset_tc + clip.source_in_frame.max(0);
             let mut src_out = asset_tc + clip.source_out_frame.max(clip.source_in_frame);
 
+            let speed_scale = if !clip.speed_percent.is_finite() || clip.speed_percent.abs() < 0.01
+            {
+                0.0
+            } else {
+                clip.speed_percent.abs() / 100.0
+            };
             if let Some(tr) = incoming_tr {
                 // CMX 3600 dissolve incoming event starts at tr.start_frame (half transition earlier)
                 let shift = (rec_in - tr.start_frame).max(0);
                 rec_in = tr.start_frame;
-                let src_shift = ((shift as f64) * fps_ratio).round() as i64;
+                let src_shift = ((shift as f64) * fps_ratio * speed_scale).round() as i64;
                 src_in = (src_in - src_shift).max(0);
             }
             if let Some(tr) = outgoing_tr {
                 // Outgoing clip stops at tr.start_frame; dissolve carries through tr.end_frame
                 let trim = (rec_out - tr.start_frame).max(0);
                 rec_out = tr.start_frame.max(rec_in);
-                let src_trim = ((trim as f64) * fps_ratio).round() as i64;
+                let src_trim = ((trim as f64) * fps_ratio * speed_scale).round() as i64;
                 src_out = (src_out - src_trim).max(src_in);
             }
 
@@ -405,14 +413,21 @@ fn render_single_edl_sequence(
         }
     }
 
-    // Emit audio tracks (A1..A4)
-    for (ti, atrack) in seq.audio_tracks.iter().take(4).enumerate() {
+    // Emit audio tracks (CMX 3600 channels 1..=4: stereo on ch 1 uses `AA` occupying 1 & 2)
+    let mut next_ch = 1usize;
+    for atrack in &seq.audio_tracks {
+        if next_ch > 4 {
+            break;
+        }
         let mut clips: Vec<&Clip> = atrack.clips.iter().filter(|c| c.enabled).collect();
         clips.sort_by_key(|c| c.start_frame);
-        let track_code = if ti == 0 && atrack.audio_channels >= 2 {
+        let track_code = if next_ch == 1 && atrack.audio_channels >= 2 {
+            next_ch += 2;
             "AA".to_string()
         } else {
-            format!("A{}", ti + 1)
+            let code = format!("A{next_ch}");
+            next_ch += 1;
+            code
         };
         for clip in clips {
             let asset = assets_by_id

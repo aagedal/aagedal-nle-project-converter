@@ -128,8 +128,10 @@ pub fn parse_edl_str(raw: &str, default_name: &str) -> NleResult<Project> {
             continue;
         }
 
-        // Extended audio tracks line: e.g. `AUD  3  4`
-        if let Some(rest) = strip_prefix_ci(trimmed, "AUD ") {
+        // Extended audio tracks line: e.g. `AUD  3  4` or `AUD\t3\t4`
+        if let Some(rest) = strip_prefix_ci(trimmed, "AUD")
+            .filter(|r| r.starts_with(char::is_whitespace))
+        {
             if let Some(last) = raw_events.last_mut() {
                 for tok in rest.split_whitespace() {
                     if let Ok(ch) = tok.parse::<usize>()
@@ -138,6 +140,9 @@ pub fn parse_edl_str(raw: &str, default_name: &str) -> NleResult<Project> {
                     {
                         last.audio_track_indices.push(ch);
                     }
+                }
+                if !last.audio_track_indices.is_empty() {
+                    last.audio_channels = last.audio_channels.max(1);
                 }
             }
             continue;
@@ -295,8 +300,15 @@ pub fn parse_edl_str(raw: &str, default_name: &str) -> NleResult<Project> {
                     v_had_prev = true;
                     let target_end = if is_blank { tr_end_rel } else { cut_rel };
                     let delta = target_end.saturating_sub(prev_clip.end_frame).max(0);
+                    let prev_speed = if prev_clip.speed_percent.abs() < 0.01 {
+                        0.0
+                    } else {
+                        prev_clip.speed_percent.abs() / 100.0
+                    };
+                    let src_delta = ((delta as f64) * prev_speed).round() as i64;
                     prev_clip.end_frame = target_end;
-                    prev_clip.source_out_frame = prev_clip.source_out_frame.saturating_add(delta);
+                    prev_clip.source_out_frame =
+                        prev_clip.source_out_frame.saturating_add(src_delta);
                 }
                 had_prev_clip |= v_had_prev;
                 let alignment = if is_blank {
@@ -324,8 +336,15 @@ pub fn parse_edl_str(raw: &str, default_name: &str) -> NleResult<Project> {
                     a_had_prev = true;
                     let target_end = if is_blank { tr_end_rel } else { cut_rel };
                     let delta = target_end.saturating_sub(prev_clip.end_frame).max(0);
+                    let prev_speed = if prev_clip.speed_percent.abs() < 0.01 {
+                        0.0
+                    } else {
+                        prev_clip.speed_percent.abs() / 100.0
+                    };
+                    let src_delta = ((delta as f64) * prev_speed).round() as i64;
                     prev_clip.end_frame = target_end;
-                    prev_clip.source_out_frame = prev_clip.source_out_frame.saturating_add(delta);
+                    prev_clip.source_out_frame =
+                        prev_clip.source_out_frame.saturating_add(src_delta);
                 }
                 had_prev_clip |= a_had_prev;
                 let alignment = if is_blank {
@@ -358,25 +377,6 @@ pub fn parse_edl_str(raw: &str, default_name: &str) -> NleResult<Project> {
             .max(start_frame.saturating_add(1));
         let mut src_in = ev.src_in.max(0);
 
-        // If this event starts with a dissolve/wipe AFTER an outgoing clip (A->B), shift its start to
-        // the midpoint cut. For Fade-In from Black (`!had_prev_clip`), keep the clip starting at `tr_start_rel`.
-        if had_prev_clip && let Some((_, tr_dur)) = ev.transition {
-            let half = tr_dur / 2;
-            if start_frame.saturating_add(half) < end_frame {
-                start_frame = start_frame.saturating_add(half);
-                src_in = src_in.saturating_add(half);
-            }
-        }
-
-        let clip_name = ev
-            .to_clip_name
-            .as_deref()
-            .or(ev.from_clip_name.as_deref())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&ev.reel)
-            .to_string();
-        let media_path = ev.source_file.clone().unwrap_or_else(|| clip_name.clone());
-
         let (speed_percent, reversed) = if let Some(m2) = ev.m2_fps
             && m2.is_finite()
         {
@@ -389,6 +389,31 @@ pub fn parse_edl_str(raw: &str, default_name: &str) -> NleResult<Project> {
         } else {
             (100.0, false)
         };
+        let speed_scale = if speed_percent < 0.01 {
+            0.0
+        } else {
+            speed_percent / 100.0
+        };
+
+        // If this event starts with a dissolve/wipe AFTER an outgoing clip (A->B), shift its start to
+        // the midpoint cut. For Fade-In from Black (`!had_prev_clip`), keep the clip starting at `tr_start_rel`.
+        if had_prev_clip && let Some((_, tr_dur)) = ev.transition {
+            let half = tr_dur / 2;
+            if start_frame.saturating_add(half) < end_frame {
+                start_frame = start_frame.saturating_add(half);
+                let src_half = ((half as f64) * speed_scale).round() as i64;
+                src_in = src_in.saturating_add(src_half);
+            }
+        }
+
+        let clip_name = ev
+            .to_clip_name
+            .as_deref()
+            .or(ev.from_clip_name.as_deref())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&ev.reel)
+            .to_string();
+        let media_path = ev.source_file.clone().unwrap_or_else(|| clip_name.clone());
 
         let src_out = if speed_percent < 0.01 {
             src_in
@@ -423,8 +448,9 @@ pub fn parse_edl_str(raw: &str, default_name: &str) -> NleResult<Project> {
                 }
             }
             if !ev.audio_track_indices.is_empty() {
-                if a.audio_channels < ev.audio_channels {
-                    a.audio_channels = ev.audio_channels;
+                let eff_ch = ev.audio_channels.max(ev.audio_track_indices.len() as u32);
+                if a.audio_channels < eff_ch {
+                    a.audio_channels = eff_ch;
                 }
                 if a.audio_sample_rate == 0 {
                     a.audio_sample_rate = 48_000;
@@ -452,7 +478,7 @@ pub fn parse_edl_str(raw: &str, default_name: &str) -> NleResult<Project> {
                 source_tc_frame: 0,
                 source_tc_string: frames_to_timecode(0, seq_fps),
                 audio_channels: if !ev.audio_track_indices.is_empty() {
-                    ev.audio_channels
+                    ev.audio_channels.max(ev.audio_track_indices.len() as u32)
                 } else {
                     0
                 },

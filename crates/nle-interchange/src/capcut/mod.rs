@@ -557,4 +557,53 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn capcut_discover_excludes_removed_and_invisible_drafts_in_pass2() {
+        let root = std::env::temp_dir().join(format!(
+            "nle_capcut_hidden_removed_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let active_dir = root.join("ActiveProj");
+        let removed_dir = root.join("RemovedProj");
+        let hidden_dir = root.join("HiddenProj");
+        for d in [&active_dir, &removed_dir, &hidden_dir] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("draft_content.json"), r#"{"duration":1000000,"tracks":[]}"#)
+                .unwrap();
+        }
+        let meta = serde_json::json!({
+            "all_draft_store": [
+                {
+                    "draft_name": "Active",
+                    "draft_fold_path": active_dir.to_string_lossy(),
+                    "draft_is_invisible": false,
+                    "tm_draft_removed": 0
+                },
+                {
+                    "draft_name": "Removed",
+                    "draft_fold_path": removed_dir.to_string_lossy(),
+                    "draft_is_invisible": false,
+                    "tm_draft_removed": 1700000000u64
+                },
+                {
+                    "draft_name": "Hidden",
+                    "draft_fold_path": hidden_dir.to_string_lossy(),
+                    "draft_is_invisible": true,
+                    "tm_draft_removed": 0
+                }
+            ]
+        });
+        std::fs::write(
+            root.join("root_meta_info.json"),
+            serde_json::to_string(&meta).unwrap(),
+        )
+        .unwrap();
+
+        let found = discover_capcut_projects_in_root(&root);
+        assert_eq!(found.len(), 1, "removed and invisible drafts must not resurface in Pass 2");
+        assert_eq!(found[0].name, "Active");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

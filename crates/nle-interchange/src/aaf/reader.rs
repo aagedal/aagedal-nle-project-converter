@@ -876,9 +876,19 @@ impl<'a> AafBuildCtx<'a> {
                 }
 
                 // Follow MasterMob -> SourceMob -> EssenceDescriptor chain
+                let safe_fallback_fps = if slot_rate.num > 0
+                    && slot_rate.den > 0
+                    && slot_rate.as_f64() <= 240.0
+                {
+                    slot_rate
+                } else {
+                    seq_fps
+                };
                 let resolved = source_mob_id
                     .filter(|id| !is_zero_mob_id(id))
-                    .map(|id| self.resolve_source_chain(id, source_slot_id, track_kind, slot_rate))
+                    .map(|id| {
+                        self.resolve_source_chain(id, source_slot_id, track_kind, safe_fallback_fps)
+                    })
                     .unwrap_or_else(|| ResolvedSource {
                         name: "Offline Clip".into(),
                         path: String::new(),
@@ -899,8 +909,8 @@ impl<'a> AafBuildCtx<'a> {
                             0
                         },
                         pixel_aspect_ratio: None,
-                        fps: slot_rate,
-                        duration_frames: raw_len,
+                        fps: safe_fallback_fps,
+                        duration_frames: convert_frames(raw_len, slot_rate, safe_fallback_fps),
                         source_tc_frame: 0,
                         audio_channels: if track_kind == TrackKind::Audio { 2 } else { 0 },
                         audio_sample_rate: if track_kind == TrackKind::Audio {
@@ -1160,13 +1170,13 @@ impl<'a> AafBuildCtx<'a> {
         let mut height = 0u32;
         let mut aspect_ratio: Option<Rational> = None;
         let mut fps = fallback_fps;
-        let mut duration_frames = 0i64;
+        let mut raw_durations: Vec<(i64, Option<Rational>)> = Vec::new();
         let mut source_tc_frame = 0i64;
         let mut audio_channels = 0u32;
         let mut audio_sample_rate = 0u32;
         let mut audio_channel_index = if track_kind == TrackKind::Audio { 1 } else { 0 };
         let mut tape_name: Option<String> = None;
-        let mut source_in_offset = 0i64;
+        let mut raw_in_offsets: Vec<(i64, Rational)> = Vec::new();
 
         while visited.insert(cur_mob_id) {
             let Some(mob) = self.mobs_by_id.get(&cur_mob_id) else {
@@ -1196,8 +1206,8 @@ impl<'a> AafBuildCtx<'a> {
                 {
                     fps = sr;
                 }
-                if desc.length > duration_frames {
-                    duration_frames = desc.length;
+                if desc.length > 0 {
+                    raw_durations.push((desc.length, desc.sample_rate));
                 }
                 if desc.audio_channels > 0 {
                     audio_channels = desc.audio_channels;
@@ -1265,16 +1275,37 @@ impl<'a> AafBuildCtx<'a> {
             else {
                 break;
             };
-            if seg_len > duration_frames {
-                duration_frames = seg_len;
+            if seg_len > 0 {
+                let rate = (slot.edit_rate.num > 0 && slot.edit_rate.den > 0)
+                    .then_some(slot.edit_rate);
+                raw_durations.push((seg_len, rate));
             }
             if is_zero_mob_id(&next_mob) {
                 break;
             }
-            source_in_offset = source_in_offset.saturating_add(start_pos.max(0));
+            if start_pos > 0 {
+                let rate = if slot.edit_rate.num > 0 && slot.edit_rate.den > 0 {
+                    slot.edit_rate
+                } else {
+                    fps
+                };
+                raw_in_offsets.push((start_pos, rate));
+            }
             cur_mob_id = next_mob;
             cur_slot_id = next_slot;
         }
+
+        let duration_frames = raw_durations
+            .into_iter()
+            .map(|(len, rate)| match rate {
+                Some(r) if r.num > 0 && r.den > 0 => convert_frames(len, r, fps),
+                _ => len,
+            })
+            .max()
+            .unwrap_or(0);
+        let source_in_offset = raw_in_offsets.into_iter().fold(0i64, |acc, (pos, rate)| {
+            acc.saturating_add(convert_frames(pos, rate, fps).max(0))
+        });
 
         let is_placeholder = best_name.is_empty() && best_path.is_empty();
         if best_name.is_empty() && !best_path.is_empty() {

@@ -160,6 +160,7 @@ struct MediaHandle {
     audio_source_id: Option<u64>,
     markers_id: u64,
     audio_channels: u32,
+    audio_stream_channels: Vec<u32>,
     is_stereo: bool,
     is_multi_mono: bool,
     asset_duration_ticks: i64,
@@ -370,6 +371,7 @@ impl<'a> PrprojBuilder<'a> {
                 .cloned()
                 .collect()
         };
+        let norm_path = |p: &str| p.replace('\\', "/").to_ascii_lowercase();
         let mut seen_keys: HashSet<String> = all_assets
             .iter()
             .flat_map(|a| {
@@ -378,7 +380,7 @@ impl<'a> PrprojBuilder<'a> {
                     v.push(a.id.clone());
                 }
                 if !a.path.is_empty() {
-                    v.push(a.path.clone());
+                    v.push(norm_path(&a.path));
                 }
                 v
             })
@@ -390,20 +392,21 @@ impl<'a> PrprojBuilder<'a> {
                     if clip.source_kind != ClipSourceKind::Media {
                         continue;
                     }
+                    let norm_clip_path = norm_path(&clip.media_path);
                     let id_key = if !clip.media_id.is_empty() {
                         clip.media_id.clone()
                     } else {
-                        clip.media_path.clone()
+                        norm_clip_path.clone()
                     };
                     if id_key.is_empty()
                         || seen_keys.contains(&id_key)
-                        || (!clip.media_path.is_empty() && seen_keys.contains(&clip.media_path))
+                        || (!norm_clip_path.is_empty() && seen_keys.contains(&norm_clip_path))
                     {
                         continue;
                     }
                     seen_keys.insert(id_key.clone());
-                    if !clip.media_path.is_empty() {
-                        seen_keys.insert(clip.media_path.clone());
+                    if !norm_clip_path.is_empty() {
+                        seen_keys.insert(norm_clip_path);
                     }
                     let dur = clip
                         .source_out_frame
@@ -441,6 +444,20 @@ impl<'a> PrprojBuilder<'a> {
 
         // Determine which assets have audio clips placed on any sequence (and detect multi-mono
         // discrete channel assignments such as 4x mono MXF tracks A1..A4).
+        let stream_ch_by_key: HashMap<String, Vec<u32>> = all_assets
+            .iter()
+            .filter(|a| !a.audio_stream_channels.is_empty())
+            .flat_map(|a| {
+                let mut v = Vec::new();
+                if !a.id.is_empty() {
+                    v.push((a.id.clone(), a.audio_stream_channels.clone()));
+                }
+                if !a.path.is_empty() {
+                    v.push((norm_path(&a.path), a.audio_stream_channels.clone()));
+                }
+                v
+            })
+            .collect();
         let mut media_used_as_audio: HashSet<String> = HashSet::new();
         let mut media_max_audio_ch: HashMap<String, u32> = HashMap::new();
         let mut media_uses_discrete_mono: HashSet<String> = HashSet::new();
@@ -448,15 +465,30 @@ impl<'a> PrprojBuilder<'a> {
             for at in &seq.audio_tracks {
                 for clip in &at.clips {
                     if clip.source_kind == ClipSourceKind::Media {
-                        let keys = [clip.media_id.as_str(), clip.media_path.as_str()];
+                        let norm_clip_path = norm_path(&clip.media_path);
+                        let keys = [clip.media_id.as_str(), norm_clip_path.as_str()];
+                        let stream_chs = stream_ch_by_key
+                            .get(&clip.media_id)
+                            .or_else(|| stream_ch_by_key.get(&norm_clip_path))
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        let explicit_max_ch = clip
+                            .audio_source_channels
+                            .iter()
+                            .map(|&(s, c)| {
+                                resolve_source_channel_index(s, c, stream_chs).saturating_add(1)
+                            })
+                            .max()
+                            .unwrap_or(0);
+                        let clip_max_ch = clip.audio_channel.max(explicit_max_ch);
                         for k in keys {
                             if k.is_empty() {
                                 continue;
                             }
                             media_used_as_audio.insert(k.to_string());
-                            if clip.audio_channel > 0 {
+                            if clip_max_ch > 0 {
                                 let e = media_max_audio_ch.entry(k.to_string()).or_insert(0);
-                                *e = (*e).max(clip.audio_channel);
+                                *e = (*e).max(clip_max_ch);
                                 if at.audio_channels == 1 {
                                     media_uses_discrete_mono.insert(k.to_string());
                                 }
@@ -468,18 +500,19 @@ impl<'a> PrprojBuilder<'a> {
         }
 
         for asset in &all_assets {
+            let norm_asset_path = norm_path(&asset.path);
             let needs_audio = asset.media_kind == MediaKind::Audio
                 || asset.audio_channels > 0
                 || media_used_as_audio.contains(&asset.id)
-                || media_used_as_audio.contains(&asset.path);
+                || media_used_as_audio.contains(&norm_asset_path);
             let placed_max_ch = media_max_audio_ch
                 .get(&asset.id)
                 .copied()
-                .or_else(|| media_max_audio_ch.get(&asset.path).copied())
+                .or_else(|| media_max_audio_ch.get(&norm_asset_path).copied())
                 .unwrap_or(0);
             let effective_ch = asset.audio_channels.max(placed_max_ch).min(64);
             let uses_discrete_mono = media_uses_discrete_mono.contains(&asset.id)
-                || media_uses_discrete_mono.contains(&asset.path);
+                || media_uses_discrete_mono.contains(&norm_asset_path);
             let has_explicit_51 = asset
                 .audio_track_mappings
                 .iter()
@@ -1124,10 +1157,30 @@ impl<'a> PrprojBuilder<'a> {
             audio_source_id,
             markers_id,
             audio_channels: ch_total,
+            audio_stream_channels: asset.audio_stream_channels.clone(),
             is_stereo,
             is_multi_mono,
             asset_duration_ticks: dur_ticks,
         }
+    }
+
+    fn emit_secondary_contents_for_channels(
+        &mut self,
+        source_id: u64,
+        channel_indices: &[u32],
+    ) -> Vec<u64> {
+        let mut ids = Vec::with_capacity(channel_indices.len());
+        for &ch_idx in channel_indices {
+            let sid = self.alloc_id();
+            self.push(format!(
+                "\t<SecondaryContent ObjectID=\"{sid}\" ClassID=\"f9d004b5-cb04-4e2f-af6f-64fadc2c4be9\" Version=\"1\">\n\
+                 \t\t<Content ObjectRef=\"{source_id}\" />\n\
+                 \t\t<ChannelIndex>{ch_idx}</ChannelIndex>\n\
+                 \t</SecondaryContent>"
+            ));
+            ids.push(sid);
+        }
+        ids
     }
 
     fn emit_secondary_contents(
@@ -2740,33 +2793,49 @@ impl<'a> PrprojBuilder<'a> {
         let is_stereo = media_handle.map(|h| h.is_stereo).unwrap_or(true);
         let is_multi_mono = media_handle.map(|h| h.is_multi_mono).unwrap_or(false);
         let asset_ch = media_handle.map(|h| h.audio_channels).unwrap_or(2).max(1);
-        let start_ch = clip.audio_channel.saturating_sub(1).min(asset_ch - 1);
-        let avail_ch = asset_ch.saturating_sub(start_ch).max(1);
-        let desired_ch = if !clip.audio_source_channels.is_empty() {
+        let stream_chs = media_handle
+            .map(|h| h.audio_stream_channels.as_slice())
+            .unwrap_or(&[]);
+        let (ch_count, start_ch, channel_indices) = if !clip.audio_source_channels.is_empty() {
             let n = clip.audio_source_channels.len() as u32;
-            if n >= 6 && track_channels == 6 {
+            let desired_ch = if n >= 6 && track_channels == 6 {
                 6
             } else if n >= 2 && track_channels >= 2 {
                 2
             } else {
                 1
-            }
-        } else if track_channels == 6 && clip.audio_channel <= 1 && avail_ch >= 6 {
-            6
-        } else if track_channels == 1 || is_multi_mono {
-            1
-        } else if track_channels >= 2 {
-            if is_stereo && start_ch == 0 && avail_ch >= 2 {
+            };
+            let resolved: Vec<u32> = clip
+                .audio_source_channels
+                .iter()
+                .take(desired_ch as usize)
+                .map(|&(s, c)| resolve_source_channel_index(s, c, stream_chs).min(asset_ch - 1))
+                .collect();
+            let count = (resolved.len() as u32).max(1);
+            let first = resolved.first().copied().unwrap_or(0);
+            (count, first, resolved)
+        } else {
+            let start_ch = clip.audio_channel.saturating_sub(1).min(asset_ch - 1);
+            let avail_ch = asset_ch.saturating_sub(start_ch).max(1);
+            let desired_ch = if track_channels == 6 && clip.audio_channel <= 1 && avail_ch >= 6 {
+                6
+            } else if track_channels == 1 || is_multi_mono {
+                1
+            } else if track_channels >= 2 {
+                if is_stereo && start_ch == 0 && avail_ch >= 2 {
+                    2
+                } else {
+                    1
+                }
+            } else if is_stereo && start_ch == 0 && avail_ch >= 2 {
                 2
             } else {
                 1
-            }
-        } else if is_stereo && start_ch == 0 && avail_ch >= 2 {
-            2
-        } else {
-            1
+            };
+            let ch_count = desired_ch.min(avail_ch).max(1);
+            let indices: Vec<u32> = (0..ch_count).map(|o| start_ch + o).collect();
+            (ch_count, start_ch, indices)
         };
-        let ch_count = desired_ch.min(avail_ch).max(1);
         let (_, audio_layout) = premiere_channel_type_and_layout(ch_count);
         let secondary_idx_xml = if ch_count == 1 && start_ch > 0 {
             format!("\t\t<SecondaryIndex>{start_ch}</SecondaryIndex>\n")
@@ -2778,7 +2847,7 @@ impl<'a> PrprojBuilder<'a> {
         } else {
             0
         };
-        let sec_ids = self.emit_secondary_contents(source_id, ch_count, start_ch);
+        let sec_ids = self.emit_secondary_contents_for_channels(source_id, &channel_indices);
         let mut sec_xml = String::new();
         for (i, sid) in sec_ids.iter().enumerate() {
             sec_xml.push_str(&format!(
@@ -2855,7 +2924,7 @@ impl<'a> PrprojBuilder<'a> {
             1.0
         };
         let clip_dur_sec =
-            ((clip.end_frame - clip.start_frame).max(1) as f64) / fps.as_f64().max(1.0);
+            (end_f.saturating_sub(start_f).max(1) as f64) / fps.as_f64().max(1.0);
         let chain_id = self.emit_audio_component_chain(
             clip,
             ch_count,
@@ -3588,7 +3657,8 @@ impl<'a> PrprojBuilder<'a> {
             String::new()
         };
 
-        if let (Some(in_t), Some(out_t)) = (clip.source_in_ticks, clip.source_out_ticks)
+        if !is_freeze
+            && let (Some(in_t), Some(out_t)) = (clip.source_in_ticks, clip.source_out_ticks)
             && out_t > in_t
         {
             return (in_t, out_t, speed_xml, reverse_xml);
@@ -3604,7 +3674,10 @@ impl<'a> PrprojBuilder<'a> {
         } else {
             seq_fps
         };
-        let raw_in_ticks = in_rate.frames_to_adobe_ticks(clip.source_in_frame.max(0));
+        let raw_in_ticks = clip
+            .source_in_ticks
+            .filter(|&t| t >= 0)
+            .unwrap_or_else(|| in_rate.frames_to_adobe_ticks(clip.source_in_frame.max(0)));
 
         (raw_in_ticks, raw_in_ticks.saturating_add(source_span), speed_xml, reverse_xml)
     }
@@ -3692,11 +3765,12 @@ impl<'a> PrprojBuilder<'a> {
         if valid_vol_kfs.len() > 1 {
             let mut kfs_str = String::new();
             for kf in &valid_vol_kfs {
-                let t = in_ticks
-                    + (kf.time_sec.clamp(0.0, clip_dur_sec)
+                let t = in_ticks.saturating_add(
+                    (kf.time_sec.clamp(0.0, clip_dur_sec)
                         * speed_factor.max(1e-4)
                         * ADOBE_TICKS_PER_SECOND as f64)
-                        .round() as i64;
+                        .round() as i64,
+                );
                 let amp = finite_or(db_to_premiere_clip_level(kf.value), 1.0);
                 kfs_str.push_str(&format!("{t},{amp:.12},0,0,0,0,0,0;"));
             }
@@ -3785,11 +3859,12 @@ impl<'a> PrprojBuilder<'a> {
             if valid_pan_kfs.len() > 1 {
                 let mut kfs_str = String::new();
                 for kf in &valid_pan_kfs {
-                    let t = in_ticks
-                        + (kf.time_sec.clamp(0.0, clip_dur_sec)
+                    let t = in_ticks.saturating_add(
+                        (kf.time_sec.clamp(0.0, clip_dur_sec)
                             * speed_factor.max(1e-4)
                             * ADOBE_TICKS_PER_SECOND as f64)
-                            .round() as i64;
+                            .round() as i64,
+                    );
                     let v = kf.value.clamp(-100.0, 100.0);
                     kfs_str.push_str(&format!("{t},{v:.6},0,0,0,0,0,0;"));
                 }
@@ -4443,7 +4518,7 @@ impl<'a> PrprojBuilder<'a> {
         let p_feather = self.emit_float_param(
             "Edge Feather",
             6,
-            finite_or(m.crop_softness, 0.0).max(0.0).clamp(0.0, 100.0),
+            finite_or(m.crop_softness, 0.0).abs().clamp(0.0, 100.0),
             0.0,
             100.0,
             None,
@@ -5517,11 +5592,12 @@ impl<'a> PrprojBuilder<'a> {
         let (is_tv_xml, kfs_xml) = if valid_kfs.len() > 1 {
             let mut s = String::new();
             for kf in valid_kfs {
-                let t = in_ticks
-                    + (kf.time_sec.clamp(0.0, clip_dur_sec)
+                let t = in_ticks.saturating_add(
+                    (kf.time_sec.clamp(0.0, clip_dur_sec)
                         * speed_factor.max(1e-4)
                         * ADOBE_TICKS_PER_SECOND as f64)
-                        .round() as i64;
+                        .round() as i64,
+                );
                 s.push_str(&format!(
                     "{t},{:.6}:{:.6},0,0,0,0,0,0,5,4,0,0,0,0;",
                     kf.x, kf.y
@@ -5581,11 +5657,12 @@ impl<'a> PrprojBuilder<'a> {
         let (is_tv_xml, kfs_xml) = if valid_kfs.len() > 1 {
             let mut s = String::new();
             for kf in valid_kfs {
-                let t = in_ticks
-                    + (kf.time_sec.clamp(0.0, clip_dur_sec)
+                let t = in_ticks.saturating_add(
+                    (kf.time_sec.clamp(0.0, clip_dur_sec)
                         * speed_factor.max(1e-4)
                         * ADOBE_TICKS_PER_SECOND as f64)
-                        .round() as i64;
+                        .round() as i64,
+                );
                 s.push_str(&format!("{t},{:.6},0,0,0,0,0,0;", kf.value));
             }
             (
@@ -6213,6 +6290,25 @@ fn format_premiere_par(par: f64) -> String {
     }
     let num = ((par * 10_000.0).round() as i64).max(1);
     format!("{num},10000")
+}
+
+fn resolve_source_channel_index(
+    stream_1based: u32,
+    chan_1based: u32,
+    stream_channels: &[u32],
+) -> u32 {
+    if !stream_channels.is_empty() {
+        let prefix: u32 = stream_channels
+            .iter()
+            .take(stream_1based.saturating_sub(1) as usize)
+            .copied()
+            .fold(0u32, u32::saturating_add);
+        prefix.saturating_add(chan_1based.saturating_sub(1))
+    } else {
+        stream_1based
+            .saturating_sub(1)
+            .saturating_add(chan_1based.saturating_sub(1))
+    }
 }
 
 fn xml_escape(input: &str) -> std::borrow::Cow<'_, str> {

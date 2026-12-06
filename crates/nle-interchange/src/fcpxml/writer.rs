@@ -449,6 +449,7 @@ struct ResourceRegistry<'a> {
     max_audio_channel: HashMap<String, u32>,
     effects: BTreeMap<String, RegisteredEffect>,
     media_seq_ids: HashMap<String, String>,
+    media_seq_start_tc: HashMap<String, FcpTime>,
     /// `seq_id -> Vec<(angle_name, angle_id)>`
     multicam_angles: HashMap<String, Vec<(String, String)>>,
     /// `seq_id -> default active audio angle_id` (first non-muted audio angle for Premiere fixed-camera multicam)
@@ -486,6 +487,7 @@ impl<'a> ResourceRegistry<'a> {
             max_audio_channel: HashMap::new(),
             effects: BTreeMap::new(),
             media_seq_ids: HashMap::new(),
+            media_seq_start_tc: HashMap::new(),
             multicam_angles: HashMap::new(),
             multicam_default_audio_angle: HashMap::new(),
             pixel_native_scale: matches!(
@@ -940,6 +942,10 @@ impl<'a> ResourceRegistry<'a> {
         }
         let rid = self.alloc_res_id();
         self.media_seq_ids.insert(seq.id.clone(), rid);
+        self.media_seq_start_tc.insert(
+            seq.id.clone(),
+            FcpTime::from_frames(seq.start_tc_frame.max(0), seq.frame_rate),
+        );
         if seq.kind == SequenceKind::MulticamClip {
             let angles: Vec<(String, String)> = seq
                 .video_tracks
@@ -1157,6 +1163,7 @@ struct ConnectedItem<'a> {
     lane: i32,
     clip: &'a Clip,
     is_audio_only: bool,
+    audio_track_channels: u32,
     has_embedded_audio: bool,
     embedded_audio: Vec<EmbeddedAudioChannel<'a>>,
 }
@@ -1210,6 +1217,7 @@ fn write_multicam_media_resource(
                 off,
                 None,
                 false,
+                0,
                 true,
                 &[],
                 seq,
@@ -1441,6 +1449,7 @@ fn write_sequence_element(
                 lane,
                 clip,
                 is_audio_only: false,
+                audio_track_channels: 0,
                 has_embedded_audio: !emb_audio.is_empty(),
                 embedded_audio: emb_audio,
             });
@@ -1460,6 +1469,7 @@ fn write_sequence_element(
                 lane,
                 clip,
                 is_audio_only: true,
+                audio_track_channels: atrack.audio_channels,
                 has_embedded_audio: true,
                 embedded_audio: Vec::new(),
             });
@@ -1608,6 +1618,7 @@ fn write_sequence_element(
                             rel_off,
                             Some(conn.lane),
                             conn.is_audio_only,
+                            conn.audio_track_channels,
                             conn.has_embedded_audio,
                             &conn.embedded_audio,
                             seq,
@@ -1648,6 +1659,7 @@ fn write_sequence_element(
                     slot_offset,
                     None,
                     false,
+                    0,
                     *has_embedded_audio,
                     embedded_audio,
                     seq,
@@ -1744,6 +1756,7 @@ fn write_clip_element(
     offset: FcpTime,
     lane: Option<i32>,
     is_audio_only: bool,
+    audio_track_channels: u32,
     has_embedded_audio: bool,
     embedded_audio: &[EmbeddedAudioChannel<'_>],
     seq: &Sequence,
@@ -1911,9 +1924,16 @@ fn write_clip_element(
         let ch = clip.audio_channel.clamp(1, max_ch);
         if max_ch == 1 {
             " srcCh=\"1\"".to_string()
-        } else if clip.audio_channel > 0 {
+        } else if audio_track_channels == 1 && clip.audio_channel > 0 {
+            // Mono track explicitly selecting a single channel from a multi-channel asset
             format!(" srcCh=\"{ch}\"")
+        } else if audio_track_channels > 1 && audio_track_channels < max_ch {
+            let start = ch;
+            let end = (start + audio_track_channels - 1).min(max_ch);
+            let list: Vec<String> = (start..=end).map(|c| c.to_string()).collect();
+            format!(" srcCh=\"{}\"", list.join(", "))
         } else {
+            // Stereo / full-width multi-channel track: omit srcCh so FCP uses all asset channels
             String::new()
         }
     } else {
@@ -2393,6 +2413,7 @@ fn write_clip_element(
             rel_off,
             Some(conn.lane),
             conn.is_audio_only,
+            conn.audio_track_channels,
             conn.has_embedded_audio,
             &conn.embedded_audio,
             seq,
@@ -2749,10 +2770,18 @@ fn write_timemap_element(
     pad: &str,
     xml: &mut String,
 ) {
-    let asset_tc = res
-        .lookup_asset_for_clip(clip)
-        .map(|a| FcpTime::from_frames(a.start_tc_frame, a.fps))
-        .unwrap_or(FcpTime::ZERO);
+    let asset_tc = if clip.source_kind == ClipSourceKind::Media {
+        res.lookup_asset_for_clip(clip)
+            .map(|a| FcpTime::from_frames(a.start_tc_frame, a.fps))
+            .unwrap_or(FcpTime::ZERO)
+    } else if clip.source_kind.is_nested_container() {
+        res.media_seq_start_tc
+            .get(&clip.media_id)
+            .copied()
+            .unwrap_or(FcpTime::ZERO)
+    } else {
+        FcpTime::ZERO
+    };
 
     let src_in = asset_tc + FcpTime::from_frames(clip.source_in_frame.max(0), clip.source_fps);
     let src_out = asset_tc
@@ -2814,18 +2843,23 @@ fn write_timemap_element(
         return;
     }
 
-    let (v0, v1) = if clip.speed_percent.abs() < 1e-4 {
+    let safe_speed = if clip.speed_percent.is_finite() {
+        clip.speed_percent
+    } else {
+        100.0
+    };
+    let is_reversed = clip.reversed || safe_speed < 0.0;
+    let (v0, v1) = if safe_speed.abs() < 1e-4 {
         // Freeze frame
         (src_in, src_in)
-    } else if clip.reversed {
+    } else if is_reversed {
         // Reversed: play from src_out down to src_in
         (src_out, src_in)
     } else {
         // Forward speed change (convert timeline duration seconds to source frames at clip.source_fps)
-        let span_src_frames =
-            (dur.as_f64() * (clip.speed_percent / 100.0) * clip.source_fps.as_f64())
-                .round()
-                .max(1.0) as i64;
+        let span_src_frames = (dur.as_f64() * (safe_speed.abs() / 100.0) * clip.source_fps.as_f64())
+            .round()
+            .max(1.0) as i64;
         let end_v = local_start + FcpTime::from_frames(span_src_frames, clip.source_fps);
         (local_start, end_v)
     };
@@ -2962,6 +2996,11 @@ fn clip_local_start_time(clip: &Clip, res: &ResourceRegistry<'_>) -> FcpTime {
     let base_tc = if clip.source_kind == ClipSourceKind::Media {
         res.lookup_asset_for_clip(clip)
             .map(|a| FcpTime::from_frames(a.start_tc_frame, a.fps))
+            .unwrap_or(FcpTime::ZERO)
+    } else if clip.source_kind.is_nested_container() {
+        res.media_seq_start_tc
+            .get(&clip.media_id)
+            .copied()
             .unwrap_or(FcpTime::ZERO)
     } else {
         FcpTime::ZERO

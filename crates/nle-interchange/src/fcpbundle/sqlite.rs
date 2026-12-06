@@ -93,8 +93,12 @@ impl SqliteDb {
             let kind = cols.first().and_then(SqlValue::as_str).unwrap_or("");
             let name = cols.get(1).and_then(SqlValue::as_str).unwrap_or("");
             let root = cols.get(3).and_then(SqlValue::as_i64).unwrap_or(0);
-            if kind == "table" && !name.is_empty() && root > 0 {
-                db.table_roots.insert(name.to_string(), root as u32);
+            if kind == "table"
+                && !name.is_empty()
+                && root > 0
+                && let Ok(root_u32) = u32::try_from(root)
+            {
+                db.table_roots.insert(name.to_string(), root_u32);
             }
         }
 
@@ -334,6 +338,31 @@ fn load_wal_pages(wal_path: &Path, expected_page_size: usize) -> HashMap<u32, Ve
     let hdr_salt1 = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
     let hdr_salt2 = u32::from_be_bytes([data[20], data[21], data[22], data[23]]);
 
+    let big_endian_cksum = magic == 0x377f_0683;
+    let wal_cksum_step = |mut s0: u32, mut s1: u32, bytes: &[u8]| -> (u32, u32) {
+        for chunk in bytes.as_chunks::<8>().0 {
+            let x0 = if big_endian_cksum {
+                u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
+            } else {
+                u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
+            };
+            let x1 = if big_endian_cksum {
+                u32::from_be_bytes([chunk[4], chunk[5], chunk[6], chunk[7]])
+            } else {
+                u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]])
+            };
+            s0 = s0.wrapping_add(x0).wrapping_add(s1);
+            s1 = s1.wrapping_add(x1).wrapping_add(s0);
+        }
+        (s0, s1)
+    };
+    let hdr_cksum1 = u32::from_be_bytes([data[24], data[25], data[26], data[27]]);
+    let hdr_cksum2 = u32::from_be_bytes([data[28], data[29], data[30], data[31]]);
+    let (mut run_s0, mut run_s1) = wal_cksum_step(0, 0, &data[0..24]);
+    if run_s0 != hdr_cksum1 || run_s1 != hdr_cksum2 {
+        return committed;
+    }
+
     let frame_size = 24 + expected_page_size;
     let mut off = 32;
     let mut pending: Vec<(u32, Vec<u8>)> = Vec::new();
@@ -343,10 +372,20 @@ fn load_wal_pages(wal_path: &Path, expected_page_size: usize) -> HashMap<u32, Ve
         let db_size = u32::from_be_bytes([fh[4], fh[5], fh[6], fh[7]]);
         let s1 = u32::from_be_bytes([fh[8], fh[9], fh[10], fh[11]]);
         let s2 = u32::from_be_bytes([fh[12], fh[13], fh[14], fh[15]]);
+        let f_cksum1 = u32::from_be_bytes([fh[16], fh[17], fh[18], fh[19]]);
+        let f_cksum2 = u32::from_be_bytes([fh[20], fh[21], fh[22], fh[23]]);
         if s1 != hdr_salt1 || s2 != hdr_salt2 || page_no == 0 {
             break;
         }
-        let page_bytes = data[off + 24..off + frame_size].to_vec();
+        let page_slice = &data[off + 24..off + frame_size];
+        let (ns0, ns1) = wal_cksum_step(run_s0, run_s1, &fh[0..8]);
+        let (ns0, ns1) = wal_cksum_step(ns0, ns1, page_slice);
+        if ns0 != f_cksum1 || ns1 != f_cksum2 {
+            break;
+        }
+        run_s0 = ns0;
+        run_s1 = ns1;
+        let page_bytes = page_slice.to_vec();
         pending.push((page_no, page_bytes));
         if db_size > 0 {
             for (pn, pb) in pending.drain(..) {

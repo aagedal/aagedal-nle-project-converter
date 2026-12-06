@@ -373,10 +373,13 @@ pub fn remap_transcripts_to_cues(
     let mut next_idx = 1usize;
 
     for span in spans {
-        if span.timeline_end_frame <= span.timeline_start_frame || span.speed_factor <= 0.0 {
+        if span.timeline_end_frame <= span.timeline_start_frame
+            || !span.speed_factor.is_finite()
+            || span.speed_factor <= 0.0
+        {
             continue;
         }
-        let speed = span.speed_factor;
+        let speed = span.speed_factor.clamp(0.01, 1000.0);
 
         // Collect word-level items when available for the cut; otherwise fall back to segments.
         let mut cut_words: Vec<TranscriptWord> = Vec::new();
@@ -416,15 +419,27 @@ pub fn remap_transcripts_to_cues(
         if !cut_words.is_empty() {
             let grouped = group_words_into_cues(&cut_words, cfg);
             for (rel_start, rel_end, text) in grouped {
-                let start_f = (span.timeline_start_frame + (rel_start * fps_f).round() as i64)
+                let start_off = (rel_start * fps_f)
+                    .round()
+                    .clamp((i64::MIN / 2) as f64, (i64::MAX / 2) as f64)
+                    as i64;
+                let end_off = (rel_end * fps_f)
+                    .round()
+                    .clamp((i64::MIN / 2) as f64, (i64::MAX / 2) as f64)
+                    as i64;
+                let start_f = span
+                    .timeline_start_frame
+                    .saturating_add(start_off)
                     .clamp(span.timeline_start_frame, span.timeline_end_frame);
                 if start_f >= span.timeline_end_frame {
                     continue;
                 }
-                let mut end_f = (span.timeline_start_frame + (rel_end * fps_f).round() as i64)
+                let mut end_f = span
+                    .timeline_start_frame
+                    .saturating_add(end_off)
                     .clamp(start_f, span.timeline_end_frame);
                 if end_f <= start_f {
-                    end_f = (start_f + 1).min(span.timeline_end_frame);
+                    end_f = start_f.saturating_add(1).min(span.timeline_end_frame);
                 }
                 if end_f > start_f && !text.trim().is_empty() {
                     cues.push(SubtitleCue {
@@ -441,9 +456,21 @@ pub fn remap_transcripts_to_cues(
         }
 
         for seg in fallback_segments {
-            let start_f = (span.timeline_start_frame + (seg.start_sec * fps_f).round() as i64)
+            let start_off = (seg.start_sec * fps_f)
+                .round()
+                .clamp((i64::MIN / 2) as f64, (i64::MAX / 2) as f64)
+                as i64;
+            let end_off = (seg.end_sec * fps_f)
+                .round()
+                .clamp((i64::MIN / 2) as f64, (i64::MAX / 2) as f64)
+                as i64;
+            let start_f = span
+                .timeline_start_frame
+                .saturating_add(start_off)
                 .clamp(span.timeline_start_frame, span.timeline_end_frame);
-            let end_f = (span.timeline_start_frame + (seg.end_sec * fps_f).round() as i64)
+            let end_f = span
+                .timeline_start_frame
+                .saturating_add(end_off)
                 .clamp(start_f, span.timeline_end_frame);
             if end_f > start_f && !seg.text.trim().is_empty() {
                 cues.push(SubtitleCue {

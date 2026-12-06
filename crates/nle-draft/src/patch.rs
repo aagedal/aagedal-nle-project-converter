@@ -671,15 +671,24 @@ fn apply_patch_to_project_inner(
                             inferred_lang = tr.language.clone();
                         }
                         for seg in tr.segments {
-                            let raw_sf = offset_frames
-                                + (seg.start_sec * seq_fps.as_f64()).round() as i64;
-                            let raw_ef = offset_frames
-                                + (seg.end_sec * seq_fps.as_f64()).round() as i64;
+                            if !seg.start_sec.is_finite() || !seg.end_sec.is_finite() {
+                                continue;
+                            }
+                            let sf_off = (seg.start_sec * seq_fps.as_f64())
+                                .round()
+                                .clamp((i64::MIN / 2) as f64, (i64::MAX / 2) as f64)
+                                as i64;
+                            let ef_off = (seg.end_sec * seq_fps.as_f64())
+                                .round()
+                                .clamp((i64::MIN / 2) as f64, (i64::MAX / 2) as f64)
+                                as i64;
+                            let raw_sf = offset_frames.saturating_add(sf_off);
+                            let raw_ef = offset_frames.saturating_add(ef_off);
                             if raw_ef <= 0 {
                                 continue;
                             }
                             let sf = raw_sf.max(0);
-                            let ef = raw_ef.max(sf + 1);
+                            let ef = raw_ef.max(sf.saturating_add(1));
                             if !seg.text.trim().is_empty() {
                                 let wrapped = crate::transcript::wrap_text(
                                     &seg.text,
@@ -855,17 +864,24 @@ fn apply_patch_to_project_inner(
                         {
                             continue;
                         }
-                        let raw_start =
-                            (cue.start_frame as f64 * scale).round() as i64 + offset_frames;
-                        let raw_end =
-                            (cue.end_frame as f64 * scale).round() as i64 + offset_frames;
+                        let clamped_scale = scale.clamp(0.01, 1000.0);
+                        let scaled_start = (cue.start_frame as f64 * clamped_scale)
+                            .round()
+                            .clamp((i64::MIN / 2) as f64, (i64::MAX / 2) as f64)
+                            as i64;
+                        let scaled_end = (cue.end_frame as f64 * clamped_scale)
+                            .round()
+                            .clamp((i64::MIN / 2) as f64, (i64::MAX / 2) as f64)
+                            as i64;
+                        let raw_start = scaled_start.saturating_add(offset_frames);
+                        let raw_end = scaled_end.saturating_add(offset_frames);
                         if raw_end <= 0 {
                             delete_indices.insert(ci);
                             report.subtitle_cues_modified += 1;
                             continue;
                         }
                         let new_start = raw_start.max(0);
-                        let new_end = raw_end.max(new_start + 1);
+                        let new_end = raw_end.max(new_start.saturating_add(1));
                         cue.start_frame = new_start;
                         cue.end_frame = new_end;
                         report.subtitle_cues_modified += 1;
@@ -965,12 +981,21 @@ fn apply_patch_to_project_inner(
                     });
                 }
 
-                // Append new cues onto the existing subtitle track
+                // Append new cues onto the existing subtitle track without colliding with existing cue IDs
+                let mut used_ids: std::collections::HashSet<String> =
+                    st.cues.iter().map(|c| c.id.clone()).collect();
                 let mut next_num = st.cues.len() + 1;
                 for (ac_i, cs) in rt.add_cues.iter().enumerate() {
+                    let cue_id = loop {
+                        let candidate = format!("sub-p{p_idx}-rt{rt_i}-{next_num:04}");
+                        next_num += 1;
+                        if used_ids.insert(candidate.clone()) {
+                            break candidate;
+                        }
+                    };
                     if let Some(cue) = resolve_subtitle_cue(
                         cs,
-                        format!("sub-p{p_idx}-rt{rt_i}-{next_num:04}"),
+                        cue_id,
                         seq_fps,
                         seq_start_tc_frame,
                         &existing_anchors,
@@ -978,7 +1003,6 @@ fn apply_patch_to_project_inner(
                         &mut diags,
                     ) {
                         st.cues.push(cue);
-                        next_num += 1;
                         report.subtitle_cues_modified += 1;
                     }
                 }

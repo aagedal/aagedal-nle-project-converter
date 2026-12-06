@@ -787,6 +787,9 @@ impl ConverterApp {
             &target_select,
             window,
             |this, _select, event: &SelectEvent<Vec<TargetFormatItem>>, window, cx| {
+                if this.busy {
+                    return;
+                }
                 if let SelectEvent::Confirm(Some(new_fmt)) = event
                     && *new_fmt != this.target_format
                 {
@@ -804,6 +807,9 @@ impl ConverterApp {
             &premiere_version_select,
             window,
             |this, _select, event: &SelectEvent<Vec<PremiereVersionItem>>, window, cx| {
+                if this.busy {
+                    return;
+                }
                 if let SelectEvent::Confirm(Some(new_ver)) = event
                     && *new_ver != this.premiere_target_version
                 {
@@ -818,6 +824,9 @@ impl ConverterApp {
             &production_version_select,
             window,
             |this, _select, event: &SelectEvent<Vec<PremiereVersionItem>>, window, cx| {
+                if this.busy {
+                    return;
+                }
                 if let SelectEvent::Confirm(Some(new_ver)) = event
                     && *new_ver != this.production_target_version
                 {
@@ -1234,14 +1243,24 @@ impl ConverterApp {
     }
 
     fn clear_relink_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.relink_rows.truncate(1);
-        self.relink_subscriptions.truncate(1);
-        if let Some(first) = self.relink_rows.first_mut() {
-            first.target = RelinkTarget::HiRes;
-            let first_from = first.from.clone();
-            let first_to = first.to.clone();
-            first_from.update(cx, |s, cx| s.set_value("", window, cx));
-            first_to.update(cx, |s, cx| s.set_value("", window, cx));
+        if self.relink_rows.is_empty() {
+            self.add_relink_row(
+                String::new(),
+                String::new(),
+                RelinkTarget::HiRes,
+                window,
+                cx,
+            );
+        } else {
+            self.relink_rows.truncate(1);
+            self.relink_subscriptions.truncate(1);
+            if let Some(first) = self.relink_rows.first_mut() {
+                first.target = RelinkTarget::HiRes;
+                let first_from = first.from.clone();
+                let first_to = first.to.clone();
+                first_from.update(cx, |s, cx| s.set_value("", window, cx));
+                first_to.update(cx, |s, cx| s.set_value("", window, cx));
+            }
         }
         self.media_rule_stats.clear();
         self.media_relink_feedback = None;
@@ -4806,9 +4825,10 @@ impl ConverterApp {
                                                             .child("Convert to:"),
                                                     )
                                                     .child(
-                                                        div()
-                                                            .w(px(260.))
-                                                            .child(Select::new(&self.target_select)),
+                                                        div().w(px(260.)).child(
+                                                            Select::new(&self.target_select)
+                                                                .disabled(self.busy),
+                                                        ),
                                                     ),
                                             )
                                             .when(self.target_format == NleFormat::PremierePro, |col| {
@@ -4825,9 +4845,12 @@ impl ConverterApp {
                                                                 .child("Version:"),
                                                         )
                                                         .child(
-                                                            div().w(px(260.)).child(Select::new(
-                                                                &self.premiere_version_select,
-                                                            )),
+                                                            div().w(px(260.)).child(
+                                                                Select::new(
+                                                                    &self.premiere_version_select,
+                                                                )
+                                                                .disabled(self.busy),
+                                                            ),
                                                         ),
                                                 )
                                             }),
@@ -8589,7 +8612,7 @@ fn format_capcut_duration_us(duration_us: u64) -> String {
     if duration_us == 0 {
         return String::new();
     }
-    let total_secs = (duration_us + 500_000) / 1_000_000;
+    let total_secs = duration_us.saturating_add(500_000) / 1_000_000;
     let hours = total_secs / 3600;
     let mins = (total_secs % 3600) / 60;
     let secs = total_secs % 60;

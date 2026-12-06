@@ -264,6 +264,7 @@ fn render_single_edl_sequence(
     let mut total_v = 0usize;
     let mut total_a = 0usize;
     let mut total_markers = 0usize;
+    let mut emitted_markers = vec![false; seq.markers.len()];
 
     // Emit V1 clips + dissolves
     if let Some(v1) = seq.video_tracks.first() {
@@ -385,25 +386,13 @@ fn render_single_edl_sequence(
 
             // Attach sequence markers falling inside this clip's record span using * LOC: with exact TC
             if options.include_markers {
-                for m in &seq.markers {
-                    if m.frame >= clip.start_frame && m.frame < clip.end_frame {
-                        let color_up = sanitize_edl_pipe_field(&m.color.to_ascii_uppercase());
-                        let comment = sanitize_edl_pipe_field(if m.comment.is_empty() {
-                            m.name.as_str()
-                        } else {
-                            m.comment.as_str()
-                        });
-                        let m_name = sanitize_edl_pipe_field(&m.name);
-                        let cap_color = sanitize_edl_pipe_field(&capitalize_color(&m.color));
-                        out.push_str(&format!(
-                            "* LOC: {} {:<7} {} |C:ResolveColor{} |M:{} |D:{}\n",
-                            frames_to_timecode(rec_offset + m.frame.max(0), fps),
-                            color_up,
-                            comment,
-                            cap_color,
-                            m_name,
-                            m.duration_frames.max(1)
-                        ));
+                for (mi, m) in seq.markers.iter().enumerate() {
+                    if !emitted_markers[mi]
+                        && m.frame >= clip.start_frame
+                        && m.frame < clip.end_frame
+                    {
+                        emit_edl_marker_line(&mut out, m, rec_offset, fps);
+                        emitted_markers[mi] = true;
                         total_markers += 1;
                     }
                 }
@@ -473,32 +462,11 @@ fn render_single_edl_sequence(
     }
 
     // Emit any sequence markers that didn't fall inside a V1 clip (using Avid * LOC: syntax)
-    if options.include_markers && total_markers < seq.markers.len() {
-        let v1_clips: Vec<(i64, i64)> = seq
-            .video_tracks
-            .first()
-            .map(|t| {
-                t.clips
-                    .iter()
-                    .filter(|c| c.enabled)
-                    .map(|c| (c.start_frame, c.end_frame))
-                    .collect()
-            })
-            .unwrap_or_default();
-        for m in &seq.markers {
-            let covered = v1_clips.iter().any(|&(s, e)| m.frame >= s && m.frame < e);
-            if !covered {
-                let text = sanitize_edl_line(if m.comment.is_empty() {
-                    m.name.as_str()
-                } else {
-                    m.comment.as_str()
-                });
-                out.push_str(&format!(
-                    "* LOC: {} {:<7} {}\n",
-                    frames_to_timecode(rec_offset + m.frame.max(0), fps),
-                    sanitize_edl_line(&m.color.to_ascii_uppercase()),
-                    text
-                ));
+    if options.include_markers {
+        for (mi, m) in seq.markers.iter().enumerate() {
+            if !emitted_markers[mi] {
+                emit_edl_marker_line(&mut out, m, rec_offset, fps);
+                emitted_markers[mi] = true;
                 total_markers += 1;
             }
         }
@@ -604,6 +572,36 @@ fn derive_reel_name(clip: &Clip, asset: Option<&MediaAsset>) -> String {
     } else {
         clean
     }
+}
+
+fn emit_edl_marker_line(out: &mut String, m: &nle_core::Marker, rec_offset: i64, fps: Rational) {
+    let color_token: String = m
+        .color
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '|')
+        .collect();
+    let effective_color = if color_token.is_empty() {
+        "Blue"
+    } else {
+        color_token.as_str()
+    };
+    let color_up = effective_color.to_ascii_uppercase();
+    let cap_color = capitalize_color(effective_color);
+    let comment = sanitize_edl_pipe_field(if m.comment.is_empty() {
+        m.name.as_str()
+    } else {
+        m.comment.as_str()
+    });
+    let m_name = sanitize_edl_pipe_field(&m.name);
+    out.push_str(&format!(
+        "* LOC: {} {:<7} {} |C:ResolveColor{} |M:{} |D:{}\n",
+        frames_to_timecode(rec_offset.saturating_add(m.frame.max(0)), fps),
+        color_up,
+        comment,
+        cap_color,
+        m_name,
+        m.duration_frames.max(1)
+    ));
 }
 
 fn capitalize_color(raw: &str) -> String {

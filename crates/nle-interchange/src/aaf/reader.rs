@@ -678,8 +678,8 @@ impl<'a> AafBuildCtx<'a> {
                                 pending_fade_in = 0;
                             } else if prev_was_clip && !next_is_gap {
                                 // Clip -> Transition -> Clip: real clip-to-clip transition
-                                let tr_start = (*cursor - len).max(0);
-                                let tr_end = tr_start + len;
+                                let tr_start = cursor.saturating_sub(len).max(0);
+                                let tr_end = tr_start.saturating_add(len);
                                 let alignment = if cut == 0 {
                                     "start"
                                 } else if cut >= len {
@@ -702,20 +702,33 @@ impl<'a> AafBuildCtx<'a> {
                                     alignment: alignment.to_string(),
                                     ..Default::default()
                                 });
-                                let cut_pos = tr_start + cut;
+                                let cut_pos = tr_start.saturating_add(cut);
                                 if let Some(prev) = clips.last_mut()
                                     && prev.end_frame > cut_pos
                                 {
-                                    let trim = prev.end_frame - cut_pos;
+                                    let trim = prev.end_frame.saturating_sub(cut_pos);
+                                    let spd = if prev.speed_percent.is_finite()
+                                        && prev.speed_percent.abs() > 1e-3
+                                    {
+                                        prev.speed_percent.abs() / 100.0
+                                    } else {
+                                        1.0
+                                    };
+                                    let trim_src = ((convert_frames(trim, seq_fps, prev.source_fps)
+                                        as f64)
+                                        * spd)
+                                        .round() as i64;
                                     prev.end_frame = cut_pos;
-                                    prev.source_out_frame =
-                                        (prev.source_out_frame - trim).max(prev.source_in_frame);
+                                    prev.source_out_frame = prev
+                                        .source_out_frame
+                                        .saturating_sub(trim_src)
+                                        .max(prev.source_in_frame);
                                 }
                                 *cursor = cut_pos;
                                 pending_head_trim = cut;
                                 pending_fade_in = 0;
                             } else {
-                                *cursor = (*cursor - len).max(0);
+                                *cursor = cursor.saturating_sub(len).max(0);
                                 pending_head_trim = 0;
                                 pending_fade_in = 0;
                             }
@@ -743,12 +756,33 @@ impl<'a> AafBuildCtx<'a> {
                                 clips[before_len].fade_in_frames.max(pending_fade_in);
                         }
                         if pending_head_trim > 0 {
-                            let incoming = &mut clips[before_len];
                             let trim = pending_head_trim
-                                .min((incoming.duration_frames() - 1).max(0));
-                            incoming.end_frame -= trim;
-                            incoming.source_in_frame += trim;
-                            *cursor = incoming.end_frame;
+                                .min(clips[before_len].duration_frames().saturating_sub(1).max(0));
+                            let incoming = &mut clips[before_len];
+                            let spd = if incoming.speed_percent.is_finite()
+                                && incoming.speed_percent.abs() > 1e-3
+                            {
+                                incoming.speed_percent.abs() / 100.0
+                            } else {
+                                1.0
+                            };
+                            let trim_src = ((convert_frames(trim, seq_fps, incoming.source_fps)
+                                as f64)
+                                * spd)
+                                .round() as i64;
+                            incoming.end_frame = incoming.end_frame.saturating_sub(trim);
+                            incoming.source_in_frame =
+                                incoming.source_in_frame.saturating_add(trim_src);
+                            for extra in &mut clips[(before_len + 1)..] {
+                                extra.start_frame = extra.start_frame.saturating_sub(trim).max(0);
+                                extra.end_frame = extra
+                                    .end_frame
+                                    .saturating_sub(trim)
+                                    .max(extra.start_frame.saturating_add(1));
+                            }
+                            if let Some(last) = clips.last() {
+                                *cursor = last.end_frame;
+                            }
                         }
                     }
                     prev_was_clip = added_clip;
@@ -758,7 +792,7 @@ impl<'a> AafBuildCtx<'a> {
             }
             CLASS_FILLER | CLASS_SCOPE_REFERENCE => {
                 let raw_len = props.get_i64(PID_COMP_LENGTH).unwrap_or(0).max(0);
-                *cursor += convert_frames(raw_len, slot_rate, seq_fps);
+                *cursor = cursor.saturating_add(convert_frames(raw_len, slot_rate, seq_fps));
             }
             CLASS_SOURCE_CLIP => {
                 let raw_len = props.get_i64(PID_COMP_LENGTH).unwrap_or(0).max(0);
@@ -772,7 +806,7 @@ impl<'a> AafBuildCtx<'a> {
 
                 let (speed_percent, reversed) = inherited_speed.unwrap_or((100.0, false));
                 let start_frame = *cursor;
-                let end_frame = start_frame + dur_frames;
+                let end_frame = start_frame.saturating_add(dur_frames);
                 *cursor = end_frame;
 
                 // Check if this SourceClip points to a nested CompositionMob
@@ -879,17 +913,17 @@ impl<'a> AafBuildCtx<'a> {
                         source_in_offset: 0,
                     });
 
-                let source_in_frame = (convert_frames(raw_start, slot_rate, resolved.fps)
-                    + resolved.source_in_offset)
+                let source_in_frame = convert_frames(raw_start, slot_rate, resolved.fps)
+                    .saturating_add(resolved.source_in_offset)
                     .max(0);
                 let dur_in_src = convert_frames(dur_frames, seq_fps, resolved.fps).max(1);
                 let source_out_frame = if speed_percent.abs() < 0.01 {
                     source_in_frame
                 } else {
-                    source_in_frame
-                        + ((dur_in_src as f64) * (speed_percent / 100.0))
-                            .round()
-                            .max(1.0) as i64
+                    let scaled = ((dur_in_src as f64) * (speed_percent / 100.0))
+                        .round()
+                        .clamp(1.0, (i64::MAX / 2) as f64) as i64;
+                    source_in_frame.saturating_add(scaled)
                 };
 
                 let media_id = if resolved.is_placeholder {
@@ -1035,7 +1069,7 @@ impl<'a> AafBuildCtx<'a> {
                 );
                 if inputs.is_empty() {
                     let raw_len = props.get_i64(PID_COMP_LENGTH).unwrap_or(0).max(0);
-                    *cursor += convert_frames(raw_len, slot_rate, seq_fps);
+                    *cursor = cursor.saturating_add(convert_frames(raw_len, slot_rate, seq_fps));
                 } else {
                     // Use the OperationGroup's own length to advance cursor accurately even under retiming
                     let group_start = *cursor;
@@ -1057,7 +1091,7 @@ impl<'a> AafBuildCtx<'a> {
                     if group_len > 0 && clips.len() == before + 1 {
                         let c = &mut clips[before];
                         c.start_frame = group_start;
-                        c.end_frame = group_start + group_len;
+                        c.end_frame = group_start.saturating_add(group_len);
                         *cursor = c.end_frame;
                     }
                 }
@@ -1104,7 +1138,7 @@ impl<'a> AafBuildCtx<'a> {
             }
             _ => {
                 let raw_len = props.get_i64(PID_COMP_LENGTH).unwrap_or(0).max(0);
-                *cursor += convert_frames(raw_len, slot_rate, seq_fps);
+                *cursor = cursor.saturating_add(convert_frames(raw_len, slot_rate, seq_fps));
             }
         }
     }
@@ -1237,7 +1271,7 @@ impl<'a> AafBuildCtx<'a> {
             if is_zero_mob_id(&next_mob) {
                 break;
             }
-            source_in_offset += start_pos.max(0);
+            source_in_offset = source_in_offset.saturating_add(start_pos.max(0));
             cur_mob_id = next_mob;
             cur_slot_id = next_slot;
         }

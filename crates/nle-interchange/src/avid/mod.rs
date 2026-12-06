@@ -798,7 +798,9 @@ Scene = {
         assert_eq!(blur.masks.len(), 1);
         let mask = &blur.masks[0];
         assert!(mask.is_tracked());
-        assert_eq!(mask.keyframes.len(), 60);
+        // 60-frame segment trimmed in by 10 frames -> 50 visible keyframes starting at t=0.0
+        assert_eq!(mask.keyframes.len(), 50);
+        assert!(mask.keyframes[0].time_sec.abs() < 1e-6);
         match mask.geometry {
             MaskGeometry::Ellipse {
                 center_x,
@@ -853,5 +855,32 @@ Scene = {
         assert_eq!(a2.transitions[0].name, "Constant Power");
         assert_eq!(a2.transitions[0].start_frame, 74);
         assert_eq!(a2.transitions[0].end_frame, 86);
+    }
+
+    #[test]
+    fn parse_fxps_bzfx_shapes_retains_multiple_shapes_and_deduplicates_keyframes() {
+        let make_bzfx = |shape_id: u32, x: f64| {
+            let mut b = vec![0u8; 0x120 + 62];
+            b[0..4].copy_from_slice(b"BZFX");
+            b[0x10..0x14].copy_from_slice(&shape_id.to_be_bytes());
+            b[0x23..0x2b].copy_from_slice(&100.0_f64.to_be_bytes());
+            b[0x45..0x4d].copy_from_slice(&20.0_f64.to_be_bytes());
+            b[0x4d..0x55].copy_from_slice(&20.0_f64.to_be_bytes());
+            b[0x118..0x11c].copy_from_slice(&1_u32.to_be_bytes());
+            b[0x120 + 10..0x120 + 18].copy_from_slice(&x.to_be_bytes());
+            b
+        };
+        let mut body = Vec::new();
+        body.extend_from_slice(&make_bzfx(1, -100.0));
+        body.extend_from_slice(&make_bzfx(2, 100.0));
+        // Duplicate end-keyframe copy of shape 1 should be deduplicated
+        body.extend_from_slice(&make_bzfx(1, 200.0));
+
+        let shapes = effects::parse_fxps_bzfx_shapes(&body);
+        assert_eq!(shapes.len(), 2);
+        assert_eq!(shapes[0].shape_id, 1);
+        assert!((shapes[0].vertices[0].x - 0.4).abs() < 1e-6);
+        assert_eq!(shapes[1].shape_id, 2);
+        assert!((shapes[1].vertices[0].x - 0.6).abs() < 1e-6);
     }
 }

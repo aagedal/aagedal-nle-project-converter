@@ -2763,22 +2763,18 @@ fn decode_effect_filters(
                         (4, 42) => {
                             zoom_x = Some(eval_scalar_curve_at(&pts, in_frame));
                             zoom_x_kfs = pts;
-                            out.motion.has_keyframes = true;
                         }
                         (4, 43) => {
                             zoom_y = Some(eval_scalar_curve_at(&pts, in_frame));
                             zoom_y_kfs = pts;
-                            out.motion.has_keyframes = true;
                         }
                         (4, 40) => {
                             out.motion.position_x = eval_scalar_curve_at(&pts, in_frame);
                             pan_kfs = pts;
-                            out.motion.has_keyframes = true;
                         }
                         (4, 41) => {
                             out.motion.position_y = eval_scalar_curve_at(&pts, in_frame);
                             tilt_kfs = pts;
-                            out.motion.has_keyframes = true;
                         }
                         (4, 47) => {
                             let mapped: Vec<(i64, f64)> =
@@ -3210,6 +3206,7 @@ fn decode_effect_filters(
         if sx_trimmed.len() > 1 {
             out.motion.scale = sx_trimmed[0].value;
             out.motion.scale_keyframes = sx_trimmed;
+            out.motion.has_keyframes = true;
         }
         let non_uniform = sy_trimmed.len() > 1
             && (out.motion.scale_keyframes.is_empty()
@@ -3223,6 +3220,7 @@ fn decode_effect_filters(
         if non_uniform {
             out.motion.scale_y = Some(sy_trimmed[0].value);
             out.motion.scale_y_keyframes = sy_trimmed;
+            out.motion.has_keyframes = true;
         } else if out.motion.scale_keyframes.len() > 1 && sy_trimmed.len() <= 1 {
             // Unlinked animated ZoomX with static/single-keyframe ZoomY: lock scale_y explicitly
             // so writers don't treat `scale_y: None` as uniform animated scale.
@@ -3253,6 +3251,7 @@ fn decode_effect_filters(
         }
         if merged.len() > 1 {
             out.motion.position_keyframes = merged;
+            out.motion.has_keyframes = true;
         }
     }
 

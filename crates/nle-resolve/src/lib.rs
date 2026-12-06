@@ -5924,4 +5924,128 @@ mod tests {
             "Bezier mask manual keyframes should roundtrip through DRX"
         );
     }
+
+    #[test]
+    fn writer_skips_solid_color_and_falls_back_to_matched_asset_path() {
+        let fps = Rational::FPS_25;
+        let asset = MediaAsset {
+            id: "asset-1".into(),
+            name: "ShotA.mov".into(),
+            path: "/Volumes/Media/ShotA.mov".into(),
+            proxy_path: None,
+            media_kind: MediaKind::Video,
+            width: 1920,
+            height: 1080,
+            frame_rate: fps,
+            duration_frames: 200,
+            source_tc_frame: 0,
+            source_tc_string: "00:00:00:00".into(),
+            audio_channels: 2,
+            audio_sample_rate: 48_000,
+            audio_stream_channels: Vec::new(),
+            audio_track_mappings: Vec::new(),
+            color_space: None,
+            video_codec: None,
+            audio_codec: None,
+            alpha_mode: AlphaMode::Default,
+            data_levels: DataLevels::Auto,
+            pixel_aspect_ratio: None,
+            rotation_deg: None,
+            metadata: BTreeMap::new(),
+            custom_metadata: BTreeMap::new(),
+        };
+        let seq = Sequence {
+            id: "seq-solid-path".into(),
+            name: "SolidAndPath".into(),
+            kind: SequenceKind::Timeline,
+            width: 1920,
+            height: 1080,
+            frame_rate: fps,
+            duration_frames: 100,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![Track {
+                index: 1,
+                name: "V1".into(),
+                kind: TrackKind::Video,
+                enabled: true,
+                locked: false,
+                muted: false,
+                solo: false,
+                audio_channels: 0,
+                output_bus_id: None,
+                extra_output_bus_ids: Vec::new(),
+                send_bus_ids: Vec::new(),
+                volume_db: 0.0,
+                pan: 0.0,
+                clips: vec![
+                    Clip {
+                        id: "c-solid".into(),
+                        name: "Red Matte".into(),
+                        source_kind: ClipSourceKind::SolidColor,
+                        media_kind: MediaKind::Video,
+                        start_frame: 0,
+                        end_frame: 50,
+                        source_in_frame: 0,
+                        source_out_frame: 50,
+                        source_fps: fps,
+                        ..Default::default()
+                    },
+                    Clip {
+                        id: "c-media-by-id".into(),
+                        name: "ShotA.mov".into(),
+                        media_id: "asset-1".into(),
+                        media_path: String::new(), // empty: must fall back to matched_asset.path
+                        source_kind: ClipSourceKind::Media,
+                        media_kind: MediaKind::Video,
+                        start_frame: 50,
+                        end_frame: 100,
+                        source_in_frame: 0,
+                        source_out_frame: 50,
+                        source_fps: fps,
+                        ..Default::default()
+                    },
+                ],
+                transitions: Vec::new(),
+                markers: Vec::new(),
+            }],
+            audio_tracks: Vec::new(),
+            subtitle_tracks: Vec::new(),
+            audio_buses: Vec::new(),
+            markers: Vec::new(),
+            metadata: BTreeMap::new(),
+        };
+        let proj = Project {
+            name: "SolidAndPathFallback".into(),
+            source_format: NleFormat::DaVinciResolve,
+            media_assets: vec![asset],
+            sequences: vec![seq],
+            ..Project::default()
+        };
+
+        let out = std::env::temp_dir().join(format!(
+            "nle_resolve_solid_and_path_{}.drp",
+            std::process::id()
+        ));
+        let rep = write_drp_file(&proj, &out, &ConversionOptions::default()).expect("write drp");
+        assert!(
+            rep.messages
+                .iter()
+                .any(|m| m.code == "SOLID_COLOR_UNSUPPORTED"),
+            "SolidColor should emit SOLID_COLOR_UNSUPPORTED warning"
+        );
+        let rt = read_drp_file(&out).expect("read drp");
+        let _ = std::fs::remove_file(&out);
+
+        assert!(
+            !rt.media_assets.iter().any(|a| a.path.contains("Red Matte")),
+            "SolidColor must not create bogus MediaPool asset"
+        );
+        assert_eq!(rt.sequences[0].video_tracks[0].clips.len(), 1);
+        assert_eq!(
+            rt.sequences[0].video_tracks[0].clips[0].media_path,
+            "/Volumes/Media/ShotA.mov"
+        );
+    }
 }

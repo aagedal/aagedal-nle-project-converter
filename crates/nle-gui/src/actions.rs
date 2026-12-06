@@ -26,6 +26,7 @@ gpui_kit::actions!(
         LoadEffectPreset,
         SaveEffectPreset,
         SelectAllSequences,
+        SelectNonEmptySequences,
         DeselectAllSequences,
         ApplyRecommendedEffects,
         RevealOutput,
@@ -112,6 +113,12 @@ pub const SHORTCUT_CATALOG: &[ShortcutEntry] = &[
         label: "Select All Sequences",
         description: "Check every sequence in the loaded project for conversion",
         keystroke: primary_key!("shift-a"),
+    },
+    ShortcutEntry {
+        category: "Sequences & Effects",
+        label: "Select Non-Empty Sequences",
+        description: "Check only sequences with a duration greater than zero",
+        keystroke: primary_key!("alt-shift-a"),
     },
     ShortcutEntry {
         category: "Sequences & Effects",
@@ -202,6 +209,7 @@ pub fn bind_default_keys(cx: &mut App) {
         KeyBinding::new(primary_key!("alt-o"), LoadEffectPreset, None),
         KeyBinding::new(primary_key!("alt-s"), SaveEffectPreset, None),
         KeyBinding::new(primary_key!("shift-a"), SelectAllSequences, None),
+        KeyBinding::new(primary_key!("alt-shift-a"), SelectNonEmptySequences, None),
         KeyBinding::new(primary_key!("alt-a"), DeselectAllSequences, None),
         KeyBinding::new(primary_key!("alt-r"), ApplyRecommendedEffects, None),
         KeyBinding::new(primary_key!("shift-r"), RevealOutput, None),
@@ -286,6 +294,7 @@ pub fn build_app_menus() -> Vec<Menu> {
             name: "Project".into(),
             items: vec![
                 MenuItem::action("Select All Sequences", SelectAllSequences),
+                MenuItem::action("Select Non-Empty Sequences (> 0s)", SelectNonEmptySequences),
                 MenuItem::action("Deselect All Sequences", DeselectAllSequences),
                 MenuItem::separator(),
                 MenuItem::action("Apply Recommended Effect Mappings", ApplyRecommendedEffects),

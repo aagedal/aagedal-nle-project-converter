@@ -4,7 +4,7 @@ use crate::actions::{
     CopyConversionLog, DeselectAllSequences, DismissOverlay, LoadDemoProject, LoadEffectPreset,
     MinimizeWindow, OPEN_CAPCUT_KEYSTROKE, OPEN_PROJECT_KEYSTROKE, OpenCapCutProjects, OpenProject,
     OpenProjectFolder, OpenSettings, OpenShortcuts, RevealOutput, SETTINGS_KEYSTROKE,
-    SaveEffectPreset, SelectAllSequences, ZoomWindow,
+    SaveEffectPreset, SelectAllSequences, SelectNonEmptySequences, ZoomWindow,
 };
 use crate::assets;
 use crate::backend::{self, LoadedInput, LoadedPremiereProduction, LoadedProject, SUPPORTED_TARGETS};
@@ -63,6 +63,133 @@ enum EffectFilter {
     NeedsReview,
     Unmapped,
     Native,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SequenceSortOrder {
+    #[default]
+    ProjectOrder,
+    DurationDesc,
+    DurationAsc,
+}
+
+impl SequenceSortOrder {
+    const fn next(self) -> Self {
+        match self {
+            Self::ProjectOrder => Self::DurationDesc,
+            Self::DurationDesc => Self::DurationAsc,
+            Self::DurationAsc => Self::ProjectOrder,
+        }
+    }
+
+    const fn button_label(self) -> &'static str {
+        match self {
+            Self::ProjectOrder => "Duration ↕",
+            Self::DurationDesc => "Duration ↓",
+            Self::DurationAsc => "Duration ↑",
+        }
+    }
+
+    const fn tooltip(self) -> &'static str {
+        match self {
+            Self::ProjectOrder => "Sort by duration (click for longest first)",
+            Self::DurationDesc => "Sorted by longest duration first (click for shortest first)",
+            Self::DurationAsc => "Sorted by shortest duration first (click for project order)",
+        }
+    }
+}
+
+fn sequence_frame_rate(
+    seq: &nle_core::SequenceSummary,
+    project_seq: Option<&nle_core::Sequence>,
+) -> nle_core::Rational {
+    if let Some(ps) = project_seq
+        && ps.id == seq.id
+        && ps.frame_rate.num > 0
+        && ps.frame_rate.den > 0
+    {
+        return ps.frame_rate;
+    }
+    seq.fps_label
+        .trim()
+        .parse::<f64>()
+        .map(nle_core::Rational::from_fps_approx)
+        .unwrap_or(nle_core::Rational::FPS_30)
+}
+
+fn compare_sequence_durations(
+    frames_a: i64,
+    fps_a: nle_core::Rational,
+    frames_b: i64,
+    fps_b: nle_core::Rational,
+) -> std::cmp::Ordering {
+    let rate_a = if fps_a.num > 0 && fps_a.den > 0 {
+        fps_a
+    } else {
+        nle_core::Rational::FPS_30
+    };
+    let rate_b = if fps_b.num > 0 && fps_b.den > 0 {
+        fps_b
+    } else {
+        nle_core::Rational::FPS_30
+    };
+    let lhs = (frames_a as i128)
+        .checked_mul(rate_a.den as i128)
+        .and_then(|v| v.checked_mul(rate_b.num as i128));
+    let rhs = (frames_b as i128)
+        .checked_mul(rate_b.den as i128)
+        .and_then(|v| v.checked_mul(rate_a.num as i128));
+    match (lhs, rhs) {
+        (Some(l), Some(r)) => l.cmp(&r),
+        _ => {
+            let sec_a = (frames_a as f64) * (rate_a.den as f64) / (rate_a.num as f64);
+            let sec_b = (frames_b as f64) * (rate_b.den as f64) / (rate_b.num as f64);
+            sec_a.total_cmp(&sec_b)
+        }
+    }
+}
+
+fn visible_sequence_indices(
+    sequences: &[nle_core::SequenceSummary],
+    project_sequences: &[nle_core::Sequence],
+    query: &str,
+    sort_order: SequenceSortOrder,
+) -> Vec<usize> {
+    let mut indices: Vec<usize> = sequences
+        .iter()
+        .enumerate()
+        .filter(|(_, seq)| query.is_empty() || seq.name.to_ascii_lowercase().contains(query))
+        .map(|(idx, _)| idx)
+        .collect();
+
+    if sort_order != SequenceSortOrder::ProjectOrder {
+        indices.sort_by(|&a, &b| {
+            let seq_a = &sequences[a];
+            let seq_b = &sequences[b];
+            let fps_a = sequence_frame_rate(seq_a, project_sequences.get(a));
+            let fps_b = sequence_frame_rate(seq_b, project_sequences.get(b));
+            let dur_ord = match sort_order {
+                SequenceSortOrder::ProjectOrder => std::cmp::Ordering::Equal,
+                SequenceSortOrder::DurationDesc => {
+                    compare_sequence_durations(seq_b.duration_frames, fps_b, seq_a.duration_frames, fps_a)
+                }
+                SequenceSortOrder::DurationAsc => {
+                    compare_sequence_durations(seq_a.duration_frames, fps_a, seq_b.duration_frames, fps_b)
+                }
+            };
+            dur_ord.then_with(|| a.cmp(&b))
+        });
+    }
+
+    indices
+}
+
+fn non_empty_sequence_ids(sequences: &[nle_core::SequenceSummary]) -> HashSet<String> {
+    sequences
+        .iter()
+        .filter(|s| s.duration_frames > 0)
+        .map(|s| s.id.clone())
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -557,6 +684,7 @@ pub struct ConverterApp {
     premiere_target_version: u32,
     production_target_version: u32,
     selected_seq_ids: HashSet<String>,
+    seq_sort_order: SequenceSortOrder,
     decisions: BTreeMap<String, MappingAction>,
     effect_plan_defaults: BTreeMap<String, MappingAction>,
     last_custom_matched: HashSet<String>,
@@ -897,6 +1025,7 @@ impl ConverterApp {
             premiere_target_version: default_pr_ver,
             production_target_version: default_prod_ver,
             selected_seq_ids: HashSet::new(),
+            seq_sort_order: SequenceSortOrder::ProjectOrder,
             decisions: BTreeMap::new(),
             effect_plan_defaults: BTreeMap::new(),
             last_custom_matched: HashSet::new(),
@@ -2198,6 +2327,7 @@ impl ConverterApp {
         self.loaded = None;
         self.loaded_production = None;
         self.selected_seq_ids.clear();
+        self.seq_sort_order = SequenceSortOrder::ProjectOrder;
         self.decisions.clear();
         self.effect_plan_defaults.clear();
         self.last_custom_matched.clear();
@@ -2283,6 +2413,18 @@ impl ConverterApp {
         self.reanalyze_effects(window, cx);
     }
 
+    pub fn trigger_select_non_empty_sequences(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(loaded) = &self.loaded else {
+            return;
+        };
+        self.selected_seq_ids = non_empty_sequence_ids(&loaded.inspection.sequences);
+        self.reanalyze_effects(window, cx);
+    }
+
     pub fn trigger_deselect_all_sequences(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.loaded.is_none() {
             return;
@@ -2361,6 +2503,7 @@ impl ConverterApp {
         self.target_format = target_fmt;
         self.loaded_production = None;
         self.selected_seq_ids = seq_set;
+        self.seq_sort_order = SequenceSortOrder::ProjectOrder;
         self.effect_plan_defaults = default_actions.clone();
         self.last_custom_matched = custom_matched;
         self.decisions = default_actions;
@@ -2449,6 +2592,7 @@ impl ConverterApp {
         self.analyzing_effects = false;
         self.loaded = None;
         self.selected_seq_ids.clear();
+        self.seq_sort_order = SequenceSortOrder::ProjectOrder;
         self.decisions.clear();
         self.effect_plan_defaults.clear();
         self.last_custom_matched.clear();
@@ -4939,13 +5083,15 @@ impl ConverterApp {
             .value()
             .trim()
             .to_ascii_lowercase();
-        let filtered_seqs: Vec<_> = insp
-            .sequences
-            .iter()
-            .enumerate()
-            .filter(|(_, seq)| {
-                seq_query.is_empty() || seq.name.to_ascii_lowercase().contains(&seq_query)
-            })
+        let visible_seq_indices = visible_sequence_indices(
+            &insp.sequences,
+            &loaded.project.sequences,
+            &seq_query,
+            self.seq_sort_order,
+        );
+        let filtered_seqs: Vec<_> = visible_seq_indices
+            .into_iter()
+            .map(|idx| (idx, &insp.sequences[idx]))
             .collect();
 
         let open_seq_set: HashSet<String> =
@@ -5312,8 +5458,16 @@ impl ConverterApp {
             .child({
                 let term_info_open = self.is_info_open("seq_terminology");
                 let src_term_plural = sequence_term_plural(loaded.project.source_format);
+                let src_term_plural_lower = src_term_plural.to_ascii_lowercase();
                 let src_term = sequence_term(loaded.project.source_format);
                 let tgt_term = sequence_term(self.target_format);
+                let total_seq_count = insp.sequences.len();
+                let non_empty_count = insp
+                    .sequences
+                    .iter()
+                    .filter(|s| s.duration_frames > 0)
+                    .count();
+                let sort_order = self.seq_sort_order;
                 let term_tooltip = format!(
                     "NLE terminology: {src_term} ({}) → {tgt_term} ({})",
                     loaded.project.source_format.display_name(),
@@ -5321,70 +5475,34 @@ impl ConverterApp {
                 );
                 v_flex()
                     .w_full()
-                    .gap(px(6.))
+                    .gap(px(8.))
                     .child(
                         h_flex()
                             .pt(px(4.))
                             .items_center()
-                            .justify_between()
+                            .gap(px(4.))
                             .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap(px(4.))
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(theme::TEXT))
-                                            .child(format!(
-                                                "{src_term_plural} to Convert ({}/{})",
-                                                self.selected_seq_ids.len(),
-                                                insp.sequences.len()
-                                            )),
-                                    )
-                                    .child(
-                                        Button::new("info-seq-terminology")
-                                            .xsmall()
-                                            .ghost()
-                                            .icon(IconName::Info)
-                                            .selected(term_info_open)
-                                            .tooltip(term_tooltip)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.toggle_info("seq_terminology", cx);
-                                            })),
-                                    ),
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::TEXT))
+                                    .child(format!(
+                                        "{src_term_plural} to Convert ({}/{})",
+                                        self.selected_seq_ids.len(),
+                                        total_seq_count
+                                    )),
                             )
-                            .when(insp.sequences.len() > 1, |hdr| {
-                                hdr.child(
-                                    h_flex()
-                                        .gap(px(6.))
-                                        .child(
-                                            Button::new("seq-select-all")
-                                                .small()
-                                                .label("All")
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    if let Some(loaded) = &this.loaded {
-                                                        this.selected_seq_ids = loaded
-                                                            .inspection
-                                                            .sequences
-                                                            .iter()
-                                                            .map(|s| s.id.clone())
-                                                            .collect();
-                                                    }
-                                                    this.reanalyze_effects(window, cx);
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("seq-select-none")
-                                                .small()
-                                                .label("None")
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.selected_seq_ids.clear();
-                                                    this.reanalyze_effects(window, cx);
-                                                })),
-                                        ),
-                                )
-                            }),
+                            .child(
+                                Button::new("info-seq-terminology")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::Info)
+                                    .selected(term_info_open)
+                                    .tooltip(term_tooltip)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_info("seq_terminology", cx);
+                                    })),
+                            ),
                     )
                     .when(term_info_open, |col| {
                         let callout_text = sequence_pair_callout(
@@ -5405,6 +5523,83 @@ impl ConverterApp {
                                                 open_terminology_window(cx);
                                             }),
                                     ),
+                                ),
+                        )
+                    })
+                    .when(total_seq_count > 1, |col| {
+                        col.child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.))
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .child(
+                                            Button::new("seq-select-all")
+                                                .small()
+                                                .label("All")
+                                                .tooltip(format!(
+                                                    "Select all {total_seq_count} {src_term_plural_lower}"
+                                                ))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.trigger_select_all_sequences(window, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("seq-select-non-empty")
+                                                .small()
+                                                .label("Non-Empty")
+                                                .tooltip(format!(
+                                                    "Select only {src_term_plural_lower} with duration > 0 ({non_empty_count}/{total_seq_count})"
+                                                ))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.trigger_select_non_empty_sequences(
+                                                        window, cx,
+                                                    );
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("seq-select-none")
+                                                .small()
+                                                .label("None")
+                                                .tooltip(format!(
+                                                    "Deselect all {src_term_plural_lower}"
+                                                ))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.trigger_deselect_all_sequences(
+                                                        window, cx,
+                                                    );
+                                                })),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .flex_shrink_0()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(theme::MUTED))
+                                                .child("Sort"),
+                                        )
+                                        .child(
+                                            Button::new("seq-sort-duration")
+                                                .small()
+                                                .selected(
+                                                    sort_order != SequenceSortOrder::ProjectOrder,
+                                                )
+                                                .label(sort_order.button_label())
+                                                .tooltip(sort_order.tooltip())
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.seq_sort_order =
+                                                        this.seq_sort_order.next();
+                                                    cx.notify();
+                                                })),
+                                        ),
                                 ),
                         )
                     })
@@ -8560,6 +8755,14 @@ impl Render for ConverterApp {
                     this.trigger_select_all_sequences(window, cx);
                 }
             }))
+            .on_action(cx.listener(|this, _: &SelectNonEmptySequences, window, cx| {
+                if this.active_page == ActivePage::Converter
+                    && !this.show_media_link_overlay
+                    && !this.show_capcut_overlay
+                {
+                    this.trigger_select_non_empty_sequences(window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &DeselectAllSequences, window, cx| {
                 if this.active_page == ActivePage::Converter
                     && !this.show_media_link_overlay
@@ -8707,11 +8910,12 @@ fn ensure_file_extension(path: PathBuf, expected_exts: &[&str], default_ext: &st
 #[cfg(test)]
 mod tests {
     use super::{
-        DefaultEffectPolicy, compact_color_space_label, effect_action_items, ensure_file_extension,
-        find_matching_effect_action_index, format_capcut_duration_us, format_capcut_modified_us,
-        format_timeline_spec, resolve_reanalyzed_effect_decisions,
+        DefaultEffectPolicy, SequenceSortOrder, compact_color_space_label, effect_action_items,
+        ensure_file_extension, find_matching_effect_action_index, format_capcut_duration_us,
+        format_capcut_modified_us, format_timeline_spec, non_empty_sequence_ids,
+        resolve_reanalyzed_effect_decisions, visible_sequence_indices,
     };
-    use nle_core::{EffectCategory, NleFormat, SequenceKind, SequenceSummary, TrackKind};
+    use nle_core::{EffectCategory, NleFormat, Rational, Sequence, SequenceKind, SequenceSummary, TrackKind};
     use nle_effects::{
         DetectedEffectGroup, EffectMappingPlan, MappingAction, MappingFidelity, TargetEffectOption,
     };
@@ -9004,6 +9208,138 @@ mod tests {
         assert_eq!(
             back_to_resolve.get("ae.adbe motion"),
             Some(&MappingAction::NativeConvert)
+        );
+    }
+
+    fn sample_sequence_summary(
+        id: &str,
+        name: &str,
+        fps_label: &str,
+        duration_frames: i64,
+    ) -> SequenceSummary {
+        SequenceSummary {
+            id: id.into(),
+            name: name.into(),
+            kind: SequenceKind::Timeline,
+            width: 1920,
+            height: 1080,
+            fps_label: fps_label.into(),
+            interlaced: false,
+            duration_tc: "00:00:00:00".into(),
+            duration_frames,
+            video_track_count: 1,
+            audio_track_count: 1,
+            video_clip_count: if duration_frames > 0 { 1 } else { 0 },
+            audio_clip_count: 0,
+            marker_count: 0,
+            effect_count: 0,
+            transition_count: 0,
+            retimed_clip_count: 0,
+            speed_ramp_clip_count: 0,
+            nested_clip_count: 0,
+            audio_bus_count: 0,
+            subtitle_track_count: 0,
+            subtitle_cue_count: 0,
+            title_clip_count: 0,
+            adjustment_layer_count: 0,
+            color_space: None,
+        }
+    }
+
+    #[test]
+    fn non_empty_sequence_ids_selects_only_positive_duration_sequences() {
+        let seqs = vec![
+            sample_sequence_summary("empty-a", "Empty Scratch", "25", 0),
+            sample_sequence_summary("short", "Sting", "25", 12),
+            sample_sequence_summary("empty-b", "Unused Template", "24", 0),
+            sample_sequence_summary("main", "Main Edit", "24", 2400),
+        ];
+        assert_eq!(
+            non_empty_sequence_ids(&seqs),
+            HashSet::from(["short".to_string(), "main".to_string()])
+        );
+
+        let all_empty = vec![
+            sample_sequence_summary("e1", "Empty 1", "25", 0),
+            sample_sequence_summary("e2", "Empty 2", "25", 0),
+        ];
+        assert!(non_empty_sequence_ids(&all_empty).is_empty());
+    }
+
+    #[test]
+    fn sequence_sort_order_cycles_and_sorts_by_true_duration_across_frame_rates() {
+        assert_eq!(
+            SequenceSortOrder::ProjectOrder.next(),
+            SequenceSortOrder::DurationDesc
+        );
+        assert_eq!(
+            SequenceSortOrder::DurationDesc.next(),
+            SequenceSortOrder::DurationAsc
+        );
+        assert_eq!(
+            SequenceSortOrder::DurationAsc.next(),
+            SequenceSortOrder::ProjectOrder
+        );
+
+        // 0: 0s @ 25fps
+        // 1: 100s @ 24fps (2400 frames — fewer frames than #2, but LONGER in seconds!)
+        // 2: 60s @ 50fps (3000 frames)
+        // 3: 0s @ 25fps (ties with #0, must keep project order 0 before 3)
+        // 4: 60s @ 25fps (1500 frames — ties with #2 at 60s, must keep project order 2 before 4)
+        let summaries = vec![
+            sample_sequence_summary("s0", "Empty First", "25", 0),
+            sample_sequence_summary("s1", "Master Cut", "24", 2400),
+            sample_sequence_summary("s2", "Reel 50p", "50", 3000),
+            sample_sequence_summary("s3", "Empty Second", "25", 0),
+            sample_sequence_summary("s4", "Reel 25p", "25", 1500),
+        ];
+        let sample_seq = |id: &str, name: &str, frame_rate: Rational| Sequence {
+            id: id.into(),
+            name: name.into(),
+            kind: SequenceKind::Timeline,
+            width: 1920,
+            height: 1080,
+            frame_rate,
+            duration_frames: 0,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: Vec::new(),
+            audio_tracks: Vec::new(),
+            subtitle_tracks: Vec::new(),
+            audio_buses: Vec::new(),
+            markers: Vec::new(),
+            metadata: BTreeMap::new(),
+        };
+        let project_seqs = vec![
+            sample_seq("s0", "Empty First", Rational::FPS_25),
+            sample_seq("s1", "Master Cut", Rational::FPS_24),
+            sample_seq("s2", "Reel 50p", Rational::FPS_50),
+            sample_seq("s3", "Empty Second", Rational::FPS_25),
+            sample_seq("s4", "Reel 25p", Rational::FPS_25),
+        ];
+
+        assert_eq!(
+            visible_sequence_indices(&summaries, &project_seqs, "", SequenceSortOrder::ProjectOrder),
+            vec![0, 1, 2, 3, 4]
+        );
+        assert_eq!(
+            visible_sequence_indices(&summaries, &project_seqs, "", SequenceSortOrder::DurationDesc),
+            vec![1, 2, 4, 0, 3]
+        );
+        assert_eq!(
+            visible_sequence_indices(&summaries, &project_seqs, "", SequenceSortOrder::DurationAsc),
+            vec![0, 3, 2, 4, 1]
+        );
+
+        // Search filter combines cleanly with duration sorting and fps_label fallback
+        assert_eq!(
+            visible_sequence_indices(&summaries, &[], "reel", SequenceSortOrder::DurationDesc),
+            vec![2, 4]
+        );
+        assert_eq!(
+            visible_sequence_indices(&summaries, &[], "empty", SequenceSortOrder::DurationAsc),
+            vec![0, 3]
         );
     }
 }

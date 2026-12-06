@@ -14,7 +14,7 @@ use actions::{
     ApplyRecommendedEffects, CloseProject, ConvertProject, CopyConversionLog, DeselectAllSequences,
     HideApp, HideOtherApps, LoadDemoProject, LoadEffectPreset, OpenAbout, OpenCapCutProjects,
     OpenProject, OpenProjectFolder, OpenSettings, OpenShortcuts, OpenTerminology, Quit,
-    RevealOutput, SaveEffectPreset, SelectAllSequences,
+    RevealOutput, SaveEffectPreset, SelectAllSequences, SelectNonEmptySequences,
 };
 use app::ConverterApp;
 use gpui_kit::{component::TitleBar, *};
@@ -246,6 +246,11 @@ fn main() {
             cx.on_action(|_: &SelectAllSequences, cx| {
                 dispatch_to_main_window(cx, |app, window, cx| {
                     app.trigger_select_all_sequences(window, cx)
+                });
+            });
+            cx.on_action(|_: &SelectNonEmptySequences, cx| {
+                dispatch_to_main_window(cx, |app, window, cx| {
+                    app.trigger_select_non_empty_sequences(window, cx)
                 });
             });
             cx.on_action(|_: &DeselectAllSequences, cx| {

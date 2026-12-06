@@ -1355,7 +1355,7 @@ impl ConverterApp {
         }
     }
 
-    fn remove_relink_row(&mut self, idx: usize, cx: &mut Context<Self>) {
+    fn remove_relink_row(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.relink_rows.len() <= 1 || idx >= self.relink_rows.len() {
             return;
         }
@@ -1366,6 +1366,7 @@ impl ConverterApp {
         if idx < self.media_rule_stats.len() {
             let _ = self.media_rule_stats.remove(idx);
         }
+        window.focus(&self.focus_handle, cx);
         self.refresh_media_relink_status(cx);
     }
 
@@ -1391,6 +1392,7 @@ impl ConverterApp {
         }
         self.media_rule_stats.clear();
         self.media_relink_feedback = None;
+        window.focus(&self.focus_handle, cx);
         self.refresh_media_relink_status(cx);
     }
 
@@ -1432,6 +1434,7 @@ impl ConverterApp {
         self.relink_subscriptions = new_subs;
         self.media_rule_stats.clear();
         self.media_relink_feedback = None;
+        window.focus(&self.focus_handle, cx);
         self.refresh_media_relink_status(cx);
     }
 
@@ -2139,40 +2142,31 @@ impl ConverterApp {
         cx.notify();
     }
 
-    fn toggle_settings_in_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn toggle_settings_in_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_page == ActivePage::Settings {
             self.close_settings(window, cx);
         } else {
             self.show_media_link_overlay = false;
             self.show_capcut_overlay = false;
             self.active_page = ActivePage::Settings;
+            window.focus(&self.focus_handle, cx);
             cx.notify();
         }
     }
 
-    pub fn toggle_settings(&mut self, cx: &mut Context<Self>) {
-        if self.active_page == ActivePage::Settings {
-            self.settings_view
-                .update(cx, |view, cx| view.flush_pending_settings(cx));
-            self.active_page = ActivePage::Converter;
-            if self.loaded.is_some() {
-                self.needs_reanalyze_on_render = true;
-            }
-        } else {
-            self.show_media_link_overlay = false;
-            self.show_capcut_overlay = false;
-            self.active_page = ActivePage::Settings;
-        }
-        cx.notify();
-    }
-
-    pub fn open_settings_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
+    pub fn open_settings_section(
+        &mut self,
+        section: SettingsSection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.show_media_link_overlay = false;
         self.show_capcut_overlay = false;
         self.active_page = ActivePage::Settings;
         self.settings_view.update(cx, |view, cx| {
             view.set_section(section, cx);
         });
+        window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
@@ -2198,6 +2192,7 @@ impl ConverterApp {
         self.error_msg = None;
         self.capcut_search_input
             .update(cx, |input, cx| input.set_value("", window, cx));
+        window.focus(&self.focus_handle, cx);
         self.scan_capcut_projects(window, cx);
     }
 
@@ -2385,6 +2380,7 @@ impl ConverterApp {
         self.active_page = ActivePage::Converter;
         self.settings_view
             .update(cx, |v, cx| v.set_has_loaded_project(false, cx));
+        window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
@@ -2575,6 +2571,7 @@ impl ConverterApp {
         self.rebuild_media_timeline_select(window, cx);
         self.refresh_downgrade_preview(window, cx);
         self.refresh_media_relink_status(cx);
+        window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
@@ -2639,6 +2636,7 @@ impl ConverterApp {
         self.settings_view
             .update(cx, |v, cx| v.set_has_loaded_project(false, cx));
         self.refresh_downgrade_preview(window, cx);
+        window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
@@ -3120,6 +3118,7 @@ impl ConverterApp {
                             "aaf",
                             "nleproject",
                             "nleprojz",
+                            "json",
                         ],
                     )
                     .add_filter("Premiere Pro Project / Production", &["prproj", "prodset"])
@@ -3130,6 +3129,7 @@ impl ConverterApp {
                     )
                     .add_filter("Avid Media Composer Project / Bin", &["avp", "avb"])
                     .add_filter("Kdenlive Project", &["kdenlive"])
+                    .add_filter("CapCut Draft (draft_info.json)", &["json"])
                     .add_filter("OpenTimelineIO", &["otio", "otiod", "otioz"])
                     .add_filter("FCP7 XML (XMEML)", &["xml"])
                     .add_filter("CMX 3600 EDL", &["edl"])
@@ -5424,9 +5424,10 @@ impl ConverterApp {
                                     .small()
                                     .icon(IconName::FolderOpen)
                                     .label("Media Linking...")
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         this.media_link_cache = None;
                                         this.show_media_link_overlay = true;
+                                        window.focus(&this.focus_handle, cx);
                                         cx.notify();
                                     })),
                             ),
@@ -6130,9 +6131,10 @@ impl ConverterApp {
                                     div()
                                         .id("workspace-plugins-banner")
                                         .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
+                                        .on_click(cx.listener(|this, _, window, cx| {
                                             this.open_settings_section(
                                                 SettingsSection::Plugins,
+                                                window,
                                                 cx,
                                             );
                                         }))
@@ -6152,9 +6154,10 @@ impl ConverterApp {
                                     .small()
                                     .label("Default Mappings...")
                                     .tooltip("Configure default effect and transition mappings in Settings")
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_settings_section(
                                             SettingsSection::EffectMappings,
+                                            window,
                                             cx,
                                         );
                                     })),
@@ -7388,8 +7391,8 @@ impl ConverterApp {
                                 .small()
                                 .label("×")
                                 .tooltip("Remove relink rule")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.remove_relink_row(idx, cx);
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.remove_relink_row(idx, window, cx);
                                 })),
                         )
                     })
@@ -7645,8 +7648,9 @@ impl ConverterApp {
                                     .primary()
                                     .small()
                                     .label("Done")
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         this.show_media_link_overlay = false;
+                                        window.focus(&this.focus_handle, cx);
                                         cx.notify();
                                     })),
                             ),
@@ -8700,8 +8704,8 @@ impl Render for ConverterApp {
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
                 this.toggle_settings_in_window(window, cx);
             }))
-            .on_action(cx.listener(|this, _: &OpenShortcuts, _, cx| {
-                this.open_settings_section(SettingsSection::Shortcuts, cx);
+            .on_action(cx.listener(|this, _: &OpenShortcuts, window, cx| {
+                this.open_settings_section(SettingsSection::Shortcuts, window, cx);
             }))
             .on_action(cx.listener(|this, _: &OpenProject, window, cx| {
                 this.on_open_file(window, cx);

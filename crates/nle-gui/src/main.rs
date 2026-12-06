@@ -208,11 +208,13 @@ fn main() {
 
             // Global fallbacks for main-window actions (e.g. triggered from menu bar while About is focused)
             cx.on_action(|_: &OpenSettings, cx| {
-                dispatch_to_main_window(cx, |app, _, cx| app.toggle_settings(cx));
+                dispatch_to_main_window(cx, |app, window, cx| {
+                    app.toggle_settings_in_window(window, cx)
+                });
             });
             cx.on_action(|_: &OpenShortcuts, cx| {
-                dispatch_to_main_window(cx, |app, _, cx| {
-                    app.open_settings_section(SettingsSection::Shortcuts, cx)
+                dispatch_to_main_window(cx, |app, window, cx| {
+                    app.open_settings_section(SettingsSection::Shortcuts, window, cx)
                 });
             });
             cx.on_action(|_: &OpenProject, cx| {

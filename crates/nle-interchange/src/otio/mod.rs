@@ -1421,4 +1421,116 @@ mod tests {
         assert_eq!(c.source_kind, ClipSourceKind::SolidColor);
         assert_eq!(c.solid_color.as_ref().unwrap().color_rgb, [255, 32, 16]);
     }
+
+    #[test]
+    fn otio_writer_converts_mixed_fps_source_in_and_trims_overlapping_clips() {
+        let proj = Project {
+            name: "OTIO Overlap & Mixed FPS".into(),
+            source_format: NleFormat::OpenTimelineIo,
+            media_assets: vec![MediaAsset {
+                id: "m1".into(),
+                name: "Clip50.mov".into(),
+                path: "/Media/Clip50.mov".into(),
+                proxy_path: None,
+                audio_stream_channels: Vec::new(),
+                audio_track_mappings: Vec::new(),
+                media_kind: MediaKind::Video,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::new(50, 1),
+                duration_frames: 500,
+                source_tc_frame: 0,
+                source_tc_string: "00:00:00:00".into(),
+                audio_channels: 0,
+                audio_sample_rate: 0,
+                color_space: None,
+                video_codec: None,
+                audio_codec: None,
+                alpha_mode: AlphaMode::Default,
+                data_levels: DataLevels::Auto,
+                pixel_aspect_ratio: None,
+                rotation_deg: None,
+                custom_metadata: BTreeMap::new(),
+                metadata: BTreeMap::new(),
+            }],
+            sequences: vec![Sequence {
+                id: "s1".into(),
+                name: "Main".into(),
+                kind: SequenceKind::Timeline,
+                frame_rate: Rational::FPS_25,
+                width: 1920,
+                height: 1080,
+                start_tc_frame: 0,
+                duration_frames: 80,
+                mark_in: None,
+                mark_out: None,
+                video_tracks: vec![Track {
+                    index: 1,
+                    name: "V1".into(),
+                    kind: TrackKind::Video,
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 0,
+                    output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
+                    clips: vec![
+                        Clip {
+                            id: "c1".into(),
+                            name: "First".into(),
+                            media_id: "m1".into(),
+                            media_path: "/Media/Clip50.mov".into(),
+                            start_frame: 0,
+                            end_frame: 50,
+                            source_in_frame: 10, // at 25fps -> 20 frames at 50fps asset rate
+                            source_out_frame: 60,
+                            source_fps: Rational::FPS_25,
+                            ..Default::default()
+                        },
+                        Clip {
+                            id: "c2".into(),
+                            name: "Overlapping".into(),
+                            media_id: "m1".into(),
+                            media_path: "/Media/Clip50.mov".into(),
+                            start_frame: 40, // overlaps First by 10 frames -> trimmed to [50..80)
+                            end_frame: 80,
+                            source_in_frame: 0,
+                            source_out_frame: 40,
+                            source_fps: Rational::FPS_25,
+                            ..Default::default()
+                        },
+                    ],
+                    transitions: Vec::new(),
+                    markers: Vec::new(),
+                }],
+                audio_tracks: Vec::new(),
+                subtitle_tracks: Vec::new(),
+                audio_buses: Vec::new(),
+                markers: Vec::new(),
+                metadata: BTreeMap::new(),
+            }],
+            ..Default::default()
+        };
+
+        let out = std::env::temp_dir().join(format!(
+            "nle_otio_overlap_mixed_{}.otio",
+            std::process::id()
+        ));
+        write_otio_file(&proj, &out, &ConversionOptions::default()).expect("write otio");
+        let reread = read_otio_file(&out).expect("read otio");
+        let _ = std::fs::remove_file(&out);
+
+        let clips = &reread.sequences[0].video_tracks[0].clips;
+        assert_eq!(clips.len(), 2);
+        assert_eq!(clips[0].start_frame, 0);
+        assert_eq!(clips[0].end_frame, 50);
+        // 10 frames @ 25fps == 20 frames @ 50fps
+        assert_eq!(clips[0].source_in_frame, 20);
+        assert_eq!(clips[1].start_frame, 50);
+        assert_eq!(clips[1].end_frame, 80);
+    }
 }

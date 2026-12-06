@@ -924,8 +924,8 @@ impl Fcp7ParseCtx {
                     if filter_enabled {
                         parse_basic_motion_filter(
                             eff_node,
-                            source_in_frame,
-                            source_fps,
+                            raw_in.max(0),
+                            clip_fps,
                             clip_dur_sec,
                             &mut motion,
                         );
@@ -935,8 +935,8 @@ impl Fcp7ParseCtx {
                     if filter_enabled {
                         parse_crop_filter(
                             eff_node,
-                            source_in_frame,
-                            source_fps,
+                            raw_in.max(0),
+                            clip_fps,
                             clip_dur_sec,
                             &mut motion,
                         );
@@ -946,8 +946,8 @@ impl Fcp7ParseCtx {
                     if filter_enabled {
                         let unhandled_anim = parse_opacity_filter(
                             eff_node,
-                            source_in_frame,
-                            source_fps,
+                            raw_in.max(0),
+                            clip_fps,
                             clip_dur_sec,
                             &mut opacity,
                             &mut opacity_keyframes,
@@ -970,8 +970,8 @@ impl Fcp7ParseCtx {
                     if filter_enabled {
                         parse_audio_levels_filter(
                             eff_node,
-                            source_in_frame,
-                            source_fps,
+                            raw_in.max(0),
+                            clip_fps,
                             clip_dur_sec,
                             &mut volume_db,
                             &mut volume_keyframes,
@@ -982,8 +982,8 @@ impl Fcp7ParseCtx {
                     if filter_enabled {
                         parse_audio_pan_filter(
                             eff_node,
-                            source_in_frame,
-                            source_fps,
+                            raw_in.max(0),
+                            clip_fps,
                             clip_dur_sec,
                             &mut pan,
                             &mut pan_keyframes,

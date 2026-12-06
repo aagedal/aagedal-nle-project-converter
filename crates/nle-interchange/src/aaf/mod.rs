@@ -692,4 +692,30 @@ mod tests {
         assert_eq!(seq.audio_tracks[1].clips[0].audio_channel, 2);
         assert!(seq.audio_tracks[0].transitions.is_empty());
     }
+
+    #[test]
+    fn aaf_decodes_big_endian_auid_and_trims_overlapping_clips() {
+        // Big-endian property map with a single AUID entry (PID 0x0101)
+        let expected: [u8; 16] = [
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E,
+            0x0F, 0x10,
+        ];
+        // On-disk BE representation has Data1(4B), Data2(2B), Data3(2B) reversed compared to LE GUID bytes
+        let mut be_disk = expected;
+        be_disk[0..4].reverse();
+        be_disk[4..6].reverse();
+        be_disk[6..8].reverse();
+
+        let mut stream = Vec::new();
+        stream.push(0x42); // 'B' = Big-Endian
+        stream.push(32); // version
+        stream.extend_from_slice(&1u16.to_be_bytes());
+        stream.extend_from_slice(&0x0101u16.to_be_bytes());
+        stream.extend_from_slice(&0x0082u16.to_be_bytes()); // SF_DATA
+        stream.extend_from_slice(&16u16.to_be_bytes());
+        stream.extend_from_slice(&be_disk);
+
+        let pm = codec::PropertyMap::parse(&stream).expect("parse BE PropertyMap");
+        assert_eq!(pm.get_auid(0x0101), Some(expected));
+    }
 }

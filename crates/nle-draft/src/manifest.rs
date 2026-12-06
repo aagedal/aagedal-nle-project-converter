@@ -431,10 +431,12 @@ pub fn parse_ffprobe_json(
     let mut audio_sample_rate = 0u32;
     let mut audio_codec: Option<String> = None;
     for a_s in &audio_streams {
-        audio_channels += a_s
+        let ch = a_s
             .get("channels")
             .and_then(|v| v.as_u64())
-            .unwrap_or(0) as u32;
+            .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+            .unwrap_or(0);
+        audio_channels = audio_channels.saturating_add(ch);
         if audio_sample_rate == 0 {
             audio_sample_rate = a_s
                 .get("sample_rate")

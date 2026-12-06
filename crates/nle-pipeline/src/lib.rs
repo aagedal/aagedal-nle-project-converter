@@ -317,9 +317,11 @@ pub fn build_effect_decisions(
         }
     }
     if let Some(ov) = overrides {
-        decisions
-            .actions
-            .extend(ov.actions.iter().map(|(k, v)| (k.clone(), v.clone())));
+        for (k, v) in &ov.actions {
+            decisions
+                .actions
+                .insert(k.trim().to_ascii_lowercase(), v.clone());
+        }
     }
     decisions
 }
@@ -706,5 +708,36 @@ mod tests {
         assert!(report.effect_markers_injected > 0);
         assert_eq!(report.markers_written, report.effect_markers_injected);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_effect_decisions_normalizes_mixed_case_overrides() {
+        let xml = nle_premiere::sample_prproj_xml();
+        let project = nle_premiere::parse_prproj_xml(&xml, "Override_Case_Test").unwrap();
+        let plan = nle_effects::analyze_project_effects(&project, &[], NleFormat::DaVinciResolve);
+        let target_fx = plan
+            .effects
+            .iter()
+            .find(|fx| fx.fidelity != nle_effects::MappingFidelity::NativeAutomatic)
+            .expect("sample project should have at least one non-native effect");
+        let mixed_key = target_fx.key.to_ascii_uppercase();
+        let mut overrides = UserEffectDecisions::default();
+        overrides.actions.insert(
+            mixed_key,
+            nle_effects::MappingAction::MapToEquivalent {
+                target_effect_id: "resolve.custom".into(),
+                target_display_name: "Custom Equivalent".into(),
+                add_review_marker: false,
+            },
+        );
+        let decisions = build_effect_decisions(&plan, EffectPolicy::Skip, Some(&overrides));
+        assert!(
+            matches!(
+                decisions.actions.get(&target_fx.key),
+                Some(nle_effects::MappingAction::MapToEquivalent { target_effect_id, .. })
+                    if target_effect_id == "resolve.custom"
+            ),
+            "mixed-case override must replace lowercase policy entry under EffectPolicy::Skip"
+        );
     }
 }

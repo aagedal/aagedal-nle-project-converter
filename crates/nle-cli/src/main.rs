@@ -1159,10 +1159,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .map(|m| PathBuf::from(&m.media_root))
                 })
                 .or_else(|| {
-                    input
-                        .parent()
-                        .filter(|p| !p.as_os_str().is_empty())
-                        .map(Path::to_path_buf)
+                    if input.is_dir() {
+                        Some(input.clone())
+                    } else {
+                        input
+                            .parent()
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .map(Path::to_path_buf)
+                    }
                 });
 
             let prober_impl = FallbackProber::new(ffprobe, prober.into())?;

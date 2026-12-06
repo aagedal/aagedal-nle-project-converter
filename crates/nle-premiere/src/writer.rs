@@ -159,6 +159,7 @@ struct MediaHandle {
     video_source_id: Option<u64>,
     audio_source_id: Option<u64>,
     markers_id: u64,
+    audio_channels: u32,
     is_stereo: bool,
     is_multi_mono: bool,
     asset_duration_ticks: i64,
@@ -1122,6 +1123,7 @@ impl<'a> PrprojBuilder<'a> {
             video_source_id,
             audio_source_id,
             markers_id,
+            audio_channels: ch_total,
             is_stereo,
             is_multi_mono,
             asset_duration_ticks: dur_ticks,
@@ -1832,25 +1834,6 @@ impl<'a> PrprojBuilder<'a> {
         let (trans_ids, head_by_clip, tail_by_clip) =
             self.emit_track_transitions(track, TrackKind::Audio, fps);
 
-        let mut item_ids = Vec::with_capacity(track.clips.len());
-        for (clip_idx, clip) in track.clips.iter().enumerate() {
-            if let Some(ti_id) = self.emit_audio_clip_item(
-                clip,
-                seq,
-                fps,
-                track.audio_channels,
-                head_by_clip.get(&clip_idx).copied(),
-                tail_by_clip.get(&clip_idx).copied(),
-                report,
-            ) {
-                if let Some(ref gid) = clip.link_group_id {
-                    link_groups.entry(gid.clone()).or_default().push(ti_id);
-                }
-                item_ids.push(ti_id);
-                report.audio_clips_converted += 1;
-            }
-        }
-
         let track_has_stereo_clip = track.clips.iter().any(|c| {
             c.audio_channel == 0
                 && self
@@ -1870,6 +1853,26 @@ impl<'a> PrprojBuilder<'a> {
         } else {
             2
         };
+
+        let mut item_ids = Vec::with_capacity(track.clips.len());
+        for (clip_idx, clip) in track.clips.iter().enumerate() {
+            if let Some(ti_id) = self.emit_audio_clip_item(
+                clip,
+                seq,
+                fps,
+                effective_track_channels,
+                head_by_clip.get(&clip_idx).copied(),
+                tail_by_clip.get(&clip_idx).copied(),
+                report,
+            ) {
+                if let Some(ref gid) = clip.link_group_id {
+                    link_groups.entry(gid.clone()).or_default().push(ti_id);
+                }
+                item_ids.push(ti_id);
+                report.audio_clips_converted += 1;
+            }
+        }
+
         let (track_chain_id, panner_id) = self.emit_audio_track_mixer_components(
             false,
             effective_track_channels,
@@ -2265,12 +2268,14 @@ impl<'a> PrprojBuilder<'a> {
         }
 
         for tr in &all_transitions {
-            if tr.end_frame <= tr.start_frame {
+            if tr.end_frame <= tr.start_frame || tr.end_frame <= 0 {
                 continue;
             }
-            let start_ticks = fps.frames_to_adobe_ticks(tr.start_frame.max(0));
-            let end_ticks = fps.frames_to_adobe_ticks(tr.end_frame);
-            let dur_ticks = (end_ticks - start_ticks).max(1);
+            let start_f = tr.start_frame.max(0);
+            let end_f = tr.end_frame.max(start_f.saturating_add(1));
+            let start_ticks = fps.frames_to_adobe_ticks(start_f);
+            let end_ticks = fps.frames_to_adobe_ticks(end_f);
+            let dur_ticks = end_ticks.saturating_sub(start_ticks).max(1);
 
             // Find outgoing / incoming clips touching this transition's cut point.
             let cut_frame = match tr.alignment.as_str() {
@@ -2469,10 +2474,11 @@ impl<'a> PrprojBuilder<'a> {
                 self.resolve_clip_source(clip, TrackKind::Video)?
             };
 
-        let start_ticks = fps.frames_to_adobe_ticks(clip.start_frame.max(0));
-        let end_ticks = fps.frames_to_adobe_ticks(clip.end_frame.max(clip.start_frame + 1));
-        let clip_dur_sec =
-            ((clip.end_frame - clip.start_frame).max(1) as f64) / fps.as_f64().max(1.0);
+        let start_f = clip.start_frame.max(0);
+        let end_f = clip.end_frame.max(start_f.saturating_add(1));
+        let start_ticks = fps.frames_to_adobe_ticks(start_f);
+        let end_ticks = fps.frames_to_adobe_ticks(end_f);
+        let clip_dur_sec = (end_f.saturating_sub(start_f).max(1) as f64) / fps.as_f64().max(1.0);
         let native_tr =
             self.emit_native_time_remapping(&clip.speed_keyframes, clip_dur_sec, asset_dur_ticks);
 
@@ -2694,10 +2700,16 @@ impl<'a> PrprojBuilder<'a> {
         let (source_id, master_clip_uid, base_markers_id, asset_dur_ticks, mc_selected_idx) =
             self.resolve_clip_source(clip, TrackKind::Audio)?;
 
-        let start_ticks = fps.frames_to_adobe_ticks(clip.start_frame.max(0));
-        let end_ticks = fps.frames_to_adobe_ticks(clip.end_frame.max(clip.start_frame + 1));
-        let (in_ticks, out_ticks, speed_xml, reverse_xml) =
-            self.compute_clip_source_timing(clip, fps, end_ticks - start_ticks, asset_dur_ticks);
+        let start_f = clip.start_frame.max(0);
+        let end_f = clip.end_frame.max(start_f.saturating_add(1));
+        let start_ticks = fps.frames_to_adobe_ticks(start_f);
+        let end_ticks = fps.frames_to_adobe_ticks(end_f);
+        let (in_ticks, out_ticks, speed_xml, reverse_xml) = self.compute_clip_source_timing(
+            clip,
+            fps,
+            end_ticks.saturating_sub(start_ticks),
+            asset_dur_ticks,
+        );
         if clip.speed_keyframes.len() > 2 {
             report.messages.push(ConversionMessage {
                 severity: Severity::Warning,
@@ -2727,20 +2739,34 @@ impl<'a> PrprojBuilder<'a> {
             });
         let is_stereo = media_handle.map(|h| h.is_stereo).unwrap_or(true);
         let is_multi_mono = media_handle.map(|h| h.is_multi_mono).unwrap_or(false);
-        let start_ch = clip.audio_channel.saturating_sub(1);
-        let ch_count = if track_channels == 6 && clip.audio_channel <= 1 {
+        let asset_ch = media_handle.map(|h| h.audio_channels).unwrap_or(2).max(1);
+        let start_ch = clip.audio_channel.saturating_sub(1).min(asset_ch - 1);
+        let avail_ch = asset_ch.saturating_sub(start_ch).max(1);
+        let desired_ch = if !clip.audio_source_channels.is_empty() {
+            let n = clip.audio_source_channels.len() as u32;
+            if n >= 6 && track_channels == 6 {
+                6
+            } else if n >= 2 && track_channels >= 2 {
+                2
+            } else {
+                1
+            }
+        } else if track_channels == 6 && clip.audio_channel <= 1 && avail_ch >= 6 {
             6
-        } else if track_channels == 1 {
+        } else if track_channels == 1 || is_multi_mono {
             1
         } else if track_channels >= 2 {
-            2
-        } else if is_multi_mono {
-            1
-        } else if is_stereo && start_ch == 0 {
+            if is_stereo && start_ch == 0 && avail_ch >= 2 {
+                2
+            } else {
+                1
+            }
+        } else if is_stereo && start_ch == 0 && avail_ch >= 2 {
             2
         } else {
             1
         };
+        let ch_count = desired_ch.min(avail_ch).max(1);
         let (_, audio_layout) = premiere_channel_type_and_layout(ch_count);
         let secondary_idx_xml = if ch_count == 1 && start_ch > 0 {
             format!("\t\t<SecondaryIndex>{start_ch}</SecondaryIndex>\n")
@@ -3101,12 +3127,22 @@ impl<'a> PrprojBuilder<'a> {
         // `AE.ADBE Text` places the TOP-LEFT corner of the `PREMIERE_TITLE_BOX_W × PREMIERE_TITLE_BOX_H`
         // paragraph box at `Position` (with `Anchor Point = 0:0`), whereas canonical `TextStyle`
         // stores the normalized center `(0.5, 0.5)` = frame center.
-        let cx = title.style.position_x.unwrap_or(0.5).clamp(0.0, 1.0);
-        let cy = title.style.position_y.unwrap_or(0.5).clamp(0.0, 1.0);
+        let cx = title
+            .style
+            .position_x
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.5)
+            .clamp(-2.0, 3.0);
+        let cy = title
+            .style
+            .position_y
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.5)
+            .clamp(-2.0, 3.0);
         let half_box_w = PREMIERE_TITLE_BOX_W / (2.0 * (seq_w.max(1) as f64));
         let half_box_h = PREMIERE_TITLE_BOX_H / (2.0 * (seq_h.max(1) as f64));
-        let px = (cx - half_box_w).clamp(0.0, 1.0);
-        let py = (cy - half_box_h).clamp(0.0, 1.0);
+        let px = (cx - half_box_w).clamp(-4.0, 4.0);
+        let py = (cy - half_box_h).clamp(-4.0, 4.0);
         let p_pos = self.emit_point_video_param("Position", 3, px, py);
         let p_scale = self.emit_float_video_param("Scale", 4, 100.0, None, 0.0, 4000.0);
         let p_hscale = self.emit_float_video_param("Horizontal Scale", 5, 100.0, None, 0.0, 4000.0);
@@ -3288,8 +3324,10 @@ impl<'a> PrprojBuilder<'a> {
             if cue.end_frame <= cue.start_frame || cue.text.trim().is_empty() {
                 continue;
             }
-            let start_ticks = fps.frames_to_adobe_ticks(cue.start_frame.max(0));
-            let end_ticks = fps.frames_to_adobe_ticks(cue.end_frame.max(cue.start_frame + 1));
+            let start_f = cue.start_frame.max(0);
+            let end_f = cue.end_frame.max(start_f.saturating_add(1));
+            let start_ticks = fps.frames_to_adobe_ticks(start_f);
+            let end_ticks = fps.frames_to_adobe_ticks(end_f);
 
             let ds_id = self.alloc_id();
             self.push(format!(
@@ -3962,6 +4000,15 @@ impl<'a> PrprojBuilder<'a> {
             ));
         }
         let mut next_comp_id = 4u32;
+        let has_crop = m.crop_left.abs() >= 1e-6
+            || m.crop_right.abs() >= 1e-6
+            || m.crop_top.abs() >= 1e-6
+            || m.crop_bottom.abs() >= 1e-6
+            || m.crop_softness.abs() >= 1e-6
+            || m.crop_left_keyframes.len() > 1
+            || m.crop_right_keyframes.len() > 1
+            || m.crop_top_keyframes.len() > 1
+            || m.crop_bottom_keyframes.len() > 1;
         if use_transform_effect {
             comp_ids.push(self.emit_transform_effect_component(
                 &clip.motion,
@@ -3971,6 +4018,16 @@ impl<'a> PrprojBuilder<'a> {
                 clip_dur_sec,
             ));
             next_comp_id += 1;
+            if has_crop {
+                comp_ids.push(self.emit_crop_effect_component(
+                    &clip.motion,
+                    next_comp_id,
+                    in_ticks,
+                    speed_factor,
+                    clip_dur_sec,
+                ));
+                next_comp_id += 1;
+            }
         }
         if clip.source_kind == ClipSourceKind::Title {
             let td = clip.title_data.clone().unwrap_or_else(|| TitleData {
@@ -4317,6 +4374,100 @@ impl<'a> PrprojBuilder<'a> {
              \t\t</Component>\n\
              \t\t<VideoFilterType>2</VideoFilterType>\n\
              \t\t<MatchName>AE.ADBE Geometry2</MatchName>\n\
+             \t</VideoFilterComponent>"
+        ));
+        cid
+    }
+
+    fn emit_crop_effect_component(
+        &mut self,
+        m: &MotionTransform,
+        comp_id_num: u32,
+        in_ticks: i64,
+        speed_factor: f64,
+        clip_dur_sec: f64,
+    ) -> u64 {
+        let p_left = self.emit_float_param_kf(
+            "Left",
+            1,
+            finite_or(m.crop_left, 0.0).clamp(0.0, 100.0),
+            0.0,
+            100.0,
+            None,
+            None,
+            &m.crop_left_keyframes,
+            in_ticks,
+            speed_factor,
+            clip_dur_sec,
+        );
+        let p_top = self.emit_float_param_kf(
+            "Top",
+            2,
+            finite_or(m.crop_top, 0.0).clamp(0.0, 100.0),
+            0.0,
+            100.0,
+            None,
+            None,
+            &m.crop_top_keyframes,
+            in_ticks,
+            speed_factor,
+            clip_dur_sec,
+        );
+        let p_right = self.emit_float_param_kf(
+            "Right",
+            3,
+            finite_or(m.crop_right, 0.0).clamp(0.0, 100.0),
+            0.0,
+            100.0,
+            None,
+            None,
+            &m.crop_right_keyframes,
+            in_ticks,
+            speed_factor,
+            clip_dur_sec,
+        );
+        let p_bottom = self.emit_float_param_kf(
+            "Bottom",
+            4,
+            finite_or(m.crop_bottom, 0.0).clamp(0.0, 100.0),
+            0.0,
+            100.0,
+            None,
+            None,
+            &m.crop_bottom_keyframes,
+            in_ticks,
+            speed_factor,
+            clip_dur_sec,
+        );
+        let p_zoom = self.emit_bool_param("Zoom", 5, false);
+        let p_feather = self.emit_float_param(
+            "Edge Feather",
+            6,
+            finite_or(m.crop_softness, 0.0).max(0.0).clamp(0.0, 100.0),
+            0.0,
+            100.0,
+            None,
+            None,
+        );
+        let params = [p_left, p_top, p_right, p_bottom, p_zoom, p_feather];
+        let mut params_xml = String::new();
+        for (i, pid) in params.iter().enumerate() {
+            params_xml.push_str(&format!(
+                "\t\t\t\t<Param Index=\"{i}\" ObjectRef=\"{pid}\" />\n"
+            ));
+        }
+        let cid = self.alloc_id();
+        self.push(format!(
+            "\t<VideoFilterComponent ObjectID=\"{cid}\" ClassID=\"d10da199-beea-4dd1-b941-ed3a78766d50\" Version=\"9\">\n\
+             \t\t<Component Version=\"7\">\n\
+             \t\t\t<Params Version=\"1\">\n\
+             {params_xml}\
+             \t\t\t</Params>\n\
+             \t\t\t<ID>{comp_id_num}</ID>\n\
+             \t\t\t<DisplayName>Crop</DisplayName>\n\
+             \t\t</Component>\n\
+             \t\t<VideoFilterType>2</VideoFilterType>\n\
+             \t\t<MatchName>AE.ADBE AECrop</MatchName>\n\
              \t</VideoFilterComponent>"
         ));
         cid

@@ -409,4 +409,60 @@ M2   AX       -024.0          01:00:10:00
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn edl_fade_in_out_asset_upgrade_and_gap_marker_formatting() {
+        let edl = r#"TITLE: FADE_AND_UPGRADE
+FCM: NON-DROP FRAME
+* FPS: 24
+
+001  AX       A1    C        00:00:00:00 00:00:02:00 01:00:00:00 01:00:02:00
+* FROM CLIP NAME: SharedMedia.mov
+
+002  AX       V     D    012 00:00:00:00 00:00:02:00 01:00:00:00 01:00:02:00
+* FROM CLIP NAME: SharedMedia.mov
+
+003  BL       V     D    012 00:00:00:00 00:00:00:12 01:00:02:00 01:00:02:12
+"#;
+        let mut proj = parse_edl_str(edl, "fade_test").expect("parse edl");
+        // Audio-first SharedMedia.mov must upgrade to Video once V event references it
+        assert_eq!(proj.media_assets.len(), 1);
+        assert_eq!(proj.media_assets[0].media_kind, MediaKind::Video);
+        assert_eq!(proj.media_assets[0].width, 1920);
+        assert_eq!(proj.media_assets[0].audio_channels, 1);
+
+        let v1 = &proj.sequences[0].video_tracks[0];
+        assert_eq!(v1.clips.len(), 1);
+        // Fade-In from Black: clip starts at 0 (no half-transition shift) and Fade-Out extends end to 60
+        assert_eq!(v1.clips[0].start_frame, 0);
+        assert_eq!(v1.clips[0].source_in_frame, 0);
+        assert_eq!(v1.clips[0].end_frame, 60);
+        assert_eq!(v1.transitions.len(), 2);
+        assert_eq!(v1.transitions[0].alignment, "start");
+        assert_eq!(v1.transitions[1].alignment, "end");
+
+        // Writer normalizes empty marker color and emits full Resolve metadata for gap markers too
+        proj.sequences[0].markers.push(Marker {
+            frame: 100,
+            duration_frames: 5,
+            name: "GapNote".into(),
+            comment: "Gap comment".into(),
+            color: "  ".into(),
+            scope: MarkerScope::Sequence,
+        });
+        let out = std::env::temp_dir().join(format!("nle_edl_gap_marker_{}.edl", std::process::id()));
+        let _ = write_edl_file(
+            &proj,
+            &out,
+            &ConversionOptions {
+                target_format: NleFormat::Edl,
+                include_markers: true,
+                ..Default::default()
+            },
+        )
+        .expect("write edl");
+        let edl_out = fs::read_to_string(&out).expect("read edl");
+        let _ = fs::remove_file(&out);
+        assert!(edl_out.contains("BLUE    Gap comment |C:ResolveColorBlue |M:GapNote |D:5"));
+    }
 }

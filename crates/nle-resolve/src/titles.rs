@@ -162,7 +162,12 @@ pub fn decode_rich_title_blob(blob: &[u8]) -> Option<TitleData> {
 fn encode_rich_title_blob(title: &TitleData) -> Vec<u8> {
     let font_family = title.style.font_family.as_deref().unwrap_or("Open Sans");
     let font_style = title.style.font_style.as_deref().unwrap_or("Semibold");
-    let font_size = title.style.font_size.unwrap_or(96.0).clamp(8.0, 1000.0) as f32;
+    let font_size = title
+        .style
+        .font_size
+        .filter(|v| v.is_finite())
+        .unwrap_or(96.0)
+        .clamp(8.0, 1000.0) as f32;
     let color_hex = format_hex_color(title.style.color_rgb.unwrap_or([255, 255, 255]));
 
     let mut style_block = Vec::new();
@@ -234,6 +239,61 @@ pub fn encode_rich_title_filter_bytes(title: &TitleData) -> Vec<u8> {
 }
 
 // ── 2. Fusion `Text+` & Styled Subtitle Track (`CompositionBA`) ─────────────
+
+fn extract_textplus_tool_block(lua: &str) -> Option<&str> {
+    let needle = "TextPlus {";
+    let bytes = lua.as_bytes();
+    let mut search_from = 0usize;
+    let mut first_block: Option<&str> = None;
+    while let Some(rel) = lua[search_from..].find(needle) {
+        let pos = search_from + rel;
+        let boundary_ok = pos == 0
+            || (!bytes[pos - 1].is_ascii_alphanumeric() && bytes[pos - 1] != b'_');
+        search_from = pos + needle.len();
+        if !boundary_ok {
+            continue;
+        }
+        let body_start = search_from;
+        let mut i = body_start;
+        let mut depth = 1usize;
+        let mut quote: Option<u8> = None;
+        let mut escaped = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == q {
+                    quote = None;
+                }
+            } else {
+                match b {
+                    b'"' | b'\'' => quote = Some(b),
+                    b'{' => depth += 1,
+                    b'}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            let block = &lua[body_start..i];
+                            if block.contains("StyledText") {
+                                return Some(block);
+                            }
+                            if first_block.is_none() {
+                                first_block = Some(block);
+                            }
+                            search_from = i + 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+    }
+    first_block
+}
 
 fn find_lua_input_block<'a>(lua: &'a str, key: &str) -> Option<&'a str> {
     let needle = format!("{key} = Input {{");
@@ -397,22 +457,31 @@ pub fn decode_fusion_text_plus_composition(comp_ba_hex: &str) -> Option<TitleDat
         (full.clone(), full)
     };
 
-    let text = extract_lua_input_string(&inner_lua, "StyledText").unwrap_or_default();
+    let text_scope = extract_textplus_tool_block(&inner_lua).unwrap_or(&inner_lua);
+    let text = extract_lua_input_string(text_scope, "StyledText")
+        .or_else(|| extract_lua_input_string(&inner_lua, "StyledText"))
+        .unwrap_or_default();
     let mut style = TextStyle {
-        font_family: extract_lua_input_string(&inner_lua, "Font"),
-        font_style: extract_lua_input_string(&inner_lua, "Style"),
-        font_size: extract_lua_input_number(&inner_lua, "Size")
+        font_family: extract_lua_input_string(text_scope, "Font")
+            .or_else(|| extract_lua_input_string(&inner_lua, "Font")),
+        font_style: extract_lua_input_string(text_scope, "Style")
+            .or_else(|| extract_lua_input_string(&inner_lua, "Style")),
+        font_size: extract_lua_input_number(text_scope, "Size")
+            .or_else(|| extract_lua_input_number(&inner_lua, "Size"))
             .filter(|s| s.is_finite() && *s > 0.0)
             .map(|s| (s * 1080.0 * 10.0).round() / 10.0),
         template_name: extract_lua_template_id(&header_str),
         ..Default::default()
     };
 
-    let r1 = extract_lua_input_number(&inner_lua, "Red1");
-    let g1 = extract_lua_input_number(&inner_lua, "Green1");
-    let b1 = extract_lua_input_number(&inner_lua, "Blue1");
+    let r1 = extract_lua_input_number(text_scope, "Red1");
+    let g1 = extract_lua_input_number(text_scope, "Green1");
+    let b1 = extract_lua_input_number(text_scope, "Blue1");
     if r1.is_some() || g1.is_some() || b1.is_some() {
-        let to_u8 = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let to_u8 = |v: f64| {
+            let safe = if v.is_finite() { v } else { 1.0 };
+            (safe.clamp(0.0, 1.0) * 255.0).round() as u8
+        };
         style.color_rgb = Some([
             to_u8(r1.unwrap_or(1.0)),
             to_u8(g1.unwrap_or(1.0)),
@@ -420,13 +489,17 @@ pub fn decode_fusion_text_plus_composition(comp_ba_hex: &str) -> Option<TitleDat
         ]);
     }
 
-    if let Some((cx, cy)) = extract_lua_input_pair(&inner_lua, "Center") {
+    if let Some((cx, cy)) = extract_lua_input_pair(text_scope, "Center")
+        .filter(|(x, y)| x.is_finite() && y.is_finite())
+    {
         style.position_x = Some(cx.clamp(0.0, 1.0));
         // Fusion Y=0 is bottom, Y=1 is top -> canonical Y=0 is top, Y=1 is bottom
         style.position_y = Some((1.0 - cy).clamp(0.0, 1.0));
     }
 
-    if let Some(hj) = extract_lua_input_number(&inner_lua, "HorizontalJustificationNew") {
+    if let Some(hj) = extract_lua_input_number(text_scope, "HorizontalJustificationNew")
+        .filter(|v| v.is_finite())
+    {
         style.alignment = match hj.round() as i32 {
             0 => TextAlignment::Left,
             2 => TextAlignment::Right,
@@ -434,19 +507,24 @@ pub fn decode_fusion_text_plus_composition(comp_ba_hex: &str) -> Option<TitleDat
         };
     }
 
-    if extract_lua_input_number(&inner_lua, "Enabled2").is_some_and(|v| v >= 0.5)
-        || extract_lua_input_pair(&inner_lua, "Offset2").is_some()
+    let enabled2 = extract_lua_input_number(text_scope, "Enabled2").filter(|v| v.is_finite());
+    if enabled2.is_some_and(|v| v >= 0.5)
+        || (enabled2.is_none() && extract_lua_input_pair(text_scope, "Offset2").is_some())
     {
         style.shadow_enabled = true;
     }
 
-    if extract_lua_input_number(&inner_lua, "Enabled4").is_some_and(|v| v >= 0.5) {
+    if extract_lua_input_number(text_scope, "Enabled4").is_some_and(|v| v.is_finite() && v >= 0.5)
+    {
         style.background_enabled = true;
-        let r4 = extract_lua_input_number(&inner_lua, "Red4");
-        let g4 = extract_lua_input_number(&inner_lua, "Green4");
-        let b4 = extract_lua_input_number(&inner_lua, "Blue4");
+        let r4 = extract_lua_input_number(text_scope, "Red4");
+        let g4 = extract_lua_input_number(text_scope, "Green4");
+        let b4 = extract_lua_input_number(text_scope, "Blue4");
         if r4.is_some() || g4.is_some() || b4.is_some() {
-            let to_u8 = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+            let to_u8 = |v: f64| {
+                let safe = if v.is_finite() { v } else { 0.0 };
+                (safe.clamp(0.0, 1.0) * 255.0).round() as u8
+            };
             style.background_rgb = Some([
                 to_u8(r4.unwrap_or(0.0)),
                 to_u8(g4.unwrap_or(0.0)),
@@ -710,29 +788,42 @@ pub fn decode_edit_page_ofx_param(param_fields: &[ProtoField]) -> Option<nle_cor
                                                     && let Ok(vfields) = decode_protobuf(&vb)
                                                 {
                                                     for vf in vfields {
-                                                        match vf.value {
-                                                            ProtoValue::Varint(v) => {
+                                                        match (vf.number, vf.value) {
+                                                            (1, ProtoValue::Varint(v)) => {
                                                                 pval = v.to_string();
+                                                                break;
                                                             }
-                                                            ProtoValue::Fixed64(arr) => {
-                                                                pval = format!(
-                                                                    "{:.4}",
-                                                                    f64::from_le_bytes(arr)
-                                                                );
+                                                            (2, ProtoValue::Fixed64(arr)) => {
+                                                                let f = f64::from_le_bytes(arr);
+                                                                if f.is_finite() {
+                                                                    pval = format!("{f:.4}");
+                                                                }
+                                                                break;
                                                             }
-                                                            ProtoValue::Bytes(sb) => {
+                                                            (3, ProtoValue::Varint(v)) => {
+                                                                pval = if v != 0 {
+                                                                    "true".to_string()
+                                                                } else {
+                                                                    "false".to_string()
+                                                                };
+                                                                break;
+                                                            }
+                                                            (5, ProtoValue::Bytes(sb)) => {
                                                                 if let Ok(ss) =
                                                                     String::from_utf8(sb)
                                                                 {
                                                                     pval = ss;
                                                                 }
+                                                                break;
                                                             }
-                                                            ProtoValue::Fixed32(arr) => {
-                                                                pval = format!(
-                                                                    "{:.4}",
-                                                                    f32::from_le_bytes(arr)
-                                                                );
+                                                            (_, ProtoValue::Fixed32(arr)) => {
+                                                                let f = f32::from_le_bytes(arr);
+                                                                if f.is_finite() {
+                                                                    pval = format!("{f:.4}");
+                                                                }
+                                                                break;
                                                             }
+                                                            _ => {}
                                                         }
                                                     }
                                                 }

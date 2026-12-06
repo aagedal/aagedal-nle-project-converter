@@ -809,17 +809,21 @@ fn compile_multicam(
             let raw_start_frame = match spec.sync {
                 MulticamSyncMode::Timecode => {
                     let tc_off = if rec.entry.has_embedded_tc {
-                        let sec = (rec.asset.source_tc_frame + src_in) as f64 / src_fps.as_f64();
-                        ((sec - tc_base_sec) * mc_fps.as_f64()).round() as i64
+                        let sec = rec.asset.source_tc_frame.saturating_add(src_in) as f64
+                            / src_fps.as_f64().max(1e-6);
+                        ((sec - tc_base_sec) * mc_fps.as_f64())
+                            .round()
+                            .clamp((i64::MIN / 2) as f64, (i64::MAX / 2) as f64)
+                            as i64
                     } else {
                         0
                     };
-                    tc_off + explicit_off_frames
+                    tc_off.saturating_add(explicit_off_frames)
                 }
                 MulticamSyncMode::Start | MulticamSyncMode::Offset => explicit_off_frames,
             };
 
-            let dur_mc_frames = convert_frames(src_out - src_in, src_fps, mc_fps).max(1);
+            let dur_mc_frames = convert_frames(src_out.saturating_sub(src_in), src_fps, mc_fps).max(1);
             resolved_clips.push(ResolvedAngleClip {
                 angle_idx: a_idx,
                 asset_idx: rc.asset_idx,
@@ -837,7 +841,7 @@ fn compile_multicam(
         .map(|c| c.raw_start_frame)
         .min()
         .unwrap_or(0);
-    let global_shift = (-min_raw_start).max(0);
+    let global_shift = min_raw_start.saturating_neg().max(0);
 
     let mut video_tracks: Vec<Track> = Vec::new();
     let mut audio_tracks: Vec<Track> = Vec::new();
@@ -869,8 +873,8 @@ fn compile_multicam(
 
         for rc in angle_clips {
             let rec = &records[rc.asset_idx];
-            let start_frame = rc.raw_start_frame + global_shift;
-            let end_frame = start_frame + rc.dur_mc_frames;
+            let start_frame = rc.raw_start_frame.saturating_add(global_shift);
+            let end_frame = start_frame.saturating_add(rc.dur_mc_frames);
             let src_in = rc.src_in;
             let src_out = rc.src_out;
 
@@ -1009,30 +1013,19 @@ fn compile_multicam(
     };
     mc_seq.duration_frames = mc_seq.computed_duration_frames().max(1);
 
-    let angle_offset_sec = |a_idx: usize| -> f64 {
-        let Some(angle_name) = spec.angles.get(a_idx).map(|a| a.name.as_str()) else {
-            return 0.0;
-        };
-        let angle_clip = mc_seq
-            .audio_tracks
-            .iter()
-            .chain(mc_seq.video_tracks.iter())
-            .find(|tr| tr.name.eq_ignore_ascii_case(angle_name))
-            .and_then(|tr| tr.clips.first());
-        if let Some(c) = angle_clip {
-            let mc_start_sec = c.start_frame as f64 / mc_fps.as_f64();
-            let src_in_sec = c.source_in_frame as f64 / c.source_fps.as_f64();
-            mc_start_sec - src_in_sec
-        } else {
-            0.0
-        }
+    let clip_offset_sec = |rc: &ResolvedAngleClip| -> f64 {
+        let start_frame = rc.raw_start_frame.saturating_add(global_shift);
+        let src_fps = records[rc.asset_idx].asset.frame_rate.as_f64().max(1e-6);
+        let mc_start_sec = start_frame as f64 / mc_fps.as_f64().max(1e-6);
+        let src_in_sec = rc.src_in as f64 / src_fps;
+        mc_start_sec - src_in_sec
     };
 
     let (transcript_path, transcript_offset_sec) = if let Some(t) = spec.transcript.as_deref() {
         let resolved_tr = resolve_path(media_root, t);
-        // If `spec.transcript` matches an angle's paired transcript (e.g. set by `init-draft`
-        // from the master audio angle), preserve that angle's synced multicam offset.
-        let matched_offset = raw_clips
+        // If `spec.transcript` matches an angle clip's paired transcript (e.g. set by `init-draft`
+        // from the master audio angle), preserve that specific clip's synced multicam offset.
+        let matched_offset = resolved_clips
             .iter()
             .find(|rc| {
                 records[rc.asset_idx]
@@ -1040,18 +1033,18 @@ fn compile_multicam(
                     .as_ref()
                     .is_some_and(|p| p == &resolved_tr)
             })
-            .map(|rc| angle_offset_sec(rc.angle_idx))
+            .map(clip_offset_sec)
             .unwrap_or(0.0);
         (Some(resolved_tr), matched_offset)
     } else {
-        // Resolve transcript from `default_audio_angle` first, then any angle that has a paired
-        // transcript, preserving that angle's synced multicam offset (`mc_start_sec - src_in_sec`).
+        // Resolve transcript from `default_audio_angle` first, then any angle that has a clip with
+        // a paired transcript, preserving that specific clip's synced multicam offset (`mc_start_sec - src_in_sec`).
         let resolve_angle_transcript = |a_idx: usize| -> Option<(Option<PathBuf>, f64)> {
-            let tr_path = raw_clips
+            let rc = resolved_clips
                 .iter()
-                .find(|rc| rc.angle_idx == a_idx)
-                .and_then(|rc| records[rc.asset_idx].transcript_path.clone())?;
-            Some((Some(tr_path), angle_offset_sec(a_idx)))
+                .find(|rc| rc.angle_idx == a_idx && records[rc.asset_idx].transcript_path.is_some())?;
+            let tr_path = records[rc.asset_idx].transcript_path.clone()?;
+            Some((Some(tr_path), clip_offset_sec(rc)))
         };
 
         spec.default_audio_angle
@@ -1530,6 +1523,8 @@ fn compile_sequence(
             };
             cues.extend(remap_transcripts_to_cues(&transcript_spans, seq_fps, cfg));
         }
+        let mut used_cue_ids: std::collections::HashSet<String> =
+            cues.iter().map(|c| c.id.clone()).collect();
         let mut next_cue_num = cues.len() + 1;
         for (c_pos, cs) in st_spec.cues.iter().enumerate() {
             let c_path = format!("{st_path}.cues[{c_pos}]");
@@ -1550,14 +1545,14 @@ fn compile_sequence(
                 }
             } else if let Some(dur_tv) = &cs.duration {
                 match dur_tv.to_relative_frames(seq_fps) {
-                    Ok(d) => start_f + d,
+                    Ok(d) => start_f.saturating_add(d),
                     Err(e) => {
                         diags.push(Diagnostic::error("INVALID_TIME", Some(format!("{c_path}.duration")), e));
                         continue;
                     }
                 }
             } else {
-                start_f + seconds_to_frames(3.0, seq_fps).unwrap_or(75)
+                start_f.saturating_add(seconds_to_frames(3.0, seq_fps).unwrap_or(75))
             };
             if end_f <= start_f {
                 diags.push(Diagnostic::error(
@@ -1567,15 +1562,21 @@ fn compile_sequence(
                 ));
                 continue;
             }
+            let cue_id = loop {
+                let candidate = format!("sub-{next_cue_num:04}");
+                next_cue_num += 1;
+                if used_cue_ids.insert(candidate.clone()) {
+                    break candidate;
+                }
+            };
             cues.push(SubtitleCue {
-                id: format!("sub-{next_cue_num:04}"),
+                id: cue_id,
                 start_frame: start_f,
                 end_frame: end_f,
                 text: cs.text.clone(),
                 enabled: cs.enabled,
                 style_override: None,
             });
-            next_cue_num += 1;
         }
         cues.sort_by_key(|c| (c.start_frame, c.end_frame));
         let inferred_lang = st_spec.language.clone().or_else(|| {
@@ -1692,10 +1693,27 @@ fn compile_spine_clip(
 
     let (src_in, src_out, timeline_dur) = if is_still {
         let dur_f = match &sc.duration {
-            Some(tv) => tv.to_relative_frames(seq_fps).unwrap_or(default_still_frames),
-            None => default_still_frames,
-        }
-        .max(1);
+            Some(tv) => match tv.to_relative_frames(seq_fps) {
+                Ok(d) if d > 0 => d,
+                Ok(_) => {
+                    diags.push(Diagnostic::error(
+                        "INVALID_CLIP_DURATION",
+                        Some(format!("{item_path}.duration")),
+                        "Clip duration must be > 0",
+                    ));
+                    return;
+                }
+                Err(e) => {
+                    diags.push(Diagnostic::error(
+                        "INVALID_TIME",
+                        Some(format!("{item_path}.duration")),
+                        e,
+                    ));
+                    return;
+                }
+            },
+            None => default_still_frames.max(1),
+        };
         (0, dur_f, dur_f)
     } else {
         let (raw_out, explicit_tl_dur) = if let Some(tv) = &sc.source_out {
@@ -1710,12 +1728,12 @@ fn compile_spine_clip(
             match dur_tv.to_relative_frames(seq_fps) {
                 Ok(d) if d > 0 => {
                     if speed_percent.abs() < 1e-6 {
-                        (src_in + 1, Some(d))
+                        (src_in.saturating_add(1), Some(d))
                     } else {
                         let src_span = (convert_frames(d, seq_fps, src_fps) as f64 * speed_abs)
                             .round()
-                            .max(1.0) as i64;
-                        (src_in + src_span, Some(d))
+                            .clamp(1.0, (i64::MAX / 2) as f64) as i64;
+                        (src_in.saturating_add(src_span), Some(d))
                     }
                 }
                 Ok(_) => {
@@ -1756,14 +1774,16 @@ fn compile_spine_clip(
         {
             ed.max(1)
         } else {
-            let src_span_seq = convert_frames(co - ci, src_fps, seq_fps) as f64;
-            (src_span_seq / speed_abs).round().max(1.0) as i64
+            let src_span_seq = convert_frames(co.saturating_sub(ci), src_fps, seq_fps) as f64;
+            (src_span_seq / speed_abs)
+                .round()
+                .clamp(1.0, (i64::MAX / 2) as f64) as i64
         };
         (ci, co, tl_dur)
     };
 
     let start_frame = *cursor_frame;
-    let end_frame = start_frame + timeline_dur;
+    let end_frame = start_frame.saturating_add(timeline_dur);
 
     if let Some(id) = &sc.id {
         register_anchor(anchors, id, start_frame, end_frame, item_path, diags);
@@ -2094,6 +2114,7 @@ fn compile_spine_clip(
         }
 
         // Emit single continuous audio clip when audio is locked to a master angle
+        let mut audio_transition_frame = start_frame;
         if include_audio && !audio_follows_video {
             let (a_start, a_end, a_src_in, a_src_out) = apply_jl_cut_offsets(
                 start_frame,
@@ -2110,6 +2131,7 @@ fn compile_spine_clip(
                 options.clamp,
                 diags,
             );
+            audio_transition_frame = a_start;
             let mut aclip = make_source_clip(
                 format!("{seq_id}-a-{}", *clip_uid),
                 &source,
@@ -2216,7 +2238,7 @@ fn compile_spine_clip(
         attach_transition_if_present(
             audio_tracks_map.get_mut(&1).unwrap(),
             sc.audio_transition_in.as_ref(),
-            start_frame,
+            audio_transition_frame,
             seq_fps,
             &format!("{item_path}.audio_transition_in"),
             diags,
@@ -2313,6 +2335,7 @@ fn compile_spine_clip(
         video_tracks_map.get_mut(&1).unwrap().clips.push(vclip);
     }
 
+    let mut audio_transition_frame = start_frame;
     if include_audio {
         let (a_start, a_end, a_src_in, a_src_out) = apply_jl_cut_offsets(
             start_frame,
@@ -2329,6 +2352,7 @@ fn compile_spine_clip(
             options.clamp,
             diags,
         );
+        audio_transition_frame = a_start;
         let mut aclip = make_source_clip(
             format!("{seq_id}-a-{}", *clip_uid),
             &source,
@@ -2402,7 +2426,7 @@ fn compile_spine_clip(
     attach_transition_if_present(
         audio_tracks_map.get_mut(&1).unwrap(),
         sc.audio_transition_in.as_ref(),
-        start_frame,
+        audio_transition_frame,
         seq_fps,
         &format!("{item_path}.audio_transition_in"),
         diags,
@@ -3209,7 +3233,7 @@ fn resolve_source_and_end(
             }
         }
     } else if let Some(tl_end) = explicit_end_tl {
-        let tl_dur = tl_end - start_frame;
+        let tl_dur = tl_end.saturating_sub(start_frame);
         if tl_dur <= 0 {
             diags.push(Diagnostic::error(
                 "INVALID_CLIP_RANGE",
@@ -3221,22 +3245,22 @@ fn resolve_source_and_end(
         let src_span = if speed_percent.abs() < 1e-6 {
             1
         } else {
-            (convert_frames(tl_dur, seq_fps, src_fps) as f64 * speed_abs.max(0.01))
+            (convert_frames(tl_dur, seq_fps, src_fps) as f64 * speed_abs)
                 .round()
-                .max(1.0) as i64
+                .clamp(1.0, (i64::MAX / 2) as f64) as i64
         };
-        (s_in + src_span, Some(tl_dur))
+        (s_in.saturating_add(src_span), Some(tl_dur))
     } else if let Some(dur_tv) = duration {
         match dur_tv.to_relative_frames(seq_fps) {
             Ok(tl_dur) if tl_dur > 0 => {
                 let src_span = if speed_percent.abs() < 1e-6 {
                     1
                 } else {
-                    (convert_frames(tl_dur, seq_fps, src_fps) as f64 * speed_abs.max(0.01))
+                    (convert_frames(tl_dur, seq_fps, src_fps) as f64 * speed_abs)
                         .round()
-                        .max(1.0) as i64
+                        .clamp(1.0, (i64::MAX / 2) as f64) as i64
                 };
-                (s_in + src_span, Some(tl_dur))
+                (s_in.saturating_add(src_span), Some(tl_dur))
             }
             Ok(_) => {
                 diags.push(Diagnostic::error(
@@ -3276,11 +3300,13 @@ fn resolve_source_and_end(
     {
         ed.max(1)
     } else {
-        let src_span_seq = convert_frames(co - ci, src_fps, seq_fps) as f64;
-        (src_span_seq / speed_abs).round().max(1.0) as i64
+        let src_span_seq = convert_frames(co.saturating_sub(ci), src_fps, seq_fps) as f64;
+        (src_span_seq / speed_abs)
+            .round()
+            .clamp(1.0, (i64::MAX / 2) as f64) as i64
     };
 
-    (ci, co, start_frame + tl_dur)
+    (ci, co, start_frame.saturating_add(tl_dur))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3915,27 +3941,39 @@ fn roll_trim_spine_audio(clips: &mut [Clip], seq_fps: Rational, l_cut_ids: &BTre
         let prev = &mut left[i - 1];
         let cur = &mut right[0];
         if cur.start_frame < prev.end_frame && cur.start_frame > prev.start_frame {
-            let trim_seq = prev.end_frame - cur.start_frame;
+            let trim_seq = prev.end_frame.saturating_sub(cur.start_frame);
             if l_cut_ids.contains(&prev.id) && prev.end_frame < cur.end_frame {
                 // L-cut roll: prev extended into cur, so trim cur's head forward to prev.end_frame
-                let cur_speed = (cur.speed_percent.abs() / 100.0).max(0.01);
-                let trim_src =
-                    (convert_frames(trim_seq, seq_fps, cur.source_fps) as f64 * cur_speed).round()
-                        as i64;
-                if cur.source_in_frame + trim_src < cur.source_out_frame {
+                let cur_speed = (cur.speed_percent.abs() / 100.0).clamp(0.01, 1000.0);
+                let trim_src = (convert_frames(trim_seq, seq_fps, cur.source_fps) as f64
+                    * cur_speed)
+                    .round()
+                    .clamp(0.0, (i64::MAX / 2) as f64) as i64;
+                if cur.reversed {
+                    if cur.source_out_frame.saturating_sub(trim_src) > cur.source_in_frame {
+                        cur.start_frame = prev.end_frame;
+                        cur.source_out_frame = cur.source_out_frame.saturating_sub(trim_src);
+                        continue;
+                    }
+                } else if cur.source_in_frame.saturating_add(trim_src) < cur.source_out_frame {
                     cur.start_frame = prev.end_frame;
-                    cur.source_in_frame += trim_src;
+                    cur.source_in_frame = cur.source_in_frame.saturating_add(trim_src);
                     continue;
                 }
             }
             // J-cut roll: trim prev's tail back to cur.start_frame
-            let prev_speed = (prev.speed_percent.abs() / 100.0).max(0.01);
-            let trim_src =
-                (convert_frames(trim_seq, seq_fps, prev.source_fps) as f64 * prev_speed).round()
-                    as i64;
-            if prev.source_out_frame - trim_src > prev.source_in_frame {
+            let prev_speed = (prev.speed_percent.abs() / 100.0).clamp(0.01, 1000.0);
+            let trim_src = (convert_frames(trim_seq, seq_fps, prev.source_fps) as f64 * prev_speed)
+                .round()
+                .clamp(0.0, (i64::MAX / 2) as f64) as i64;
+            if prev.reversed {
+                if prev.source_in_frame.saturating_add(trim_src) < prev.source_out_frame {
+                    prev.end_frame = cur.start_frame;
+                    prev.source_in_frame = prev.source_in_frame.saturating_add(trim_src);
+                }
+            } else if prev.source_out_frame.saturating_sub(trim_src) > prev.source_in_frame {
                 prev.end_frame = cur.start_frame;
-                prev.source_out_frame -= trim_src;
+                prev.source_out_frame = prev.source_out_frame.saturating_sub(trim_src);
             }
         }
     }
@@ -3972,12 +4010,20 @@ fn parse_speed(raw: f64, diag_path: &str, diags: &mut Vec<Diagnostic>) -> (f64, 
         ));
         return (100.0, false, 1.0);
     }
-    if raw.abs() < 1e-6 {
+    let abs = raw.abs();
+    if abs < 1e-6 {
         (0.0, false, 0.0)
+    } else if !(0.01..=1000.0).contains(&abs) {
+        diags.push(Diagnostic::error(
+            "INVALID_SPEED",
+            Some(format!("{diag_path}.speed")),
+            format!("Clip speed ({raw}) must be 0 (freeze) or have magnitude in 0.01..=1000.0"),
+        ));
+        (100.0, false, 1.0)
     } else if raw < 0.0 {
-        ((-raw) * 100.0, true, -raw)
+        (abs * 100.0, true, abs)
     } else {
-        (raw * 100.0, false, raw)
+        (abs * 100.0, false, abs)
     }
 }
 
@@ -4091,6 +4137,11 @@ fn infer_sequence_format(
         for vc in &vt.clips {
             if let Some(mc) = &vc.multicam
                 && let Some(c) = containers.get(mc)
+            {
+                return Some((c.fps, c.width, c.height));
+            }
+            if let Some(cp) = &vc.compound
+                && let Some(c) = containers.get(cp)
             {
                 return Some((c.fps, c.width, c.height));
             }
@@ -4430,4 +4481,91 @@ pub fn fail_if_invalid(report: &DraftReport, strict: bool) -> DraftResult<()> {
         return Err(DraftError::ValidationFailed(report.warning_count));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn parse_speed_rejects_out_of_range_values() {
+        let mut diags = Vec::new();
+        let (pct, rev, abs) = parse_speed(0.0001, "clip", &mut diags);
+        assert_eq!((pct, rev, abs), (100.0, false, 1.0));
+        assert!(diags.iter().any(|d| d.code == "INVALID_SPEED"));
+
+        diags.clear();
+        let (pct2, _, _) = parse_speed(5000.0, "clip", &mut diags);
+        assert_eq!(pct2, 100.0);
+        assert!(diags.iter().any(|d| d.code == "INVALID_SPEED"));
+
+        diags.clear();
+        let (pct3, rev3, abs3) = parse_speed(-2.0, "clip", &mut diags);
+        assert!(diags.is_empty());
+        assert_eq!((pct3, rev3, abs3), (200.0, true, 2.0));
+    }
+
+    #[test]
+    fn roll_trim_spine_audio_trims_correct_edge_for_reversed_clips() {
+        // J-cut into reversed prev clip -> must advance prev.source_in_frame (not decrement source_out_frame)
+        let mut clips = vec![
+            Clip {
+                id: "a1".into(),
+                start_frame: 0,
+                end_frame: 100,
+                source_in_frame: 20,
+                source_out_frame: 120,
+                source_fps: Rational::FPS_25,
+                speed_percent: 100.0,
+                reversed: true,
+                ..Default::default()
+            },
+            Clip {
+                id: "a2".into(),
+                start_frame: 80,
+                end_frame: 180,
+                source_in_frame: 0,
+                source_out_frame: 100,
+                source_fps: Rational::FPS_25,
+                speed_percent: 100.0,
+                reversed: true,
+                ..Default::default()
+            },
+        ];
+        roll_trim_spine_audio(&mut clips, Rational::FPS_25, &BTreeSet::new());
+        assert_eq!(clips[0].end_frame, 80);
+        assert_eq!(clips[0].source_in_frame, 40);
+        assert_eq!(clips[0].source_out_frame, 120);
+
+        // L-cut from prev into reversed cur clip -> must decrement cur.source_out_frame
+        let mut l_clips = vec![
+            Clip {
+                id: "l1".into(),
+                start_frame: 0,
+                end_frame: 120,
+                source_in_frame: 0,
+                source_out_frame: 120,
+                source_fps: Rational::FPS_25,
+                speed_percent: 100.0,
+                reversed: false,
+                ..Default::default()
+            },
+            Clip {
+                id: "l2".into(),
+                start_frame: 100,
+                end_frame: 200,
+                source_in_frame: 0,
+                source_out_frame: 100,
+                source_fps: Rational::FPS_25,
+                speed_percent: 100.0,
+                reversed: true,
+                ..Default::default()
+            },
+        ];
+        let l_ids = BTreeSet::from(["l1".to_string()]);
+        roll_trim_spine_audio(&mut l_clips, Rational::FPS_25, &l_ids);
+        assert_eq!(l_clips[1].start_frame, 120);
+        assert_eq!(l_clips[1].source_in_frame, 0);
+        assert_eq!(l_clips[1].source_out_frame, 80);
+    }
 }

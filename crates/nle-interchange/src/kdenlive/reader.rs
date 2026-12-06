@@ -864,7 +864,7 @@ fn parse_producer_node(
         .get("length")
         .and_then(|s| parse_mlt_time_to_frames(s, profile_fps))
         .filter(|&l| l > 0 && l < 1_000_000_000)
-        .or_else(|| out_frames.map(|o| (o + 1).max(0)))
+        .or_else(|| out_frames.map(|o| o.saturating_add(1).max(0)))
         .unwrap_or(0);
 
     // Stream inspection (video/audio codecs, total audio channels, sample rate).
@@ -902,8 +902,8 @@ fn parse_producer_node(
                 .get(&format!("meta.media.{i}.codec.channels"))
                 .and_then(|s| s.parse::<u32>().ok())
                 .unwrap_or(1)
-                .max(1);
-            total_audio_channels += ch;
+                .clamp(1, 64);
+            total_audio_channels = total_audio_channels.saturating_add(ch);
             audio_stream_indices.push((i, ch));
             if audio_sample_rate == 0
                 && let Some(sr) = props
@@ -926,11 +926,13 @@ fn parse_producer_node(
     if let Some(astr) = props.get("astream").and_then(|s| s.parse::<usize>().ok()) {
         // Compute 1-based channel offset across preceding audio streams
         if astr < audio_stream_indices.len() {
-            let offset: u32 = audio_stream_indices[..astr].iter().map(|(_, c)| *c).sum();
-            selected_audio_channel = offset + 1;
+            let offset: u32 = audio_stream_indices[..astr]
+                .iter()
+                .fold(0u32, |acc, (_, c)| acc.saturating_add(*c));
+            selected_audio_channel = offset.saturating_add(1);
             selected_stream_channels = audio_stream_indices[astr].1;
         } else {
-            selected_audio_channel = (astr as u32) + 1;
+            selected_audio_channel = u32::try_from(astr).unwrap_or(u32::MAX - 1).saturating_add(1);
         }
     } else if let Some(aidx) = props
         .get("audio_index")
@@ -947,11 +949,11 @@ fn parse_producer_node(
         let mut offset = 0u32;
         for &(sidx, ch) in &audio_stream_indices {
             if sidx == aidx_u {
-                selected_audio_channel = offset + 1;
+                selected_audio_channel = offset.saturating_add(1);
                 selected_stream_channels = ch;
                 break;
             }
-            offset += ch;
+            offset = offset.saturating_add(ch);
         }
     }
     if selected_stream_channels == 0 && !audio_stream_indices.is_empty() {
@@ -1435,7 +1437,7 @@ fn parse_sequence_tractor(
             seq_node
                 .attribute("out")
                 .and_then(|s| parse_mlt_time_to_frames(s, seq_fps))
-                .map(|o| (o + 1).max(0))
+                .map(|o| o.saturating_add(1).max(0))
         })
         .unwrap_or(0);
 
@@ -1875,17 +1877,58 @@ fn parse_track_tractor(
                     .map(|&(_, _, c)| c)
                     .unwrap_or((overlap_start + overlap_end) / 2);
 
-                let trim_left = (clips[i].end_frame - cut).max(0);
+                let trim_left = clips[i].end_frame.saturating_sub(cut).max(0);
                 if trim_left > 0 && cut > clips[i].start_frame {
+                    let src_fps_f = clips[i].source_fps.as_f64().max(1.0);
+                    let spd = if clips[i].speed_percent.is_finite()
+                        && clips[i].speed_percent.abs() > 1e-3
+                    {
+                        clips[i].speed_percent.abs() / 100.0
+                    } else {
+                        1.0
+                    };
+                    let trim_left_src =
+                        ((trim_left as f64) * (src_fps_f / seq_fps_f) * spd).round() as i64;
                     clips[i].end_frame = cut;
-                    clips[i].source_out_frame =
-                        (clips[i].source_out_frame - trim_left).max(clips[i].source_in_frame + 1);
+                    if clips[i].reversed {
+                        clips[i].source_in_frame = clips[i]
+                            .source_in_frame
+                            .saturating_add(trim_left_src)
+                            .min(clips[i].source_out_frame.saturating_sub(1));
+                    } else {
+                        clips[i].source_out_frame = clips[i]
+                            .source_out_frame
+                            .saturating_sub(trim_left_src)
+                            .max(clips[i].source_in_frame.saturating_add(1));
+                    }
                 }
-                let trim_right = (cut - clips[i + 1].start_frame).max(0);
+                let trim_right = cut.saturating_sub(clips[i + 1].start_frame).max(0);
                 if trim_right > 0 && cut < clips[i + 1].end_frame {
+                    let src_fps_f = clips[i + 1].source_fps.as_f64().max(1.0);
+                    let spd = if clips[i + 1].speed_percent.is_finite()
+                        && clips[i + 1].speed_percent.abs() > 1e-3
+                    {
+                        clips[i + 1].speed_percent.abs() / 100.0
+                    } else {
+                        1.0
+                    };
+                    let trim_right_src =
+                        ((trim_right as f64) * (src_fps_f / seq_fps_f) * spd).round() as i64;
                     clips[i + 1].start_frame = cut;
-                    clips[i + 1].source_in_frame += trim_right;
-                    shift_clip_keyframes_left(&mut clips[i + 1], trim_right as f64 / seq_fps_f);
+                    if clips[i + 1].reversed {
+                        clips[i + 1].source_out_frame = clips[i + 1]
+                            .source_out_frame
+                            .saturating_sub(trim_right_src)
+                            .max(clips[i + 1].source_in_frame.saturating_add(1));
+                    } else {
+                        clips[i + 1].source_in_frame =
+                            clips[i + 1].source_in_frame.saturating_add(trim_right_src);
+                    }
+                    shift_clip_keyframes_left(
+                        &mut clips[i + 1],
+                        trim_right as f64 / seq_fps_f,
+                        trim_right,
+                    );
                 }
             }
         }
@@ -2087,7 +2130,7 @@ fn parse_playlist_clips(
                         start_frame,
                         end_frame,
                         source_in_frame: in_f,
-                        source_out_frame: out_f + 1,
+                        source_out_frame: out_f.saturating_add(1),
                         source_fps: seq_fps,
                         source_width: profile.width,
                         source_height: profile.height,
@@ -2411,6 +2454,12 @@ fn apply_clip_filters(
 
         // ── Mask Start / Mask Apply / Rotoscoping / Alphaspot ────────────────
         if (svc == "mask_start" || kid.starts_with("mask_start")) && track_kind == TrackKind::Video {
+            if let Some(mut ug) = unmasked_grade.take()
+                && (ug.has_primary_adjustments() || !ug.unmapped_controls.is_empty())
+            {
+                ug.order = clip.lumetri_effects.len();
+                clip.lumetri_effects.push(ug);
+            }
             if let Some(prev) = active_mask_block.take() {
                 flush_mask_block(prev, clip);
             }
@@ -2541,7 +2590,7 @@ fn apply_clip_filters(
                         .and_then(|s| parse_mlt_time_to_frames(s, seq_fps)),
                 )
             {
-                let dur = (fout - fin + 1).clamp(0, clip_dur_frames);
+                let dur = fout.saturating_sub(fin).saturating_add(1).clamp(0, clip_dur_frames);
                 if dur > 0 {
                     clip.fade_in_frames = dur;
                 }
@@ -2559,7 +2608,7 @@ fn apply_clip_filters(
                         .and_then(|s| parse_mlt_time_to_frames(s, seq_fps)),
                 )
             {
-                let dur = (fout - fin + 1).clamp(0, clip_dur_frames);
+                let dur = fout.saturating_sub(fin).saturating_add(1).clamp(0, clip_dur_frames);
                 if dur > 0 {
                     clip.fade_out_frames = dur;
                 }
@@ -3063,8 +3112,7 @@ fn apply_qtcrop_rect(
     let mut cr_kfs = Vec::new();
     let mut ct_kfs = Vec::new();
     let mut cb_kfs = Vec::new();
-    for seg in rect_raw.split(';').map(str::trim).filter(|s| !s.is_empty()) {
-        let (time_sec, val_part) = split_mlt_keyframe_segment(seg, entry_in_sec, seq_fps);
+    for (time_sec, val_part) in parse_mlt_keyframe_segments(rect_raw, entry_in_sec, seq_fps) {
         let nums: Vec<&str> = val_part.split_whitespace().collect();
         if nums.len() >= 4 {
             let parse_dim = |tok: &str, axis: f64| -> Option<f64> {
@@ -3140,8 +3188,7 @@ fn apply_qtblend_transform(
         let mut sy_kfs: Vec<ScalarKeyframe> = Vec::new();
         let mut op_kfs: Vec<ScalarKeyframe> = Vec::new();
 
-        for seg in raw.split(';').map(str::trim).filter(|s| !s.is_empty()) {
-            let (time_sec, val_part) = split_mlt_keyframe_segment(seg, entry_in_sec, seq_fps);
+        for (time_sec, val_part) in parse_mlt_keyframe_segments(raw, entry_in_sec, seq_fps) {
             let nums: Vec<&str> = val_part.split_whitespace().collect();
             if nums.len() >= 4 {
                 let parse_dim = |tok: &str, axis: f64| -> Option<f64> {
@@ -3243,7 +3290,8 @@ fn apply_qtblend_transform(
     }
 
     // Rotation / transform anchor point (`rotate_anchor`, Kdenlive 1.1 patchversion 1 / qtblend v2+):
-    // Normalized [0..1] (or `0%..100%`) where (0.5, 0.5) is center; mapped to canonical centered coords (+Y up).
+    // Normalized [0..1] (or `0%..100%`) top-to-bottom (+Y down) where (0.5, 0.5) is center;
+    // mapped to canonical centered anchor coords (+X right, +Y down).
     if let Some(anchor_raw) = f.props.get("rotate_anchor") {
         let parse_norm = |tok: &str| -> Option<f64> {
             if let Some(pct) = tok.strip_suffix('%') {
@@ -3253,8 +3301,7 @@ fn apply_qtblend_transform(
             }
         };
         let mut anchor_kfs: Vec<PointKeyframe> = Vec::new();
-        for seg in anchor_raw.split(';').map(str::trim).filter(|s| !s.is_empty()) {
-            let (time_sec, val_part) = split_mlt_keyframe_segment(seg, entry_in_sec, seq_fps);
+        for (time_sec, val_part) in parse_mlt_keyframe_segments(anchor_raw, entry_in_sec, seq_fps) {
             let nums: Vec<&str> = val_part.split_whitespace().collect();
             if nums.len() >= 2
                 && let (Some(ax), Some(ay)) = (parse_norm(nums[0]), parse_norm(nums[1]))
@@ -3262,7 +3309,7 @@ fn apply_qtblend_transform(
                 anchor_kfs.push(PointKeyframe {
                     time_sec,
                     x: ax - 0.5,
-                    y: -(ay - 0.5),
+                    y: ay - 0.5,
                 });
             }
         }
@@ -3309,24 +3356,67 @@ fn map_qtblend_compositing(code: i64) -> Option<BlendMode> {
     }
 }
 
-fn split_mlt_keyframe_segment(
-    seg: &str,
+fn parse_mlt_keyframe_segments<'a>(
+    raw: &'a str,
     entry_in_sec: f64,
     fps: Rational,
-) -> (f64, &str) {
-    if let Some(eq_idx) = seg.find('=') {
-        let (t_raw, _modifier) = strip_mlt_keyframe_modifier(&seg[..eq_idx]);
-        let v_raw = seg[eq_idx + 1..].trim();
-        let abs_t = parse_mlt_time_to_secs(t_raw, fps).unwrap_or(0.0);
-        let local_t = if abs_t >= entry_in_sec - 1e-3 {
-            (abs_t - entry_in_sec).max(0.0)
+) -> Vec<(f64, &'a str)> {
+    let mut parsed: Vec<(Option<f64>, &'a str)> = Vec::new();
+    for seg in raw.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(eq_idx) = seg.find('=') {
+            let (t_raw, _modifier) = strip_mlt_keyframe_modifier(&seg[..eq_idx]);
+            let v_raw = seg[eq_idx + 1..].trim();
+            let abs_t = parse_mlt_time_to_secs(t_raw, fps).unwrap_or(0.0);
+            parsed.push((Some(abs_t), v_raw));
         } else {
-            abs_t.max(0.0)
-        };
-        (local_t, v_raw)
-    } else {
-        (0.0, seg.trim())
+            parsed.push((None, seg));
+        }
     }
+    if parsed.is_empty() {
+        return Vec::new();
+    }
+    // Decide clip-absolute vs clip-relative origin ONCE across the entire property so pre-in
+    // keyframes never teleport into the middle of the clip or collide with in-range keyframes.
+    let max_timed = parsed
+        .iter()
+        .filter_map(|(t, _)| *t)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let is_clip_absolute = entry_in_sec > 1e-3 && max_timed.is_finite() && max_timed >= entry_in_sec - 1e-3;
+    let origin = if is_clip_absolute { entry_in_sec } else { 0.0 };
+
+    let mut timed: Vec<(f64, &'a str)> = parsed
+        .into_iter()
+        .map(|(t, v)| (t.unwrap_or(origin), v))
+        .collect();
+    timed.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    if !is_clip_absolute {
+        return timed
+            .into_iter()
+            .map(|(t, v)| (t.max(0.0), v))
+            .collect();
+    }
+
+    let mut out: Vec<(f64, &'a str)> = Vec::with_capacity(timed.len());
+    let mut latest_pre: Option<&'a str> = None;
+    let mut has_at_origin = false;
+    for (abs_t, v) in timed {
+        if abs_t < origin - 1e-3 {
+            latest_pre = Some(v);
+        } else {
+            let local_t = (abs_t - origin).max(0.0);
+            if local_t <= 1e-3 {
+                has_at_origin = true;
+            }
+            out.push((local_t, v));
+        }
+    }
+    if !has_at_origin
+        && let Some(pre_v) = latest_pre
+    {
+        out.insert(0, (0.0, pre_v));
+    }
+    out
 }
 
 fn parse_mlt_scalar_keyframes(
@@ -3335,8 +3425,7 @@ fn parse_mlt_scalar_keyframes(
     fps: Rational,
 ) -> Vec<ScalarKeyframe> {
     let mut out = Vec::new();
-    for seg in raw.split(';').map(str::trim).filter(|s| !s.is_empty()) {
-        let (time_sec, val_part) = split_mlt_keyframe_segment(seg, entry_in_sec, fps);
+    for (time_sec, val_part) in parse_mlt_keyframe_segments(raw, entry_in_sec, fps) {
         if let Some(val) = parse_f64_locale(val_part) {
             out.push(ScalarKeyframe { time_sec, value: val });
         }
@@ -3540,9 +3629,17 @@ fn parse_mlt_color_resource(raw: &str) -> SolidColorData {
 
 // ── Linked Clip Groups ───────────────────────────────────────────────────────
 
-fn shift_clip_keyframes_left(clip: &mut Clip, delta_sec: f64) {
+fn shift_clip_keyframes_left(clip: &mut Clip, delta_sec: f64, delta_frames: i64) {
+    if delta_frames > 0 {
+        for m in &mut clip.markers {
+            m.frame = m.frame.saturating_sub(delta_frames).max(0);
+        }
+    }
     if !delta_sec.is_finite() || delta_sec <= 0.0 {
         return;
+    }
+    for sk in &mut clip.speed_keyframes {
+        sk.timeline_sec = (sk.timeline_sec - delta_sec).max(0.0);
     }
     let shift_scalar = |kfs: &mut [ScalarKeyframe]| {
         for kf in kfs {
@@ -3620,10 +3717,10 @@ fn apply_kdenlive_groups(
                     })
                     .or_else(|| {
                         track.clips.iter().position(|c| {
-                            (c.start_frame - start_f).abs() <= 1
+                            c.start_frame.abs_diff(start_f) <= 1
                                 || clip_pre_trim_start
                                     .get(&c.id)
-                                    .is_some_and(|&orig| (orig - start_f).abs() <= 1)
+                                    .is_some_and(|&orig| orig.abs_diff(start_f) <= 1)
                         })
                     });
                 if let Some(idx) = matched_idx {

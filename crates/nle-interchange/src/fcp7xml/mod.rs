@@ -762,4 +762,61 @@ mod tests {
         assert_eq!(seq.audio_tracks[0].clips[0].audio_channel, 1);
         assert_eq!(seq.audio_tracks[1].clips[0].audio_channel, 2);
     }
+
+    #[test]
+    fn fcp7xml_decodes_mixed_fps_clipitem_filter_keyframes_in_clip_rate() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<xmeml version="4">
+  <sequence id="seq-1">
+    <name>MixedFpsKfs</name>
+    <duration>60</duration>
+    <rate><timebase>30</timebase><ntsc>FALSE</ntsc></rate>
+    <media>
+      <video>
+        <format><samplecharacteristics><width>1920</width><height>1080</height></samplecharacteristics></format>
+        <track>
+          <clipitem id="clip-1">
+            <name>Clip60</name>
+            <rate><timebase>30</timebase><ntsc>FALSE</ntsc></rate>
+            <start>0</start>
+            <end>60</end>
+            <in>300</in>
+            <out>360</out>
+            <file id="file-1">
+              <name>Clip60.mov</name>
+              <pathurl>file://localhost/media/Clip60.mov</pathurl>
+              <rate><timebase>60</timebase><ntsc>FALSE</ntsc></rate>
+              <duration>1200</duration>
+            </file>
+            <filter>
+              <effect>
+                <name>Opacity</name>
+                <effectid>opacity</effectid>
+                <parameter>
+                  <parameterid>opacity</parameterid>
+                  <value>0</value>
+                  <keyframe><when>300</when><value>0</value></keyframe>
+                  <keyframe><when>330</when><value>100</value></keyframe>
+                </parameter>
+              </effect>
+            </filter>
+          </clipitem>
+        </track>
+      </video>
+    </media>
+  </sequence>
+</xmeml>"#;
+        let path = std::env::temp_dir().join(format!("nle_fcp7_mixed_kf_{}.xml", std::process::id()));
+        std::fs::write(&path, xml).unwrap();
+        let proj = read_fcp7_xml_file(&path).expect("read fcp7xml");
+        let _ = std::fs::remove_file(&path);
+        let clip = &proj.sequences[0].video_tracks[0].clips[0];
+        assert_eq!(clip.opacity_keyframes.len(), 2);
+        assert!(clip.opacity_keyframes[0].time_sec.abs() < 1e-3);
+        assert!(
+            (clip.opacity_keyframes[1].time_sec - 1.0).abs() < 1e-3,
+            "expected keyframe at 1.0s (30f @ 30fps), got {}",
+            clip.opacity_keyframes[1].time_sec
+        );
+    }
 }

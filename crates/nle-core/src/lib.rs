@@ -127,10 +127,19 @@ where
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let stem = path
+    let raw_stem = path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("tmp");
+    let stem = if raw_stem.len() > 180 {
+        let mut end = 180;
+        while end > 0 && !raw_stem.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == 0 { "tmp" } else { &raw_stem[..end] }
+    } else {
+        raw_stem
+    };
     static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let nonce = std::time::SystemTime::now()
@@ -142,7 +151,10 @@ where
         std::process::id()
     ));
     let write_res = (|| -> Result<T, E> {
-        let mut f = std::fs::File::create(&tmp_path)?;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
         let out = writer_fn(&mut f)?;
         f.sync_all()?;
         Ok(out)
@@ -1132,5 +1144,16 @@ mod tests {
         assert_eq!(wav_probe.sample_rate, Some(48_000));
         assert_eq!(wav_probe.codec_name.as_deref(), Some("Linear PCM"));
         assert_eq!(wav_probe.bit_depth, Some(32));
+    }
+
+    #[test]
+    fn atomic_write_handles_near_name_max_filenames() {
+        let dir = std::env::temp_dir().join(format!("nle_atomic_long_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let long_name = format!("{}.json", "a".repeat(235));
+        let path = dir.join(&long_name);
+        atomic_write_bytes(&path, b"hello").expect("atomic write near 255-byte filename");
+        assert_eq!(std::fs::read(&path).unwrap(), b"hello");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

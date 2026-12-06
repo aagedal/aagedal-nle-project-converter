@@ -1134,12 +1134,15 @@ mod tests {
             rclip.effects.is_empty(),
             "Time Remapping should not leak into unmapped effects"
         );
-        assert_eq!(rclip.speed_keyframes.len(), 3);
+        assert_eq!(rclip.speed_keyframes.len(), 6);
         assert!((rclip.speed_keyframes[0].timeline_sec - 0.0).abs() < 1e-6);
         assert!((rclip.speed_keyframes[1].timeline_sec - 2.0).abs() < 1e-6);
         assert!((rclip.speed_keyframes[1].source_sec - 1.0).abs() < 1e-6);
-        assert!((rclip.speed_keyframes[2].timeline_sec - 4.0).abs() < 1e-6);
-        assert!((rclip.speed_keyframes[2].source_sec - 4.0).abs() < 1e-6);
+        // Parabolic midpoint at t=3.0s for 50% -> 250% ramp: 1.0 + 1.0*(0.5 + 0.5*1.0) = 2.0s (not 2.5s chord)
+        assert!((rclip.speed_keyframes[3].timeline_sec - 3.0).abs() < 1e-6);
+        assert!((rclip.speed_keyframes[3].source_sec - 2.0).abs() < 1e-6);
+        assert!((rclip.speed_keyframes[5].timeline_sec - 4.0).abs() < 1e-6);
+        assert!((rclip.speed_keyframes[5].source_sec - 4.0).abs() < 1e-6);
         assert!((rclip.speed_percent - 100.0).abs() < 1e-3);
     }
 
@@ -4249,5 +4252,282 @@ mod tests {
         assert!((tracks[3].pan - 40.0).abs() < 1e-3, "got {}", tracks[3].pan);
         // Track 5: Keyframes 0.0 inverted -> +100% R
         assert!((tracks[4].pan - 100.0).abs() < 1e-3, "got {}", tracks[4].pan);
+    }
+
+    #[test]
+    fn premiere_roundtrips_edge_titles_adj_crop_mono_on_stereo_and_remap_kfs() {
+        use nle_core::*;
+        use std::collections::BTreeMap;
+        let fps = Rational::FPS_25;
+        let mut proj = Project {
+            name: "Premiere_Fixes".into(),
+            source_format: NleFormat::PremierePro,
+            media_assets: vec![
+                MediaAsset {
+                    id: "vid-1".into(),
+                    name: "vid.mov".into(),
+                    path: "/media/vid.mov".into(),
+                    proxy_path: None,
+                    audio_stream_channels: Vec::new(),
+                    audio_track_mappings: Vec::new(),
+                    media_kind: MediaKind::Video,
+                    frame_rate: fps,
+                    width: 1080,
+                    height: 1920,
+                    duration_frames: 500,
+                    source_tc_frame: 0,
+                    source_tc_string: "00:00:00:00".into(),
+                    audio_channels: 2,
+                    audio_sample_rate: 48_000,
+                    color_space: None,
+                    video_codec: None,
+                    audio_codec: None,
+                    alpha_mode: AlphaMode::Default,
+                    data_levels: DataLevels::Auto,
+                    pixel_aspect_ratio: None,
+                    rotation_deg: None,
+                    metadata: BTreeMap::new(),
+                    custom_metadata: BTreeMap::new(),
+                },
+                MediaAsset {
+                    id: "mono-1".into(),
+                    name: "voice.wav".into(),
+                    path: "/media/voice.wav".into(),
+                    proxy_path: None,
+                    audio_stream_channels: Vec::new(),
+                    audio_track_mappings: Vec::new(),
+                    media_kind: MediaKind::Audio,
+                    frame_rate: fps,
+                    width: 0,
+                    height: 0,
+                    duration_frames: 250,
+                    source_tc_frame: 0,
+                    source_tc_string: "00:00:00:00".into(),
+                    audio_channels: 1,
+                    audio_sample_rate: 48_000,
+                    color_space: None,
+                    video_codec: None,
+                    audio_codec: None,
+                    alpha_mode: AlphaMode::Default,
+                    data_levels: DataLevels::Auto,
+                    pixel_aspect_ratio: None,
+                    rotation_deg: None,
+                    metadata: BTreeMap::new(),
+                    custom_metadata: BTreeMap::new(),
+                },
+            ],
+            sequences: vec![Sequence {
+                id: "seq-1".into(),
+                name: "Vertical_Test".into(),
+                kind: SequenceKind::Timeline,
+                width: 1080,
+                height: 1920,
+                frame_rate: fps,
+                duration_frames: 200,
+                start_tc_frame: 0,
+                mark_in: None,
+                mark_out: None,
+                video_tracks: vec![
+                    Track {
+                        index: 1,
+                        kind: TrackKind::Video,
+                        name: "V1".into(),
+                        enabled: true,
+                        locked: false,
+                        muted: false,
+                        solo: false,
+                        audio_channels: 0,
+                        output_bus_id: None,
+                        extra_output_bus_ids: Vec::new(),
+                        send_bus_ids: Vec::new(),
+                        volume_db: 0.0,
+                        pan: 0.0,
+                        clips: vec![Clip {
+                            id: "clip-ramp".into(),
+                            name: "RampClip".into(),
+                            media_id: "vid-1".into(),
+                            media_path: "/media/vid.mov".into(),
+                            media_kind: MediaKind::Video,
+                            source_kind: ClipSourceKind::Media,
+                            start_frame: 0,
+                            end_frame: 100, // 4.0s
+                            source_in_frame: 0,
+                            source_out_frame: 200, // 8.0s -> 200% avg speed
+                            source_fps: fps,
+                            source_width: 1080,
+                            source_height: 1920,
+                            speed_percent: 200.0,
+                            speed_keyframes: vec![
+                                SpeedKeyframe::linear(0.0, 0.0),
+                                SpeedKeyframe::linear(2.0, 2.0),
+                                SpeedKeyframe::linear(4.0, 8.0),
+                            ],
+                            opacity: 0.0,
+                            opacity_keyframes: vec![
+                                ScalarKeyframe {
+                                    time_sec: 0.0,
+                                    value: 0.0,
+                                },
+                                ScalarKeyframe {
+                                    time_sec: 4.0,
+                                    value: 100.0,
+                                },
+                            ],
+                            enabled: true,
+                            ..Default::default()
+                        }],
+                        transitions: Vec::new(),
+                        markers: Vec::new(),
+                    },
+                    Track {
+                        index: 2,
+                        kind: TrackKind::Video,
+                        name: "V2".into(),
+                        enabled: true,
+                        locked: false,
+                        muted: false,
+                        solo: false,
+                        audio_channels: 0,
+                        output_bus_id: None,
+                        extra_output_bus_ids: Vec::new(),
+                        send_bus_ids: Vec::new(),
+                        volume_db: 0.0,
+                        pan: 0.0,
+                        clips: vec![
+                            Clip {
+                                id: "title-edge".into(),
+                                name: "EdgeTitle".into(),
+                                media_kind: MediaKind::Video,
+                                source_kind: ClipSourceKind::Title,
+                                start_frame: 0,
+                                end_frame: 50,
+                                source_in_frame: 0,
+                                source_out_frame: 50,
+                                source_fps: fps,
+                                source_width: 1080,
+                                source_height: 1920,
+                                enabled: true,
+                                opacity: 100.0,
+                                title_data: Some(TitleData {
+                                    text: "Left Edge".into(),
+                                    kind: TitleKind::EssentialGraphic,
+                                    style: TextStyle {
+                                        position_x: Some(0.20),
+                                        position_y: Some(0.15),
+                                        ..Default::default()
+                                    },
+                                }),
+                                ..Default::default()
+                            },
+                            Clip {
+                                id: "adj-crop".into(),
+                                name: "AdjCrop".into(),
+                                media_kind: MediaKind::Video,
+                                source_kind: ClipSourceKind::AdjustmentLayer,
+                                start_frame: 50,
+                                end_frame: 100,
+                                source_in_frame: 0,
+                                source_out_frame: 50,
+                                source_fps: fps,
+                                source_width: 1080,
+                                source_height: 1920,
+                                enabled: true,
+                                opacity: 100.0,
+                                motion: MotionTransform {
+                                    crop_left: 12.5,
+                                    crop_bottom: 20.0,
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            },
+                        ],
+                        transitions: Vec::new(),
+                        markers: Vec::new(),
+                    },
+                ],
+                audio_tracks: vec![Track {
+                    index: 1,
+                    kind: TrackKind::Audio,
+                    name: "A1".into(),
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 2, // Stereo track hosting a 1-channel mono WAV
+                    output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
+                    clips: vec![Clip {
+                        id: "aud-mono".into(),
+                        name: "voice.wav".into(),
+                        media_id: "mono-1".into(),
+                        media_path: "/media/voice.wav".into(),
+                        media_kind: MediaKind::Audio,
+                        source_kind: ClipSourceKind::Media,
+                        start_frame: 0,
+                        end_frame: 100,
+                        source_in_frame: 0,
+                        source_out_frame: 100,
+                        source_fps: fps,
+                        audio_channel: 1,
+                        enabled: true,
+                        ..Default::default()
+                    }],
+                    transitions: Vec::new(),
+                    markers: Vec::new(),
+                }],
+                subtitle_tracks: Vec::new(),
+                audio_buses: Vec::new(),
+                markers: Vec::new(),
+                metadata: BTreeMap::new(),
+            }],
+            ..Default::default()
+        };
+
+        let (xml, _rep) =
+            build_prproj_xml(&proj, &ConversionOptions::default()).expect("generate xml");
+        // Mono WAV on Stereo track must NOT emit a 2nd SecondaryContentItem (out-of-bounds channel 1)
+        let aud_clip_section = xml
+            .split("<AudioClipTrackItem")
+            .nth(1)
+            .and_then(|s| s.split("</AudioClipTrackItem>").next())
+            .expect("AudioClipTrackItem present");
+        assert!(
+            !aud_clip_section.contains("<SecondaryContentItem Index=\"1\""),
+            "1-channel mono asset should not emit out-of-bounds SecondaryContentItem Index=1"
+        );
+        let rt = parse_prproj_xml(&xml, "Premiere_Fixes").expect("parse generated xml");
+        let seq = &rt.sequences[0];
+
+        // 1. Time-remapped clip keeps full 4.0s opacity fade (not squashed to 2.0s by 200% avg speed)
+        let ramp_clip = &seq.video_tracks[0].clips[0];
+        assert_eq!(ramp_clip.opacity_keyframes.len(), 2);
+        assert!(
+            (ramp_clip.opacity_keyframes[1].time_sec - 4.0).abs() < 0.05,
+            "expected opacity keyframe at 4.0s, got {}",
+            ramp_clip.opacity_keyframes[1].time_sec
+        );
+
+        // 2. Vertical sequence left-edge title preserves (0.20, 0.15) without clamping to box origin 0.0
+        let title_clip = &seq.video_tracks[1].clips[0];
+        let st = &title_clip.title_data.as_ref().expect("title_data").style;
+        assert!(
+            (st.position_x.unwrap() - 0.20).abs() < 0.01,
+            "expected title x=0.20, got {:?}",
+            st.position_x
+        );
+        assert!(
+            (st.position_y.unwrap() - 0.15).abs() < 0.01,
+            "expected title y=0.15, got {:?}",
+            st.position_y
+        );
+
+        // 3. Adjustment Layer crop round-trips via AE.ADBE AECrop
+        let adj_clip = &seq.video_tracks[1].clips[1];
+        assert!((adj_clip.motion.crop_left - 12.5).abs() < 0.05);
+        assert!((adj_clip.motion.crop_bottom - 20.0).abs() < 0.05);
+        let _ = &mut proj;
     }
 }

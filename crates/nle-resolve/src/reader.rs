@@ -101,6 +101,13 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
         members.insert(name_owned, text);
     }
 
+    if members.is_empty() {
+        return Err(NleError::InvalidFormat(format!(
+            "'{}' is not a valid DaVinci Resolve project archive (missing project.xml)",
+            path.display()
+        )));
+    }
+
     let fallback_name = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -340,11 +347,12 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
                     if !full_path.is_empty() {
                         bin_media_paths.push(full_path.clone());
                     }
-                    let kind = if node.has_tag_name("Sm2MpAudioClip") {
+                    let mut kind = if node.has_tag_name("Sm2MpAudioClip") {
                         MediaKind::Audio
                     } else {
                         MediaKind::Video
                     };
+                    let has_audio_info = node.descendants().any(|n| n.has_tag_name("BtAudioInfo"));
                     let (mut width, mut height) = (0u32, 0u32);
                     let mut pixel_aspect_ratio: Option<f64> = None;
                     let mut asset_fps = Rational::FPS_25;
@@ -451,6 +459,14 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
                         if mapped_ch > 0 {
                             audio_channels = mapped_ch;
                         }
+                    }
+
+                    if kind == MediaKind::Video
+                        && !has_audio_info
+                        && (is_still_image_path(&full_path) || duration_frames == 1)
+                    {
+                        kind = MediaKind::Image;
+                        audio_channels = 0;
                     }
 
                     let mut item_std_meta = BTreeMap::new();
@@ -598,7 +614,13 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
             audio_buses = fl.buses.clone();
             for (idx, tr) in audio_tracks.iter_mut().enumerate() {
                 if let Some(&ch) = fl.track_channels.get(&idx) {
-                    tr.audio_channels = ch;
+                    // Preserve explicit Adaptive multi-channel `<SubType>` widths (e.g. 4ch/10ch/12ch/16ch)
+                    // when Fairlight reports fallback Stereo (2) because Fairlight FlexBus doesn't distinguish them.
+                    let keep_adaptive_subtype =
+                        tr.audio_channels > 2 && tr.audio_channels != 6 && tr.audio_channels != 8 && ch == 2;
+                    if !keep_adaptive_subtype {
+                        tr.audio_channels = ch;
+                    }
                 }
                 if let Some(bus_id) = fl.track_bus_ids.get(&idx) {
                     tr.output_bus_id = Some(bus_id.clone());
@@ -1028,6 +1050,25 @@ fn parse_resolve_tracks(
                     child_text(cnode, "MediaTimemapBA")
                         .and_then(|h| decode_media_timemap_full(&h))
                         .unwrap_or((100.0, false, None, Vec::new()));
+                let asset_is_image = media_assets
+                    .get(&resolved_media_id)
+                    .is_some_and(|a| a.media_kind == MediaKind::Image)
+                    || is_still_image_path(&media_path);
+                let is_still_clip = kind == TrackKind::Video
+                    && source_kind == ClipSourceKind::Media
+                    && (asset_is_image
+                        || (in_frame == 86_400
+                            && freeze_hold_sec.is_some_and(|h| h.abs() < 1e-6)
+                            && speed_keyframes.is_empty()));
+                if is_still_clip {
+                    speed_percent = 100.0;
+                    reversed = false;
+                    freeze_hold_sec = None;
+                    speed_keyframes.clear();
+                    if let Some(a) = media_assets.get_mut(&resolved_media_id) {
+                        a.media_kind = MediaKind::Image;
+                    }
+                }
                 let mut sliced_source_range: Option<(f64, f64)> = None;
                 if speed_keyframes.len() > 2 && dur > 0 {
                     let clip_in_sec = in_frame_f64.max(0.0) / seq_fps.as_f64().max(1.0);
@@ -1044,9 +1085,9 @@ fn parse_resolve_tracks(
                         sliced_source_range = Some((sliced.source_min_sec, sliced.source_max_sec));
                     }
                 }
-                let (effective_in_frame, effective_out_frame) = if let Some(hold_sec) =
-                    freeze_hold_sec
-                {
+                let (effective_in_frame, effective_out_frame) = if is_still_clip {
+                    (0, dur.max(1))
+                } else if let Some(hold_sec) = freeze_hold_sec {
                     let h = (hold_sec * clip_fps.as_f64()).round() as i64;
                     (h, h.saturating_add(dur.max(1)))
                 } else if let Some((s_min, s_max)) = sliced_source_range {
@@ -1159,21 +1200,49 @@ fn parse_resolve_tracks(
                     && (clip_w != width || clip_h != height || (clip_par - 1.0).abs() > 1e-3)
                 {
                     let eff_w = (clip_w as f64) * clip_par;
-                    let fit = if fx.scaling_mode == Some(3) {
-                        (width as f64 / eff_w).max(height as f64 / clip_h as f64)
-                    } else {
-                        (width as f64 / eff_w).min(height as f64 / clip_h as f64)
+                    let (fit_x, fit_y) = match fx.scaling_mode {
+                        // 1 = Crop (1:1 native pixels, no pre-scaling)
+                        Some(1) => (1.0, 1.0),
+                        // 3 = Fill (cover)
+                        Some(3) => {
+                            let f = (width as f64 / eff_w).max(height as f64 / clip_h as f64);
+                            (f, f)
+                        }
+                        // 4 = Stretch (independent X/Y stretch to timeline frame)
+                        Some(4) => (width as f64 / eff_w, height as f64 / clip_h as f64),
+                        // 0 / 2 / None = Fit (contain)
+                        _ => {
+                            let f = (width as f64 / eff_w).min(height as f64 / clip_h as f64);
+                            (f, f)
+                        }
                     };
-                    if fit.is_finite() && fit > 1e-6 {
-                        fx.motion.scale *= fit;
+                    if fit_x.is_finite() && fit_x > 1e-6 && fit_y.is_finite() && fit_y > 1e-6 {
+                        let base_y_before = fx.motion.scale_y.unwrap_or(fx.motion.scale);
+                        fx.motion.scale *= fit_x;
                         if let Some(sy) = fx.motion.scale_y.as_mut() {
-                            *sy *= fit;
+                            *sy *= fit_y;
+                        } else if (fit_x - fit_y).abs() > 1e-4 {
+                            fx.motion.scale_y = Some(base_y_before * fit_y);
                         }
                         for kf in &mut fx.motion.scale_keyframes {
-                            kf.value *= fit;
+                            kf.value *= fit_x;
                         }
-                        for kf in &mut fx.motion.scale_y_keyframes {
-                            kf.value *= fit;
+                        if !fx.motion.scale_y_keyframes.is_empty() {
+                            for kf in &mut fx.motion.scale_y_keyframes {
+                                kf.value *= fit_y;
+                            }
+                        } else if !fx.motion.scale_keyframes.is_empty()
+                            && (fit_x - fit_y).abs() > 1e-4
+                        {
+                            fx.motion.scale_y_keyframes = fx
+                                .motion
+                                .scale_keyframes
+                                .iter()
+                                .map(|kf| ScalarKeyframe {
+                                    time_sec: kf.time_sec,
+                                    value: (kf.value / fit_x) * fit_y,
+                                })
+                                .collect();
                         }
                     }
                 }
@@ -1224,16 +1293,21 @@ fn parse_resolve_tracks(
                     if let Some(body) = active_body
                         && let Some(top) = decode_drx_body_top(body)
                     {
+                        let drx_in_frame = if is_still_clip {
+                            in_frame
+                        } else {
+                            effective_in_frame
+                        };
                         lumetri_effects = parse_resolve_grade_nodes_with_context_from_top(
                             &top,
-                            effective_in_frame,
+                            drx_in_frame,
                             clip_fps.as_f64(),
                             width,
                             height,
                         );
                         let ofx_and_windows = parse_resolve_ofx_and_windows_from_top(
                             &top,
-                            effective_in_frame,
+                            drx_in_frame,
                             clip_fps.as_f64(),
                             width,
                             height,
@@ -1279,7 +1353,11 @@ fn parse_resolve_tracks(
                     media_id: resolved_media_id,
                     media_path,
                     media_kind: if kind == TrackKind::Video {
-                        MediaKind::Video
+                        if is_still_clip {
+                            MediaKind::Image
+                        } else {
+                            MediaKind::Video
+                        }
                     } else {
                         MediaKind::Audio
                     },
@@ -3129,6 +3207,13 @@ fn decode_effect_filters(
         if non_uniform {
             out.motion.scale_y = Some(sy_trimmed[0].value);
             out.motion.scale_y_keyframes = sy_trimmed;
+        } else if out.motion.scale_keyframes.len() > 1 && sy_trimmed.is_empty() {
+            // Unlinked animated ZoomX with static ZoomY: lock scale_y explicitly so writers
+            // don't treat `scale_y: None` as uniform animated scale.
+            let static_y = zoom_y.unwrap_or(1.0) * 100.0;
+            if static_y.is_finite() {
+                out.motion.scale_y = Some(static_y);
+            }
         }
     }
 
@@ -3226,6 +3311,31 @@ fn decode_effect_filters(
     }
 
     out
+}
+
+fn is_still_image_path(path: &str) -> bool {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "tif"
+            | "tiff"
+            | "psd"
+            | "webp"
+            | "bmp"
+            | "gif"
+            | "heic"
+            | "heif"
+            | "exr"
+            | "dpx"
+            | "tga"
+    )
 }
 
 #[cfg(test)]

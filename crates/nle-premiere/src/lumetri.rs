@@ -131,9 +131,16 @@ pub fn parse_lumetri_component_with_hashes(
             continue;
         }
 
+        let raw_kfs = child_text(param, "Keyframes");
         let raw_kf = child_text(param, "StartKeyframe");
-        let bool_val = raw_kf.as_deref().and_then(parse_keyframe_bool);
-        let scalar = raw_kf.as_deref().and_then(parse_keyframe_scalar);
+        let bool_val = raw_kfs
+            .as_deref()
+            .and_then(parse_earliest_keyframe_bool)
+            .or_else(|| raw_kf.as_deref().and_then(parse_keyframe_bool));
+        let scalar = raw_kfs
+            .as_deref()
+            .and_then(parse_earliest_keyframe_scalar)
+            .or_else(|| raw_kf.as_deref().and_then(parse_keyframe_scalar));
 
         match pid.as_str() {
             // Section enable toggles
@@ -441,10 +448,15 @@ fn decode_curve_520_points(buf: &[u8]) -> Option<(u32, Vec<ColorCurvePoint>)> {
 
 fn encode_curve_520_bytes(kind: u32, pts: &[ColorCurvePoint], empty_slot1_one: bool) -> [u8; 520] {
     let mut buf = [0u8; 520];
-    let count = pts.len().min(32);
+    let finite_pts: Vec<&ColorCurvePoint> = pts
+        .iter()
+        .filter(|p| p.x.is_finite() && p.y.is_finite())
+        .take(32)
+        .collect();
+    let count = finite_pts.len();
     buf[0..4].copy_from_slice(&kind.to_le_bytes());
     buf[4..8].copy_from_slice(&(count as u32).to_le_bytes());
-    for (i, p) in pts.iter().take(32).enumerate() {
+    for (i, p) in finite_pts.iter().enumerate() {
         let off = 8 + i * 16;
         buf[off..off + 8].copy_from_slice(&p.x.to_le_bytes());
         buf[off + 8..off + 16].copy_from_slice(&p.y.to_le_bytes());
@@ -568,9 +580,24 @@ pub fn encode_color_wheels_param47(
     ];
     let mut bytes = Vec::with_capacity(96);
     for w in wheels {
-        bytes.extend_from_slice(&w.hue_deg.rem_euclid(360.0).to_le_bytes());
-        bytes.extend_from_slice(&w.luma.clamp(0.0, 1.0).to_le_bytes());
-        bytes.extend_from_slice(&w.saturation.clamp(0.0, 1.0).to_le_bytes());
+        let hue = if w.hue_deg.is_finite() {
+            w.hue_deg.rem_euclid(360.0)
+        } else {
+            0.0
+        };
+        let luma = if w.luma.is_finite() {
+            w.luma.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let sat = if w.saturation.is_finite() {
+            w.saturation.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        bytes.extend_from_slice(&hue.to_le_bytes());
+        bytes.extend_from_slice(&luma.to_le_bytes());
+        bytes.extend_from_slice(&sat.to_le_bytes());
     }
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
@@ -644,6 +671,8 @@ fn parse_legacy_wheels_shader(shader: Node<'_, '_>, data: &mut LumetriData) {
                     .or_else(|| t.strip_prefix('N'))
                     .unwrap_or(t)
                     .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())
                     .unwrap_or(0.0)
             })
             .unwrap_or(0.0)
@@ -692,6 +721,39 @@ fn parse_legacy_wheels_shader(shader: Node<'_, '_>, data: &mut LumetriData) {
 pub(crate) fn parse_keyframe_scalar(raw: &str) -> Option<f64> {
     let part = raw.split(',').nth(1).unwrap_or(raw).trim();
     part.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+fn parse_earliest_keyframe_scalar(raw: &str) -> Option<f64> {
+    let mut best: Option<(i64, f64)> = None;
+    for seg in raw.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        let mut parts = seg.split(',');
+        let tick = parts.next()?.trim().parse::<i64>().ok()?;
+        let val = parts.next()?.trim().parse::<f64>().ok().filter(|v| v.is_finite())?;
+        if best.is_none_or(|(bt, _)| tick < bt) {
+            best = Some((tick, val));
+        }
+    }
+    best.map(|(_, v)| v)
+}
+
+fn parse_earliest_keyframe_bool(raw: &str) -> Option<bool> {
+    let mut best: Option<(i64, bool)> = None;
+    for seg in raw.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        let mut parts = seg.split(',');
+        let tick = parts.next()?.trim().parse::<i64>().ok()?;
+        let part = parts.next()?.trim();
+        let val = if part.eq_ignore_ascii_case("true") {
+            true
+        } else if part.eq_ignore_ascii_case("false") {
+            false
+        } else {
+            continue;
+        };
+        if best.is_none_or(|(bt, _)| tick < bt) {
+            best = Some((tick, val));
+        }
+    }
+    best.map(|(_, v)| v)
 }
 
 pub(crate) fn parse_keyframe_bool(raw: &str) -> Option<bool> {

@@ -367,10 +367,25 @@ fn build_source_mob(a: &AssetMobEntry) -> CfbStorageNode {
         0,
         a.duration_frames,
     ));
-    // Slot 2: Timecode slot (when source_tc_frame > 0)
+    // Slot 2: Sound slot for muxed video+audio assets so MasterMob audio slots reference DATADEF_SOUND
+    let mut next_slot_id = 2u32;
+    if !is_audio_only && a.audio_channels > 0 {
+        slots.push(build_timeline_slot_single_clip(
+            next_slot_id,
+            "A1",
+            a.fps,
+            &DATADEF_SOUND,
+            [0u8; 32],
+            0,
+            0,
+            a.duration_frames,
+        ));
+        next_slot_id += 1;
+    }
+    // Timecode slot (when source_tc_frame > 0)
     if a.source_tc_frame > 0 {
         slots.push(build_timecode_slot(
-            2,
+            next_slot_id,
             a.fps,
             a.source_tc_frame,
             a.duration_frames,
@@ -454,13 +469,14 @@ fn build_master_mob(a: &AssetMobEntry) -> CfbStorageNode {
     }
     if is_audio_only || a.audio_channels > 0 {
         let slot_id = if is_audio_only { 1 } else { 2 };
+        let src_audio_slot_id = if is_audio_only { 1 } else { 2 };
         slots.push(build_timeline_slot_single_clip(
             slot_id,
             "A1",
             a.fps,
             &DATADEF_SOUND,
             a.source_mob_id,
-            1,
+            src_audio_slot_id,
             0,
             a.duration_frames,
         ));
@@ -699,12 +715,25 @@ fn build_track_slot(
             continue;
         }
 
-        if clip.start_frame > cursor {
-            components.push(build_filler_node(ddef, clip.start_frame - cursor));
+        if clip.end_frame <= cursor {
+            continue;
+        }
+        let overlap_trim = (cursor - clip.start_frame).max(0);
+        let eff_start = clip.start_frame.max(cursor);
+        if eff_start > cursor {
+            components.push(build_filler_node(ddef, eff_start - cursor));
+            cursor = eff_start;
         }
 
+        let mut trimmed_clip = (*clip).clone();
+        if overlap_trim > 0 {
+            trimmed_clip.start_frame = eff_start;
+            trimmed_clip.source_in_frame =
+                trimmed_clip.source_in_frame.saturating_add(overlap_trim);
+        }
+        let emitted_dur = trimmed_clip.duration_frames().max(1);
         components.push(build_clip_component(
-            clip,
+            &trimmed_clip,
             ddef,
             is_video,
             0,
@@ -713,7 +742,7 @@ fn build_track_slot(
             asset_by_key,
             asset_by_id,
         ));
-        cursor = clip.end_frame.max(cursor);
+        cursor = cursor.saturating_add(emitted_dur);
     }
 
     let mut seq_node = CfbStorageNode::new("Segment-4803", smpte_class_clsid(CLASS_SEQUENCE));
@@ -762,7 +791,7 @@ fn build_clip_component(
     let (target_mob_id, target_slot_id) = if clip.source_kind.is_nested_container()
         && let Some(&nested_mob_id) = seq_mob_ids.get(clip.media_id.as_str())
     {
-        (nested_mob_id, 2u32)
+        (nested_mob_id, if is_video { 2u32 } else { 3u32 })
     } else {
         let key = if !clip.media_path.is_empty() {
             clip.media_path.clone()

@@ -232,6 +232,8 @@ pub fn write_drp_file(
         unique_mp_id: String,
         duration_frames: i64,
         fps: f64,
+        width: u32,
+        height: u32,
         is_multicam: bool,
         default_audio_angle: Option<String>,
     }
@@ -253,6 +255,8 @@ pub fn write_drp_file(
                 unique_mp_id: Uuid::new_v4().to_string(),
                 duration_frames: seq.computed_duration_frames().max(2),
                 fps: seq.frame_rate.as_f64(),
+                width: seq.width,
+                height: seq.height,
                 is_multicam: seq.kind == SequenceKind::MulticamClip,
                 default_audio_angle,
             },
@@ -489,6 +493,7 @@ pub fn write_drp_file(
                         style: Default::default(),
                     });
                     let use_basic_rich = title.kind == TitleKind::Basic
+                        && title.style.alignment == nle_core::TextAlignment::Center
                         && title.style.position_x.is_none()
                         && title.style.position_y.is_none()
                         && !title.style.shadow_enabled
@@ -634,58 +639,97 @@ pub fn write_drp_file(
                     None
                 };
 
-                let (media_ref_id, effective_media_path, src_fps, asset_dur, media_start_sec, source_par) =
-                    if let Some(target) = container_target {
-                        (
-                            target.mp_clip_id.clone(),
-                            String::new(),
-                            target.fps,
-                            target
-                                .duration_frames
-                                .max(clip.source_out_frame)
-                                .max(clip.duration_frames())
-                                .max(2),
-                            0.0_f64,
-                            1.0_f64,
-                        )
+                let (
+                    media_ref_id,
+                    effective_media_path,
+                    src_fps,
+                    asset_dur,
+                    media_start_sec,
+                    source_par,
+                    eff_src_w,
+                    eff_src_h,
+                ) = if let Some(target) = container_target {
+                    let sw = if clip.source_width > 0 {
+                        clip.source_width
                     } else {
-                        let pkey = path_key(&clip.media_path, &clip.name);
-                        let matched_asset = asset_by_id
-                            .get(clip.media_id.as_str())
-                            .copied()
-                            .or_else(|| asset_by_path.get(&pkey).copied());
-                        let mref = ensure_media_pool_item(
-                            &pkey,
-                            clip,
-                            matched_asset,
-                            true,
-                            &mp_video_tpl,
-                            &mp_still_tpl,
-                            &mp_audio_tpls,
-                            &mut media_pool_ids,
-                            &mut media_pool_entries,
-                            &mut lockable_blobs,
-                        )?;
-                        let dur = matched_asset
-                            .map(|a| a.duration_frames)
-                            .unwrap_or(0)
+                        target.width
+                    };
+                    let sh = if clip.source_height > 0 {
+                        clip.source_height
+                    } else {
+                        target.height
+                    };
+                    (
+                        target.mp_clip_id.clone(),
+                        String::new(),
+                        target.fps,
+                        target
+                            .duration_frames
                             .max(clip.source_out_frame)
                             .max(clip.duration_frames())
-                            .max(2);
-                        let afps = matched_asset
-                            .map(|a| a.frame_rate.as_f64())
-                            .filter(|&f| f > 0.0)
-                            .unwrap_or_else(|| clip.source_fps.as_f64().max(1.0));
-                        let mstart = matched_asset
-                            .filter(|a| a.source_tc_frame > 0)
-                            .map(|a| a.source_tc_frame as f64 / afps)
-                            .unwrap_or(0.0);
-                        let par = matched_asset
-                            .and_then(|a| a.pixel_aspect_ratio)
-                            .filter(|p| p.is_finite() && *p > 0.0)
-                            .unwrap_or(1.0);
-                        (mref, clip.media_path.clone(), clip.source_fps.as_f64(), dur, mstart, par)
+                            .max(2),
+                        0.0_f64,
+                        1.0_f64,
+                        sw,
+                        sh,
+                    )
+                } else {
+                    let pkey = path_key(&clip.media_path, &clip.name);
+                    let matched_asset = asset_by_id
+                        .get(clip.media_id.as_str())
+                        .copied()
+                        .or_else(|| asset_by_path.get(&pkey).copied());
+                    let mref = ensure_media_pool_item(
+                        &pkey,
+                        clip,
+                        matched_asset,
+                        true,
+                        &mp_video_tpl,
+                        &mp_still_tpl,
+                        &mp_audio_tpls,
+                        &mut media_pool_ids,
+                        &mut media_pool_entries,
+                        &mut lockable_blobs,
+                    )?;
+                    let dur = matched_asset
+                        .map(|a| a.duration_frames)
+                        .unwrap_or(0)
+                        .max(clip.source_out_frame)
+                        .max(clip.duration_frames())
+                        .max(2);
+                    let afps = matched_asset
+                        .map(|a| a.frame_rate.as_f64())
+                        .filter(|&f| f > 0.0)
+                        .unwrap_or_else(|| clip.source_fps.as_f64().max(1.0));
+                    let mstart = matched_asset
+                        .filter(|a| a.source_tc_frame > 0)
+                        .map(|a| a.source_tc_frame as f64 / afps)
+                        .unwrap_or(0.0);
+                    let par = matched_asset
+                        .and_then(|a| a.pixel_aspect_ratio)
+                        .filter(|p| p.is_finite() && *p > 0.0)
+                        .unwrap_or(1.0);
+                    let sw = if clip.source_width > 0 {
+                        clip.source_width
+                    } else {
+                        matched_asset.map(|a| a.width).unwrap_or(0)
                     };
+                    let sh = if clip.source_height > 0 {
+                        clip.source_height
+                    } else {
+                        matched_asset.map(|a| a.height).unwrap_or(0)
+                    };
+                    (
+                        mref,
+                        clip.media_path.clone(),
+                        clip.source_fps.as_f64(),
+                        dur,
+                        mstart,
+                        par,
+                        sw,
+                        sh,
+                    )
+                };
 
                 let chosen_tpl =
                     if clip.media_kind == MediaKind::Image && container_target.is_none() {
@@ -710,6 +754,7 @@ pub fn write_drp_file(
                 } else {
                     None
                 };
+                let is_reversed = clip.reversed || (signed_speed.is_finite() && signed_speed < 0.0);
                 let source_in = if is_still {
                     STILL_SOURCE_IN.to_string()
                 } else if is_freeze || ramp_timemap.is_some() {
@@ -724,7 +769,7 @@ pub fn write_drp_file(
                         src_fps,
                         seq_fps,
                         signed_speed,
-                        clip.reversed,
+                        is_reversed,
                     )
                 };
                 node = set_child_text(&node, "In", &source_in);
@@ -793,7 +838,7 @@ pub fn write_drp_file(
                     clip,
                     resolve_in_frame,
                     seq_fps,
-                    (clip.source_width, clip.source_height),
+                    (eff_src_w, eff_src_h),
                     source_par,
                     (seq.width, seq.height),
                 );
@@ -1123,6 +1168,7 @@ pub fn write_drp_file(
                 } else {
                     None
                 };
+                let is_reversed = clip.reversed || (signed_speed.is_finite() && signed_speed < 0.0);
                 let source_in = if is_freeze || ramp_timemap.is_some() {
                     "0".to_string()
                 } else {
@@ -1133,7 +1179,7 @@ pub fn write_drp_file(
                         src_fps,
                         seq_fps,
                         signed_speed,
-                        clip.reversed,
+                        is_reversed,
                     )
                 };
                 node = set_child_text(&node, "In", &source_in);
@@ -2264,8 +2310,14 @@ fn ensure_media_pool_item(
             (f.is_finite() && f > 0.0).then_some(f)
         })
         .unwrap_or(25.0);
-    let width = asset.map(|a| a.width).unwrap_or(clip.source_width);
-    let height = asset.map(|a| a.height).unwrap_or(clip.source_height);
+    let width = asset
+        .map(|a| a.width)
+        .filter(|&w| w > 0)
+        .unwrap_or(clip.source_width);
+    let height = asset
+        .map(|a| a.height)
+        .filter(|&h| h > 0)
+        .unwrap_or(clip.source_height);
     let source_start = asset.map(|a| a.source_tc_frame).unwrap_or(0);
     let sample_rate = asset.map(|a| a.audio_sample_rate).unwrap_or(48_000);
     let audio_channels = asset.map(|a| a.audio_channels).unwrap_or(2);
@@ -3625,19 +3677,31 @@ fn build_video_effects_payload(
         1.0
     }
     .max(1e-6);
-    let zoom = (motion.scale / 100.0) / fit;
-    let zoom_y = motion.scale_y.map(|sy| (sy / 100.0) / fit).unwrap_or(zoom);
+    let safe_f = |v: f64, fallback: f64| if v.is_finite() { v } else { fallback };
+    let scale_val = safe_f(motion.scale, 100.0);
+    let scale_y_opt = motion.scale_y.filter(|v| v.is_finite());
+    let pos_x = safe_f(motion.position_x, 0.0);
+    let pos_y = safe_f(motion.position_y, 0.0);
+    let rot = safe_f(motion.rotation, 0.0);
+    let anc_x = safe_f(motion.anchor_x, 0.0);
+    let anc_y = safe_f(motion.anchor_y, 0.0);
+    let crop_l = safe_f(motion.crop_left, 0.0);
+    let crop_r = safe_f(motion.crop_right, 0.0);
+    let crop_t = safe_f(motion.crop_top, 0.0);
+    let crop_b = safe_f(motion.crop_bottom, 0.0);
+    let zoom = (scale_val / 100.0) / fit;
+    let zoom_y = scale_y_opt.map(|sy| (sy / 100.0) / fit).unwrap_or(zoom);
 
     let has_transform = any_transform_kf
         || (zoom - 1.0).abs() > 1e-4
         || (zoom_y - 1.0).abs() > 1e-4
-        || motion.position_x.abs() > 1e-6
-        || motion.position_y.abs() > 1e-6
-        || motion.rotation.abs() > 1e-6
+        || pos_x.abs() > 1e-6
+        || pos_y.abs() > 1e-6
+        || rot.abs() > 1e-6
         || (motion.pitch.is_finite() && motion.pitch.abs() > 1e-6)
         || (motion.yaw.is_finite() && motion.yaw.abs() > 1e-6)
-        || motion.anchor_x.abs() > 1e-6
-        || motion.anchor_y.abs() > 1e-6
+        || anc_x.abs() > 1e-6
+        || anc_y.abs() > 1e-6
         || motion.flip_h
         || motion.flip_v;
     let has_crop_kfs = motion.crop_left_keyframes.len() > 1
@@ -3645,10 +3709,10 @@ fn build_video_effects_payload(
         || motion.crop_top_keyframes.len() > 1
         || motion.crop_bottom_keyframes.len() > 1;
     let has_crop = has_crop_kfs
-        || motion.crop_left.abs() > 1e-6
-        || motion.crop_right.abs() > 1e-6
-        || motion.crop_top.abs() > 1e-6
-        || motion.crop_bottom.abs() > 1e-6
+        || crop_l.abs() > 1e-6
+        || crop_r.abs() > 1e-6
+        || crop_t.abs() > 1e-6
+        || crop_b.abs() > 1e-6
         || (motion.crop_softness.is_finite() && motion.crop_softness.abs() > 1e-6);
     let has_opacity_kfs = clip.opacity_keyframes.len() > 1;
     let has_opacity = has_opacity_kfs || (opacity.is_finite() && (opacity - 100.0).abs() > 1e-3);
@@ -3690,6 +3754,7 @@ fn build_video_effects_payload(
             let pts: Vec<(i64, f64)> = motion
                 .scale_keyframes
                 .iter()
+                .filter(|kf| kf.time_sec.is_finite() && kf.value.is_finite())
                 .map(|kf| (to_frame(kf.time_sec), (kf.value / 100.0) / fit))
                 .collect();
             encode_keyframed_scalar_param(42, &pts)
@@ -3701,13 +3766,15 @@ fn build_video_effects_payload(
             let pts: Vec<(i64, f64)> = motion
                 .scale_y_keyframes
                 .iter()
+                .filter(|kf| kf.time_sec.is_finite() && kf.value.is_finite())
                 .map(|kf| (to_frame(kf.time_sec), (kf.value / 100.0) / fit))
                 .collect();
             encode_keyframed_scalar_param(43, &pts)
-        } else if has_scale_kfs && motion.scale_y.is_none() {
+        } else if has_scale_kfs && scale_y_opt.is_none() {
             let pts: Vec<(i64, f64)> = motion
                 .scale_keyframes
                 .iter()
+                .filter(|kf| kf.time_sec.is_finite() && kf.value.is_finite())
                 .map(|kf| (to_frame(kf.time_sec), (kf.value / 100.0) / fit))
                 .collect();
             encode_keyframed_scalar_param(43, &pts)
@@ -3719,45 +3786,48 @@ fn build_video_effects_payload(
             let pts: Vec<(i64, f64)> = motion
                 .position_keyframes
                 .iter()
+                .filter(|kf| kf.time_sec.is_finite() && kf.x.is_finite())
                 .map(|kf| (to_frame(kf.time_sec), kf.x))
                 .collect();
             encode_keyframed_scalar_param(40, &pts)
         } else {
-            encode_static_f64_param(40, motion.position_x)
+            encode_static_f64_param(40, pos_x)
         };
 
         slots[4] = if has_pos_kfs {
             let pts: Vec<(i64, f64)> = motion
                 .position_keyframes
                 .iter()
+                .filter(|kf| kf.time_sec.is_finite() && kf.y.is_finite())
                 .map(|kf| (to_frame(kf.time_sec), kf.y))
                 .collect();
             encode_keyframed_scalar_param(41, &pts)
         } else {
-            encode_static_f64_param(41, motion.position_y)
+            encode_static_f64_param(41, pos_y)
         };
 
         slots[5] = if has_rot_kfs {
             let pts: Vec<(i64, f64)> = motion
                 .rotation_keyframes
                 .iter()
+                .filter(|kf| kf.time_sec.is_finite() && kf.value.is_finite())
                 .map(|kf| (to_frame(kf.time_sec), -kf.value))
                 .collect();
             encode_keyframed_scalar_param(47, &pts)
         } else {
-            encode_static_f64_param(47, -motion.rotation)
+            encode_static_f64_param(47, -rot)
         };
 
         if has_anchor_kfs {
             let pts: Vec<(i64, f64, f64)> = motion
                 .anchor_keyframes
                 .iter()
+                .filter(|kf| kf.time_sec.is_finite() && kf.x.is_finite() && kf.y.is_finite())
                 .map(|kf| (to_frame(kf.time_sec), kf.x, -kf.y))
                 .collect();
             slots[6] = encode_keyframed_point_param(48, &pts);
-        } else if motion.anchor_x.abs() > 1e-6 || motion.anchor_y.abs() > 1e-6 {
-            slots[6] =
-                encode_keyframed_point_param(48, &[(in_frame, motion.anchor_x, -motion.anchor_y)]);
+        } else if anc_x.abs() > 1e-6 || anc_y.abs() > 1e-6 {
+            slots[6] = encode_keyframed_point_param(48, &[(in_frame, anc_x, -anc_y)]);
         }
 
         if motion.pitch.is_finite() && motion.pitch.abs() > 1e-6 {
@@ -3787,26 +3857,10 @@ fn build_video_effects_payload(
         // Resolve Filter 6 (Cropping): params 54=CropLeft, 55=CropRight, 56=CropTop, 57=CropBottom
         // (normalized 0.0..=1.0, static via f3 or animated via compact f10 `0x000C` array)
         let crop_specs: [(u64, f64, &[nle_core::ScalarKeyframe]); 4] = [
-            (
-                54,
-                (motion.crop_left / 100.0).clamp(0.0, 1.0),
-                &motion.crop_left_keyframes,
-            ),
-            (
-                55,
-                (motion.crop_right / 100.0).clamp(0.0, 1.0),
-                &motion.crop_right_keyframes,
-            ),
-            (
-                56,
-                (motion.crop_top / 100.0).clamp(0.0, 1.0),
-                &motion.crop_top_keyframes,
-            ),
-            (
-                57,
-                (motion.crop_bottom / 100.0).clamp(0.0, 1.0),
-                &motion.crop_bottom_keyframes,
-            ),
+            (54, (crop_l / 100.0).clamp(0.0, 1.0), &motion.crop_left_keyframes),
+            (55, (crop_r / 100.0).clamp(0.0, 1.0), &motion.crop_right_keyframes),
+            (56, (crop_t / 100.0).clamp(0.0, 1.0), &motion.crop_top_keyframes),
+            (57, (crop_b / 100.0).clamp(0.0, 1.0), &motion.crop_bottom_keyframes),
         ];
         let mut crop_fields = vec![ProtoField::varint(1, 6)];
         if has_crop_kfs {
@@ -3816,6 +3870,7 @@ fn build_video_effects_payload(
             if kfs.len() > 1 {
                 let pts: Vec<(i64, f64)> = kfs
                     .iter()
+                    .filter(|k| k.time_sec.is_finite() && k.value.is_finite())
                     .map(|k| (to_frame(k.time_sec), (k.value / 100.0).clamp(0.0, 1.0)))
                     .collect();
                 crop_fields.push(ProtoField::bytes(
@@ -3852,6 +3907,7 @@ fn build_video_effects_payload(
             let pts: Vec<(i64, f64)> = clip
                 .opacity_keyframes
                 .iter()
+                .filter(|kf| kf.time_sec.is_finite() && kf.value.is_finite())
                 .map(|kf| (to_frame(kf.time_sec), kf.value.clamp(0.0, 100.0)))
                 .collect();
             encode_keyframed_scalar_param(1, &pts)
@@ -3944,6 +4000,7 @@ fn build_audio_effects_payload(clip: &Clip, in_frame: i64, seq_fps: f64) -> Opti
             let pts: Vec<(i64, f64)> = clip
                 .volume_keyframes
                 .iter()
+                .filter(|kf| kf.time_sec.is_finite() && kf.value.is_finite())
                 .map(|kf| {
                     (
                         to_frame(kf.time_sec),
@@ -4003,6 +4060,7 @@ fn build_audio_effects_payload(clip: &Clip, in_frame: i64, seq_fps: f64) -> Opti
             let pts: Vec<(i64, f64)> = clip
                 .pan_keyframes
                 .iter()
+                .filter(|kf| kf.time_sec.is_finite() && kf.value.is_finite())
                 .map(|kf| (to_frame(kf.time_sec), kf.value.clamp(-100.0, 100.0)))
                 .collect();
             encode_keyframed_scalar_param(96, &pts)

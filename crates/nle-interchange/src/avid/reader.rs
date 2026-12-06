@@ -203,9 +203,20 @@ pub fn read_avid_project(path: &Path) -> NleResult<Project> {
     };
 
     let mut global_media_by_id: HashMap<String, usize> = HashMap::new();
+    let mut global_master_to_asset: HashMap<[u8; 8], MediaAsset> = HashMap::new();
     let mut folder_bin_ids: HashMap<String, String> = HashMap::new();
     let mut seq_counter = 0_usize;
 
+    struct StagedBin {
+        bin_idx: usize,
+        bin_name: String,
+        parent_id: Option<String>,
+        stage1: ParsedBinStage1,
+    }
+
+    // Pass 1: parse all `.avb` bins and build a project-wide MasterClip mob_id -> MediaAsset table
+    // so sequences in one bin can resolve MasterClips stored in another bin (e.g. "Sequences" vs "Footage").
+    let mut staged_bins = Vec::with_capacity(bin_files.len());
     for (bin_idx, (bin_path, rel_folder)) in bin_files.iter().enumerate() {
         let raw = crate::read_file_bytes_bounded(bin_path, ".avb bin file")?;
         let bin_name = bin_path
@@ -219,23 +230,32 @@ pub fn read_avid_project(path: &Path) -> NleResult<Project> {
             ensure_folder_bins(rel, &mut folder_bin_ids, &mut project.bins)
         });
 
-        let parsed = parse_avb_into_parts(
-            &raw,
-            &bin_name,
-            default_width,
-            default_height,
-            default_fps,
-            &mut seq_counter,
-        )?;
+        let stage1 = parse_avb_stage1(&raw, default_width, default_height, default_fps)?;
 
-        if !parsed.app_version.is_empty() && !project.metadata.contains_key("avid_version") {
+        if !stage1.doc.app_version.is_empty() && !project.metadata.contains_key("avid_version") {
             project
                 .metadata
-                .insert("avid_version".into(), parsed.app_version);
+                .insert("avid_version".into(), stage1.doc.app_version.clone());
         }
 
+        for (mob_id, asset) in &stage1.master_assets {
+            global_master_to_asset
+                .entry(*mob_id)
+                .or_insert_with(|| asset.clone());
+        }
+
+        staged_bins.push(StagedBin {
+            bin_idx,
+            bin_name,
+            parent_id,
+            stage1,
+        });
+    }
+
+    // Pass 2: build sequences using the project-wide MasterClip lookup and assemble bins.
+    for staged in staged_bins {
         let mut bin_media_paths = Vec::new();
-        for asset in parsed.media_assets {
+        for (_, asset) in staged.stage1.master_assets {
             if !asset.path.is_empty() && !bin_media_paths.contains(&asset.path) {
                 bin_media_paths.push(asset.path.clone());
             }
@@ -246,16 +266,27 @@ pub fn read_avid_project(path: &Path) -> NleResult<Project> {
             }
         }
 
+        let sequences = build_bin_sequences(
+            &staged.stage1.doc,
+            &staged.stage1.cmpos,
+            &staged.bin_name,
+            &global_master_to_asset,
+            default_width,
+            default_height,
+            default_fps,
+            &mut seq_counter,
+        );
+
         let mut bin_seq_ids = Vec::new();
-        for seq in parsed.sequences {
+        for seq in sequences {
             bin_seq_ids.push(seq.id.clone());
             project.sequences.push(seq);
         }
 
         project.bins.push(ProjectBin {
-            id: format!("avid-bin-{}", bin_idx + 1),
-            name: bin_name,
-            parent_id,
+            id: format!("avid-bin-{}", staged.bin_idx + 1),
+            name: staged.bin_name,
+            parent_id: staged.parent_id,
             media_paths: bin_media_paths,
             sequence_ids: bin_seq_ids,
             custom_metadata: BTreeMap::new(),
@@ -421,6 +452,12 @@ fn collect_avb_files(
     }
 }
 
+struct ParsedBinStage1 {
+    doc: AObjDoc,
+    cmpos: Vec<CmpoObj>,
+    master_assets: Vec<([u8; 8], MediaAsset)>,
+}
+
 struct ParsedBinParts {
     app_version: String,
     media_assets: Vec<MediaAsset>,
@@ -431,14 +468,12 @@ fn mob_id_hex(id: &[u8; 8]) -> String {
     id.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn parse_avb_into_parts(
+fn parse_avb_stage1(
     data: &[u8],
-    bin_name: &str,
     default_width: u32,
     default_height: u32,
     default_fps: f64,
-    seq_counter: &mut usize,
-) -> NleResult<ParsedBinParts> {
+) -> NleResult<ParsedBinStage1> {
     let doc = AObjDoc::parse(data)?;
 
     // 1. Parse all CMPO objects and index by 8-byte mob_id
@@ -455,9 +490,7 @@ fn parse_avb_into_parts(
     }
 
     // 2. Resolve every MasterClip (`mob_type == 2`) into a canonical `MediaAsset`
-    let mut media_assets: Vec<MediaAsset> = Vec::new();
-    let mut master_to_asset: HashMap<[u8; 8], MediaAsset> = HashMap::new();
-
+    let mut master_assets: Vec<([u8; 8], MediaAsset)> = Vec::new();
     for cmpo in &cmpos {
         if cmpo.mob_type != 2 {
             continue;
@@ -471,32 +504,77 @@ fn parse_avb_into_parts(
             default_height,
             default_fps,
         );
-        master_to_asset.insert(cmpo.mob_id, asset.clone());
-        media_assets.push(asset);
+        master_assets.push((cmpo.mob_id, asset));
     }
 
-    // 3. Build every Sequence (`mob_type == 1 && usage_code == 0`)
+    Ok(ParsedBinStage1 {
+        doc,
+        cmpos,
+        master_assets,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_bin_sequences(
+    doc: &AObjDoc,
+    cmpos: &[CmpoObj],
+    bin_name: &str,
+    master_to_asset: &HashMap<[u8; 8], MediaAsset>,
+    default_width: u32,
+    default_height: u32,
+    default_fps: f64,
+    seq_counter: &mut usize,
+) -> Vec<Sequence> {
     let mut sequences: Vec<Sequence> = Vec::new();
-    for cmpo in &cmpos {
+    for cmpo in cmpos {
         if cmpo.mob_type != 1 || cmpo.usage_code != 0 {
             continue;
         }
         *seq_counter += 1;
         let seq = build_sequence(
-            &doc,
+            doc,
             cmpo,
             *seq_counter,
             bin_name,
-            &master_to_asset,
+            master_to_asset,
             default_width,
             default_height,
             default_fps,
         );
         sequences.push(seq);
     }
+    sequences
+}
+
+fn parse_avb_into_parts(
+    data: &[u8],
+    bin_name: &str,
+    default_width: u32,
+    default_height: u32,
+    default_fps: f64,
+    seq_counter: &mut usize,
+) -> NleResult<ParsedBinParts> {
+    let stage1 = parse_avb_stage1(data, default_width, default_height, default_fps)?;
+    let mut master_to_asset: HashMap<[u8; 8], MediaAsset> =
+        HashMap::with_capacity(stage1.master_assets.len());
+    let mut media_assets = Vec::with_capacity(stage1.master_assets.len());
+    for (mob_id, asset) in stage1.master_assets {
+        master_to_asset.insert(mob_id, asset.clone());
+        media_assets.push(asset);
+    }
+    let sequences = build_bin_sequences(
+        &stage1.doc,
+        &stage1.cmpos,
+        bin_name,
+        &master_to_asset,
+        default_width,
+        default_height,
+        default_fps,
+        seq_counter,
+    );
 
     Ok(ParsedBinParts {
-        app_version: doc.app_version,
+        app_version: stage1.doc.app_version,
         media_assets,
         sequences,
     })
@@ -1221,8 +1299,8 @@ fn parse_track_sequence(
         match &obj.class_id {
             b"FILL" => {
                 if let Ok(fill) = parse_fill(&obj.body, doc.endian) {
-                    let vis_len = (fill.length as i64 - pending_cut_point).max(0);
-                    cursor += vis_len;
+                    let vis_len = (fill.length as i64).saturating_sub(pending_cut_point).max(0);
+                    cursor = cursor.saturating_add(vis_len);
                     pending_cut_point = 0;
                 }
             }
@@ -1255,14 +1333,14 @@ fn parse_track_sequence(
                     continue;
                 };
                 let trim_in = pending_cut_point.min(seg.length);
-                let vis_len = (seg.length - trim_in).max(0);
+                let vis_len = seg.length.saturating_sub(trim_in).max(0);
                 pending_cut_point = 0;
                 if vis_len <= 0 {
                     continue;
                 }
 
                 let start_frame = cursor;
-                let end_frame = cursor + vis_len;
+                let end_frame = cursor.saturating_add(vis_len);
                 cursor = end_frame;
 
                 *clip_counter += 1;
@@ -1333,17 +1411,82 @@ fn parse_track_sequence(
                         )
                     };
 
-                let src_in = sclp.start_time as i64 + trim_in;
-                let src_out = src_in + vis_len;
+                let src_in = (sclp.start_time as i64).saturating_add(trim_in);
+                let src_out = src_in.saturating_add(vis_len);
 
-                // Shift clip-local volume keyframes if incoming handle was trimmed by a transition
+                // Shift clip-local volume keyframes and mask keyframes if incoming handle was trimmed by a transition
                 let mut vol_kfs = seg.volume_keyframes;
-                if trim_in > 0 && !vol_kfs.is_empty() {
+                let mut effects = seg.effects;
+                let mut lumetri_effects = seg.lumetri_effects;
+                if trim_in > 0 {
                     let dt = trim_in as f64 / fps_f64;
-                    for kf in &mut vol_kfs {
-                        kf.time_sec = (kf.time_sec - dt).max(0.0);
+                    if !vol_kfs.is_empty() {
+                        vol_kfs.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+                        let has_at_dt = vol_kfs.iter().any(|k| (k.time_sec - dt).abs() < 1e-4);
+                        let mut sampled_at_zero = None;
+                        if !has_at_dt {
+                            let prev_kf = vol_kfs.iter().rev().find(|k| k.time_sec < dt);
+                            let next_kf = vol_kfs.iter().find(|k| k.time_sec > dt);
+                            if let Some(p) = prev_kf {
+                                let val = if let Some(n) = next_kf {
+                                    let span = (n.time_sec - p.time_sec).max(1e-9);
+                                    let t = ((dt - p.time_sec) / span).clamp(0.0, 1.0);
+                                    p.value + (n.value - p.value) * t
+                                } else {
+                                    p.value
+                                };
+                                sampled_at_zero = Some(ScalarKeyframe {
+                                    time_sec: 0.0,
+                                    value: val,
+                                });
+                            }
+                        }
+                        vol_kfs.retain(|k| k.time_sec >= dt - 1e-4);
+                        for kf in &mut vol_kfs {
+                            kf.time_sec = (kf.time_sec - dt).max(0.0);
+                        }
+                        if let Some(kf0) = sampled_at_zero {
+                            vol_kfs.insert(0, kf0);
+                        }
+                        vol_kfs.dedup_by(|a, b| (a.time_sec - b.time_sec).abs() < 1e-4);
                     }
-                    vol_kfs.dedup_by(|a, b| (a.time_sec - b.time_sec).abs() < 1e-4);
+
+                    let shift_mask_kfs = |masks: &mut [nle_core::MaskLayer]| {
+                        for mask in masks {
+                            if mask.keyframes.is_empty() {
+                                continue;
+                            }
+                            mask.keyframes.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+                            let has_at_dt = mask
+                                .keyframes
+                                .iter()
+                                .any(|k| (k.time_sec - dt).abs() < 1e-4);
+                            let mut carry = None;
+                            if !has_at_dt
+                                && let Some(prev) =
+                                    mask.keyframes.iter().rev().find(|k| k.time_sec < dt)
+                            {
+                                let mut c = prev.clone();
+                                c.time_sec = 0.0;
+                                carry = Some(c);
+                            }
+                            mask.keyframes.retain(|k| k.time_sec >= dt - 1e-4);
+                            for kf in &mut mask.keyframes {
+                                kf.time_sec = (kf.time_sec - dt).max(0.0);
+                            }
+                            if let Some(kf0) = carry {
+                                mask.keyframes.insert(0, kf0);
+                            }
+                            mask.keyframes
+                                .dedup_by(|a, b| (a.time_sec - b.time_sec).abs() < 1e-4);
+                        }
+                    };
+                    for fx in &mut effects {
+                        shift_mask_kfs(&mut fx.masks);
+                    }
+                    for lum in &mut lumetri_effects {
+                        shift_mask_kfs(&mut lum.masks);
+                    }
                 }
 
                 clips.push(Clip {
@@ -1369,8 +1512,8 @@ fn parse_track_sequence(
                     volume_db: seg.volume_db,
                     volume_keyframes: vol_kfs,
                     pan: seg.pan,
-                    lumetri_effects: seg.lumetri_effects,
-                    effects: seg.effects,
+                    lumetri_effects,
+                    effects,
                     motion: MotionTransform::default(),
                     opacity: 100.0,
                     ..Default::default()

@@ -2653,4 +2653,67 @@ mod tests {
         assert!(out_xml.contains("<property name=\"astream\">0</property>"));
         assert!(!out_xml.contains("<property name=\"audio_index\">2</property>"));
     }
+
+    #[test]
+    fn kdenlive_qtblend_percent_opacity_mixed_fps_duration_and_ass_bom() {
+        // 1. qtblend rect with "50%" opacity parses as 50.0 (not 0.5) and mixed-fps asset duration converts to asset fps
+        let xml = r#"<?xml version='1.0' encoding='utf-8'?>
+<mlt LC_NUMERIC="C" producer="main_bin" version="7.28.0">
+ <profile width="1920" height="1080" frame_rate_num="25" frame_rate_den="1"/>
+ <chain id="chain0" out="00:00:09.960">
+  <property name="length">250</property>
+  <property name="resource">/Media/Fast50.mov</property>
+  <property name="mlt_service">avformat-novalidate</property>
+  <property name="kdenlive:id">4</property>
+  <property name="meta.media.width">1920</property>
+  <property name="meta.media.height">1080</property>
+  <property name="meta.media.frame_rate_num">50</property>
+  <property name="meta.media.frame_rate_den">1</property>
+ </chain>
+ <playlist id="playlist0">
+  <entry in="00:00:00.000" out="00:00:03.960" producer="chain0">
+   <filter id="f0">
+    <property name="mlt_service">qtblend</property>
+    <property name="rect">00:00:00.000=0 0 1920 1080 50%</property>
+   </filter>
+  </entry>
+ </playlist>
+ <tractor id="tractor0">
+  <property name="kdenlive:track_name">V1</property>
+  <track producer="playlist0"/>
+ </tractor>
+ <tractor id="seq0">
+  <property name="kdenlive:sequenceproperties.hasVideo">1</property>
+  <track producer="tractor0"/>
+ </tractor>
+ <playlist id="main_bin">
+  <property name="kdenlive:docproperties.uuid">seq0</property>
+  <entry in="00:00:00.000" out="00:00:09.960" producer="chain0"/>
+ </playlist>
+</mlt>"#;
+        let proj = parse_kdenlive_str(xml, "OpacityAndMixedFps").expect("parse kdenlive");
+        let clip = &proj.sequences[0].video_tracks[0].clips[0];
+        assert!(
+            (clip.opacity - 50.0).abs() < 0.05,
+            "qtblend rect 50% opacity should parse as 50.0, got {}",
+            clip.opacity
+        );
+        let asset = &proj.media_assets[0];
+        assert_eq!(asset.frame_rate, Rational::FPS_50);
+        assert_eq!(
+            asset.duration_frames, 500,
+            "10s (250f @ 25fps profile) 50fps asset should have duration_frames = 500"
+        );
+
+        // 2. UTF-8 BOM in .ass subtitle sidecar must still parse [Script Info] PlayResY
+        let ass_bom = "\u{feff}[Script Info]\nPlayResY: 720\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize\nStyle: Default,Arial,36\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Hello BOM\n";
+        let (style, cues) =
+            reader::parse_ass_subtitles(ass_bom, Rational::FPS_25).expect("parse BOM ASS");
+        assert_eq!(cues.len(), 1);
+        assert!(
+            (style.font_size.unwrap_or(0.0) - 54.0).abs() < 0.5,
+            "36pt at PlayResY=720 should scale to 54pt at 1080p, got {:?}",
+            style.font_size
+        );
+    }
 }

@@ -49,7 +49,11 @@ fn open_url_to_path(url: &str) -> Option<PathBuf> {
         {
             return None;
         }
-        let normalized = format!("file://{rest}");
+        let path_part = &rest[authority.len()..];
+        if path_part.is_empty() {
+            return None;
+        }
+        let normalized = format!("file://{path_part}");
         let decoded = nle_interchange::fcpxml::time::file_url_to_path(&normalized);
         if decoded.is_empty() {
             None
@@ -318,6 +322,15 @@ mod tests {
             open_url_to_path("FILE://localhost/Users/editor/Show.drp"),
             Some(PathBuf::from("/Users/editor/Show.drp"))
         );
+        assert_eq!(
+            open_url_to_path("file://LOCALHOST/Users/editor/Show.drp"),
+            Some(PathBuf::from("/Users/editor/Show.drp"))
+        );
+        assert_eq!(
+            open_url_to_path("file://127.0.0.1/Users/editor/Show.drp"),
+            Some(PathBuf::from("/Users/editor/Show.drp"))
+        );
+        assert_eq!(open_url_to_path("file://127.0.0.1"), None);
         assert_eq!(open_url_to_path("file://remote.example/share/Show.drp"), None);
         assert_eq!(open_url_to_path("https://example.com/Show.drp"), None);
         assert_eq!(

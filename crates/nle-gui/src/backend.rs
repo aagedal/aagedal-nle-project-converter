@@ -855,11 +855,8 @@ fn compact_inferred_rules(
         return Vec::new();
     }
 
-    let same_norm = |a: &str, b: &str| {
-        a.trim()
-            .replace('\\', "/")
-            .eq_ignore_ascii_case(&b.trim().replace('\\', "/"))
-    };
+    let norm_key = |s: &str| s.trim().replace('\\', "/").to_ascii_lowercase();
+    let same_norm = |a: &str, b: &str| norm_key(a) == norm_key(b);
 
     // Collect candidate directory-prefix rules inferred from matched pairs, deduplicated.
     let mut candidate_rules: Vec<nle_core::PathRelinkRule> = Vec::new();
@@ -890,15 +887,22 @@ fn compact_inferred_rules(
         }
     }
 
-    // Greedily pick broad directory rules that cover the most uncovered pairs accurately.
+    // Greedily pick broad directory rules that cover the most uncovered pairs accurately,
+    // never picking two broad rules with the same normalized `from_prefix` (remaining files
+    // from the same original folder fall through cleanly to exact-file rules).
     let mut covered = vec![false; matched_pairs.len()];
     let mut selected: Vec<nle_core::PathRelinkRule> = Vec::new();
+    let mut used_from_prefixes: HashSet<String> = HashSet::new();
 
     loop {
         let mut best_idx: Option<usize> = None;
         let mut best_cover: Vec<usize> = Vec::new();
 
         for (r_idx, rule) in candidate_rules.iter().enumerate() {
+            let from_key = norm_key(&rule.from_prefix);
+            if used_from_prefixes.contains(&from_key) {
+                continue;
+            }
             let mut covers = Vec::new();
             for (p_idx, (old_path, found_path)) in matched_pairs.iter().enumerate() {
                 if covered[p_idx] {
@@ -934,7 +938,9 @@ fn compact_inferred_rules(
         for p_idx in best_cover {
             covered[p_idx] = true;
         }
-        selected.push(candidate_rules.swap_remove(chosen_idx));
+        let chosen = candidate_rules.swap_remove(chosen_idx);
+        used_from_prefixes.insert(norm_key(&chosen.from_prefix));
+        selected.push(chosen);
     }
 
     // Emit exact-file rules for any matched pair not covered by a safe directory rule.
@@ -1515,5 +1521,34 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compact_inferred_rules_never_emits_duplicate_from_prefix_for_split_destinations() {
+        let pairs = vec![
+            (
+                "/Old/Shoot/A001.mov".to_string(),
+                "/New/Disk1/A001.mov".to_string(),
+            ),
+            (
+                "/Old/Shoot/A002.mov".to_string(),
+                "/New/Disk2/A002.mov".to_string(),
+            ),
+        ];
+        let rules = compact_inferred_rules(&pairs, &[]);
+        // Every pair must resolve to its exact destination, and no two rules may share the same from_prefix
+        let mut froms = std::collections::HashSet::new();
+        for r in &rules {
+            assert!(
+                froms.insert(r.from_prefix.to_ascii_lowercase()),
+                "duplicate from_prefix emitted: {rules:?}"
+            );
+        }
+        for (old, expected) in &pairs {
+            assert_eq!(
+                nle_core::preview_relink_path(old, &rules).as_deref(),
+                Some(expected.as_str())
+            );
+        }
     }
 }

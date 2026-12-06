@@ -132,7 +132,31 @@ fn normalize_zip_rel_path(raw: &str) -> String {
     raw.replace('\\', "/").trim_start_matches("./").to_string()
 }
 
+fn is_safe_zip_rel_path(rel: &str) -> bool {
+    if rel.is_empty() || rel.starts_with('/') || rel.starts_with("__MACOSX/") {
+        return false;
+    }
+    let p = Path::new(rel);
+    if p.is_absolute() {
+        return false;
+    }
+    !p.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        )
+    })
+}
+
 fn read_otioz_bundle(path: &Path) -> NleResult<OtiozBundle> {
+    if !nle_core::local_media_probe_allowed(path) {
+        return Err(NleError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("Path '{}' is outside allowed root directories", path.display()),
+        )));
+    }
     let file = fs::File::open(path)?;
     let mut archive = zip::ZipArchive::new(file)
         .map_err(|e| NleError::Archive(format!("Invalid .otioz archive: {e}")))?;
@@ -180,7 +204,7 @@ fn read_otioz_bundle(path: &Path) -> NleResult<OtiozBundle> {
             continue;
         }
         let rel = norm.strip_prefix(prefix).unwrap_or(&norm);
-        if !rel.is_empty() && !rel.starts_with("__MACOSX/") {
+        if is_safe_zip_rel_path(rel) {
             embedded_entries.insert(rel.to_string(), raw_name);
         }
     }
@@ -265,7 +289,7 @@ fn list_otioz_embedded_entries(
             continue;
         }
         let rel = norm.strip_prefix(prefix).unwrap_or(&norm);
-        if !rel.is_empty() && !rel.starts_with("__MACOSX/") {
+        if is_safe_zip_rel_path(rel) {
             embedded_entries.insert(rel.to_string(), raw_name);
         }
     }
@@ -287,7 +311,16 @@ fn pick_otioz_media_base(
         parent.to_path_buf(),
     ];
     for dir in &candidates {
-        if dir.is_dir() && embedded_entries.keys().any(|rel| dir.join(rel).is_file()) {
+        if nle_core::local_media_probe_allowed(dir)
+            && dir.is_dir()
+            && embedded_entries.keys().any(|rel| {
+                if !is_safe_zip_rel_path(rel) {
+                    return false;
+                }
+                let candidate = dir.join(rel);
+                nle_core::local_media_probe_allowed(&candidate) && candidate.is_file()
+            })
+        {
             return Some(dir.clone());
         }
     }
@@ -322,6 +355,15 @@ pub fn extract_otioz_media(
     const MAX_OTIOZ_ENTRY_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB per media file
     const MAX_OTIOZ_TOTAL_BYTES: u64 = 16 * 1024 * 1024 * 1024; // 16 GiB total
 
+    if !nle_core::local_media_probe_allowed(otioz_path) {
+        return Err(NleError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "Path '{}' is outside allowed root directories",
+                otioz_path.display()
+            ),
+        )));
+    }
     let file = fs::File::open(otioz_path)?;
     let mut archive = zip::ZipArchive::new(file)
         .map_err(|e| NleError::Archive(format!("Invalid .otioz archive: {e}")))?;
@@ -750,7 +792,7 @@ impl<'a> OtioParseCtx<'a> {
                             .and_then(OtioTime::from_json)
                             .map(|t| t.to_frames(seq_fps).max(0))
                             .unwrap_or(0);
-                        cursor += dur;
+                        cursor = cursor.saturating_add(dur);
                     }
                     Some("Transition") => {
                         let in_frames = child
@@ -763,10 +805,12 @@ impl<'a> OtioParseCtx<'a> {
                             .and_then(OtioTime::from_json)
                             .map(|t| t.to_frames(seq_fps).max(0))
                             .unwrap_or(0);
-                        let total = in_frames + out_frames;
+                        let total = in_frames.saturating_add(out_frames);
                         if total > 0 {
-                            let start_frame = (cursor - in_frames).max(0);
-                            let end_frame = (cursor + out_frames).max(start_frame + 1);
+                            let start_frame = cursor.saturating_sub(in_frames).max(0);
+                            let end_frame = cursor
+                                .saturating_add(out_frames)
+                                .max(start_frame.saturating_add(1));
                             let alignment = if in_frames == 0 && out_frames > 0 {
                                 "start"
                             } else if out_frames == 0 && in_frames > 0 {
@@ -815,7 +859,7 @@ impl<'a> OtioParseCtx<'a> {
                             self.parse_clip(child, kind, cursor, seq_fps, seq_w, seq_h)
                         {
                             clips.push(clip);
-                            cursor += dur_frames;
+                            cursor = cursor.saturating_add(dur_frames);
                         }
                     }
                     Some("Stack") | Some("Timeline") => {
@@ -861,9 +905,9 @@ impl<'a> OtioParseCtx<'a> {
                             solid_color: None,
                             active_angle: None,
                             start_frame: cursor,
-                            end_frame: cursor + dur_frames,
+                            end_frame: cursor.saturating_add(dur_frames),
                             source_in_frame: src_start,
-                            source_out_frame: src_start + dur_frames,
+                            source_out_frame: src_start.saturating_add(dur_frames),
                             source_in_ticks: None,
                             source_out_ticks: None,
                             source_fps: seq_fps,
@@ -990,7 +1034,7 @@ impl<'a> OtioParseCtx<'a> {
 
         let source_fps = if ref_info.has_explicit_fps {
             ref_info.source_fps
-        } else if let Some(st) = src_start_otio.filter(|t| t.rate > 0.0) {
+        } else if let Some(st) = src_start_otio.filter(|t| (1.0..=240.0).contains(&t.rate)) {
             Rational::from_fps_approx(st.rate)
         } else {
             seq_fps
@@ -1101,7 +1145,7 @@ impl<'a> OtioParseCtx<'a> {
             let consumed = ((tl_dur_in_src as f64) * (speed_percent / 100.0))
                 .round()
                 .max(1.0) as i64;
-            source_in_frame + consumed
+            source_in_frame.saturating_add(consumed)
         };
 
         // Detect synthetic Resolve OTIO clips (Rich Basic Title, Text+ Fusion Title, Adjustment Clip)
@@ -1204,7 +1248,7 @@ impl<'a> OtioParseCtx<'a> {
             solid_color,
             active_angle: None,
             start_frame: cursor,
-            end_frame: cursor + tl_dur_frames,
+            end_frame: cursor.saturating_add(tl_dur_frames),
             source_in_frame,
             source_out_frame,
             source_in_ticks: None,
@@ -1441,7 +1485,11 @@ fn parse_media_reference(
     if let Some(avail) = mref.get("available_range") {
         let start = avail.get("start_time").and_then(OtioTime::from_json);
         let dur = avail.get("duration").and_then(OtioTime::from_json);
-        if let Some(rate) = dur.or(start).map(|t| t.rate).filter(|&r| r > 0.0) {
+        if let Some(rate) = dur
+            .or(start)
+            .map(|t| t.rate)
+            .filter(|&r| (1.0..=240.0).contains(&r))
+        {
             out.source_fps = Rational::from_fps_approx(rate);
             out.has_explicit_fps = true;
         }
@@ -1604,6 +1652,7 @@ fn infer_fps_from_node(node: &Value) -> Option<Rational> {
         .or_else(|| node.pointer("/source_range/start_time"))
         .or_else(|| node.get("in_offset"))
         .and_then(OtioTime::from_json)
+        .filter(|t| (1.0..=240.0).contains(&t.rate))
     {
         return Some(Rational::from_fps_approx(rt.rate));
     }
@@ -1612,6 +1661,7 @@ fn infer_fps_from_node(node: &Value) -> Option<Rational> {
             .pointer("/available_range/duration")
             .or_else(|| mref.pointer("/available_range/start_time"))
             .and_then(OtioTime::from_json)
+            .filter(|t| (1.0..=240.0).contains(&t.rate))
     {
         return Some(Rational::from_fps_approx(rt.rate));
     }
@@ -2443,6 +2493,7 @@ fn parse_qt_title_html(html: &str) -> (String, TextStyle) {
                     "font-size" => {
                         let num_str = val.trim_end_matches("pt").trim_end_matches("px").trim();
                         if let Ok(sz) = num_str.parse::<f64>()
+                            && sz.is_finite()
                             && sz > 0.0
                         {
                             style.font_size = Some(sz);

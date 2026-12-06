@@ -365,14 +365,22 @@ fn serialize_track(
     let mut markers_written = 0usize;
 
     for clip in &sorted {
+        // Skip fully shadowed clips on sequential OTIO tracks; trim head on partial overlaps.
+        if clip.end_frame <= cursor {
+            continue;
+        }
+        let head_trim_seq = (cursor - clip.start_frame).max(0);
+        let eff_start = clip.start_frame.max(cursor);
+        let eff_tl_dur = (clip.end_frame - eff_start).max(1);
+
         // If there is a gap before this clip, emit any fade-out transition at `cursor` first,
-        // then the Gap, and only afterwards emit transitions entering `clip.start_frame`.
-        if clip.start_frame > cursor {
+        // then the Gap, and only afterwards emit transitions entering `eff_start`.
+        if eff_start > cursor {
             for (ti, tr) in transitions.iter().enumerate() {
                 if !used_tr[ti]
                     && tr.start_frame <= cursor
                     && tr.end_frame >= cursor
-                    && tr.end_frame <= clip.start_frame
+                    && tr.end_frame <= eff_start
                 {
                     children.push(serialize_transition(tr, rate));
                     used_tr[ti] = true;
@@ -384,16 +392,17 @@ fn serialize_track(
                 "source_range": {
                     "OTIO_SCHEMA": "TimeRange.1",
                     "start_time": { "OTIO_SCHEMA": "RationalTime.1", "rate": rate, "value": 0.0 },
-                    "duration": { "OTIO_SCHEMA": "RationalTime.1", "rate": rate, "value": (clip.start_frame - cursor) as f64 }
+                    "duration": { "OTIO_SCHEMA": "RationalTime.1", "rate": rate, "value": (eff_start - cursor) as f64 }
                 }
             }));
+            cursor = eff_start;
         }
 
-        // Interleave any transition whose cut boundary lands at or near clip.start_frame
+        // Interleave any transition whose cut boundary lands at or near eff_start
         for (ti, tr) in transitions.iter().enumerate() {
             if !used_tr[ti]
-                && tr.start_frame <= clip.start_frame
-                && tr.end_frame >= clip.start_frame
+                && tr.start_frame <= eff_start
+                && tr.end_frame >= eff_start
             {
                 children.push(serialize_transition(tr, rate));
                 used_tr[ti] = true;
@@ -503,8 +512,26 @@ fn serialize_track(
 
         // Per OTIO spec, Clip.source_range.duration is the clip's duration on the parent Track
         // (independent of LinearTimeWarp.time_scalar / FreezeFrame).
-        let tl_dur = clip.duration_frames().max(1) as f64;
-        let src_start_val = (asset_tc + clip.source_in_frame.max(0)) as f64;
+        let tl_dur = eff_tl_dur as f64;
+        let src_fps_rat = asset
+            .map(|a| a.frame_rate)
+            .filter(|r| r.num > 0 && r.den > 0)
+            .unwrap_or(clip.source_fps);
+        let clip_src_in_in_asset_rate = if clip.source_fps != src_fps_rat
+            && clip.source_fps.num > 0
+            && clip.source_fps.den > 0
+        {
+            nle_core::convert_frames(clip.source_in_frame.max(0), clip.source_fps, src_fps_rat)
+        } else {
+            clip.source_in_frame.max(0)
+        };
+        let head_trim_src = if head_trim_seq > 0 && !is_freeze {
+            let spd = (abs_speed / 100.0).max(0.01);
+            ((head_trim_seq as f64) * (src_rate / rate.max(1.0)) * spd).round() as i64
+        } else {
+            0
+        };
+        let src_start_val = (asset_tc + clip_src_in_in_asset_rate + head_trim_src) as f64;
         let clip_metadata = serialize_clip_metadata(clip, options.include_clip_colors);
 
         children.push(json!({
@@ -524,7 +551,7 @@ fn serialize_track(
             "markers": clip_markers,
             "metadata": clip_metadata
         }));
-        cursor = clip.end_frame.max(cursor);
+        cursor = cursor.saturating_add(eff_tl_dur);
     }
 
     // Emit any remaining trailing transitions (e.g. fade-out at end of track)

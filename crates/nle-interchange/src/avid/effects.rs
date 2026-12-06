@@ -343,7 +343,7 @@ fn parse_titler_plus_database(db: &str) -> (Option<String>, TextStyle) {
                             font_name = Some(val);
                         }
                         "Text.Font.Size" if font_size_norm.is_none() => {
-                            font_size_norm = val.parse::<f64>().ok();
+                            font_size_norm = val.parse::<f64>().ok().filter(|v| v.is_finite());
                         }
                         "Shadow.Enable" if val.eq_ignore_ascii_case("True") => {
                             shadow_enabled = true;
@@ -352,17 +352,23 @@ fn parse_titler_plus_database(db: &str) -> (Option<String>, TextStyle) {
                             bg_enabled = true;
                         }
                         "Global.BG.Color.Red" => {
-                            if let Ok(v) = val.parse::<f64>() {
+                            if let Ok(v) = val.parse::<f64>()
+                                && v.is_finite()
+                            {
                                 bg_r = v;
                             }
                         }
                         "Global.BG.Color.Green" => {
-                            if let Ok(v) = val.parse::<f64>() {
+                            if let Ok(v) = val.parse::<f64>()
+                                && v.is_finite()
+                            {
                                 bg_g = v;
                             }
                         }
                         "Global.BG.Color.Blue" => {
-                            if let Ok(v) = val.parse::<f64>() {
+                            if let Ok(v) = val.parse::<f64>()
+                                && v.is_finite()
+                            {
                                 bg_b = v;
                             }
                         }
@@ -421,7 +427,7 @@ fn parse_titler_plus_database(db: &str) -> (Option<String>, TextStyle) {
                         font_name = Some(val);
                     }
                     "Text.Font.Size" if font_size_norm.is_none() => {
-                        font_size_norm = val.parse::<f64>().ok();
+                        font_size_norm = val.parse::<f64>().ok().filter(|v| v.is_finite());
                     }
                     _ => {}
                 }
@@ -502,15 +508,27 @@ fn parse_titler_plus_database(db: &str) -> (Option<String>, TextStyle) {
                     match pname.as_str() {
                         "Text.Font.Name" if !val.is_empty() => *font_name = Some(val.clone()),
                         "Text.Font.Size" => {
-                            if let Ok(v) = val.parse::<f64>() {
+                            if let Ok(v) = val.parse::<f64>()
+                                && v.is_finite()
+                            {
                                 *font_size_norm = Some(v);
                             }
                         }
-                        "Material.Main.Base.Red" => *color_r = val.parse::<f64>().ok(),
-                        "Material.Main.Base.Green" => *color_g = val.parse::<f64>().ok(),
-                        "Material.Main.Base.Blue" => *color_b = val.parse::<f64>().ok(),
-                        "Transform.Position.X" => *pos_x = val.parse::<f64>().ok(),
-                        "Transform.Position.Y" => *pos_y = val.parse::<f64>().ok(),
+                        "Material.Main.Base.Red" => {
+                            *color_r = val.parse::<f64>().ok().filter(|v| v.is_finite())
+                        }
+                        "Material.Main.Base.Green" => {
+                            *color_g = val.parse::<f64>().ok().filter(|v| v.is_finite())
+                        }
+                        "Material.Main.Base.Blue" => {
+                            *color_b = val.parse::<f64>().ok().filter(|v| v.is_finite())
+                        }
+                        "Transform.Position.X" => {
+                            *pos_x = val.parse::<f64>().ok().filter(|v| v.is_finite())
+                        }
+                        "Transform.Position.Y" => {
+                            *pos_y = val.parse::<f64>().ok().filter(|v| v.is_finite())
+                        }
                         "Shadow.Enable" => *shadow_enabled = val.eq_ignore_ascii_case("True"),
                         _ => {}
                     }
@@ -609,80 +627,94 @@ pub struct BzfxShape {
     pub vertices: Vec<BezierVertex>,
 }
 
-/// Decode all `BZFX` shape definitions from the first keyframe of an Avid `FXPS` object.
+/// Decode all unique `BZFX` shape definitions from an Avid `FXPS` object.
+///
+/// `FXPS` stores start and end keyframes that duplicate shapes with the same `shape_id`,
+/// while multi-shape effects (Blur/Paint/AniMatte) emit multiple distinct `shape_id`s.
+/// Scanning all `BZFX` blocks and deduplicating by `shape_id` preserves every distinct shape
+/// at its first keyframe without duplicating start/end keyframe copies.
 pub fn parse_fxps_bzfx_shapes(fxps_body: &[u8]) -> Vec<BzfxShape> {
     let mut shapes = Vec::new();
-    let Some(first_bz) = fxps_body.windows(4).position(|w| w == b"BZFX") else {
-        return shapes;
-    };
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut search_pos = 0usize;
 
-    // Only parse the first keyframe's BZFX (FXPS stores start + end keyframes with duplicate shapes;
-    // dynamic motion comes from TKMN tracker or multiple keyframes).
-    let ch = &fxps_body[first_bz..];
-    if ch.len() < 0x120 {
-        return shapes;
-    }
-
-    let shape_id = u32::from_be_bytes(ch[0x10..0x14].try_into().unwrap());
-    let opacity = f64::from_be_bytes(ch[0x23..0x2b].try_into().unwrap());
-    let blur_h = f64::from_be_bytes(ch[0x45..0x4d].try_into().unwrap());
-    let blur_v = f64::from_be_bytes(ch[0x4d..0x55].try_into().unwrap());
-    let num_verts = u32::from_be_bytes(ch[0x118..0x11c].try_into().unwrap()) as usize;
-
-    let mut vertices = Vec::with_capacity(num_verts.min(256));
-    let mut vp = 0x120;
-    for _ in 0..num_verts.min(256) {
-        if vp + 58 > ch.len() {
+    while search_pos + 4 <= fxps_body.len() {
+        let Some(rel_bz) = fxps_body[search_pos..]
+            .windows(4)
+            .position(|w| w == b"BZFX")
+        else {
+            break;
+        };
+        let bz_pos = search_pos + rel_bz;
+        let ch = &fxps_body[bz_pos..];
+        if ch.len() < 0x120 {
             break;
         }
-        let handle_mode = ch[vp + 9];
-        let x = f64::from_be_bytes(ch[vp + 10..vp + 18].try_into().unwrap());
-        let y = f64::from_be_bytes(ch[vp + 18..vp + 26].try_into().unwrap());
-        let in_dx = f64::from_be_bytes(ch[vp + 26..vp + 34].try_into().unwrap());
-        let in_dy = f64::from_be_bytes(ch[vp + 34..vp + 42].try_into().unwrap());
-        let out_dx = f64::from_be_bytes(ch[vp + 42..vp + 50].try_into().unwrap());
-        let out_dy = f64::from_be_bytes(ch[vp + 50..vp + 58].try_into().unwrap());
 
-        if [x, y, in_dx, in_dy, out_dx, out_dy]
-            .iter()
-            .all(|v| v.is_finite())
-        {
-            // Normalize Avid [-500..+500] Paint/Blur coordinates into canonical [0..1] (+X right, +Y down)
-            let xn = 0.5 + x / 1000.0;
-            let yn = 0.5 + y / 1000.0;
-            vertices.push(BezierVertex {
-                x: xn,
-                y: yn,
-                in_x: xn + in_dx / 1000.0,
-                in_y: yn + in_dy / 1000.0,
-                out_x: xn + out_dx / 1000.0,
-                out_y: yn + out_dy / 1000.0,
-                smooth: handle_mode != 0 && (in_dx.hypot(in_dy) > 1e-4 || out_dx.hypot(out_dy) > 1e-4),
+        let shape_id = u32::from_be_bytes(ch[0x10..0x14].try_into().unwrap());
+        let opacity = f64::from_be_bytes(ch[0x23..0x2b].try_into().unwrap());
+        let blur_h = f64::from_be_bytes(ch[0x45..0x4d].try_into().unwrap());
+        let blur_v = f64::from_be_bytes(ch[0x4d..0x55].try_into().unwrap());
+        let num_verts = u32::from_be_bytes(ch[0x118..0x11c].try_into().unwrap()) as usize;
+
+        let mut vertices = Vec::with_capacity(num_verts.min(256));
+        let mut vp = 0x120;
+        for _ in 0..num_verts.min(256) {
+            if vp + 58 > ch.len() {
+                break;
+            }
+            let handle_mode = ch[vp + 9];
+            let x = f64::from_be_bytes(ch[vp + 10..vp + 18].try_into().unwrap());
+            let y = f64::from_be_bytes(ch[vp + 18..vp + 26].try_into().unwrap());
+            let in_dx = f64::from_be_bytes(ch[vp + 26..vp + 34].try_into().unwrap());
+            let in_dy = f64::from_be_bytes(ch[vp + 34..vp + 42].try_into().unwrap());
+            let out_dx = f64::from_be_bytes(ch[vp + 42..vp + 50].try_into().unwrap());
+            let out_dy = f64::from_be_bytes(ch[vp + 50..vp + 58].try_into().unwrap());
+
+            if [x, y, in_dx, in_dy, out_dx, out_dy]
+                .iter()
+                .all(|v| v.is_finite())
+            {
+                // Normalize Avid [-500..+500] Paint/Blur coordinates into canonical [0..1] (+X right, +Y down)
+                let xn = 0.5 + x / 1000.0;
+                let yn = 0.5 + y / 1000.0;
+                vertices.push(BezierVertex {
+                    x: xn,
+                    y: yn,
+                    in_x: xn + in_dx / 1000.0,
+                    in_y: yn + in_dy / 1000.0,
+                    out_x: xn + out_dx / 1000.0,
+                    out_y: yn + out_dy / 1000.0,
+                    smooth: handle_mode != 0
+                        && (in_dx.hypot(in_dy) > 1e-4 || out_dx.hypot(out_dy) > 1e-4),
+                });
+            }
+            vp += 62;
+        }
+
+        if !vertices.is_empty() && seen_ids.insert(shape_id) {
+            shapes.push(BzfxShape {
+                shape_id,
+                opacity: if opacity.is_finite() {
+                    opacity.clamp(0.0, 100.0)
+                } else {
+                    100.0
+                },
+                blur_h: if blur_h.is_finite() {
+                    blur_h.max(0.0)
+                } else {
+                    20.0
+                },
+                blur_v: if blur_v.is_finite() {
+                    blur_v.max(0.0)
+                } else {
+                    20.0
+                },
+                vertices,
             });
         }
-        vp += 62;
-    }
 
-    if !vertices.is_empty() {
-        shapes.push(BzfxShape {
-            shape_id,
-            opacity: if opacity.is_finite() {
-                opacity.clamp(0.0, 100.0)
-            } else {
-                100.0
-            },
-            blur_h: if blur_h.is_finite() {
-                blur_h.max(0.0)
-            } else {
-                20.0
-            },
-            blur_v: if blur_v.is_finite() {
-                blur_v.max(0.0)
-            } else {
-                20.0
-            },
-            vertices,
-        });
+        search_pos = bz_pos + if num_verts > 0 { vp.min(ch.len()) } else { 4 };
     }
 
     shapes

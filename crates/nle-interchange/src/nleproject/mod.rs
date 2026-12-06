@@ -119,6 +119,12 @@ pub fn parse_nleproject_str(input: &str) -> NleResult<Project> {
 pub fn read_nleproject_document(path: &Path) -> NleResult<NleProjectDocument> {
     use std::io::{Read as _, Seek as _, SeekFrom};
     const MAX_NLEPROJECT_JSON_BYTES: usize = 256 * 1024 * 1024;
+    if !nle_core::local_media_probe_allowed(path) {
+        return Err(NleError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("Path '{}' is outside allowed root directories", path.display()),
+        )));
+    }
     let mut file = std::fs::File::open(path)?;
     let mut magic = [0u8; 4];
     let n = file.read(&mut magic)?;
@@ -166,7 +172,11 @@ pub fn read_nleproject_file(path: &Path) -> NleResult<Project> {
 pub fn read_nleprojz_sidecars(path: &Path) -> Vec<(String, Vec<u8>)> {
     const MAX_SIDECAR_ENTRY_BYTES: usize = 32 * 1024 * 1024;
     const MAX_SIDECAR_TOTAL_BYTES: usize = 128 * 1024 * 1024;
+    const MAX_SIDECAR_ENTRIES: usize = 4096;
 
+    if !nle_core::local_media_probe_allowed(path) {
+        return Vec::new();
+    }
     let Ok(file) = std::fs::File::open(path) else {
         return Vec::new();
     };
@@ -176,6 +186,9 @@ pub fn read_nleprojz_sidecars(path: &Path) -> Vec<(String, Vec<u8>)> {
     let mut out = Vec::new();
     let mut total_bytes = 0usize;
     for i in 0..archive.len() {
+        if out.len() >= MAX_SIDECAR_ENTRIES {
+            break;
+        }
         let Ok(mut entry) = archive.by_index(i) else {
             continue;
         };
@@ -194,7 +207,7 @@ pub fn read_nleprojz_sidecars(path: &Path) -> Vec<(String, Vec<u8>)> {
         }
         let limit = remaining.min(MAX_SIDECAR_ENTRY_BYTES);
         if let Ok(bytes) = nle_core::read_to_end_bounded(&mut entry, limit, &safe_name) {
-            total_bytes = total_bytes.saturating_add(bytes.len());
+            total_bytes = total_bytes.saturating_add(bytes.len().saturating_add(safe_name.len() + 64));
             out.push((safe_name, bytes));
         }
     }
@@ -463,11 +476,20 @@ pub fn write_nleproject_with_extensions(
             continue;
         }
         let asset_path = Path::new(&asset.path);
-        let canon_asset = std::fs::canonicalize(asset_path).unwrap_or_else(|_| asset_path.to_path_buf());
+        let probe_allowed = nle_core::local_media_probe_allowed(asset_path);
+        let canon_asset = if probe_allowed {
+            std::fs::canonicalize(asset_path).unwrap_or_else(|_| asset_path.to_path_buf())
+        } else {
+            asset_path.to_path_buf()
+        };
         let relative_path = out_parent
             .as_deref()
             .and_then(|base| relative_path_between(base, &canon_asset));
-        let file_size_bytes = std::fs::metadata(asset_path).ok().map(|m| m.len());
+        let file_size_bytes = if probe_allowed {
+            std::fs::metadata(asset_path).ok().map(|m| m.len())
+        } else {
+            None
+        };
         media_index.insert(
             asset.id.clone(),
             PortableMediaRef {

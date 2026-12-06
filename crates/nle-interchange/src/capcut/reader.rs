@@ -573,10 +573,6 @@ impl<'a> CapCutParseContext<'a> {
                             .max(start_frame.saturating_add(1));
                         let (src_start_us, src_dur_us) =
                             read_timerange(seg.get("source_timerange")).unwrap_or((0, dur_us));
-                        let source_in_frame = us_to_frames(src_start_us, fps);
-                        let mut source_out_frame =
-                            us_to_frames(src_start_us.saturating_add(src_dur_us), fps)
-                                .max(source_in_frame);
 
                         let mat_id = seg
                             .get("material_id")
@@ -596,9 +592,6 @@ impl<'a> CapCutParseContext<'a> {
                         let is_freeze = video_mat
                             .and_then(|v| v.get("freeze"))
                             .is_some_and(|f| !f.is_null());
-                        if is_freeze {
-                            source_out_frame = source_in_frame;
-                        }
 
                         let (
                             clip_name,
@@ -753,6 +746,15 @@ impl<'a> CapCutParseContext<'a> {
                             continue;
                         };
 
+                        // Convert source microsecond timestamps at the resolved source FPS (`comp_fps` for compound clips).
+                        let source_in_frame = us_to_frames(src_start_us, src_fps);
+                        let source_out_frame = if is_freeze {
+                            source_in_frame
+                        } else {
+                            us_to_frames(src_start_us.saturating_add(src_dur_us), src_fps)
+                                .max(source_in_frame)
+                        };
+
                         // Transform, crop, opacity, keyframes
                         let (mut motion, opacity, opacity_kfs, volume_kfs) =
                             parse_segment_motion_and_keyframes(seg, video_mat);
@@ -897,7 +899,7 @@ impl<'a> CapCutParseContext<'a> {
                                 source_out_frame,
                                 source_in_ticks: None,
                                 source_out_ticks: None,
-                                source_fps: fps,
+                                source_fps: src_fps,
                                 source_width: 0,
                                 source_height: 0,
                                 speed_percent,
@@ -1241,6 +1243,11 @@ impl<'a> CapCutParseContext<'a> {
                                 .max(start_frame.saturating_add(1));
                             let (mut motion, opacity, opacity_kfs, _) =
                                 parse_segment_motion_and_keyframes(seg, None);
+                            // Static title position is already captured in `title_data.style.position_{x,y}`;
+                            // zero static `motion.position_{x,y}` to prevent double-offsetting in downstream writers
+                            // while preserving animated position keyframes, scale, rotation, and opacity.
+                            motion.position_x = 0.0;
+                            motion.position_y = 0.0;
                             if !motion.position_keyframes.is_empty()
                                 || !motion.scale_keyframes.is_empty()
                                 || !motion.scale_y_keyframes.is_empty()
@@ -2349,7 +2356,7 @@ fn parse_capcut_text_material(tm: &Value, seg: &Value) -> (String, TextStyle) {
     if let Some(tr) = seg.pointer("/clip/transform").and_then(Value::as_object) {
         let tx = tr.get("x").and_then(Value::as_f64).unwrap_or(0.0);
         let ty = tr.get("y").and_then(Value::as_f64).unwrap_or(0.0);
-        if tx.is_finite() && (tx.abs() > 1e-4 || ty.abs() > 1e-4) {
+        if tx.is_finite() && ty.is_finite() && (tx.abs() > 1e-4 || ty.abs() > 1e-4) {
             style.position_x = Some((0.5 + tx * 0.5).clamp(0.0, 1.0));
             style.position_y = Some((0.5 - ty * 0.5).clamp(0.0, 1.0));
         }

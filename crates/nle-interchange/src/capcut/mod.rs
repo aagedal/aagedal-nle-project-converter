@@ -456,4 +456,105 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn capcut_title_position_is_not_double_applied_and_compound_source_fps_matches() {
+        let dir = std::env::temp_dir().join(format!(
+            "nle_capcut_title_comp_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let draft = r##"{
+            "fps": 30.0,
+            "canvas_config": { "width": 1920, "height": 1080 },
+            "materials": {
+                "videos": [
+                    { "id": "V_COMP", "material_name": "Nested50", "path": "", "type": "video", "width": 1920, "height": 1080, "duration": 2000000, "has_audio": true }
+                ],
+                "drafts": [
+                    {
+                        "id": "D_COMP",
+                        "draft": {
+                            "fps": 50.0,
+                            "canvas_config": { "width": 1920, "height": 1080 },
+                            "materials": {
+                                "videos": [
+                                    { "id": "INNER_V", "material_name": "Inner.mov", "path": "/Media/Inner.mov", "type": "video", "width": 1920, "height": 1080, "duration": 4000000, "has_audio": true }
+                                ]
+                            },
+                            "tracks": [
+                                {
+                                    "type": "video",
+                                    "segments": [
+                                        {
+                                            "id": "IS1",
+                                            "material_id": "INNER_V",
+                                            "target_timerange": { "start": 0, "duration": 2000000 },
+                                            "source_timerange": { "start": 0, "duration": 2000000 }
+                                        }
+                                    ]
+                                }
+                            ]
+                        }
+                    }
+                ],
+                "texts": [
+                    { "id": "T1", "content": "{\"text\":\"Centered\"}", "type": "text" }
+                ]
+            },
+            "tracks": [
+                {
+                    "type": "video",
+                    "segments": [
+                        {
+                            "id": "SEG_COMP",
+                            "material_id": "V_COMP",
+                            "extra_material_refs": ["D_COMP"],
+                            "target_timerange": { "start": 0, "duration": 1000000 },
+                            "source_timerange": { "start": 1000000, "duration": 1000000 }
+                        }
+                    ]
+                },
+                {
+                    "type": "text",
+                    "segments": [
+                        {
+                            "id": "SEG_TXT",
+                            "material_id": "T1",
+                            "target_timerange": { "start": 0, "duration": 1000000 },
+                            "clip": { "transform": { "x": 0.4, "y": -0.2 } }
+                        }
+                    ]
+                }
+            ]
+        }"##;
+        std::fs::write(dir.join("draft_content.json"), draft).unwrap();
+
+        let proj = read_capcut_project(&dir).unwrap();
+        let main_seq = proj
+            .sequences
+            .iter()
+            .find(|s| s.kind == nle_core::SequenceKind::Timeline)
+            .unwrap();
+        // Compound clip at 50fps with 1.0s source_in -> 50 frames (not 30!)
+        let comp_v = &main_seq.video_tracks[0].clips[0];
+        assert_eq!(comp_v.source_fps, nle_core::Rational::new(50, 1));
+        assert_eq!(comp_v.source_in_frame, 50);
+        assert_eq!(comp_v.source_out_frame, 100);
+        let comp_a = &main_seq.audio_tracks[0].clips[0];
+        assert_eq!(comp_a.source_fps, nle_core::Rational::new(50, 1));
+        assert_eq!(comp_a.source_in_frame, 50);
+
+        // Title static position lives on title_data.style, NOT duplicated on motion.position_{x,y}
+        let title_clip = &main_seq.video_tracks[1].clips[0];
+        assert!((title_clip.motion.position_x).abs() < 1e-6);
+        assert!((title_clip.motion.position_y).abs() < 1e-6);
+        let style = &title_clip.title_data.as_ref().unwrap().style;
+        assert!((style.position_x.unwrap() - 0.7).abs() < 1e-4);
+        assert!((style.position_y.unwrap() - 0.6).abs() < 1e-4);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

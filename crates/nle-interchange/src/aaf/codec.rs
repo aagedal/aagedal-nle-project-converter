@@ -382,24 +382,34 @@ impl PropertyMap {
 
     pub fn get_auid(&self, pid: u16) -> Option<[u8; 16]> {
         let p = self.props.get(&pid)?;
-        if p.stored_form == SF_WEAK_OBJECT_REFERENCE {
+        let mut out = if p.stored_form == SF_WEAK_OBJECT_REFERENCE {
             // WeakObjectReference layout: table_idx (u16), key_pid (u16), key_size (u8), key_bytes
             if p.data.len() >= 5 {
                 let key_size = p.data[4] as usize;
                 if key_size == 16 && p.data.len() >= 21 {
-                    let mut out = [0u8; 16];
-                    out.copy_from_slice(&p.data[5..21]);
-                    return Some(out);
+                    let mut buf = [0u8; 16];
+                    buf.copy_from_slice(&p.data[5..21]);
+                    buf
+                } else {
+                    return None;
                 }
+            } else {
+                return None;
             }
+        } else if p.data.len() >= 16 {
+            let mut buf = [0u8; 16];
+            buf.copy_from_slice(&p.data[0..16]);
+            buf
+        } else {
             return None;
+        };
+        if !self.little_endian {
+            // Normalize big-endian AUID fields (Data1: u32, Data2: u16, Data3: u16) to canonical LE order
+            out[0..4].reverse();
+            out[4..6].reverse();
+            out[6..8].reverse();
         }
-        if p.data.len() >= 16 {
-            let mut out = [0u8; 16];
-            out.copy_from_slice(&p.data[0..16]);
-            return Some(out);
-        }
-        None
+        Some(out)
     }
 
     pub fn get_mob_id(&self, pid: u16) -> Option<[u8; 32]> {

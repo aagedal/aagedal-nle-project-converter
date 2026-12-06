@@ -2231,7 +2231,11 @@ fn emit_clip_filters(
                  \x20   <property name=\"compositing\">{comp_code}</property>\n\
                  \x20   <property name=\"distort\">{}</property>\n\
                  \x20   <property name=\"rotate_center\">1</property>\n",
-                if clip.motion.scale_y.is_some() { 1 } else { 0 }
+                if clip.motion.scale_y.is_some() || !clip.motion.scale_y_keyframes.is_empty() {
+                    1
+                } else {
+                    0
+                }
             ));
             if has_anchor {
                 let anchor_str = build_qtblend_anchor(clip, filter_origin_in_f, seq_fps);

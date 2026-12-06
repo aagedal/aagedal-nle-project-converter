@@ -1067,10 +1067,10 @@ mod tests {
     #[test]
     fn nleproject_relative_path_normalizes_parent_dir_and_rejects_directory_relink() {
         // 1. Offline path containing `..` normalizes before computing relative path
-        let base = Path::new("/Projects/Edit");
-        let target = Path::new("/Projects/Edit/../Media/Clip.mov");
+        let base = std::env::temp_dir().join("Projects").join("Edit");
+        let target = base.join("..").join("Media").join("Clip.mov");
         assert_eq!(
-            relative_path_between(base, target).as_deref(),
+            relative_path_between(&base, &target).as_deref(),
             Some("../Media/Clip.mov")
         );
 

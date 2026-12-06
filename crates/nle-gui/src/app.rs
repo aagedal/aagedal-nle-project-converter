@@ -504,14 +504,13 @@ fn resolve_reanalyzed_effect_decisions(
     policy: DefaultEffectPolicy,
     prev_decisions: &BTreeMap<String, MappingAction>,
     prev_defaults: &BTreeMap<String, MappingAction>,
-    prev_custom_matched: &HashSet<String>,
+    _prev_custom_matched: &HashSet<String>,
 ) -> (BTreeMap<String, MappingAction>, BTreeMap<String, MappingAction>) {
     let mut next_actions = BTreeMap::new();
     let mut next_defaults = BTreeMap::new();
     for fx in &new_plan.effects {
         let valid_items = effect_action_items(fx);
         let is_custom = custom_matched.contains(&fx.key);
-        let was_custom = prev_custom_matched.contains(&fx.key);
         let default_for_policy = if fx.fidelity == MappingFidelity::NativeAutomatic || is_custom {
             fx.default_action.clone()
         } else {
@@ -527,11 +526,10 @@ fn resolve_reanalyzed_effect_decisions(
             (prev_decision, prev_default),
             (Some(dec), Some(def)) if dec == def
         );
-        let adopt_new_default = (is_custom
-            && (prev_decision.is_none()
-                || matches!(prev_decision, Some(MappingAction::PlaceMarkerOnly))
-                || matches_prev_default))
-            || (!is_custom && was_custom && matches_prev_default);
+        let adopt_new_default = matches_prev_default
+            || (is_custom
+                && (prev_decision.is_none()
+                    || matches!(prev_decision, Some(MappingAction::PlaceMarkerOnly))));
         let chosen = if adopt_new_default {
             default_for_policy.clone()
         } else {
@@ -1576,6 +1574,18 @@ impl ConverterApp {
         cx: &mut Context<Self>,
     ) -> usize {
         let mut added = 0usize;
+        // Snapshot which pre-existing rows are verified-empty before mutating `relink_rows`,
+        // so rows inserted/updated during this call (or while verification is in flight) are
+        // never clobbered by another rule in the same batch.
+        let mut replaceable_row: Vec<bool> = (0..self.relink_rows.len())
+            .map(|idx| {
+                !self.media_verifying
+                    && self
+                        .media_rule_stats
+                        .get(idx)
+                        .is_some_and(|st| st.verified_on_disk == 0)
+            })
+            .collect();
         for rule in new_rules {
             let from_norm = rule.from_prefix.trim().replace('\\', "/");
             let to_norm = rule.to_prefix.trim().replace('\\', "/");
@@ -1608,27 +1618,18 @@ impl ConverterApp {
                     .trim()
                     .replace('\\', "/")
                     .eq_ignore_ascii_case(&from_norm);
-                let zero_verified = self
-                    .media_rule_stats
-                    .get(idx)
-                    .is_some_and(|st| st.verified_on_disk == 0);
+                let zero_verified = replaceable_row.get(idx).copied().unwrap_or(false);
                 (same_target && same_from && zero_verified).then_some(idx)
             });
             if let Some(idx) = replaceable_idx {
                 let rt = self.relink_rows[idx].to.clone();
                 rt.update(cx, |i, cx| i.set_value(rule.to_prefix.clone(), window, cx));
-            } else if let Some(empty_idx) = self.relink_rows.iter().position(|r| {
-                r.from.read(cx).value().trim().is_empty()
-                    && r.to.read(cx).value().trim().is_empty()
-            }) {
-                self.relink_rows[empty_idx].target = rule.target;
-                let rf = self.relink_rows[empty_idx].from.clone();
-                let rt = self.relink_rows[empty_idx].to.clone();
-                rf.update(cx, |i, cx| i.set_value(rule.from_prefix.clone(), window, cx));
-                rt.update(cx, |i, cx| i.set_value(rule.to_prefix.clone(), window, cx));
+                if let Some(slot) = replaceable_row.get_mut(idx) {
+                    *slot = false;
+                }
             } else {
                 // If an existing broader rule with overlapping target already matches `rule.from_prefix`,
-                // insert before it so first-match-wins lets this more specific rule take effect.
+                // place this more specific rule BEFORE it so first-match-wins lets it take effect.
                 let shadow_idx = self.relink_rows.iter().position(|r| {
                     if !r.target.overlaps(rule.target) {
                         return false;
@@ -1645,15 +1646,32 @@ impl ConverterApp {
                     )
                     .is_some()
                 });
-                let insert_at = shadow_idx.unwrap_or(self.relink_rows.len());
-                self.insert_relink_row(
-                    insert_at,
-                    rule.from_prefix.clone(),
-                    rule.to_prefix.clone(),
-                    rule.target,
-                    window,
-                    cx,
-                );
+                let usable_empty_idx = self.relink_rows.iter().position(|r| {
+                    r.from.read(cx).value().trim().is_empty()
+                        && r.to.read(cx).value().trim().is_empty()
+                })
+                .filter(|&empty_idx| shadow_idx.is_none_or(|s| empty_idx < s));
+                if let Some(empty_idx) = usable_empty_idx {
+                    self.relink_rows[empty_idx].target = rule.target;
+                    let rf = self.relink_rows[empty_idx].from.clone();
+                    let rt = self.relink_rows[empty_idx].to.clone();
+                    rf.update(cx, |i, cx| i.set_value(rule.from_prefix.clone(), window, cx));
+                    rt.update(cx, |i, cx| i.set_value(rule.to_prefix.clone(), window, cx));
+                    if let Some(slot) = replaceable_row.get_mut(empty_idx) {
+                        *slot = false;
+                    }
+                } else {
+                    let insert_at = shadow_idx.unwrap_or(self.relink_rows.len());
+                    self.insert_relink_row(
+                        insert_at,
+                        rule.from_prefix.clone(),
+                        rule.to_prefix.clone(),
+                        rule.target,
+                        window,
+                        cx,
+                    );
+                    replaceable_row.insert(insert_at, false);
+                }
             }
             added += 1;
         }
@@ -2499,6 +2517,9 @@ impl ConverterApp {
             &select,
             window,
             |this, _select, event: &SelectEvent<Vec<PremiereVersionItem>>, window, cx| {
+                if this.busy {
+                    return;
+                }
                 if let SelectEvent::Confirm(Some(new_ver)) = event
                     && *new_ver != this.premiere_target_version
                 {
@@ -2531,6 +2552,9 @@ impl ConverterApp {
             &select,
             window,
             |this, _select, event: &SelectEvent<Vec<PremiereVersionItem>>, window, cx| {
+                if this.busy {
+                    return;
+                }
                 if let SelectEvent::Confirm(Some(new_ver)) = event
                     && *new_ver != this.production_target_version
                 {
@@ -3100,7 +3124,7 @@ impl ConverterApp {
     }
 
     fn on_convert(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || self.analyzing_effects {
+        if self.busy {
             return;
         }
         if self.loaded_production.is_some() {
@@ -3109,6 +3133,9 @@ impl ConverterApp {
         }
         if self.is_direct_premiere_downgrade() {
             self.on_direct_premiere_downgrade(window, cx);
+            return;
+        }
+        if self.analyzing_effects {
             return;
         }
         let Some(loaded) = self.loaded.as_ref() else {
@@ -6543,9 +6570,10 @@ impl ConverterApp {
                                             .child("Target Premiere Pro Version:"),
                                     )
                                     .child(
-                                        div()
-                                            .w(px(210.))
-                                            .child(Select::new(&self.production_version_select)),
+                                        div().w(px(210.)).child(
+                                            Select::new(&self.production_version_select)
+                                                .disabled(self.busy),
+                                        ),
                                     ),
                             )
                             .child(
@@ -8943,5 +8971,39 @@ mod tests {
             &HashSet::from(["blur".to_string()]),
         );
         assert_eq!(after_manual_delete.get("blur"), Some(&MappingAction::Skip));
+
+        // 5. Switching target format from EDL (PlaceMarkerOnly default) back to Resolve
+        //    must adopt NativeConvert for untouched Motion/Lumetri effects instead of sticking on PlaceMarkerOnly.
+        let mut motion_native = sample_effect_group(
+            "ae.adbe motion",
+            MappingAction::NativeConvert,
+            Vec::new(),
+        );
+        motion_native.fidelity = MappingFidelity::NativeAutomatic;
+        let resolve_plan = EffectMappingPlan {
+            source_format: NleFormat::PremierePro,
+            target_format: NleFormat::DaVinciResolve,
+            selected_sequence_ids: vec!["s1".into()],
+            effects: vec![motion_native],
+            native_auto_count: 1,
+            needs_user_review_count: 0,
+            unmapped_count: 0,
+        };
+        let edl_defaults = BTreeMap::from([(
+            "ae.adbe motion".to_string(),
+            MappingAction::PlaceMarkerOnly,
+        )]);
+        let (back_to_resolve, _) = resolve_reanalyzed_effect_decisions(
+            &resolve_plan,
+            &HashSet::new(),
+            DefaultEffectPolicy::Recommended,
+            &edl_defaults,
+            &edl_defaults,
+            &HashSet::new(),
+        );
+        assert_eq!(
+            back_to_resolve.get("ae.adbe motion"),
+            Some(&MappingAction::NativeConvert)
+        );
     }
 }

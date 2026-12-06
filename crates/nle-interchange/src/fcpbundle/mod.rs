@@ -2461,14 +2461,23 @@ fn parse_bundle_item(
                         let frozen_src_sec = if !inner_clip.speed_keyframes.is_empty() {
                             eval_speed_curve(&inner_clip.speed_keyframes, hold_in_inner_sec)
                         } else {
-                            let inner_start_sec =
-                                (inner_clip.source_in_frame.max(0) as f64) / inner_fps_f;
                             let spd = if inner_clip.speed_percent.is_finite() {
-                                inner_clip.speed_percent / 100.0
+                                inner_clip.speed_percent.abs() / 100.0
                             } else {
                                 1.0
                             };
-                            (inner_start_sec + hold_in_inner_sec * spd).max(0.0)
+                            if inner_clip.reversed {
+                                let inner_out_sec = (inner_clip
+                                    .source_out_frame
+                                    .max(inner_clip.source_in_frame)
+                                    .max(0) as f64)
+                                    / inner_fps_f;
+                                (inner_out_sec - hold_in_inner_sec * spd).max(0.0)
+                            } else {
+                                let inner_start_sec =
+                                    (inner_clip.source_in_frame.max(0) as f64) / inner_fps_f;
+                                (inner_start_sec + hold_in_inner_sec * spd).max(0.0)
+                            }
                         };
                         let hold_frame = (frozen_src_sec * inner_fps_f).round().max(0.0) as i64;
                         let cid = format!("fcpb-clip-{}", *next_id);
@@ -2477,6 +2486,32 @@ fn parse_bundle_item(
                         merged_effects.extend(effects);
                         let mut merged_lumetri = inner_clip.lumetri_effects.clone();
                         merged_lumetri.extend(lumetri_effects);
+                        let mut freeze_motion = if motion.is_identity() {
+                            let mut m = inner_clip.motion.clone();
+                            if vp_w != tb.seq_width || vp_h != tb.seq_height {
+                                apply_bundle_spatial_conform(
+                                    &mut m,
+                                    extract_bundle_spatial_conform_mode(pl),
+                                    vp_w,
+                                    vp_h,
+                                    tb.seq_width,
+                                    tb.seq_height,
+                                );
+                            }
+                            m
+                        } else {
+                            let mut m = motion;
+                            apply_bundle_spatial_conform(
+                                &mut m,
+                                extract_bundle_spatial_conform_mode(pl),
+                                inner_clip.source_width,
+                                inner_clip.source_height,
+                                tb.seq_width,
+                                tb.seq_height,
+                            );
+                            m
+                        };
+                        let _ = &mut freeze_motion;
                         tb.place_video_clip(
                             lane.max(0) as usize,
                             Clip {
@@ -2507,7 +2542,7 @@ fn parse_bundle_item(
                                 link_group_id: None,
                                 label_name: None,
                                 label_preset_index: None,
-                                motion,
+                                motion: freeze_motion,
                                 opacity,
                                 blend_mode,
                                 fade_in_frames,

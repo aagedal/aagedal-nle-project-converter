@@ -1895,55 +1895,69 @@ fn parse_track_tractor(
 
                 let trim_left = clips[i].end_frame.saturating_sub(cut).max(0);
                 if trim_left > 0 && cut > clips[i].start_frame {
-                    let src_fps_f = clips[i].source_fps.as_f64().max(1.0);
-                    let spd = if clips[i].speed_percent.is_finite()
-                        && clips[i].speed_percent.abs() > 1e-3
-                    {
-                        clips[i].speed_percent.abs() / 100.0
-                    } else {
-                        1.0
-                    };
-                    let trim_left_src =
-                        ((trim_left as f64) * (src_fps_f / seq_fps_f) * spd).round() as i64;
+                    let is_freeze = clips[i].speed_percent.is_finite()
+                        && clips[i].speed_percent.abs() < 1e-3;
                     clips[i].end_frame = cut;
-                    if clips[i].reversed {
-                        clips[i].source_in_frame = clips[i]
-                            .source_in_frame
-                            .saturating_add(trim_left_src)
-                            .min(clips[i].source_out_frame.saturating_sub(1));
-                    } else {
-                        clips[i].source_out_frame = clips[i]
-                            .source_out_frame
-                            .saturating_sub(trim_left_src)
-                            .max(clips[i].source_in_frame.saturating_add(1));
+                    if !is_freeze {
+                        let src_fps_f = clips[i].source_fps.as_f64().max(1.0);
+                        let spd = if clips[i].speed_percent.is_finite() {
+                            clips[i].speed_percent.abs() / 100.0
+                        } else {
+                            1.0
+                        };
+                        let trim_left_src =
+                            ((trim_left as f64) * (src_fps_f / seq_fps_f) * spd).round() as i64;
+                        if clips[i].reversed {
+                            clips[i].source_in_frame = clips[i]
+                                .source_in_frame
+                                .saturating_add(trim_left_src)
+                                .min(clips[i].source_out_frame.saturating_sub(1));
+                        } else {
+                            clips[i].source_out_frame = clips[i]
+                                .source_out_frame
+                                .saturating_sub(trim_left_src)
+                                .max(clips[i].source_in_frame.saturating_add(1));
+                        }
                     }
                 }
                 let trim_right = cut.saturating_sub(clips[i + 1].start_frame).max(0);
                 if trim_right > 0 && cut < clips[i + 1].end_frame {
-                    let src_fps_f = clips[i + 1].source_fps.as_f64().max(1.0);
-                    let spd = if clips[i + 1].speed_percent.is_finite()
-                        && clips[i + 1].speed_percent.abs() > 1e-3
-                    {
-                        clips[i + 1].speed_percent.abs() / 100.0
-                    } else {
-                        1.0
-                    };
-                    let trim_right_src =
-                        ((trim_right as f64) * (src_fps_f / seq_fps_f) * spd).round() as i64;
+                    let is_freeze = clips[i + 1].speed_percent.is_finite()
+                        && clips[i + 1].speed_percent.abs() < 1e-3;
                     clips[i + 1].start_frame = cut;
-                    if clips[i + 1].reversed {
-                        clips[i + 1].source_out_frame = clips[i + 1]
-                            .source_out_frame
-                            .saturating_sub(trim_right_src)
-                            .max(clips[i + 1].source_in_frame.saturating_add(1));
+                    let marker_trim_src = if is_freeze {
+                        0
                     } else {
-                        clips[i + 1].source_in_frame =
-                            clips[i + 1].source_in_frame.saturating_add(trim_right_src);
-                    }
+                        let src_fps_f = clips[i + 1].source_fps.as_f64().max(1.0);
+                        let spd = if clips[i + 1].speed_percent.is_finite() {
+                            clips[i + 1].speed_percent.abs() / 100.0
+                        } else {
+                            1.0
+                        };
+                        let trim_right_src =
+                            ((trim_right as f64) * (src_fps_f / seq_fps_f) * spd).round() as i64;
+                        if clips[i + 1].reversed {
+                            clips[i + 1].source_out_frame = clips[i + 1]
+                                .source_out_frame
+                                .saturating_sub(trim_right_src)
+                                .max(clips[i + 1].source_in_frame.saturating_add(1));
+                            0
+                        } else {
+                            let max_in = clips[i + 1]
+                                .source_out_frame
+                                .saturating_sub(1)
+                                .max(clips[i + 1].source_in_frame);
+                            clips[i + 1].source_in_frame = clips[i + 1]
+                                .source_in_frame
+                                .saturating_add(trim_right_src)
+                                .min(max_in);
+                            trim_right_src
+                        }
+                    };
                     shift_clip_keyframes_left(
                         &mut clips[i + 1],
                         trim_right as f64 / seq_fps_f,
-                        trim_right,
+                        marker_trim_src,
                     );
                 }
             }
@@ -3272,17 +3286,25 @@ fn apply_qtblend_transform(
             clip.motion.has_keyframes = true;
         }
 
+        let any_non_uniform = sx_kfs
+            .iter()
+            .zip(sy_kfs.iter())
+            .any(|(x, y)| (x.value - y.value).abs() > 0.05);
         if let (Some(fx), Some(fy)) = (sx_kfs.first(), sy_kfs.first()) {
             clip.motion.scale = fx.value;
-            if (fx.value - fy.value).abs() > 0.05 {
+            if any_non_uniform {
                 clip.motion.scale_y = Some(fy.value);
             }
         }
-        if sx_kfs.len() > 1 && sx_kfs.windows(2).any(|w| (w[0].value - w[1].value).abs() > 1e-4) {
+        let sx_varies =
+            sx_kfs.len() > 1 && sx_kfs.windows(2).any(|w| (w[0].value - w[1].value).abs() > 1e-4);
+        let sy_varies =
+            sy_kfs.len() > 1 && sy_kfs.windows(2).any(|w| (w[0].value - w[1].value).abs() > 1e-4);
+        if sx_varies {
             clip.motion.scale_keyframes = sx_kfs;
             clip.motion.has_keyframes = true;
         }
-        if sy_kfs.len() > 1 && sy_kfs.windows(2).any(|w| (w[0].value - w[1].value).abs() > 1e-4) {
+        if sy_varies || (any_non_uniform && sx_varies && sy_kfs.len() > 1) {
             clip.motion.scale_y_keyframes = sy_kfs;
             clip.motion.has_keyframes = true;
         }
@@ -3650,52 +3672,269 @@ fn parse_mlt_color_resource(raw: &str) -> SolidColorData {
 
 // ── Linked Clip Groups ───────────────────────────────────────────────────────
 
-fn shift_clip_keyframes_left(clip: &mut Clip, delta_sec: f64, delta_frames: i64) {
-    if delta_frames > 0 {
-        for m in &mut clip.markers {
-            m.frame = m.frame.saturating_sub(delta_frames).max(0);
+fn shift_scalar_keyframes_left(kfs: &mut Vec<ScalarKeyframe>, delta_sec: f64) {
+    if kfs.is_empty() {
+        return;
+    }
+    kfs.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+    let mut before: Option<ScalarKeyframe> = None;
+    let mut after: Option<ScalarKeyframe> = None;
+    for kf in kfs.iter() {
+        if kf.time_sec < delta_sec - 1e-6 {
+            before = Some(*kf);
+        } else {
+            after = Some(*kf);
+            break;
         }
+    }
+    let boundary_kf = match (before, after) {
+        (Some(b), Some(a)) if (a.time_sec - delta_sec).abs() >= 1e-6 => {
+            let span = (a.time_sec - b.time_sec).max(1e-9);
+            let frac = ((delta_sec - b.time_sec) / span).clamp(0.0, 1.0);
+            Some(ScalarKeyframe {
+                time_sec: 0.0,
+                value: b.value + (a.value - b.value) * frac,
+            })
+        }
+        (Some(b), None) => Some(ScalarKeyframe {
+            time_sec: 0.0,
+            value: b.value,
+        }),
+        _ => None,
+    };
+    let mut out = Vec::with_capacity(kfs.len() + 1);
+    if let Some(bkf) = boundary_kf {
+        out.push(bkf);
+    }
+    for mut kf in kfs.drain(..) {
+        if kf.time_sec >= delta_sec - 1e-6 {
+            kf.time_sec = (kf.time_sec - delta_sec).max(0.0);
+            out.push(kf);
+        }
+    }
+    *kfs = out;
+}
+
+fn shift_point_keyframes_left(kfs: &mut Vec<PointKeyframe>, delta_sec: f64) {
+    if kfs.is_empty() {
+        return;
+    }
+    kfs.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+    let mut before: Option<PointKeyframe> = None;
+    let mut after: Option<PointKeyframe> = None;
+    for kf in kfs.iter() {
+        if kf.time_sec < delta_sec - 1e-6 {
+            before = Some(*kf);
+        } else {
+            after = Some(*kf);
+            break;
+        }
+    }
+    let boundary_kf = match (before, after) {
+        (Some(b), Some(a)) if (a.time_sec - delta_sec).abs() >= 1e-6 => {
+            let span = (a.time_sec - b.time_sec).max(1e-9);
+            let frac = ((delta_sec - b.time_sec) / span).clamp(0.0, 1.0);
+            Some(PointKeyframe {
+                time_sec: 0.0,
+                x: b.x + (a.x - b.x) * frac,
+                y: b.y + (a.y - b.y) * frac,
+            })
+        }
+        (Some(b), None) => Some(PointKeyframe {
+            time_sec: 0.0,
+            x: b.x,
+            y: b.y,
+        }),
+        _ => None,
+    };
+    let mut out = Vec::with_capacity(kfs.len() + 1);
+    if let Some(bkf) = boundary_kf {
+        out.push(bkf);
+    }
+    for mut kf in kfs.drain(..) {
+        if kf.time_sec >= delta_sec - 1e-6 {
+            kf.time_sec = (kf.time_sec - delta_sec).max(0.0);
+            out.push(kf);
+        }
+    }
+    *kfs = out;
+}
+
+fn shift_speed_keyframes_left(kfs: &mut Vec<SpeedKeyframe>, delta_sec: f64) {
+    if kfs.is_empty() {
+        return;
+    }
+    kfs.sort_by(|a, b| a.timeline_sec.total_cmp(&b.timeline_sec));
+    let mut before: Option<SpeedKeyframe> = None;
+    let mut after: Option<SpeedKeyframe> = None;
+    for kf in kfs.iter() {
+        if kf.timeline_sec < delta_sec - 1e-6 {
+            before = Some(*kf);
+        } else {
+            after = Some(*kf);
+            break;
+        }
+    }
+    let boundary_kf = match (before, after) {
+        (Some(b), Some(a)) if (a.timeline_sec - delta_sec).abs() >= 1e-6 => {
+            let span = (a.timeline_sec - b.timeline_sec).max(1e-9);
+            let frac = ((delta_sec - b.timeline_sec) / span).clamp(0.0, 1.0);
+            Some(SpeedKeyframe {
+                timeline_sec: 0.0,
+                source_sec: b.source_sec + (a.source_sec - b.source_sec) * frac,
+                ease_in_sec: 0.0,
+                ease_out_sec: 0.0,
+            })
+        }
+        (Some(b), None) => Some(SpeedKeyframe {
+            timeline_sec: 0.0,
+            source_sec: b.source_sec,
+            ease_in_sec: 0.0,
+            ease_out_sec: 0.0,
+        }),
+        _ => None,
+    };
+    let mut out = Vec::with_capacity(kfs.len() + 1);
+    if let Some(bkf) = boundary_kf {
+        out.push(bkf);
+    }
+    for mut kf in kfs.drain(..) {
+        if kf.timeline_sec >= delta_sec - 1e-6 {
+            kf.timeline_sec = (kf.timeline_sec - delta_sec).max(0.0);
+            out.push(kf);
+        }
+    }
+    *kfs = out;
+}
+
+fn shift_mask_keyframes_left(kfs: &mut Vec<nle_core::MaskKeyframe>, delta_sec: f64) {
+    if kfs.is_empty() {
+        return;
+    }
+    kfs.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+    let mut before: Option<nle_core::MaskKeyframe> = None;
+    let mut after: Option<nle_core::MaskKeyframe> = None;
+    for kf in kfs.iter() {
+        if kf.time_sec < delta_sec - 1e-6 {
+            before = Some(kf.clone());
+        } else {
+            after = Some(kf.clone());
+            break;
+        }
+    }
+    let boundary_kf = match (before, after) {
+        (Some(b), Some(a)) if (a.time_sec - delta_sec).abs() >= 1e-6 => {
+            let span = (a.time_sec - b.time_sec).max(1e-9);
+            let frac = ((delta_sec - b.time_sec) / span).clamp(0.0, 1.0);
+            let feather = match (b.feather, a.feather) {
+                (Some(fb), Some(fa)) => Some(fb + (fa - fb) * frac),
+                (Some(fb), None) => Some(fb),
+                (None, Some(fa)) => Some(fa),
+                (None, None) => None,
+            };
+            Some(nle_core::MaskKeyframe {
+                time_sec: 0.0,
+                center_x: b.center_x + (a.center_x - b.center_x) * frac,
+                center_y: b.center_y + (a.center_y - b.center_y) * frac,
+                radius_x: b.radius_x + (a.radius_x - b.radius_x) * frac,
+                radius_y: b.radius_y + (a.radius_y - b.radius_y) * frac,
+                rotation_deg: b.rotation_deg + (a.rotation_deg - b.rotation_deg) * frac,
+                feather,
+                homography: None,
+            })
+        }
+        (Some(mut b), None) => {
+            b.time_sec = 0.0;
+            Some(b)
+        }
+        _ => None,
+    };
+    let mut out = Vec::with_capacity(kfs.len() + 1);
+    if let Some(bkf) = boundary_kf {
+        out.push(bkf);
+    }
+    for mut kf in kfs.drain(..) {
+        if kf.time_sec >= delta_sec - 1e-6 {
+            kf.time_sec = (kf.time_sec - delta_sec).max(0.0);
+            out.push(kf);
+        }
+    }
+    *kfs = out;
+}
+
+fn shift_clip_keyframes_left(clip: &mut Clip, delta_sec: f64, delta_src_frames: i64) {
+    if delta_src_frames > 0 {
+        clip.markers.retain_mut(|m| {
+            if m.frame < delta_src_frames {
+                false
+            } else {
+                m.frame -= delta_src_frames;
+                true
+            }
+        });
     }
     if !delta_sec.is_finite() || delta_sec <= 0.0 {
         return;
     }
-    for sk in &mut clip.speed_keyframes {
-        sk.timeline_sec = (sk.timeline_sec - delta_sec).max(0.0);
+    shift_speed_keyframes_left(&mut clip.speed_keyframes, delta_sec);
+    shift_scalar_keyframes_left(&mut clip.volume_keyframes, delta_sec);
+    if let Some(first) = clip.volume_keyframes.first() {
+        clip.volume_db = first.value;
     }
-    let shift_scalar = |kfs: &mut [ScalarKeyframe]| {
-        for kf in kfs {
-            kf.time_sec = (kf.time_sec - delta_sec).max(0.0);
-        }
-    };
-    let shift_point = |kfs: &mut [PointKeyframe]| {
-        for kf in kfs {
-            kf.time_sec = (kf.time_sec - delta_sec).max(0.0);
-        }
-    };
-    shift_scalar(&mut clip.volume_keyframes);
-    shift_scalar(&mut clip.pan_keyframes);
-    shift_scalar(&mut clip.opacity_keyframes);
-    shift_point(&mut clip.motion.position_keyframes);
-    shift_scalar(&mut clip.motion.scale_keyframes);
-    shift_scalar(&mut clip.motion.scale_y_keyframes);
-    shift_scalar(&mut clip.motion.rotation_keyframes);
-    shift_point(&mut clip.motion.anchor_keyframes);
-    shift_scalar(&mut clip.motion.crop_left_keyframes);
-    shift_scalar(&mut clip.motion.crop_right_keyframes);
-    shift_scalar(&mut clip.motion.crop_top_keyframes);
-    shift_scalar(&mut clip.motion.crop_bottom_keyframes);
+    shift_scalar_keyframes_left(&mut clip.pan_keyframes, delta_sec);
+    if let Some(first) = clip.pan_keyframes.first() {
+        clip.pan = first.value;
+    }
+    shift_scalar_keyframes_left(&mut clip.opacity_keyframes, delta_sec);
+    if let Some(first) = clip.opacity_keyframes.first() {
+        clip.opacity = first.value;
+    }
+    shift_point_keyframes_left(&mut clip.motion.position_keyframes, delta_sec);
+    if let Some(first) = clip.motion.position_keyframes.first() {
+        clip.motion.position_x = first.x;
+        clip.motion.position_y = first.y;
+    }
+    shift_scalar_keyframes_left(&mut clip.motion.scale_keyframes, delta_sec);
+    if let Some(first) = clip.motion.scale_keyframes.first() {
+        clip.motion.scale = first.value;
+    }
+    shift_scalar_keyframes_left(&mut clip.motion.scale_y_keyframes, delta_sec);
+    if let Some(first) = clip.motion.scale_y_keyframes.first() {
+        clip.motion.scale_y = Some(first.value);
+    }
+    shift_scalar_keyframes_left(&mut clip.motion.rotation_keyframes, delta_sec);
+    if let Some(first) = clip.motion.rotation_keyframes.first() {
+        clip.motion.rotation = first.value;
+    }
+    shift_point_keyframes_left(&mut clip.motion.anchor_keyframes, delta_sec);
+    if let Some(first) = clip.motion.anchor_keyframes.first() {
+        clip.motion.anchor_x = first.x;
+        clip.motion.anchor_y = first.y;
+    }
+    shift_scalar_keyframes_left(&mut clip.motion.crop_left_keyframes, delta_sec);
+    if let Some(first) = clip.motion.crop_left_keyframes.first() {
+        clip.motion.crop_left = first.value;
+    }
+    shift_scalar_keyframes_left(&mut clip.motion.crop_right_keyframes, delta_sec);
+    if let Some(first) = clip.motion.crop_right_keyframes.first() {
+        clip.motion.crop_right = first.value;
+    }
+    shift_scalar_keyframes_left(&mut clip.motion.crop_top_keyframes, delta_sec);
+    if let Some(first) = clip.motion.crop_top_keyframes.first() {
+        clip.motion.crop_top = first.value;
+    }
+    shift_scalar_keyframes_left(&mut clip.motion.crop_bottom_keyframes, delta_sec);
+    if let Some(first) = clip.motion.crop_bottom_keyframes.first() {
+        clip.motion.crop_bottom = first.value;
+    }
     for grade in &mut clip.lumetri_effects {
         for mask in &mut grade.masks {
-            for kf in &mut mask.keyframes {
-                kf.time_sec = (kf.time_sec - delta_sec).max(0.0);
-            }
+            shift_mask_keyframes_left(&mut mask.keyframes, delta_sec);
         }
     }
     for eff in &mut clip.effects {
         for mask in &mut eff.masks {
-            for kf in &mut mask.keyframes {
-                kf.time_sec = (kf.time_sec - delta_sec).max(0.0);
-            }
+            shift_mask_keyframes_left(&mut mask.keyframes, delta_sec);
         }
     }
 }

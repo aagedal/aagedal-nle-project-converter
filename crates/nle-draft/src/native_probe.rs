@@ -949,6 +949,7 @@ pub fn probe_wav_reader<R: Read + Seek>(
                     let samples = (hi << 32) | lo;
                     if samples > 0 {
                         bwf_time_ref = Some(samples);
+                        metadata.insert("BWF TimeReference".into(), samples.to_string());
                     }
                     let desc_end = buf[0..256].iter().position(|&b| b == 0).unwrap_or(256);
                     if let Ok(desc) = std::str::from_utf8(&buf[0..desc_end]) {

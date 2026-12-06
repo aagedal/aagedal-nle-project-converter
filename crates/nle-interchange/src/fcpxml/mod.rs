@@ -2929,4 +2929,243 @@ mod tests {
         assert!(rt_masks[1].inverted);
         assert_eq!(rt_masks[1].blend_mode, MaskBlendMode::Intersect);
     }
+
+    #[test]
+    fn fcpxml_fixes_retimed_audio_clamp_disabled_adjustments_ref_mc_srcenable_and_title_fades() {
+        let fps = Rational::FPS_25;
+        // 1. Retimed 50% clip: 2s asset (50f) stretched to 4s (100f) on timeline with embedded audio.
+        // Embedded audio must NOT be truncated to 2s by clamping against unretimed asset_end.
+        let mut proj = Project {
+            name: "RetimedAudioAndTr".into(),
+            media_assets: vec![MediaAsset {
+                id: "m1".into(),
+                name: "Short.mov".into(),
+                path: "/Media/Short.mov".into(),
+                proxy_path: None,
+                media_kind: MediaKind::Video,
+                width: 1920,
+                height: 1080,
+                frame_rate: fps,
+                duration_frames: 50, // 2s unretimed asset
+                source_tc_frame: 0,
+                source_tc_string: "00:00:00:00".into(),
+                audio_channels: 2,
+                audio_sample_rate: 48_000,
+                audio_stream_channels: Vec::new(),
+                audio_track_mappings: Vec::new(),
+                color_space: None,
+                video_codec: None,
+                audio_codec: None,
+                alpha_mode: AlphaMode::Default,
+                data_levels: DataLevels::Auto,
+                pixel_aspect_ratio: None,
+                rotation_deg: None,
+                metadata: BTreeMap::new(),
+                custom_metadata: BTreeMap::new(),
+            }],
+            sequences: vec![Sequence {
+                id: "s1".into(),
+                name: "Main".into(),
+                kind: SequenceKind::Timeline,
+                width: 1920,
+                height: 1080,
+                frame_rate: fps,
+                duration_frames: 100,
+                start_tc_frame: 0,
+                mark_in: None,
+                mark_out: None,
+                video_tracks: vec![Track {
+                    index: 1,
+                    name: "V1".into(),
+                    kind: TrackKind::Video,
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 0,
+                    output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
+                    clips: vec![Clip {
+                        id: "v1".into(),
+                        name: "Short.mov".into(),
+                        media_id: "m1".into(),
+                        media_path: "/Media/Short.mov".into(),
+                        media_kind: MediaKind::Video,
+                        start_frame: 0,
+                        end_frame: 100, // 4s on timeline
+                        source_in_frame: 0,
+                        source_out_frame: 50, // 2s source
+                        source_fps: fps,
+                        speed_percent: 50.0,
+                        link_group_id: Some("lg1".into()),
+                        ..Default::default()
+                    }],
+                    transitions: Vec::new(),
+                    markers: Vec::new(),
+                }],
+                audio_tracks: vec![Track {
+                    index: 1,
+                    name: "A1".into(),
+                    kind: TrackKind::Audio,
+                    enabled: true,
+                    locked: false,
+                    muted: false,
+                    solo: false,
+                    audio_channels: 2,
+                    output_bus_id: None,
+                    extra_output_bus_ids: Vec::new(),
+                    send_bus_ids: Vec::new(),
+                    volume_db: 0.0,
+                    pan: 0.0,
+                    clips: vec![Clip {
+                        id: "a1".into(),
+                        name: "Short.mov".into(),
+                        media_id: "m1".into(),
+                        media_path: "/Media/Short.mov".into(),
+                        media_kind: MediaKind::Audio,
+                        start_frame: 0,
+                        end_frame: 100,
+                        source_in_frame: 0,
+                        source_out_frame: 50,
+                        source_fps: fps,
+                        speed_percent: 50.0,
+                        audio_channel: 1,
+                        link_group_id: Some("lg1".into()),
+                        ..Default::default()
+                    }],
+                    // Mid-clip A1 transition (40..60) with no V1 cut must NOT be appended at end of spine
+                    transitions: vec![Transition {
+                        name: "Cross Fade".into(),
+                        effect_id: "Cross Fade".into(),
+                        start_frame: 40,
+                        end_frame: 60,
+                        alignment: "center".into(),
+                        parameters: BTreeMap::new(),
+                    }],
+                    markers: Vec::new(),
+                }],
+                subtitle_tracks: Vec::new(),
+                audio_buses: Vec::new(),
+                markers: Vec::new(),
+                metadata: BTreeMap::new(),
+            }],
+            ..Default::default()
+        };
+        let out_path = std::env::temp_dir().join(format!(
+            "nle_fcpxml_retimed_clamp_{}.fcpxml",
+            std::process::id()
+        ));
+        write_fcpxml_file(&proj, &out_path, &ConversionOptions::default()).expect("write fcpxml");
+        let xml = std::fs::read_to_string(&out_path).unwrap();
+        assert!(
+            !xml.contains("audioDuration="),
+            "retimed 50% A/V clip should not emit truncated audioDuration: {xml}"
+        );
+        assert!(
+            !xml.contains("<transition "),
+            "unmatched mid-clip A1 transition must not be emitted out of order at spine tail: {xml}"
+        );
+        let rt = read_fcpxml_file(&out_path).expect("read fcpxml");
+        let _ = std::fs::remove_file(&out_path);
+        assert_eq!(rt.sequences[0].audio_tracks[0].clips[0].end_frame, 100);
+
+        // 2. Reader: enabled="0" on adjust-transform/crop/blend/stabilization/filter-video-mask,
+        // audio-only <ref-clip srcEnable="audio"/> and <mc-clip> audio-only, plus <title> fades.
+        let sample = r#"<?xml version="1.0" encoding="UTF-8"?>
+<fcpxml version="1.11">
+  <resources>
+    <format id="r1" name="FFVideoFormat1080p25" frameDuration="1/25s" width="1920" height="1080"/>
+    <asset id="r2" name="Clip.mov" start="0s" duration="10s" hasVideo="1" hasAudio="1" format="r1" audioSources="1" audioChannels="2" audioRate="48000">
+      <media-rep kind="original-media" src="file:///Media/Clip.mov"/>
+    </asset>
+    <effect id="r3" name="Basic Title" uid=".../Titles.localized/Bumper:Opener.localized/Basic Title.localized/Basic Title.moti"/>
+    <effect id="r4" name="Gaussian Blur" uid="FFGaussianBlur"/>
+    <effect id="r5" name="Color Adjustments" uid="FFColorAdjustmentsEffect"/>
+    <media id="r6" name="Comp">
+      <sequence format="r1" duration="4s" tcStart="0s">
+        <spine>
+          <asset-clip ref="r2" offset="0s" name="Inner" duration="4s" start="0s"/>
+        </spine>
+      </sequence>
+    </media>
+    <media id="r7" name="MC">
+      <multicam format="r1" tcStart="0s">
+        <mc-angle name="Cam A" angleID="ang-a">
+          <asset-clip ref="r2" offset="0s" name="CamA" duration="4s" start="0s"/>
+        </mc-angle>
+      </multicam>
+    </media>
+  </resources>
+  <library>
+    <event name="E">
+      <project name="P">
+        <sequence format="r1" duration="4s" tcStart="0s">
+          <spine>
+            <asset-clip ref="r2" offset="0s" name="DisabledAdj" duration="4s" start="0s">
+              <adjust-transform position="50 25" scale="2 2" rotation="45" enabled="0"/>
+              <adjust-crop mode="trim" enabled="0">
+                <trim-rect left="20" right="20" top="10" bottom="10"/>
+              </adjust-crop>
+              <adjust-blend amount="0.2" mode="Multiply" enabled="0"/>
+              <adjust-stabilization type="automatic" enabled="0"/>
+              <filter-video-mask enabled="0">
+                <mask-shape name="Shape Mask"/>
+                <filter-video ref="r5" name="Color Adjustments">
+                  <param name="Exposure" value="1.5"/>
+                </filter-video>
+                <filter-video ref="r4" name="Gaussian Blur"/>
+              </filter-video-mask>
+              <title ref="r3" lane="1" offset="0s" name="FadeTitle" duration="4s" start="0s">
+                <text><text-style ref="ts1">Hello</text-style></text>
+                <text-style-def id="ts1"><text-style font="Helvetica" fontSize="48"/></text-style-def>
+                <adjust-blend amount="1">
+                  <param name="Amount">
+                    <fadeIn type="linear" duration="10/25s"/>
+                    <fadeOut type="linear" duration="15/25s"/>
+                  </param>
+                </adjust-blend>
+              </title>
+              <ref-clip ref="r6" lane="-1" offset="0s" name="CompAudioOnly" duration="4s" start="0s" srcEnable="audio"/>
+              <mc-clip ref="r7" lane="-2" offset="0s" name="McAudioOnly" duration="4s" start="0s">
+                <mc-source angleID="ang-a" srcEnable="audio"/>
+              </mc-clip>
+            </asset-clip>
+          </spine>
+        </sequence>
+      </project>
+    </event>
+  </library>
+</fcpxml>"#;
+        let parsed = parse_fcpxml_str(sample, "Test").expect("parse fcpxml");
+        let seq = &parsed.sequences[0];
+        let v_clips: Vec<&Clip> = seq.video_tracks.iter().flat_map(|t| &t.clips).collect();
+        // Only DisabledAdj (V1) + FadeTitle (V2) — NO phantom video clips from audio-only ref-clip / mc-clip!
+        assert_eq!(v_clips.len(), 2, "expected only 2 video clips, got: {v_clips:?}");
+        let main_clip = v_clips.iter().find(|c| c.name == "DisabledAdj").unwrap();
+        assert!((main_clip.motion.scale - 100.0).abs() < 1e-4);
+        assert!(main_clip.motion.crop_left.abs() < 1e-4);
+        assert!((main_clip.opacity - 100.0).abs() < 1e-4);
+        assert!(main_clip.blend_mode.is_normal());
+        assert!(main_clip.lumetri_effects.is_empty());
+        let stab = main_clip
+            .effects
+            .iter()
+            .find(|e| e.match_name == "fcp.stabilization")
+            .unwrap();
+        assert!(!stab.enabled);
+        let blur = main_clip
+            .effects
+            .iter()
+            .find(|e| e.display_name == "Gaussian Blur")
+            .unwrap();
+        assert!(!blur.enabled);
+
+        let title = v_clips.iter().find(|c| c.source_kind == ClipSourceKind::Title).unwrap();
+        assert_eq!(title.fade_in_frames, 10);
+        assert_eq!(title.fade_out_frames, 15);
+        let _ = &mut proj;
+    }
 }

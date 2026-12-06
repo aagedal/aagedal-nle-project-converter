@@ -215,7 +215,15 @@ pub fn write_drp_file(
         for track in &seq.video_tracks {
             for clip in &track.clips {
                 if clip.source_kind == ClipSourceKind::Media {
-                    video_clip_paths.insert(path_key(&clip.media_path, &clip.name));
+                    let eff_path = if !clip.media_path.is_empty() {
+                        clip.media_path.as_str()
+                    } else {
+                        asset_by_id
+                            .get(clip.media_id.as_str())
+                            .map(|a| a.path.as_str())
+                            .unwrap_or("")
+                    };
+                    video_clip_paths.insert(path_key(eff_path, &clip.name));
                 }
             }
         }
@@ -345,7 +353,9 @@ pub fn write_drp_file(
             let mut ids = Vec::with_capacity(track.clips.len());
             for clip in &track.clips {
                 let db_id = Uuid::new_v4().to_string();
-                if let Some(lg) = &clip.link_group_id {
+                if clip.source_kind != ClipSourceKind::SolidColor
+                    && let Some(lg) = &clip.link_group_id
+                {
                     link_groups
                         .entry(lg.clone())
                         .or_default()
@@ -359,7 +369,9 @@ pub fn write_drp_file(
             let mut ids = Vec::with_capacity(track.clips.len());
             for clip in &track.clips {
                 let db_id = Uuid::new_v4().to_string();
-                if let Some(lg) = &clip.link_group_id {
+                if !clip.source_kind.is_synthetic()
+                    && let Some(lg) = &clip.link_group_id
+                {
                     link_groups
                         .entry(lg.clone())
                         .or_default()
@@ -384,6 +396,18 @@ pub fn write_drp_file(
                 let clip_db_id = video_clip_db_ids[t_idx][c_idx].clone();
                 let abs_start = tc_offset + clip.start_frame.max(0);
                 let dur_frames = clip.duration_frames().max(1);
+
+                // Skip SolidColor synthetic generators rather than creating bogus offline MediaPool items
+                if clip.source_kind == ClipSourceKind::SolidColor {
+                    messages.push(ConversionMessage {
+                        severity: Severity::Warning,
+                        code: "SOLID_COLOR_UNSUPPORTED".into(),
+                        sequence: Some(seq.name.clone()),
+                        clip: Some(clip.name.clone()),
+                        message: "Solid Color generator clip skipped (native Resolve Solid Color generator synthesis is not yet supported).".into(),
+                    });
+                    continue;
+                }
 
                 // Handle synthetic Adjustment Clips & Titles directly without creating MediaPool items
                 if clip.source_kind == ClipSourceKind::AdjustmentLayer {
@@ -710,11 +734,22 @@ pub fn write_drp_file(
                         sh,
                     )
                 } else {
-                    let pkey = path_key(&clip.media_path, &clip.name);
                     let matched_asset = asset_by_id
                         .get(clip.media_id.as_str())
                         .copied()
-                        .or_else(|| asset_by_path.get(&pkey).copied());
+                        .or_else(|| {
+                            asset_by_path
+                                .get(&path_key(&clip.media_path, &clip.name))
+                                .copied()
+                        });
+                    let effective_path = if !clip.media_path.is_empty() {
+                        clip.media_path.clone()
+                    } else {
+                        matched_asset
+                            .map(|a| a.path.clone())
+                            .unwrap_or_default()
+                    };
+                    let pkey = path_key(&effective_path, &clip.name);
                     let mref = ensure_media_pool_item(
                         &pkey,
                         clip,
@@ -757,7 +792,7 @@ pub fn write_drp_file(
                     };
                     (
                         mref,
-                        clip.media_path.clone(),
+                        effective_path,
                         clip.source_fps.as_f64(),
                         dur,
                         mstart,
@@ -1038,11 +1073,22 @@ pub fn write_drp_file(
                         0.0_f64,
                     )
                 } else {
-                    let pkey = path_key(&clip.media_path, &clip.name);
                     let matched_asset = asset_by_id
                         .get(clip.media_id.as_str())
                         .copied()
-                        .or_else(|| asset_by_path.get(&pkey).copied());
+                        .or_else(|| {
+                            asset_by_path
+                                .get(&path_key(&clip.media_path, &clip.name))
+                                .copied()
+                        });
+                    let effective_path = if !clip.media_path.is_empty() {
+                        clip.media_path.clone()
+                    } else {
+                        matched_asset
+                            .map(|a| a.path.clone())
+                            .unwrap_or_default()
+                    };
+                    let pkey = path_key(&effective_path, &clip.name);
                     let video_backed = video_clip_paths.contains(&pkey)
                         || matched_asset.is_some_and(|a| a.media_kind == MediaKind::Video);
                     let mref = ensure_media_pool_item(
@@ -1073,7 +1119,7 @@ pub fn write_drp_file(
                         .unwrap_or(0.0);
                     (
                         mref,
-                        clip.media_path.clone(),
+                        effective_path,
                         video_backed,
                         clip.source_fps.as_f64(),
                         dur,
@@ -2312,6 +2358,8 @@ fn ensure_media_pool_item(
 
     let full_path = if !clip.media_path.is_empty() {
         clip.media_path.clone()
+    } else if let Some(p) = asset.map(|a| a.path.as_str()).filter(|p| !p.is_empty()) {
+        p.to_string()
     } else {
         format!("/{}", clip.name)
     };

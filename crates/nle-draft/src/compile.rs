@@ -191,8 +191,17 @@ pub(crate) fn compile_draft_with_context(
         } else {
             1
         };
+        let bwf_samples = entry
+            .metadata
+            .get("BWF TimeReference")
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&s| s > 0);
         let source_tc_frame = if explicit_fps.is_some() {
             entry.start_tc_frame
+        } else if let Some(samples) = bwf_samples
+            && entry.audio_sample_rate > 0
+        {
+            ((samples as f64 / entry.audio_sample_rate as f64) * fps.as_f64()).round() as i64
         } else if let Some(tc) = entry.start_tc.as_deref()
             && let Some(parsed) = timecode_to_frames(tc, fps)
         {
@@ -203,11 +212,14 @@ pub(crate) fn compile_draft_with_context(
         } else {
             0
         };
-        let tc_str = entry
-            .start_tc
-            .clone()
-            .filter(|tc| explicit_fps.is_some() || timecode_to_frames(tc, fps).is_some())
-            .unwrap_or_else(|| frames_to_timecode(source_tc_frame, fps));
+        let tc_str = if explicit_fps.is_some() {
+            entry
+                .start_tc
+                .clone()
+                .unwrap_or_else(|| frames_to_timecode(source_tc_frame, fps))
+        } else {
+            frames_to_timecode(source_tc_frame, fps)
+        };
         let display_name = Path::new(&rel)
             .file_name()
             .and_then(|s| s.to_str())
@@ -1278,7 +1290,9 @@ fn compile_sequence(
     }
     let mut pending_ducks: Vec<PendingDuck> = Vec::new();
 
-    // Compile explicit video tracks
+    // Compile explicit video tracks (reserve explicit indices up front so auto-assigned tracks never collide)
+    let explicit_v_indices: BTreeSet<usize> =
+        spec.video_tracks.iter().filter_map(|vt| vt.index).collect();
     let mut next_auto_v = if has_spine { 2 } else { 1 };
     for (vt_pos, vt_spec) in spec.video_tracks.iter().enumerate() {
         let vt_path = format!("{diag_prefix}.video_tracks[{vt_pos}]");
@@ -1301,7 +1315,9 @@ fn compile_sequence(
             }
             Some(i) => i,
             None => {
-                while video_tracks_map.contains_key(&next_auto_v) {
+                while video_tracks_map.contains_key(&next_auto_v)
+                    || explicit_v_indices.contains(&next_auto_v)
+                {
                     next_auto_v += 1;
                 }
                 let chosen = next_auto_v;
@@ -1361,7 +1377,9 @@ fn compile_sequence(
         }
     }
 
-    // Compile explicit audio tracks
+    // Compile explicit audio tracks (reserve explicit indices up front so auto-assigned tracks never collide)
+    let explicit_a_indices: BTreeSet<usize> =
+        spec.audio_tracks.iter().filter_map(|at| at.index).collect();
     let mut next_auto_a = if has_spine { 2 } else { 1 };
     for (at_pos, at_spec) in spec.audio_tracks.iter().enumerate() {
         let at_path = format!("{diag_prefix}.audio_tracks[{at_pos}]");
@@ -1384,7 +1402,9 @@ fn compile_sequence(
             }
             Some(i) => i,
             None => {
-                while audio_tracks_map.contains_key(&next_auto_a) {
+                while audio_tracks_map.contains_key(&next_auto_a)
+                    || explicit_a_indices.contains(&next_auto_a)
+                {
                     next_auto_a += 1;
                 }
                 let chosen = next_auto_a;
@@ -1814,6 +1834,7 @@ fn compile_spine_clip(
             // Freeze frame: use explicit duration or default still duration
             explicit_tl_dur.unwrap_or(default_still_frames).max(1)
         } else if let Some(ed) = explicit_tl_dur
+            && ci == src_in
             && co == raw_out
         {
             ed.max(1)
@@ -3364,6 +3385,7 @@ fn resolve_source_and_end(
     let tl_dur = if speed_percent.abs() < 1e-6 {
         explicit_tl_dur.unwrap_or(default_still_frames).max(1)
     } else if let Some(ed) = explicit_tl_dur
+        && ci == s_in
         && co == raw_out
     {
         ed.max(1)
@@ -4751,5 +4773,143 @@ mod unit_tests {
         );
         assert!(diags.is_empty(), "expected no errors, got {diags:?}");
         assert_eq!((l_start, l_end, l_in, l_out), (100, 375, 100, 375));
+    }
+
+    #[test]
+    fn compile_fixes_clamped_negative_in_auto_track_collision_and_bwf_non25fps_tc() {
+        let mut bwf_meta = BTreeMap::new();
+        // 01:00:00.800 @ 48kHz = 172_838_400 samples
+        bwf_meta.insert("BWF TimeReference".to_string(), "172838400".to_string());
+        let manifest = MediaManifest {
+            schema_version: 1,
+            media_root: "/media".into(),
+            assets: vec![
+                AssetEntry {
+                    path: "ShotA.mov".into(),
+                    absolute_path: Some("/media/ShotA.mov".into()),
+                    kind: MediaKind::Video,
+                    duration_sec: 10.0,
+                    duration_frames: 300,
+                    fps: Some("30".into()),
+                    width: 1920,
+                    height: 1080,
+                    pixel_aspect_ratio: None,
+                    rotation_deg: None,
+                    start_tc: Some("01:00:00:24".into()),
+                    start_tc_frame: 108_024,
+                    has_embedded_tc: true,
+                    audio_channels: 2,
+                    audio_sample_rate: 48_000,
+                    video_codec: None,
+                    audio_codec: None,
+                    color_space: None,
+                    is_vfr: false,
+                    transcript: None,
+                    metadata: BTreeMap::new(),
+                },
+                AssetEntry {
+                    path: "Zoom.wav".into(),
+                    absolute_path: Some("/media/Zoom.wav".into()),
+                    kind: MediaKind::Audio,
+                    duration_sec: 10.0,
+                    duration_frames: 250,
+                    fps: None,
+                    width: 0,
+                    height: 0,
+                    pixel_aspect_ratio: None,
+                    rotation_deg: None,
+                    // 25fps-formatted BWF TC from prober (01:00:00.800 = :20 @ 25fps)
+                    start_tc: Some("01:00:00:20".into()),
+                    start_tc_frame: 90_020,
+                    has_embedded_tc: true,
+                    audio_channels: 2,
+                    audio_sample_rate: 48_000,
+                    video_codec: None,
+                    audio_codec: None,
+                    color_space: None,
+                    is_vfr: false,
+                    transcript: None,
+                    metadata: bwf_meta,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let spec_json = r#"{
+            "name": "Fixes30p",
+            "fps": "30",
+            "sequences": [{
+                "name": "Main",
+                "spine": [
+                    { "media": "ShotA.mov", "in": -2.0, "duration": 5.0 }
+                ],
+                "video_tracks": [
+                    {
+                        "name": "AutoOverlay",
+                        "clips": [{ "media": "ShotA.mov", "at": 0.0, "in": 0.0, "out": 2.0 }]
+                    },
+                    {
+                        "index": 2,
+                        "name": "ExplicitV2",
+                        "clips": [{ "title": { "text": "Hi" }, "at": 0.0, "duration": 2.0 }]
+                    }
+                ],
+                "audio_tracks": [
+                    {
+                        "name": "AutoAudio",
+                        "clips": [{ "media": "Zoom.wav", "at": 0.0, "in": 0.0, "out": 2.0 }]
+                    },
+                    {
+                        "index": 2,
+                        "name": "ExplicitA2",
+                        "clips": [{ "media": "Zoom.wav", "at": 0.0, "in": 0.0, "out": 2.0 }]
+                    }
+                ]
+            }]
+        }"#;
+        let spec: DraftSpec = serde_json::from_str(spec_json).expect("parse spec");
+        let opts = CompileOptions {
+            clamp: true,
+            ..Default::default()
+        };
+        let compiled = compile_draft(&spec, &manifest, Path::new("/media"), opts, None)
+            .expect("compile draft");
+        assert!(
+            !compiled
+                .report
+                .diagnostics
+                .iter()
+                .any(|d| d.severity == DiagnosticSeverity::Error),
+            "expected no errors, got: {:?}",
+            compiled.report.diagnostics
+        );
+        let proj = compiled.project;
+
+        // 1. Clamped negative source_in (-2s, dur 5s -> [0..3s] = 90 frames @ 30fps) must have timeline dur 90f, not 150f!
+        let spine_clip = &proj.sequences[0].video_tracks[0].clips[0];
+        assert_eq!(spine_clip.source_in_frame, 0);
+        assert_eq!(spine_clip.source_out_frame, 90);
+        assert_eq!(spine_clip.duration_frames(), 90);
+
+        // 2. Auto-assigned video & audio tracks must skip explicit index 2 -> V3 and A3 (no overlap/clobber!)
+        assert_eq!(proj.sequences[0].video_tracks.len(), 3);
+        assert_eq!(proj.sequences[0].video_tracks[1].index, 2);
+        assert_eq!(proj.sequences[0].video_tracks[1].name, "ExplicitV2");
+        assert_eq!(proj.sequences[0].video_tracks[2].index, 3);
+        assert_eq!(proj.sequences[0].video_tracks[2].name, "AutoOverlay");
+        assert_eq!(proj.sequences[0].audio_tracks.len(), 3);
+        assert_eq!(proj.sequences[0].audio_tracks[1].index, 2);
+        assert_eq!(proj.sequences[0].audio_tracks[1].name, "ExplicitA2");
+        assert_eq!(proj.sequences[0].audio_tracks[2].index, 3);
+        assert_eq!(proj.sequences[0].audio_tracks[2].name, "AutoAudio");
+
+        // 3. BWF WAV at 01:00:00.800 in 30fps project must resolve to 108_024 frames ("01:00:00:24"), matching ShotA!
+        let wav_asset = proj
+            .media_assets
+            .iter()
+            .find(|a| a.name == "Zoom.wav")
+            .expect("Zoom.wav asset");
+        assert_eq!(wav_asset.source_tc_frame, 108_024);
+        assert_eq!(wav_asset.source_tc_string, "01:00:00:24");
     }
 }

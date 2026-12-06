@@ -2321,72 +2321,76 @@ impl ParseContext {
             TrackKind::Video,
         );
 
-        let has_audio = !comp_seq.audio_tracks.is_empty();
-        let link_group_id = if has_audio {
+        let src_enable = node.attribute("srcEnable").unwrap_or("all");
+        let emit_video = src_enable != "audio";
+        let emit_audio = !comp_seq.audio_tracks.is_empty() && src_enable != "video";
+        let link_group_id = if emit_video && emit_audio {
             Some(self.alloc_id("fcp-link"))
         } else {
             None
         };
 
-        let mut comp_motion = adj.motion;
-        apply_fcp_spatial_conform(
-            &mut comp_motion,
-            adj.conform_mode,
-            comp_seq.width,
-            comp_seq.height,
-            tb.seq_width,
-            tb.seq_height,
-        );
-        let v_clip = Clip {
-            id: self.alloc_id("clip"),
-            name: clip_name.clone(),
-            media_id: comp_seq.id.clone(),
-            media_path: String::new(),
-            media_kind: MediaKind::Video,
-            source_kind: ClipSourceKind::CompoundClip,
-            solid_color: None,
-            active_angle: None,
-            start_frame,
-            end_frame,
-            source_in_frame: src_in_frame,
-            source_out_frame: src_out_frame,
-            source_in_ticks: None,
-            source_out_ticks: None,
-            source_fps: comp_seq.frame_rate,
-            source_width: comp_seq.width,
-            source_height: comp_seq.height,
-            speed_percent,
-            reversed,
-            speed_keyframes: speed_keyframes.clone(),
-            retime_interpolation: RetimeInterpolation::Default,
-            maintain_audio_pitch: None,
-            enabled,
-            audio_channel: 0,
-            audio_source_channels: Vec::new(),
-            link_group_id: link_group_id.clone(),
-            label_name: None,
-            label_preset_index: None,
-            motion: comp_motion,
-            opacity: adj.opacity,
-            opacity_keyframes: adj.opacity_keyframes,
-            blend_mode: adj.blend_mode,
-            volume_db: 0.0,
-            volume_keyframes: Vec::new(),
-            pan: 0.0,
-            pan_keyframes: Vec::new(),
-            pitch_semitones: 0.0,
-            fade_in_frames: adj.video_fade_in_frames,
-            fade_out_frames: adj.video_fade_out_frames,
-            fade_in_curve: None,
-            fade_out_curve: None,
-            lumetri_effects: adj.lumetri_effects,
-            effects: adj.effects,
-            markers: Vec::new(),
-            title_data: None,
-        };
-        tb.place_video_clip(lane.max(0) as usize, v_clip);
+        if emit_video {
+            let mut comp_motion = adj.motion;
+            apply_fcp_spatial_conform(
+                &mut comp_motion,
+                adj.conform_mode,
+                comp_seq.width,
+                comp_seq.height,
+                tb.seq_width,
+                tb.seq_height,
+            );
+            let v_clip = Clip {
+                id: self.alloc_id("clip"),
+                name: clip_name.clone(),
+                media_id: comp_seq.id.clone(),
+                media_path: String::new(),
+                media_kind: MediaKind::Video,
+                source_kind: ClipSourceKind::CompoundClip,
+                solid_color: None,
+                active_angle: None,
+                start_frame,
+                end_frame,
+                source_in_frame: src_in_frame,
+                source_out_frame: src_out_frame,
+                source_in_ticks: None,
+                source_out_ticks: None,
+                source_fps: comp_seq.frame_rate,
+                source_width: comp_seq.width,
+                source_height: comp_seq.height,
+                speed_percent,
+                reversed,
+                speed_keyframes: speed_keyframes.clone(),
+                retime_interpolation: RetimeInterpolation::Default,
+                maintain_audio_pitch: None,
+                enabled,
+                audio_channel: 0,
+                audio_source_channels: Vec::new(),
+                link_group_id: link_group_id.clone(),
+                label_name: None,
+                label_preset_index: None,
+                motion: comp_motion,
+                opacity: adj.opacity,
+                opacity_keyframes: adj.opacity_keyframes,
+                blend_mode: adj.blend_mode,
+                volume_db: 0.0,
+                volume_keyframes: Vec::new(),
+                pan: 0.0,
+                pan_keyframes: Vec::new(),
+                pitch_semitones: 0.0,
+                fade_in_frames: adj.video_fade_in_frames,
+                fade_out_frames: adj.video_fade_out_frames,
+                fade_in_curve: None,
+                fade_out_curve: None,
+                lumetri_effects: adj.lumetri_effects,
+                effects: adj.effects,
+                markers: Vec::new(),
+                title_data: None,
+            };
+            tb.place_video_clip(lane.max(0) as usize, v_clip);
+        }
 
-        if has_audio {
+        if emit_audio {
             let (vol_db, vol_kfs) =
                 slice_db_curve(adj.volume_db, &adj.volume_keyframes, dur_time.as_seconds());
             let a_clip = Clip {
@@ -2437,7 +2441,8 @@ impl ParseContext {
                 title_data: None,
             };
             let role = node.attribute("audioRole").or_else(|| node.attribute("role"));
-            tb.place_audio_clip(0, a_clip, 2, role);
+            let pref_a = if lane < 0 { ((-lane) - 1) as usize } else { 0 };
+            tb.place_audio_clip(pref_a, a_clip, 2, role);
         }
 
         self.collect_item_markers(node, timeline_offset, local_start, tb, markers);
@@ -2488,12 +2493,15 @@ impl ParseContext {
         // and remember the active video <mc-source> node so its DTD-compliant video adjustments/filters are parsed.
         let mut video_angle: Option<String> = None;
         let mut audio_angle: Option<String> = None;
+        let mut has_mc_sources = false;
+        let mut has_video_source = false;
         let mut has_audio_source = false;
         let mut video_mc_source: Option<Node<'_, '_>> = None;
         for src in node
             .children()
             .filter(|n| n.is_element() && n.has_tag_name("mc-source"))
         {
+            has_mc_sources = true;
             let aid = src.attribute("angleID").unwrap_or("");
             let resolved_angle = angle_names.get(aid).cloned().or_else(|| {
                 if !aid.is_empty() {
@@ -2504,6 +2512,7 @@ impl ParseContext {
             });
             match src.attribute("srcEnable").unwrap_or("all") {
                 "video" => {
+                    has_video_source = true;
                     video_angle = resolved_angle;
                     video_mc_source = Some(src);
                 }
@@ -2512,6 +2521,7 @@ impl ParseContext {
                     audio_angle = resolved_angle;
                 }
                 _ => {
+                    has_video_source = true;
                     video_angle = resolved_angle.clone();
                     audio_angle = resolved_angle;
                     has_audio_source = true;
@@ -2519,7 +2529,8 @@ impl ParseContext {
                 }
             }
         }
-        if video_angle.is_none() {
+        let emit_video = !has_mc_sources || has_video_source;
+        if emit_video && video_angle.is_none() {
             video_angle = mc_seq.video_tracks.first().map(|t| t.name.clone());
         }
 
@@ -2564,75 +2575,83 @@ impl ParseContext {
             if !src_adj.blend_mode.is_normal() {
                 adj.blend_mode = src_adj.blend_mode;
             }
+            if src_adj.video_fade_in_frames > 0 {
+                adj.video_fade_in_frames = src_adj.video_fade_in_frames;
+            }
+            if src_adj.video_fade_out_frames > 0 {
+                adj.video_fade_out_frames = src_adj.video_fade_out_frames;
+            }
             adj.lumetri_effects.extend(src_adj.lumetri_effects);
             adj.effects.extend(src_adj.effects);
         }
 
-        let mut mc_motion = adj.motion;
-        apply_fcp_spatial_conform(
-            &mut mc_motion,
-            adj.conform_mode,
-            mc_seq.width,
-            mc_seq.height,
-            tb.seq_width,
-            tb.seq_height,
-        );
-
         let emit_audio = has_audio_source && !mc_seq.audio_tracks.is_empty();
-        let link_group_id = if emit_audio {
+        let link_group_id = if emit_video && emit_audio {
             Some(self.alloc_id("fcp-link"))
         } else {
             None
         };
 
-        let v_clip = Clip {
-            id: self.alloc_id("clip"),
-            name: clip_name.clone(),
-            media_id: mc_seq.id.clone(),
-            media_path: String::new(),
-            media_kind: MediaKind::Video,
-            source_kind: ClipSourceKind::MulticamClip,
-            solid_color: None,
-            active_angle: video_angle,
-            start_frame,
-            end_frame,
-            source_in_frame: src_in_frame,
-            source_out_frame: src_out_frame,
-            source_in_ticks: None,
-            source_out_ticks: None,
-            source_fps: mc_seq.frame_rate,
-            source_width: mc_seq.width,
-            source_height: mc_seq.height,
-            speed_percent,
-            reversed,
-            speed_keyframes: speed_keyframes.clone(),
-            retime_interpolation: RetimeInterpolation::Default,
-            maintain_audio_pitch: None,
-            enabled,
-            audio_channel: 0,
-            audio_source_channels: Vec::new(),
-            link_group_id: link_group_id.clone(),
-            label_name: None,
-            label_preset_index: None,
-            motion: mc_motion,
-            opacity: adj.opacity,
-            opacity_keyframes: adj.opacity_keyframes,
-            blend_mode: adj.blend_mode,
-            volume_db: 0.0,
-            volume_keyframes: Vec::new(),
-            pan: 0.0,
-            pan_keyframes: Vec::new(),
-            pitch_semitones: 0.0,
-            fade_in_frames: adj.video_fade_in_frames,
-            fade_out_frames: adj.video_fade_out_frames,
-            fade_in_curve: None,
-            fade_out_curve: None,
-            lumetri_effects: adj.lumetri_effects,
-            effects: adj.effects,
-            markers: Vec::new(),
-            title_data: None,
-        };
-        tb.place_video_clip(lane.max(0) as usize, v_clip);
+        if emit_video {
+            let mut mc_motion = adj.motion;
+            apply_fcp_spatial_conform(
+                &mut mc_motion,
+                adj.conform_mode,
+                mc_seq.width,
+                mc_seq.height,
+                tb.seq_width,
+                tb.seq_height,
+            );
+
+            let v_clip = Clip {
+                id: self.alloc_id("clip"),
+                name: clip_name.clone(),
+                media_id: mc_seq.id.clone(),
+                media_path: String::new(),
+                media_kind: MediaKind::Video,
+                source_kind: ClipSourceKind::MulticamClip,
+                solid_color: None,
+                active_angle: video_angle,
+                start_frame,
+                end_frame,
+                source_in_frame: src_in_frame,
+                source_out_frame: src_out_frame,
+                source_in_ticks: None,
+                source_out_ticks: None,
+                source_fps: mc_seq.frame_rate,
+                source_width: mc_seq.width,
+                source_height: mc_seq.height,
+                speed_percent,
+                reversed,
+                speed_keyframes: speed_keyframes.clone(),
+                retime_interpolation: RetimeInterpolation::Default,
+                maintain_audio_pitch: None,
+                enabled,
+                audio_channel: 0,
+                audio_source_channels: Vec::new(),
+                link_group_id: link_group_id.clone(),
+                label_name: None,
+                label_preset_index: None,
+                motion: mc_motion,
+                opacity: adj.opacity,
+                opacity_keyframes: adj.opacity_keyframes,
+                blend_mode: adj.blend_mode,
+                volume_db: 0.0,
+                volume_keyframes: Vec::new(),
+                pan: 0.0,
+                pan_keyframes: Vec::new(),
+                pitch_semitones: 0.0,
+                fade_in_frames: adj.video_fade_in_frames,
+                fade_out_frames: adj.video_fade_out_frames,
+                fade_in_curve: None,
+                fade_out_curve: None,
+                lumetri_effects: adj.lumetri_effects,
+                effects: adj.effects,
+                markers: Vec::new(),
+                title_data: None,
+            };
+            tb.place_video_clip(lane.max(0) as usize, v_clip);
+        }
 
         if emit_audio {
             let (vol_db, vol_kfs) =
@@ -2685,7 +2704,8 @@ impl ParseContext {
                 title_data: None,
             };
             let role = node.attribute("audioRole").or_else(|| node.attribute("role"));
-            tb.place_audio_clip(0, a_clip, 2, role);
+            let pref_a = if lane < 0 { ((-lane) - 1) as usize } else { 0 };
+            tb.place_audio_clip(pref_a, a_clip, 2, role);
         }
 
         self.collect_item_markers(node, timeline_offset, local_start, tb, markers);
@@ -2762,6 +2782,8 @@ impl ParseContext {
                     opacity: adj.opacity,
                     opacity_keyframes: adj.opacity_keyframes,
                     blend_mode: adj.blend_mode,
+                    fade_in_frames: adj.video_fade_in_frames,
+                    fade_out_frames: adj.video_fade_out_frames,
                     lumetri_effects: adj.lumetri_effects,
                     effects: adj.effects,
                     ..Default::default()
@@ -2799,6 +2821,9 @@ impl ParseContext {
                     opacity: adj.opacity,
                     opacity_keyframes: adj.opacity_keyframes,
                     blend_mode: adj.blend_mode,
+                    fade_in_frames: adj.video_fade_in_frames,
+                    fade_out_frames: adj.video_fade_out_frames,
+                    lumetri_effects: adj.lumetri_effects,
                     effects: adj.effects,
                     title_data: Some(TitleData {
                         text: final_text,
@@ -3087,6 +3112,9 @@ impl ParseContext {
                     };
                 }
                 "adjust-transform" => {
+                    if child.attribute("enabled") == Some("0") {
+                        continue;
+                    }
                     if let Some(pos) = child.attribute("position") {
                         let vals = parse_f64_pair(pos);
                         if let Some((fx, fy)) = vals {
@@ -3228,6 +3256,9 @@ impl ParseContext {
                     }
                 }
                 "adjust-crop" => {
+                    if child.attribute("enabled") == Some("0") {
+                        continue;
+                    }
                     if let Some(trim) = child
                         .children()
                         .find(|n| n.is_element() && n.has_tag_name("trim-rect"))
@@ -3359,6 +3390,9 @@ impl ParseContext {
                     }
                 }
                 "adjust-blend" => {
+                    if child.attribute("enabled") == Some("0") {
+                        continue;
+                    }
                     if let Some(amt) = child
                         .attribute("amount")
                         .and_then(|s| s.parse::<f64>().ok())
@@ -3534,7 +3568,7 @@ impl ParseContext {
                         display_name: "Stabilization".to_string(),
                         category: EffectCategory::Stabilization,
                         media_kind: TrackKind::Video,
-                        enabled: true,
+                        enabled: child.attribute("enabled").map(|s| s != "0").unwrap_or(true),
                         is_intrinsic: false,
                         is_animated: false,
                         parameters: params,
@@ -3582,6 +3616,8 @@ impl ParseContext {
                     });
                 }
                 "filter-video-mask" => {
+                    let mask_fx_enabled =
+                        child.attribute("enabled").map(|s| s != "0").unwrap_or(true);
                     let mut mask_names = Vec::new();
                     let mut parsed_masks = Vec::new();
                     for mnode in child
@@ -3660,6 +3696,9 @@ impl ParseContext {
                             .map(|e| e.uid.clone())
                             .unwrap_or_default();
                         if super::color::is_fcp_color_effect_uid(&uid) {
+                            if !mask_fx_enabled {
+                                continue;
+                            }
                             let masks_for_grade = if is_dual_color_pair && fidx == 1 {
                                 super::color::invert_masks_for_outside_grade(&parsed_masks)
                             } else {
@@ -3675,6 +3714,7 @@ impl ParseContext {
                             continue;
                         }
                         let mut fx = self.parse_filter_node(inner, TrackKind::Video);
+                        fx.enabled &= mask_fx_enabled;
                         if !mask_names.is_empty() {
                             fx.parameters.push(EffectParameter {
                                 id: "mask".to_string(),

@@ -1151,11 +1151,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let resolved_root = media_root
                 .clone()
-                .or_else(|| patch_spec.media_root.as_deref().map(PathBuf::from))
+                .or_else(|| {
+                    patch_spec
+                        .media_root
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(PathBuf::from)
+                })
                 .or_else(|| {
                     loaded_manifest
                         .as_ref()
-                        .filter(|m| !m.media_root.is_empty())
+                        .filter(|m| !m.media_root.trim().is_empty())
                         .map(|m| PathBuf::from(&m.media_root))
                 })
                 .or_else(|| {
@@ -1489,9 +1495,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mf: MediaManifest = serde_json::from_str(&mf_text)?;
                 let root = media_root
                     .clone()
-                    .or_else(|| draft_spec.media_root.as_deref().map(PathBuf::from))
                     .or_else(|| {
-                        if !mf.media_root.is_empty() {
+                        draft_spec
+                            .media_root
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(PathBuf::from)
+                    })
+                    .or_else(|| {
+                        if !mf.media_root.trim().is_empty() {
                             Some(PathBuf::from(&mf.media_root))
                         } else {
                             None
@@ -1502,7 +1514,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 let root = media_root
                     .clone()
-                    .or_else(|| draft_spec.media_root.as_deref().map(PathBuf::from))
+                    .or_else(|| {
+                        draft_spec
+                            .media_root
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(PathBuf::from)
+                    })
                     .or_else(|| {
                         if spec.as_os_str() != "-" {
                             spec.parent()

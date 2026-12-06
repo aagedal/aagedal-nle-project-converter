@@ -1033,8 +1033,40 @@ fn dispatch_tool_call(
     }
 }
 
-fn str_arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
-    args.get(key).and_then(|v| v.as_str())
+fn str_arg<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(format!("'{key}' must be a string")),
+    }
+}
+
+fn string_array_arg(args: &Value, key: &str) -> Result<Option<Vec<String>>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for (idx, item) in arr.iter().enumerate() {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| format!("'{key}[{idx}]' must be a string"))?;
+                out.push(s.to_string());
+            }
+            Ok(Some(out))
+        }
+        Some(_) => Err(format!("'{key}' must be an array of strings")),
+    }
+}
+
+fn u64_arg(args: &Value, key: &str) -> Result<Option<u64>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| format!("'{key}' must be a non-negative integer")),
+        Some(_) => Err(format!("'{key}' must be a non-negative integer")),
+    }
 }
 
 fn version_arg(args: &Value, key: &str) -> Result<Option<String>, String> {
@@ -1056,8 +1088,12 @@ fn version_arg(args: &Value, key: &str) -> Result<Option<String>, String> {
     }
 }
 
-fn bool_arg(args: &Value, key: &str, default: bool) -> bool {
-    args.get(key).and_then(|v| v.as_bool()).unwrap_or(default)
+fn bool_arg(args: &Value, key: &str, default: bool) -> Result<bool, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(format!("'{key}' must be a boolean")),
+    }
 }
 
 fn parse_prober_mode(raw: Option<&str>) -> Result<ProberMode, String> {
@@ -1097,7 +1133,7 @@ fn load_draft_spec_and_manifest(
 ) -> Result<(DraftSpec, String, MediaManifest, PathBuf), String> {
     reject_untrusted_ffprobe_arg(args)?;
     let has_inline_spec = args.get("spec").is_some_and(|v| !v.is_null());
-    let spec_path_arg = str_arg(args, "spec_path");
+    let spec_path_arg = str_arg(args, "spec_path")?;
     if has_inline_spec && spec_path_arg.is_some() {
         return Err("Provide only one of 'spec' or 'spec_path', not both".into());
     }
@@ -1121,28 +1157,40 @@ fn load_draft_spec_and_manifest(
             return Err("Provide either 'spec' (inline DraftSpec object) or 'spec_path'".into());
         };
 
-    let media_root_override = match str_arg(args, "media_root") {
-        Some(r) => Some(config.validate_path(Path::new(r), false)?),
-        None => None,
+    let media_root_override = match str_arg(args, "media_root")? {
+        Some(r) if !r.trim().is_empty() => Some(config.validate_path(Path::new(r), false)?),
+        _ => None,
     };
-    let prober_mode = parse_prober_mode(str_arg(args, "prober"))?;
+    let prober_mode = parse_prober_mode(str_arg(args, "prober")?)?;
     let ffprobe_bin = config.ffprobe_bin.clone();
 
-    let (manifest, resolved_root) = if let Some(mf_path) = str_arg(args, "manifest_path") {
+    let (manifest, resolved_root) = if let Some(mf_path) = str_arg(args, "manifest_path")? {
         let mf_p = config.validate_path(Path::new(mf_path), false)?;
         let text = read_json_file_bounded(&mf_p, "manifest_path")?;
         let mf: MediaManifest =
             serde_json::from_str(&text).map_err(|e| format!("Invalid MediaManifest JSON: {e}"))?;
         let root = media_root_override
-            .or_else(|| draft_spec.media_root.as_deref().map(PathBuf::from))
-            .or_else(|| (!mf.media_root.is_empty()).then(|| PathBuf::from(&mf.media_root)))
+            .or_else(|| {
+                draft_spec
+                    .media_root
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from)
+            })
+            .or_else(|| (!mf.media_root.trim().is_empty()).then(|| PathBuf::from(&mf.media_root)))
             .unwrap_or_else(|| PathBuf::from("."));
         let root = config.validate_path(&root, false)?;
         validate_manifest_paths(&mf, &root, config)?;
         (mf, root)
     } else {
         let root = media_root_override
-            .or_else(|| draft_spec.media_root.as_deref().map(PathBuf::from))
+            .or_else(|| {
+                draft_spec
+                    .media_root
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from)
+            })
             .or(spec_parent)
             .unwrap_or_else(|| PathBuf::from("."));
         let root = config.validate_path(&root, false)?;
@@ -1159,32 +1207,29 @@ fn load_draft_spec_and_manifest(
 
 fn tool_scan_media_folder(args: &Value, config: &McpServerConfig) -> Result<Value, String> {
     reject_untrusted_ffprobe_arg(args)?;
-    let dir = str_arg(args, "dir").ok_or("Missing required argument 'dir'")?;
+    let dir = str_arg(args, "dir")?.ok_or("Missing required argument 'dir'")?;
     let dir_path = config.validate_path(Path::new(dir), false)?;
-    let prober_mode = parse_prober_mode(str_arg(args, "prober"))?;
+    let prober_mode = parse_prober_mode(str_arg(args, "prober")?)?;
     let prober =
         FallbackProber::new(config.ffprobe_bin.clone(), prober_mode).map_err(|e| e.to_string())?;
 
-    let extensions = args.get("extensions").and_then(|v| v.as_array()).map(|arr| {
-        arr.iter()
-            .filter_map(|e| e.as_str())
+    let extensions = string_array_arg(args, "extensions")?.map(|arr| {
+        arr.into_iter()
             .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
             .filter(|s| !s.is_empty())
             .collect::<BTreeSet<String>>()
     });
-    let threads = args
-        .get("threads")
-        .and_then(|v| v.as_u64())
+    let threads = u64_arg(args, "threads")?
         .map(|n| (n.min(MAX_SCAN_THREADS as u64) as usize).clamp(1, MAX_SCAN_THREADS))
         .unwrap_or(8);
     let opts = ScanOptions {
-        recursive: bool_arg(args, "recursive", true),
-        include_hidden: bool_arg(args, "include_hidden", false),
+        recursive: bool_arg(args, "recursive", true)?,
+        include_hidden: bool_arg(args, "include_hidden", false)?,
         extensions,
         max_threads: threads,
     };
 
-    let out_path = match str_arg(args, "output_path") {
+    let out_path = match str_arg(args, "output_path")? {
         Some(p) => Some(config.validate_path(Path::new(p), true)?),
         None => None,
     };
@@ -1205,17 +1250,17 @@ fn tool_scan_media_folder(args: &Value, config: &McpServerConfig) -> Result<Valu
 
 fn tool_init_draft(args: &Value, config: &McpServerConfig) -> Result<Value, String> {
     reject_untrusted_ffprobe_arg(args)?;
-    let out_path = match str_arg(args, "output_path") {
+    let out_path = match str_arg(args, "output_path")? {
         Some(p) => Some(config.validate_path(Path::new(p), true)?),
         None => None,
     };
 
-    let manifest = if let Some(mf_path) = str_arg(args, "manifest_path") {
+    let manifest = if let Some(mf_path) = str_arg(args, "manifest_path")? {
         let mf_p = config.validate_path(Path::new(mf_path), false)?;
         let text = read_json_file_bounded(&mf_p, "manifest_path")?;
         let mut mf: MediaManifest =
             serde_json::from_str(&text).map_err(|e| format!("Invalid MediaManifest JSON: {e}"))?;
-        let check_root = if let Some(dir) = str_arg(args, "dir") {
+        let check_root = if let Some(dir) = str_arg(args, "dir")? {
             let p = config.validate_path(Path::new(dir), false)?;
             let canon = std::fs::canonicalize(&p).unwrap_or(p);
             mf.media_root = canon.to_string_lossy().into_owned();
@@ -1231,35 +1276,35 @@ fn tool_init_draft(args: &Value, config: &McpServerConfig) -> Result<Value, Stri
         validate_manifest_paths(&mf, &check_root, config)?;
         mf
     } else {
-        let dir = str_arg(args, "dir")
+        let dir = str_arg(args, "dir")?
             .ok_or("Provide either 'dir' (folder to scan) or 'manifest_path'")?;
         let dir_path = config.validate_path(Path::new(dir), false)?;
-        let prober_mode = parse_prober_mode(str_arg(args, "prober"))?;
+        let prober_mode = parse_prober_mode(str_arg(args, "prober")?)?;
         let prober = FallbackProber::new(config.ffprobe_bin.clone(), prober_mode)
             .map_err(|e| e.to_string())?;
         scan_media_folder(&dir_path, &prober, &ScanOptions::default())
             .map_err(|e| e.to_string())?
     };
 
-    let sort = match str_arg(args, "sort").unwrap_or("path") {
+    let sort = match str_arg(args, "sort")?.unwrap_or("path") {
         "path" => InitSortOrder::Path,
         "timecode" => InitSortOrder::Timecode,
         other => return Err(format!("Invalid sort '{other}'; expected 'path' or 'timecode'")),
     };
 
     let opts = InitDraftOptions {
-        project_name: str_arg(args, "project_name").map(str::to_string),
-        sequence_name: str_arg(args, "sequence_name")
+        project_name: str_arg(args, "project_name")?.map(str::to_string),
+        sequence_name: str_arg(args, "sequence_name")?
             .unwrap_or("01_Stringout")
             .to_string(),
-        start_tc: str_arg(args, "start_tc")
+        start_tc: str_arg(args, "start_tc")?
             .unwrap_or("01:00:00:00")
             .to_string(),
         sort,
-        group_multicams: bool_arg(args, "group_multicams", true),
-        include_stills: bool_arg(args, "include_stills", false),
-        include_audio_only: bool_arg(args, "include_audio", false),
-        include_subtitles: bool_arg(args, "include_subtitles", true),
+        group_multicams: bool_arg(args, "group_multicams", true)?,
+        include_stills: bool_arg(args, "include_stills", false)?,
+        include_audio_only: bool_arg(args, "include_audio", false)?,
+        include_subtitles: bool_arg(args, "include_subtitles", true)?,
         ..Default::default()
     };
 
@@ -1279,9 +1324,9 @@ fn tool_init_draft(args: &Value, config: &McpServerConfig) -> Result<Value, Stri
 
 fn tool_validate_draft(args: &Value, config: &McpServerConfig) -> Result<Value, String> {
     let (draft_spec, _, manifest, resolved_root) = load_draft_spec_and_manifest(args, config)?;
-    let clamp = bool_arg(args, "clamp", false);
-    let strict = bool_arg(args, "strict", false);
-    let project_name = str_arg(args, "project_name");
+    let clamp = bool_arg(args, "clamp", false)?;
+    let strict = bool_arg(args, "strict", false)?;
+    let project_name = str_arg(args, "project_name")?;
 
     let compiled = compile_draft(
         &draft_spec,
@@ -1305,7 +1350,7 @@ fn tool_validate_draft(args: &Value, config: &McpServerConfig) -> Result<Value, 
 }
 
 fn tool_assemble_draft(args: &Value, config: &McpServerConfig) -> Result<Value, String> {
-    let out_str = str_arg(args, "output_path").ok_or("Missing required argument 'output_path'")?;
+    let out_str = str_arg(args, "output_path")?.ok_or("Missing required argument 'output_path'")?;
     let out_path = config.validate_path(Path::new(out_str), true)?;
     let out_ext = out_path.extension().and_then(|s| s.to_str()).unwrap_or("");
     let target_fmt = writable_format_from_ext(out_ext).ok_or_else(|| {
@@ -1316,9 +1361,9 @@ fn tool_assemble_draft(args: &Value, config: &McpServerConfig) -> Result<Value, 
 
     let (draft_spec, spec_text, manifest, resolved_root) =
         load_draft_spec_and_manifest(args, config)?;
-    let clamp = bool_arg(args, "clamp", false);
-    let strict = bool_arg(args, "strict", false);
-    let project_name = str_arg(args, "project_name").map(str::to_string);
+    let clamp = bool_arg(args, "clamp", false)?;
+    let strict = bool_arg(args, "strict", false)?;
+    let project_name = str_arg(args, "project_name")?.map(str::to_string);
 
     let mut compiled = compile_draft(
         &draft_spec,
@@ -1343,7 +1388,7 @@ fn tool_assemble_draft(args: &Value, config: &McpServerConfig) -> Result<Value, 
     }
 
     let mut pre_messages = Vec::new();
-    if bool_arg(args, "flatten_nested", false) {
+    if bool_arg(args, "flatten_nested", false)? {
         let flat = flatten_nested_and_multicam_clips(&mut compiled.project);
         pre_messages.extend(flat.messages);
     }
@@ -1365,11 +1410,11 @@ fn tool_assemble_draft(args: &Value, config: &McpServerConfig) -> Result<Value, 
         target_format: target_fmt,
         project_name,
         selected_sequence_ids: Vec::new(),
-        include_bins: bool_arg(args, "include_bins", true),
-        include_unused_media: bool_arg(args, "include_unused_media", true)
+        include_bins: bool_arg(args, "include_bins", true)?,
+        include_unused_media: bool_arg(args, "include_unused_media", true)?
             && draft_spec.include_unused_media,
-        include_markers: bool_arg(args, "include_markers", true),
-        include_clip_colors: bool_arg(args, "include_clip_colors", true),
+        include_markers: bool_arg(args, "include_markers", true)?,
+        include_clip_colors: bool_arg(args, "include_clip_colors", true)?,
         include_lumetri_grades: true,
         inject_effect_review_markers: false,
         flatten_nested_and_multicam: false,
@@ -1422,7 +1467,7 @@ fn tool_assemble_draft(args: &Value, config: &McpServerConfig) -> Result<Value, 
 }
 
 fn tool_inspect_project(args: &Value, config: &McpServerConfig) -> Result<Value, String> {
-    let path_str = str_arg(args, "path").ok_or("Missing required argument 'path'")?;
+    let path_str = str_arg(args, "path")?.ok_or("Missing required argument 'path'")?;
     let path = config.validate_path(Path::new(path_str), false)?;
     let project = load_any_project(&path)?;
     let inspection = if config.allowed_roots.is_empty() {
@@ -1433,21 +1478,13 @@ fn tool_inspect_project(args: &Value, config: &McpServerConfig) -> Result<Value,
         })
     };
 
-    let target_fmt = match str_arg(args, "target") {
+    let target_fmt = match str_arg(args, "target")? {
         Some(t) => writable_format_from_ext(t)
             .ok_or_else(|| format!("Unsupported target format '{t}'"))?,
         None => default_target_for_source(project.source_format),
     };
 
-    let seq_selectors: Vec<String> = args
-        .get("sequences")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|s| s.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
+    let seq_selectors = string_array_arg(args, "sequences")?.unwrap_or_default();
     let selected_ids = resolve_selected_sequences(&project, &seq_selectors)?;
     let plan = analyze_project_effects(&project, &selected_ids, target_fmt);
 
@@ -1457,7 +1494,7 @@ fn tool_inspect_project(args: &Value, config: &McpServerConfig) -> Result<Value,
         "effect_plan": plan
     });
 
-    if bool_arg(args, "timeline", false) {
+    if bool_arg(args, "timeline", false)? {
         let timelines = TimelineInspection::from_project(&project, &selected_ids);
         payload["timelines"] = serde_json::to_value(timelines).map_err(|e| e.to_string())?;
     }
@@ -1466,8 +1503,9 @@ fn tool_inspect_project(args: &Value, config: &McpServerConfig) -> Result<Value,
 }
 
 fn tool_convert_project(args: &Value, config: &McpServerConfig) -> Result<Value, String> {
-    let input_str = str_arg(args, "input_path").ok_or("Missing required argument 'input_path'")?;
-    let output_str = str_arg(args, "output_path").ok_or("Missing required argument 'output_path'")?;
+    let input_str = str_arg(args, "input_path")?.ok_or("Missing required argument 'input_path'")?;
+    let output_str =
+        str_arg(args, "output_path")?.ok_or("Missing required argument 'output_path'")?;
     let input_path = config.validate_path(Path::new(input_str), false)?;
     let output_path = config.validate_path(Path::new(output_str), true)?;
     if paths_refer_to_same_file(&input_path, &output_path) {
@@ -1488,15 +1526,7 @@ fn tool_convert_project(args: &Value, config: &McpServerConfig) -> Result<Value,
 
     let project = load_any_project(&input_path)?;
 
-    let seq_selectors: Vec<String> = args
-        .get("sequences")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|s| s.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
+    let seq_selectors = string_array_arg(args, "sequences")?.unwrap_or_default();
     let selected_ids = resolve_selected_sequences(&project, &seq_selectors)?;
 
     let mut relink_rules = Vec::new();
@@ -1538,7 +1568,8 @@ fn tool_convert_project(args: &Value, config: &McpServerConfig) -> Result<Value,
         }
     }
 
-    let effect_policy = EffectPolicy::parse(str_arg(args, "effect_policy").unwrap_or("recommended"))?;
+    let effect_policy =
+        EffectPolicy::parse(str_arg(args, "effect_policy")?.unwrap_or("recommended"))?;
     let premiere_target_version = match version_arg(args, "premiere_version")? {
         Some(spec) => {
             if target_fmt != NleFormat::PremierePro {
@@ -1554,15 +1585,15 @@ fn tool_convert_project(args: &Value, config: &McpServerConfig) -> Result<Value,
 
     let options = ConversionOptions {
         target_format: target_fmt,
-        project_name: str_arg(args, "project_name").map(str::to_string),
+        project_name: str_arg(args, "project_name")?.map(str::to_string),
         selected_sequence_ids: selected_ids,
-        include_bins: bool_arg(args, "include_bins", true),
-        include_unused_media: bool_arg(args, "include_unused_media", true),
-        include_markers: bool_arg(args, "include_markers", true),
-        include_clip_colors: bool_arg(args, "include_clip_colors", true),
-        include_lumetri_grades: bool_arg(args, "include_grades", true),
-        inject_effect_review_markers: bool_arg(args, "inject_fx_markers", true),
-        flatten_nested_and_multicam: bool_arg(args, "flatten_nested", false),
+        include_bins: bool_arg(args, "include_bins", true)?,
+        include_unused_media: bool_arg(args, "include_unused_media", true)?,
+        include_markers: bool_arg(args, "include_markers", true)?,
+        include_clip_colors: bool_arg(args, "include_clip_colors", true)?,
+        include_lumetri_grades: bool_arg(args, "include_grades", true)?,
+        inject_effect_review_markers: bool_arg(args, "inject_fx_markers", true)?,
+        flatten_nested_and_multicam: bool_arg(args, "flatten_nested", false)?,
         relink_rules,
         premiere_target_version,
     };
@@ -1587,7 +1618,7 @@ fn tool_downgrade_premiere_project(
     args: &Value,
     config: &McpServerConfig,
 ) -> Result<Value, String> {
-    let input_str = str_arg(args, "input_path").ok_or("Missing required argument 'input_path'")?;
+    let input_str = str_arg(args, "input_path")?.ok_or("Missing required argument 'input_path'")?;
     let input_path = config.validate_path(Path::new(input_str), false)?;
     let target_spec = match version_arg(args, "target_version")? {
         Some(spec) => Some(spec),
@@ -1597,13 +1628,13 @@ fn tool_downgrade_premiere_project(
         Some(spec) => Some(nle_pipeline::resolve_premiere_release(&spec)?),
         None => None,
     };
-    if bool_arg(args, "dry_run", false) {
+    if bool_arg(args, "dry_run", false)? {
         let preview = nle_pipeline::preview_premiere_downgrade_path(&input_path, target_version)?;
         return serde_json::to_value(preview).map_err(|e| e.to_string());
     }
-    let overwrite = bool_arg(args, "overwrite", false);
+    let overwrite = bool_arg(args, "overwrite", false)?;
 
-    let output_path = if let Some(out_str) = str_arg(args, "output_path") {
+    let output_path = if let Some(out_str) = str_arg(args, "output_path")? {
         config.validate_path(Path::new(out_str), true)?
     } else {
         let info = nle_pipeline::inspect_premiere_version(&input_path)
@@ -1641,17 +1672,17 @@ fn tool_downgrade_premiere_project(
 
 fn tool_patch_project(args: &Value, config: &McpServerConfig) -> Result<Value, String> {
     reject_untrusted_ffprobe_arg(args)?;
-    let input_str = str_arg(args, "input_path").ok_or("Missing required argument 'input_path'")?;
+    let input_str = str_arg(args, "input_path")?.ok_or("Missing required argument 'input_path'")?;
     let input_path = config.validate_path(Path::new(input_str), false)?;
-    let validate_only = bool_arg(args, "validate_only", false);
-    let output_path = match str_arg(args, "output_path") {
+    let validate_only = bool_arg(args, "validate_only", false)?;
+    let output_path = match str_arg(args, "output_path")? {
         Some(p) => Some(config.validate_path(Path::new(p), true)?),
         None => None,
     };
     if !validate_only && output_path.is_none() {
         return Err("Missing required 'output_path' (or set validate_only=true)".into());
     }
-    let in_place = bool_arg(args, "in_place", false);
+    let in_place = bool_arg(args, "in_place", false)?;
     if !validate_only
         && !in_place
         && let Some(out) = &output_path
@@ -1674,7 +1705,7 @@ fn tool_patch_project(args: &Value, config: &McpServerConfig) -> Result<Value, S
     };
 
     let has_inline_patch = args.get("patch").is_some_and(|v| !v.is_null());
-    let patch_path_arg = str_arg(args, "patch_path");
+    let patch_path_arg = str_arg(args, "patch_path")?;
     if has_inline_patch && patch_path_arg.is_some() {
         return Err("Provide only one of 'patch' or 'patch_path', not both".into());
     }
@@ -1707,7 +1738,7 @@ fn tool_patch_project(args: &Value, config: &McpServerConfig) -> Result<Value, S
             (load_any_project(&input_path)?, BTreeMap::new(), Vec::new())
         };
 
-    let loaded_manifest = if let Some(mf_path) = str_arg(args, "manifest_path") {
+    let loaded_manifest = if let Some(mf_path) = str_arg(args, "manifest_path")? {
         let mf_p = config.validate_path(Path::new(mf_path), false)?;
         let text = read_json_file_bounded(&mf_p, "manifest_path")?;
         Some(
@@ -1718,13 +1749,20 @@ fn tool_patch_project(args: &Value, config: &McpServerConfig) -> Result<Value, S
         None
     };
 
-    let resolved_root = str_arg(args, "media_root")
+    let resolved_root = str_arg(args, "media_root")?
+        .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
-        .or_else(|| patch_spec.media_root.as_deref().map(PathBuf::from))
+        .or_else(|| {
+            patch_spec
+                .media_root
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+        })
         .or_else(|| {
             loaded_manifest
                 .as_ref()
-                .filter(|m| !m.media_root.is_empty())
+                .filter(|m| !m.media_root.trim().is_empty())
                 .map(|m| PathBuf::from(&m.media_root))
         })
         .or_else(|| {
@@ -1750,14 +1788,14 @@ fn tool_patch_project(args: &Value, config: &McpServerConfig) -> Result<Value, S
     }
     validate_patch_spec_paths(&patch_spec, path_check_root, config)?;
 
-    let prober_mode = parse_prober_mode(str_arg(args, "prober"))?;
+    let prober_mode = parse_prober_mode(str_arg(args, "prober")?)?;
     let ffprobe_bin = config.ffprobe_bin.clone();
     let prober_impl = FallbackProber::new(ffprobe_bin, prober_mode).map_err(|e| e.to_string())?;
     let prober_ref: Option<&dyn nle_draft::MediaProber> =
         Some(&prober_impl as &dyn nle_draft::MediaProber);
 
-    let clamp = bool_arg(args, "clamp", false);
-    let strict = bool_arg(args, "strict", false);
+    let clamp = bool_arg(args, "clamp", false)?;
+    let strict = bool_arg(args, "strict", false)?;
     let patch_report = apply_patch_to_project(
         &mut project,
         &patch_spec,
@@ -1830,7 +1868,7 @@ fn tool_patch_project(args: &Value, config: &McpServerConfig) -> Result<Value, S
 }
 
 fn tool_get_schema(args: &Value) -> Result<Value, String> {
-    match str_arg(args, "kind").unwrap_or("draft") {
+    match str_arg(args, "kind")?.unwrap_or("draft") {
         "draft" => Ok(draft_spec_json_schema()),
         "manifest" => Ok(media_manifest_json_schema()),
         "nleproject" => Ok(nle_interchange::nleproject_json_schema()),
@@ -2441,5 +2479,44 @@ mod tests {
         let mut truncated = io::Cursor::new(b"Content-Length: 16000000\r\n\r\n{\"a\":1}".to_vec());
         let err_eof = read_mcp_message(&mut truncated).unwrap_err();
         assert_eq!(err_eof.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn mcp_rejects_wrong_typed_boolean_and_array_tool_arguments() {
+        // String "true" for boolean safety flag must error instead of silently coercing to false
+        let bad_bool = handle_jsonrpc_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "downgrade_premiere_project",
+                "arguments": {
+                    "input_path": "/nonexistent.prproj",
+                    "dry_run": "true"
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(bad_bool["result"]["isError"], true);
+        let msg = bad_bool["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            msg.contains("dry_run") || msg.contains("boolean") || msg.contains("does not exist"),
+            "unexpected error text: {msg}"
+        );
+
+        let args = json!({
+            "dry_run": "true",
+            "sequences": "Main",
+            "threads": "4"
+        });
+        assert!(bool_arg(&args, "dry_run", false).is_err());
+        assert!(string_array_arg(&args, "sequences").is_err());
+        assert!(u64_arg(&args, "threads").is_err());
+        assert!(!bool_arg(&json!({}), "dry_run", false).unwrap());
+        assert_eq!(
+            string_array_arg(&json!({"sequences": ["A", "B"]}), "sequences").unwrap(),
+            Some(vec!["A".to_string(), "B".to_string()])
+        );
+        assert!(string_array_arg(&json!({"sequences": [123]}), "sequences").is_err());
     }
 }

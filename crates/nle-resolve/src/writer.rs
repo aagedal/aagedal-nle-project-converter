@@ -19,17 +19,17 @@ use crate::state::{
 };
 use crate::timemap::{
     STILL_SOURCE_IN, build_freeze_timemap, build_media_timemap, build_speed_ramp_timemap,
-    build_still_timemap, retimed_source_in,
+    build_still_timemap, retimed_source_in_with_ticks,
 };
 use crate::titles::{
     encode_adjustment_clip_fields_blob, encode_fusion_text_plus_composition,
     encode_fusion_title_fields_blob, encode_rich_title_filter_bytes, encode_subtitle_fields_blob,
 };
 use nle_core::{
-    AlphaMode, Clip, ClipSourceKind, ConversionMessage, ConversionOptions, ConversionReport,
-    DataLevels, MediaKind, NleError, NleFormat, NleResult, Project, ProjectWriter,
-    RetimeInterpolation, Sequence, SequenceKind, Severity, SubtitleTrack, TitleData, TitleKind,
-    collect_target_sequences, flatten_nested_and_multicam_clips, xml_escape,
+    ADOBE_TICKS_PER_SECOND, AlphaMode, Clip, ClipSourceKind, ConversionMessage, ConversionOptions,
+    ConversionReport, DataLevels, MediaKind, NleError, NleFormat, NleResult, Project,
+    ProjectWriter, RetimeInterpolation, Sequence, SequenceKind, Severity, SubtitleTrack, TitleData,
+    TitleKind, collect_target_sequences, flatten_nested_and_multicam_clips, xml_escape,
 };
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -853,9 +853,11 @@ pub fn write_drp_file(
                     // MediaTimemapBA starting at x = 0.0, so <In> must be 0 to avoid double-offset.
                     "0".to_string()
                 } else {
-                    retimed_source_in(
+                    retimed_source_in_with_ticks(
                         clip.source_in_frame,
                         clip.source_out_frame,
+                        clip.source_in_ticks,
+                        clip.source_out_ticks,
                         asset_dur,
                         src_fps,
                         seq_fps,
@@ -891,7 +893,11 @@ pub fn write_drp_file(
                 } else if let Some(ramp) = ramp_timemap {
                     ramp
                 } else if is_freeze {
-                    let hold_sec = clip.source_in_frame.max(0) as f64 / src_fps.max(1.0);
+                    let hold_sec = clip
+                        .source_in_ticks
+                        .filter(|&t| t >= 0)
+                        .map(|t| t as f64 / ADOBE_TICKS_PER_SECOND as f64)
+                        .unwrap_or_else(|| clip.source_in_frame.max(0) as f64 / src_fps.max(1.0));
                     build_freeze_timemap(hold_sec)
                 } else {
                     build_media_timemap(asset_dur, src_fps, signed_speed, false)
@@ -1277,9 +1283,11 @@ pub fn write_drp_file(
                 let source_in = if is_freeze || ramp_timemap.is_some() {
                     "0".to_string()
                 } else {
-                    retimed_source_in(
+                    retimed_source_in_with_ticks(
                         clip.source_in_frame,
                         clip.source_out_frame,
+                        clip.source_in_ticks,
+                        clip.source_out_ticks,
                         asset_dur,
                         src_fps,
                         seq_fps,
@@ -1312,7 +1320,11 @@ pub fn write_drp_file(
                 let timemap = if let Some(ramp) = ramp_timemap {
                     ramp
                 } else if is_freeze {
-                    let hold_sec = clip.source_in_frame.max(0) as f64 / src_fps.max(1.0);
+                    let hold_sec = clip
+                        .source_in_ticks
+                        .filter(|&t| t >= 0)
+                        .map(|t| t as f64 / ADOBE_TICKS_PER_SECOND as f64)
+                        .unwrap_or_else(|| clip.source_in_frame.max(0) as f64 / src_fps.max(1.0));
                     build_freeze_timemap(hold_sec)
                 } else {
                     build_media_timemap(asset_dur, src_fps, signed_speed, true)

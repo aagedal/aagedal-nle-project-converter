@@ -853,8 +853,7 @@ impl<'a> PrprojBuilder<'a> {
         let w = if asset.width > 0 { asset.width } else { 1920 };
         let h = if asset.height > 0 { asset.height } else { 1080 };
 
-        let video_stream_id = if is_video {
-            let vs_id = self.alloc_id();
+        let video_stream_body = if is_video {
             let effective_rot = asset
                 .rotation_deg
                 .or_else(|| nle_core::probe_mov_mp4_rotation(&asset.path));
@@ -880,29 +879,47 @@ impl<'a> PrprojBuilder<'a> {
             let par_xml = if let Some(par) = asset.pixel_aspect_ratio {
                 if par.is_finite() && par > 0.0 && (par - 1.0).abs() > 1e-4 {
                     let par_rat = format_premiere_par(par);
-                    format!("\t\t<OriginalPAR>{par_rat}</OriginalPAR>\n")
+                    if is_native_hd_anamorphic_par(coded_w, coded_h, par) {
+                        format!("\t\t<OriginalPAR>{par_rat}</OriginalPAR>\n")
+                    } else {
+                        // Premiere Pro re-reads <OriginalPAR> from the media container header on open,
+                        // so non-HD-native PARs (e.g. SD PAL 720x576 overridden from 4:3 to 16:9 1024,702)
+                        // must emit Interpret Footage <IsPAROverridden> + <OverriddenPAR> to stick.
+                        format!(
+                            "\t\t<OverriddenPAR>{par_rat}</OverriddenPAR>\n\
+                             \t\t<OriginalPAR>{par_rat}</OriginalPAR>\n\
+                             \t\t<IsPAROverridden>true</IsPAROverridden>\n"
+                        )
+                    }
                 } else {
                     String::new()
                 }
             } else {
                 String::new()
             };
-            self.push(format!(
-                "\t<VideoStream ObjectID=\"{vs_id}\" ClassID=\"a36e4719-3ec6-4a0c-ab11-8b4aab377aa5\" Version=\"23\">\n\
-                 \t\t<Duration>{dur_ticks}</Duration>\n\
+            Some(format!(
+                "\t\t<Duration>{dur_ticks}</Duration>\n\
                  \t\t<IgnoreAlpha>{ignore_alpha_str}</IgnoreAlpha>\n\
                  {par_xml}\
                  \t\t<FieldTypeIsUncertain>true</FieldTypeIsUncertain>\n\
                  \t\t<OriginalImageOrientationType>{orientation_type}</OriginalImageOrientationType>\n\
                  \t\t<FrameRate>{frame_ticks}</FrameRate>\n\
                  \t\t<FrameRect>0,0,{coded_w},{coded_h}</FrameRect>\n\
-                 \t\t<AlphaType>{alpha_type_num}</AlphaType>\n\
-                 \t</VideoStream>"
-            ));
-            Some(vs_id)
+                 \t\t<AlphaType>{alpha_type_num}</AlphaType>\n"
+            ))
         } else {
             None
         };
+
+        let video_stream_id = video_stream_body.as_ref().map(|body| {
+            let vs_id = self.alloc_id();
+            self.push(format!(
+                "\t<VideoStream ObjectID=\"{vs_id}\" ClassID=\"a36e4719-3ec6-4a0c-ab11-8b4aab377aa5\" Version=\"23\">\n\
+                 {body}\
+                 \t</VideoStream>"
+            ));
+            vs_id
+        });
 
         let audio_stream_id = if has_audio {
             let as_id = self.alloc_id();
@@ -917,6 +934,20 @@ impl<'a> PrprojBuilder<'a> {
         } else {
             None
         };
+
+        let linked_proxy_path = asset
+            .proxy_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty() && *p != asset.path);
+        // When a local proxy exists on disk while the full-res path does not (e.g. unmounted
+        // NAS/SMB share), mark the full-res <Media> intentionally
+        // offline (<OfflineReason>1</OfflineReason>, omitting <FilePath> while preserving
+        // <ActualMediaFilePath>) so Premiere opens immediately onto the attached proxy without
+        // stalling on Locate Media probes.
+        let full_res_offline_with_proxy = linked_proxy_path.is_some_and(|ppath| {
+            !asset.path.is_empty() && !Path::new(&asset.path).exists() && Path::new(ppath).exists()
+        });
 
         let escaped_path = xml_escape(&asset.path);
         let display_name = if asset.name.is_empty() {
@@ -940,14 +971,18 @@ impl<'a> PrprojBuilder<'a> {
         if let Some(vs_id) = video_stream_id {
             media_xml.push_str(&format!("\t\t<VideoStream ObjectRef=\"{vs_id}\" />\n"));
         }
+        media_xml.push_str(&format!("\t\t<FileKey>{}</FileKey>\n", Uuid::new_v4()));
+        if full_res_offline_with_proxy {
+            media_xml.push_str("\t\t<OfflineReason>1</OfflineReason>\n");
+        }
         media_xml.push_str(&format!(
-            "\t\t<FileKey>{}</FileKey>\n\
-             \t\t<ConformedAudioRate>{sample_ticks}</ConformedAudioRate>\n\
-             \t\t<ActualMediaFilePath>{escaped_path}</ActualMediaFilePath>\n\
-             \t\t<FilePath>{escaped_path}</FilePath>\n\
-             \t\t<Title>{escaped_name}</Title>\n",
-            Uuid::new_v4()
+            "\t\t<ConformedAudioRate>{sample_ticks}</ConformedAudioRate>\n\
+             \t\t<ActualMediaFilePath>{escaped_path}</ActualMediaFilePath>\n"
         ));
+        if !full_res_offline_with_proxy {
+            media_xml.push_str(&format!("\t\t<FilePath>{escaped_path}</FilePath>\n"));
+        }
+        media_xml.push_str(&format!("\t\t<Title>{escaped_name}</Title>\n"));
         if start_tc_ticks > 0 {
             media_xml.push_str(&format!(
                 "\t\t<AlternateStart>{start_tc_ticks}</AlternateStart>\n\
@@ -957,13 +992,87 @@ impl<'a> PrprojBuilder<'a> {
         media_xml.push_str("\t</Media>");
         self.push(media_xml);
 
+        // Optional attached proxy <Media> (<IsProxy>true</IsProxy>) referenced by
+        // <VideoMediaSource><Content><ProxyMedia> and <AudioMediaSource><Content><AudioProxies>.
+        let proxy_media_uid = if let Some(proxy_path) = linked_proxy_path {
+            let p_uid = Uuid::new_v4().to_string();
+            let p_vs_id = video_stream_body.as_ref().map(|body| {
+                let vs_id = self.alloc_id();
+                self.push(format!(
+                    "\t<VideoStream ObjectID=\"{vs_id}\" ClassID=\"a36e4719-3ec6-4a0c-ab11-8b4aab377aa5\" Version=\"23\">\n\
+                     {body}\
+                     \t</VideoStream>"
+                ));
+                vs_id
+            });
+            let p_as_id = if has_audio {
+                let as_id = self.alloc_id();
+                self.push(format!(
+                    "\t<AudioStream ObjectID=\"{as_id}\" ClassID=\"0b5cf52f-2b85-4863-890b-8844b64ecfe9\" Version=\"8\">\n\
+                     \t\t<AudioChannelLayout>{audio_layout}</AudioChannelLayout>\n\
+                     \t\t<Duration>{dur_ticks}</Duration>\n\
+                     \t\t<FrameRate>{sample_ticks}</FrameRate>\n\
+                     \t</AudioStream>"
+                ));
+                Some(as_id)
+            } else {
+                None
+            };
+            let escaped_proxy_path = xml_escape(proxy_path);
+            let proxy_norm = proxy_path.replace('\\', "/");
+            let proxy_title = Path::new(&proxy_norm)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&display_name);
+            let escaped_proxy_title = xml_escape(proxy_title);
+
+            let mut p_media_xml = format!(
+                "\t<Media ObjectUID=\"{p_uid}\" ClassID=\"7a5c103e-f3ac-4391-b6b4-7cc3d2f9a7ff\" Version=\"30\">\n"
+            );
+            if let Some(as_id) = p_as_id {
+                p_media_xml.push_str(&format!("\t\t<AudioStream ObjectRef=\"{as_id}\" />\n"));
+            }
+            if let Some(vs_id) = p_vs_id {
+                p_media_xml.push_str(&format!("\t\t<VideoStream ObjectRef=\"{vs_id}\" />\n"));
+            }
+            p_media_xml.push_str(&format!(
+                "\t\t<FileKey>{}</FileKey>\n\
+                 \t\t<ConformedAudioRate>{sample_ticks}</ConformedAudioRate>\n\
+                 \t\t<IsProxy>true</IsProxy>\n\
+                 \t\t<ActualMediaFilePath>{escaped_proxy_path}</ActualMediaFilePath>\n\
+                 \t\t<FilePath>{escaped_proxy_path}</FilePath>\n\
+                 \t\t<Title>{escaped_proxy_title}</Title>\n",
+                Uuid::new_v4()
+            ));
+            if start_tc_ticks > 0 {
+                p_media_xml.push_str(&format!(
+                    "\t\t<AlternateStart>{start_tc_ticks}</AlternateStart>\n\
+                     \t\t<UseAlternateStart>true</UseAlternateStart>\n"
+                ));
+            }
+            p_media_xml.push_str("\t</Media>");
+            self.push(p_media_xml);
+            Some(p_uid)
+        } else {
+            None
+        };
+
         // MediaSources
         let video_source_id = if is_video {
             let vms_id = self.alloc_id();
+            let v_content_xml = if let Some(ref p_uid) = proxy_media_uid {
+                format!(
+                    "\t\t\t<Content Version=\"10\">\n\
+                     \t\t\t\t<ProxyMedia ObjectURef=\"{p_uid}\" />\n\
+                     \t\t\t</Content>\n"
+                )
+            } else {
+                "\t\t\t<Content Version=\"10\" />\n".to_string()
+            };
             self.push(format!(
                 "\t<VideoMediaSource ObjectID=\"{vms_id}\" ClassID=\"e64ddf74-8fac-4682-8aa8-0e0ca2248949\" Version=\"2\">\n\
                  \t\t<MediaSource Version=\"4\">\n\
-                 \t\t\t<Content Version=\"10\" />\n\
+                 {v_content_xml}\
                  \t\t\t<Media ObjectURef=\"{media_uid}\" />\n\
                  \t\t</MediaSource>\n\
                  \t\t<OriginalDuration>{dur_ticks}</OriginalDuration>\n\
@@ -976,10 +1085,35 @@ impl<'a> PrprojBuilder<'a> {
 
         let audio_source_id = if has_audio {
             let ams_id = self.alloc_id();
+            let a_content_xml = if let Some(ref p_uid) = proxy_media_uid {
+                let mut ap_items_xml = String::new();
+                for ch_idx in 0..ch_total.max(1) {
+                    let ap_id = self.alloc_id();
+                    self.push(format!(
+                        "\t<AudioProxy ObjectID=\"{ap_id}\" ClassID=\"56e9cdb3-7244-44ff-98a3-f1932ebf202d\" Version=\"1\">\n\
+                         \t\t<ProxyMedia ObjectURef=\"{p_uid}\" />\n\
+                         \t\t<ProxyStreamIndex>{ch_idx}</ProxyStreamIndex>\n\
+                         \t\t<OriginalSecondaryIndex>{ch_idx}</OriginalSecondaryIndex>\n\
+                         \t</AudioProxy>"
+                    ));
+                    ap_items_xml.push_str(&format!(
+                        "\t\t\t\t\t<AudioProxyItem Index=\"{ch_idx}\" ObjectRef=\"{ap_id}\" />\n"
+                    ));
+                }
+                format!(
+                    "\t\t\t<Content Version=\"10\">\n\
+                     \t\t\t\t<AudioProxies Version=\"1\">\n\
+                     {ap_items_xml}\
+                     \t\t\t\t</AudioProxies>\n\
+                     \t\t\t</Content>\n"
+                )
+            } else {
+                "\t\t\t<Content Version=\"10\" />\n".to_string()
+            };
             self.push(format!(
                 "\t<AudioMediaSource ObjectID=\"{ams_id}\" ClassID=\"f588da05-fc2a-4fbc-9383-74d653b379e3\" Version=\"2\">\n\
                  \t\t<MediaSource Version=\"4\">\n\
-                 \t\t\t<Content Version=\"10\" />\n\
+                 {a_content_xml}\
                  \t\t\t<Media ObjectURef=\"{media_uid}\" />\n\
                  \t\t</MediaSource>\n\
                  \t\t<OriginalDuration>{dur_ticks}</OriginalDuration>\n\
@@ -6454,6 +6588,15 @@ fn is_valid_xml_tag_name(name: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
 
+/// Returns true for standard broadcast HD anamorphic rasters whose container headers
+/// natively carry their PAR (`1440×1080` 4:3, `1280×1080` 3:2, `960×720` 4:3) so we avoid
+/// adding an unnecessary Interpret Footage override on native HDV/XDCAM/DVCPRO HD clips.
+fn is_native_hd_anamorphic_par(coded_w: u32, coded_h: u32, par: f64) -> bool {
+    (coded_w == 1440 && coded_h == 1080 && (par - 4.0 / 3.0).abs() < 1e-3)
+        || (coded_w == 1280 && coded_h == 1080 && (par - 1.5).abs() < 1e-3)
+        || (coded_w == 960 && coded_h == 720 && (par - 4.0 / 3.0).abs() < 1e-3)
+}
+
 /// Format a pixel aspect ratio as an exact Premiere Pro rational `"num,den"`.
 ///
 /// Snaps common broadcast/anamorphic PARs (HDV/XDCAM 4:3, DVCPRO HD 3:2, NTSC/PAL DV, 2× anamorphic)
@@ -6464,14 +6607,16 @@ fn format_premiere_par(par: f64) -> String {
     }
     const KNOWN_PARS: &[(i64, i64)] = &[
         (1, 1),
-        (4, 3),   // 1.3333 — 1440×1080 HDV / XDCAM / AVC-Intra 16:9
-        (3, 2),   // 1.5000 — 1280×1080 DVCPRO HD
-        (2, 1),   // 2.0000 — 2× cinema anamorphic
-        (10, 11), // 0.9091 — NTSC DV 4:3
-        (40, 33), // 1.2121 — NTSC DV 16:9
-        (12, 11), // 1.0909 — PAL DV 4:3
-        (16, 11), // 1.4545 — PAL DV 16:9
-        (4, 5),   // 0.8000
+        (4, 3),      // 1.3333 — 1440×1080 HDV / XDCAM / AVC-Intra 16:9
+        (3, 2),      // 1.5000 — 1280×1080 DVCPRO HD
+        (2, 1),      // 2.0000 — 2× cinema anamorphic
+        (10, 11),    // 0.9091 — NTSC DV 4:3
+        (40, 33),    // 1.2121 — NTSC DV 16:9
+        (768, 702),  // 1.0940 — Premiere D1/DV PAL 4:3
+        (1024, 702), // 1.4587 — Premiere D1/DV PAL Widescreen 16:9
+        (12, 11),    // 1.0909 — MPEG-2 PAL 4:3
+        (16, 11),    // 1.4545 — MPEG-2 PAL 16:9
+        (4, 5),      // 0.8000
     ];
     for &(n, d) in KNOWN_PARS {
         if ((n as f64 / d as f64) - par).abs() < 1e-3 {

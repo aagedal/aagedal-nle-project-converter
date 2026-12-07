@@ -754,6 +754,7 @@ fn extract_clip_project_item_metadata(
             continue;
         };
         let mut chosen_media: Option<(String, String, Node<'_, '_>)> = None;
+        let mut chosen_proxy_path: Option<String> = None;
         let mut is_sequence_master = false;
         let mut audio_language: Option<String> = None;
         let mut master_marker_owner: Option<Node<'_, '_>> = None;
@@ -801,6 +802,11 @@ fn extract_clip_project_item_metadata(
                     chosen_media = Some(found);
                 }
             }
+            if let Some(ppath) = find_proxy_media_for_clip(clip_el, by_id, by_uid)
+                && (chosen_proxy_path.is_none() || is_video_clip)
+            {
+                chosen_proxy_path = Some(ppath);
+            }
         }
         if let Some(lang) = audio_language {
             std_meta.entry("Language".to_string()).or_insert(lang);
@@ -817,15 +823,26 @@ fn extract_clip_project_item_metadata(
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_string();
+        let proxy_file_name = chosen_proxy_path.as_deref().and_then(|p| {
+            Path::new(&p.replace('\\', "/"))
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(str::to_string)
+        });
+        let linked_proxy_path = chosen_proxy_path.filter(|p| !p.is_empty() && p != &path);
+        let is_raw_file_name = |s: &str| {
+            (!file_name.is_empty() && s == file_name)
+                || proxy_file_name.as_deref().is_some_and(|pf| !pf.is_empty() && s == pf)
+        };
         // Premiere's "Name" column lives on <ClipProjectItem><ProjectItem><Name> and <MasterClip><Name>.
         // When a MAM/proxy plugin sets <MasterClip><Name> while leaving
-        // <ProjectItem><Name> equal to the raw filename, prefer the non-filename display name.
+        // <ProjectItem><Name> equal to the raw full-res or proxy filename, prefer the non-filename display name.
         let premiere_display_name = [cpi_project_name, master_name, log_clip_name]
             .into_iter()
             .flatten()
             .fold(None::<String>, |best, cand| match best {
                 None => Some(cand),
-                Some(cur) if cur == file_name && cand != file_name => Some(cand),
+                Some(cur) if is_raw_file_name(&cur) && !is_raw_file_name(&cand) => Some(cand),
                 Some(cur) => Some(cur),
             });
 
@@ -836,6 +853,11 @@ fn extract_clip_project_item_metadata(
         if let Some((mut asset, has_explicit_fps)) = extract_media_asset(media_node, by_id) {
             if let Some(ref dn) = premiere_display_name {
                 asset.name = dn.clone();
+            }
+            if asset.proxy_path.is_none()
+                && let Some(ref ppath) = linked_proxy_path
+            {
+                asset.proxy_path = Some(ppath.clone());
             }
             if let Some(f) = log_fps
                 && !has_explicit_fps
@@ -864,7 +886,16 @@ fn extract_clip_project_item_metadata(
             resolved_fps = effective_fps;
             resolved_kind = asset.media_kind;
             resolved_dur_frames = asset.duration_frames;
-            media_map.entry(asset.id.clone()).or_insert(asset);
+            media_map
+                .entry(asset.id.clone())
+                .and_modify(|existing| {
+                    if existing.proxy_path.is_none()
+                        && let Some(ref ppath) = linked_proxy_path
+                    {
+                        existing.proxy_path = Some(ppath.clone());
+                    }
+                })
+                .or_insert(asset);
         }
 
         // Source clip markers on the MasterClip's shared MarkerOwner
@@ -1282,6 +1313,34 @@ fn find_media_for_clip<'a, 'input>(
         .unwrap_or("")
         .to_string();
     Some((path, media_id, media))
+}
+
+fn find_proxy_media_for_clip<'a, 'input>(
+    clip_el: Node<'a, 'input>,
+    by_id: &HashMap<&str, Node<'a, 'input>>,
+    by_uid: &HashMap<&str, Node<'a, 'input>>,
+) -> Option<String> {
+    let inner = clip_el.children().find(|n| n.has_tag_name("Clip"))?;
+    let src_ref = inner.children().find(|n| n.has_tag_name("Source"))?;
+    let source = resolve_node(src_ref, by_id, by_uid)?;
+    let ms = source.children().find(|n| n.has_tag_name("MediaSource"))?;
+    let content = ms.children().find(|n| n.has_tag_name("Content"))?;
+    let proxy_ref = content
+        .children()
+        .find(|n| n.has_tag_name("ProxyMedia"))
+        .or_else(|| {
+            content
+                .children()
+                .find(|n| n.has_tag_name("AudioProxies"))
+                .and_then(|ap| ap.children().find(|n| n.has_tag_name("AudioProxyItem")))
+                .and_then(|item| resolve_node(item, by_id, by_uid))
+                .and_then(|ap_node| ap_node.children().find(|n| n.has_tag_name("ProxyMedia")))
+        })?;
+    let media = resolve_node(proxy_ref, by_id, by_uid)?;
+    child_text(media, "FilePath")
+        .filter(|s| !s.is_empty())
+        .or_else(|| child_text(media, "ActualMediaFilePath").filter(|s| !s.is_empty()))
+        .or_else(|| child_text(media, "RelativePath").filter(|s| !s.is_empty()))
 }
 
 fn extract_link_groups(
@@ -2508,6 +2567,7 @@ fn parse_clip(
     let mut media_alpha_mode = AlphaMode::Default;
     let mut media_par: Option<f64> = None;
     let mut media_rotation: Option<u16> = None;
+    let mut media_proxy_path: Option<String> = None;
     let mut speed_percent = 100.0f64;
     let mut static_speed_factor = 1.0f64;
     let mut reversed = false;
@@ -2671,6 +2731,8 @@ fn parse_clip(
                 } else {
                     media_path = path;
                     media_id = mid;
+                    media_proxy_path = find_proxy_media_for_clip(clip_el, by_id, by_uid)
+                        .filter(|p| !p.is_empty() && p != &media_path);
                 }
                 let ext = Path::new(&media_path.replace('\\', "/"))
                     .extension()
@@ -2991,13 +3053,27 @@ fn parse_clip(
                 if kind == TrackKind::Audio && audio_channel > existing.audio_channels {
                     existing.audio_channels = audio_channel;
                 }
+                if existing.proxy_path.is_none() && media_proxy_path.is_some() {
+                    existing.proxy_path = media_proxy_path.clone();
+                }
                 if let Some(ref mname) = master_clip_name {
                     let norm_path = media_path.replace('\\', "/");
                     let fname = Path::new(&norm_path)
                         .file_name()
                         .and_then(|s| s.to_str())
                         .unwrap_or("");
-                    if existing.name == fname && mname != fname {
+                    let proxy_fname = existing.proxy_path.as_deref().and_then(|p| {
+                        let norm = p.replace('\\', "/");
+                        Path::new(&norm)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .map(str::to_string)
+                    });
+                    let existing_is_raw = existing.name == fname
+                        || proxy_fname.as_deref().is_some_and(|pf| existing.name == pf);
+                    let mname_is_raw =
+                        mname == fname || proxy_fname.as_deref().is_some_and(|pf| mname == pf);
+                    if existing_is_raw && !mname_is_raw {
                         existing.name = mname.clone();
                     }
                 }
@@ -3014,7 +3090,7 @@ fn parse_clip(
                     })
                     .unwrap_or_else(|| name.clone()),
                 path: media_path.clone(),
-                proxy_path: None,
+                proxy_path: media_proxy_path.clone(),
                 audio_stream_channels: audio_layout_index
                     .primary_uid_to_stream_channels
                     .get(&resolved_media_id)

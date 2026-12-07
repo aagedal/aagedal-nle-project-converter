@@ -130,6 +130,7 @@ const MAPPING_SOURCE_NLES: &[(NleFormat, &str)] = &[
     (NleFormat::AvidMediaComposer, "Avid Media Composer"),
     (NleFormat::CapCut, "CapCut"),
     (NleFormat::Kdenlive, "Kdenlive"),
+    (NleFormat::FilmCraft, "FilmCraft"),
 ];
 
 const MAPPING_TARGET_NLES: &[(NleFormat, &str)] = &[

@@ -121,6 +121,8 @@ fn is_namespace_prefix(tok: &str) -> bool {
             | "avid"
             | "capcut"
             | "kdenlive"
+            | "filmcraft"
+            | "fc"
             | "avfilter"
             | "frei0r"
             | "mlt"
@@ -680,7 +682,7 @@ where
 
                 let native_supported = matches!(
                     target_format,
-                    NleFormat::DaVinciResolve | NleFormat::PremierePro
+                    NleFormat::DaVinciResolve | NleFormat::PremierePro | NleFormat::FilmCraft
                 ) || (matches!(
                     target_format,
                     NleFormat::FinalCutPro | NleFormat::Kdenlive
@@ -874,6 +876,7 @@ fn is_likely_third_party_effect(match_name: &str) -> bool {
         || lower.starts_with("avid.")
         || lower.starts_with("capcut.")
         || lower.starts_with("kdenlive.")
+        || lower.starts_with("fc.")
         || lower.starts_with("mlt.")
         || lower.starts_with("frei0r.")
         || lower.starts_with("avfilter.")

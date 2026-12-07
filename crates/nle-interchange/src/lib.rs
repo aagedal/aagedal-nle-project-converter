@@ -5,6 +5,7 @@ pub mod edl;
 pub mod fcp7xml;
 pub mod fcpbundle;
 pub mod fcpxml;
+pub mod filmcraft;
 pub mod kdenlive;
 pub mod nleproject;
 pub mod otio;
@@ -72,6 +73,10 @@ pub use fcp7xml::{
 pub use fcpbundle::{FcpBundleReader, read_fcpbundle_file};
 pub use fcpxml::{
     FcpXmlReader, FcpXmlWriter, parse_fcpxml_str, read_fcpxml_file, write_fcpxml_file,
+};
+pub use filmcraft::{
+    FILMCRAFT_FORMAT_ID, FILMCRAFT_SCHEMA_VERSION, FilmCraftReader, FilmCraftWriter,
+    encode_filmcraft_str, parse_filmcraft_str, read_filmcraft_file, write_filmcraft_file,
 };
 pub use kdenlive::{
     KdenliveReader, KdenliveWriter, parse_kdenlive_str, read_kdenlive_file, write_kdenlive_file,

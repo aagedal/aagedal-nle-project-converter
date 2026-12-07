@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.2-beta.1] - 2026-12-07
+
+### Fixed
+- **Premiere Pro ↔ DaVinci Resolve Roundtrip Fidelity** ([#55](https://github.com/aagedal/aagedal-nle-project-converter/pull/55)):
+  - **PAR override preservation (`nle-premiere` writer)**: Snaps PAL SD pixel aspect ratios to Premiere's exact rationals (`1024,702` for 16:9 widescreen, `768,702` for 4:3) and emits `<IsPAROverridden>true</IsPAROverridden>` + `<OverriddenPAR>` for non-HD-native anamorphic PARs so Premiere preserves overridden clips (e.g. 720×576 PAL stretched to 16:9) on open while leaving native HD anamorphic rasters (`1440×1080`, `1280×1080`, `960×720`) override-free.
+  - **Sub-source-frame A/V sync preservation (`nle-resolve` reader/writer/timemap)**: Reads and writes exact `source_in_ticks` / `source_out_ticks` across Resolve `<In>`, `<Duration>`, `retimed_source_in_with_ticks`, and freeze holds, preventing 1-frame A/V sync drift on mixed-frame-rate J/L-cuts (e.g. 25fps clips trimmed on odd 50fps timeline frames).
+  - **Premiere proxy linking & display name resolution (`nle-premiere` reader)**: Resolves `<Content><ProxyMedia>` and `<AudioProxies>` directly onto `MediaAsset.proxy_path` and checks both full-res and proxy filenames when choosing between `<ClipProjectItem><ProjectItem><Name>` and `<MasterClip><Name>`, preserving human display names when a MAM/proxy plugin sets `<ProjectItem><Name>` to the proxy filename.
+  - **Native Premiere proxy attachment & offline full-res handling (`nle-premiere` writer)**: Emits `<IsProxy>true</IsProxy>` proxy `<Media>`, `<VideoMediaSource><Content><ProxyMedia>`, and `<AudioMediaSource><Content><AudioProxies>`/`<AudioProxy>`, and emits `<OfflineReason>1</OfflineReason>` (omitting `<FilePath>` while preserving `<ActualMediaFilePath>`) when an asset has an existing local proxy on disk while its full-res path is absent so Premiere opens directly onto proxies without stalling on Locate Media probes.
+
 ## [0.8.1-beta.1] - 2026-12-07
 
 ### Added
@@ -202,7 +211,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Pure-Rust Final Cut Pro `.fcpbundle` & FCPXML reader and FCPXML 1.11 writer.
   - App icon, keyboard shortcuts, About window, Settings page, macOS `.app`/`.dmg`/`.zip` packaging, and GitHub Actions CI & release workflows.
 
-[Unreleased]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.8.1-beta.1...HEAD
+[Unreleased]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.8.2-beta.1...HEAD
+[0.8.2-beta.1]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.8.1-beta.1...v0.8.2-beta.1
 [0.8.1-beta.1]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.8.0-beta.1...v0.8.1-beta.1
 [0.8.0-beta.1]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.7.0-beta.1...v0.8.0-beta.1
 [0.7.0-beta.1]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.6.0-beta.1...v0.7.0-beta.1

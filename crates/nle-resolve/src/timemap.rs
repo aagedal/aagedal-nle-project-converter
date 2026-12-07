@@ -2,7 +2,7 @@ use crate::binary::{
     ProtoField, ProtoValue, decode_flag_prefixed_bytes, decode_keyed_fields, decode_protobuf,
     encode_keyed_fields, encode_protobuf, encode_utf16be, hex_decode, hex_encode,
 };
-use nle_core::{SpeedKeyframe, clamped_speed_ease_handles};
+use nle_core::{ADOBE_TICKS_PER_SECOND, SpeedKeyframe, clamped_speed_ease_handles};
 use uuid::Uuid;
 
 pub const STILL_SOURCE_IN: &str = "86400";
@@ -399,6 +399,34 @@ pub fn retimed_source_in(
     speed_percent: f64,
     reversed: bool,
 ) -> String {
+    retimed_source_in_with_ticks(
+        source_in,
+        source_out,
+        None,
+        None,
+        asset_frames,
+        source_fps,
+        timeline_fps,
+        speed_percent,
+        reversed,
+    )
+}
+
+/// Like [`retimed_source_in`], but prefers exact Adobe-tick source timestamps when available so
+/// mixed-frame-rate J/L-cuts (e.g. a 25fps clip trimmed on odd 50fps timeline frames) do not drift
+/// by 1 timeline frame when rounded to integer source frames.
+#[allow(clippy::too_many_arguments)]
+pub fn retimed_source_in_with_ticks(
+    source_in: i64,
+    source_out: i64,
+    source_in_ticks: Option<i64>,
+    source_out_ticks: Option<i64>,
+    asset_frames: i64,
+    source_fps: f64,
+    timeline_fps: f64,
+    speed_percent: f64,
+    reversed: bool,
+) -> String {
     let src_rate = if source_fps.is_finite() && source_fps > 0.0 {
         source_fps
     } else {
@@ -416,21 +444,29 @@ pub fn retimed_source_in(
     };
 
     let is_reversed = reversed || (speed_percent.is_finite() && speed_percent < 0.0);
-    let effective_src_frames = if is_reversed {
-        (asset_frames - source_out).max(0) as f64
+    let effective_src_sec = if is_reversed {
+        if let Some(out_ticks) = source_out_ticks.filter(|&t| t >= 0) {
+            let asset_sec = asset_frames.max(0) as f64 / src_rate;
+            let out_sec = out_ticks as f64 / ADOBE_TICKS_PER_SECOND as f64;
+            (asset_sec - out_sec).max(0.0)
+        } else {
+            (asset_frames - source_out).max(0) as f64 / src_rate
+        }
+    } else if let Some(in_ticks) = source_in_ticks.filter(|&t| t >= 0) {
+        in_ticks as f64 / ADOBE_TICKS_PER_SECOND as f64
     } else {
-        source_in.max(0) as f64
+        source_in.max(0) as f64 / src_rate
     };
 
-    let record_frames = effective_src_frames / src_rate / speed * tl_rate;
+    let record_frames = effective_src_sec / speed * tl_rate;
     if !record_frames.is_finite() {
         return "0".to_string();
     }
     let whole = record_frames.floor();
     let frac = record_frames - whole;
-    if frac.abs() < 1e-12 {
+    if frac.abs() < 1e-9 {
         format!("{}", whole as i64)
-    } else if (1.0 - frac).abs() < 1e-12 {
+    } else if (1.0 - frac).abs() < 1e-9 {
         format!("{}", whole as i64 + 1)
     } else {
         format!("{}|{}", whole as i64, hex_encode(&frac.to_le_bytes()))

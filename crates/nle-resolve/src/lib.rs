@@ -6510,4 +6510,142 @@ mod tests {
         assert_eq!(a.markers[2].frame, 500);
         assert_eq!(a.markers[2].color, "Cream");
     }
+
+    #[test]
+    fn roundtrips_sub_source_frame_j_cut_ticks_without_av_drift() {
+        // 25fps media placed in a 50fps timeline with a 3-frame (odd) J-cut:
+        // Video starts at timeline frame 268 with source In = 19 @50fps (9.5 @25fps = 96_526_080_000 ticks)
+        // Audio starts at timeline frame 265 with source In = 16 @50fps (8.0 @25fps = 81_285_120_000 ticks)
+        // Both share Start - In = 249 @50fps (exact A/V sync).
+        let tick_50 = nle_core::ADOBE_TICKS_PER_SECOND / 50; // 5_080_320_000
+        let v_in_ticks = 19 * tick_50;
+        let v_out_ticks = (19 + 194) * tick_50;
+        let a_in_ticks = 16 * tick_50;
+        let a_out_ticks = (16 + 134) * tick_50;
+
+        let project = Project {
+            name: "MixedRateJCut".into(),
+            source_format: NleFormat::PremierePro,
+            media_assets: vec![MediaAsset {
+                id: "m-25".into(),
+                name: "Archive Interview SD".into(),
+                path: "/Volumes/Media/archive_sd_pal.mov".into(),
+                proxy_path: None,
+                audio_stream_channels: Vec::new(),
+                audio_track_mappings: Vec::new(),
+                media_kind: MediaKind::Video,
+                width: 720,
+                height: 576,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 1467,
+                source_tc_frame: 0,
+                source_tc_string: "00:00:00:00".into(),
+                audio_channels: 2,
+                audio_sample_rate: 48_000,
+                color_space: None,
+                video_codec: None,
+                audio_codec: None,
+                alpha_mode: nle_core::AlphaMode::Default,
+                data_levels: nle_core::DataLevels::Auto,
+                pixel_aspect_ratio: Some(1024.0 / 702.0),
+                rotation_deg: None,
+                label_name: None,
+                label_preset_index: None,
+                mark_in: None,
+                mark_out: None,
+                markers: Vec::new(),
+                metadata: BTreeMap::new(),
+                custom_metadata: BTreeMap::new(),
+            }],
+            sequences: vec![Sequence {
+                id: "seq-50".into(),
+                name: "Timeline50p".into(),
+                kind: nle_core::SequenceKind::Timeline,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_50,
+                start_tc_frame: 0,
+                duration_frames: 500,
+                video_tracks: vec![Track {
+                    index: 0,
+                    name: "V1".into(),
+                    kind: TrackKind::Video,
+                    clips: vec![Clip {
+                        id: "v-1".into(),
+                        name: "Archive Interview SD".into(),
+                        media_id: "m-25".into(),
+                        media_path: "/Volumes/Media/archive_sd_pal.mov".into(),
+                        media_kind: MediaKind::Video,
+                        start_frame: 268,
+                        end_frame: 268 + 194,
+                        source_in_frame: 10, // rounded from 9.5 @25fps
+                        source_out_frame: 107,
+                        source_in_ticks: Some(v_in_ticks),
+                        source_out_ticks: Some(v_out_ticks),
+                        source_fps: Rational::FPS_25,
+                        source_width: 720,
+                        source_height: 576,
+                        link_group_id: Some("lg-1".into()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                audio_tracks: vec![Track {
+                    index: 0,
+                    name: "A1".into(),
+                    kind: TrackKind::Audio,
+                    audio_channels: 1,
+                    clips: vec![Clip {
+                        id: "a-1".into(),
+                        name: "Archive Interview SD".into(),
+                        media_id: "m-25".into(),
+                        media_path: "/Volumes/Media/archive_sd_pal.mov".into(),
+                        media_kind: MediaKind::Audio,
+                        start_frame: 265,
+                        end_frame: 265 + 134,
+                        source_in_frame: 8,
+                        source_out_frame: 75,
+                        source_in_ticks: Some(a_in_ticks),
+                        source_out_ticks: Some(a_out_ticks),
+                        source_fps: Rational::FPS_25,
+                        audio_channel: 1,
+                        link_group_id: Some("lg-1".into()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                audio_buses: Vec::new(),
+                subtitle_tracks: Vec::new(),
+                markers: Vec::new(),
+                mark_in: None,
+                mark_out: None,
+                metadata: BTreeMap::new(),
+            }],
+            ..Default::default()
+        };
+
+        let out = std::env::temp_dir().join("nle_test_mixed_rate_jcut_ticks.drp");
+        let opts = ConversionOptions {
+            target_format: NleFormat::DaVinciResolve,
+            ..Default::default()
+        };
+        ResolveWriter
+            .write_file(&project, &out, &opts)
+            .expect("write drp");
+        let rt = ResolveReader.read_file(&out).expect("read drp");
+        let _ = std::fs::remove_file(&out);
+
+        let rseq = &rt.sequences[0];
+        let rv = &rseq.video_tracks[0].clips[0];
+        let ra = &rseq.audio_tracks[0].clips[0];
+        assert_eq!(rv.source_in_ticks, Some(v_in_ticks));
+        assert_eq!(rv.source_out_ticks, Some(v_out_ticks));
+        assert_eq!(ra.source_in_ticks, Some(a_in_ticks));
+        assert_eq!(ra.source_out_ticks, Some(a_out_ticks));
+        assert_eq!(
+            rv.start_frame * tick_50 - rv.source_in_ticks.unwrap(),
+            ra.start_frame * tick_50 - ra.source_in_ticks.unwrap(),
+            "linked video and audio clips must stay in exact tick sync across Resolve roundtrip"
+        );
+    }
 }

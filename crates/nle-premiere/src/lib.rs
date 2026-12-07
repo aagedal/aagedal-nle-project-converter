@@ -5494,4 +5494,248 @@ mod tests {
             Some("ValueA")
         );
     }
+
+    #[test]
+    fn writes_overridden_par_for_sd_pal_widescreen_and_resolves_proxy_filename_cpi() {
+        use nle_core::{ConversionOptions, MediaAsset, MediaKind, NleFormat, Project};
+        use std::collections::BTreeMap;
+
+        // 1. Writer emits exact Premiere PAL 16:9 (1024,702) with <IsPAROverridden>true</IsPAROverridden>
+        // and <OverriddenPAR>1024,702</OverriddenPAR> so Premiere does not revert to the container's 4:3 PAR.
+        let proj = Project {
+            name: "SDPalPar".into(),
+            source_format: NleFormat::DaVinciResolve,
+            media_assets: vec![MediaAsset {
+                id: "sd-1".into(),
+                name: "Archive Interview SD".into(),
+                path: "/Media/archive_sd_pal.mov".into(),
+                proxy_path: None,
+                audio_stream_channels: Vec::new(),
+                audio_track_mappings: Vec::new(),
+                media_kind: MediaKind::Video,
+                width: 720,
+                height: 576,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 1467,
+                source_tc_frame: 0,
+                source_tc_string: "00:00:00:00".into(),
+                audio_channels: 2,
+                audio_sample_rate: 48_000,
+                color_space: None,
+                video_codec: None,
+                audio_codec: None,
+                alpha_mode: nle_core::AlphaMode::Default,
+                data_levels: nle_core::DataLevels::Auto,
+                pixel_aspect_ratio: Some(1024.0 / 702.0),
+                rotation_deg: None,
+                label_name: None,
+                label_preset_index: None,
+                mark_in: None,
+                mark_out: None,
+                markers: Vec::new(),
+                metadata: BTreeMap::new(),
+                custom_metadata: BTreeMap::new(),
+            }],
+            ..Default::default()
+        };
+        let opts = ConversionOptions {
+            target_format: NleFormat::PremierePro,
+            include_unused_media: true,
+            ..Default::default()
+        };
+        let (xml, _) = build_prproj_xml(&proj, &opts).expect("build prproj");
+        assert!(xml.contains("<OriginalPAR>1024,702</OriginalPAR>"));
+        assert!(xml.contains("<OverriddenPAR>1024,702</OverriddenPAR>"));
+        assert!(xml.contains("<IsPAROverridden>true</IsPAROverridden>"));
+
+        let rt = parse_prproj_xml(&xml, "SDPalParRT").expect("parse prproj");
+        let rt_par = rt.media_assets[0]
+            .pixel_aspect_ratio
+            .expect("roundtripped PAR");
+        assert!((rt_par - 1024.0 / 702.0).abs() < 1e-4);
+
+        // 2. Reader links <Content><ProxyMedia ObjectURef="..."/> and ignores a ClipProjectItem name
+        // that equals the attached proxy filename, preferring <MasterClip><Name>.
+        let mam_proxy_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<PremiereData Version="3">
+  <Project ObjectRef="1"/>
+  <Project ObjectID="1" ClassID="62ad66dd-0dcd-42da-a660-6d8fbde94876" Version="45"><Node Version="1"/></Project>
+  <ClipProjectItem ObjectUID="cpi-1">
+    <ProjectItem><Name>clip-uuid-proxy-seg0,29.mp4</Name></ProjectItem>
+    <MasterClip ObjectURef="mc-1"/>
+  </ClipProjectItem>
+  <VideoStream ObjectID="vs-full">
+    <FrameRect>0,0,720,576</FrameRect>
+    <OriginalPAR>768,702</OriginalPAR>
+    <IsPAROverridden>true</IsPAROverridden>
+    <OverriddenPAR>1024,702</OverriddenPAR>
+    <FrameRate>10160640000</FrameRate>
+  </VideoStream>
+  <VideoStream ObjectID="vs-proxy">
+    <FrameRect>0,0,720,576</FrameRect>
+    <OriginalPAR>1024,702</OriginalPAR>
+    <FrameRate>10160640000</FrameRate>
+  </VideoStream>
+  <Media ObjectUID="media-full">
+    <FilePath>/Media/clip-uuid.mov</FilePath>
+    <Title>clip-uuid.mov</Title>
+    <VideoStream ObjectRef="vs-full"/>
+  </Media>
+  <Media ObjectUID="media-proxy">
+    <IsProxy>true</IsProxy>
+    <FilePath>/Media/clip-uuid-proxy-seg0,29.mp4</FilePath>
+    <Title>clip-uuid-proxy-seg0,29.mp4</Title>
+    <VideoStream ObjectRef="vs-proxy"/>
+  </Media>
+  <VideoMediaSource ObjectID="vms-1">
+    <MediaSource>
+      <Content><ProxyMedia ObjectURef="media-proxy"/></Content>
+      <Media ObjectURef="media-full"/>
+    </MediaSource>
+  </VideoMediaSource>
+  <VideoClip ObjectID="vc-1">
+    <Clip><Source ObjectRef="vms-1"/><InPoint>0</InPoint><OutPoint>254016000000</OutPoint></Clip>
+  </VideoClip>
+  <MasterClip ObjectUID="mc-1">
+    <Name>Archive Interview SD</Name>
+    <Clips><Clip ObjectRef="vc-1"/></Clips>
+  </MasterClip>
+</PremiereData>"#;
+        let parsed = parse_prproj_xml(mam_proxy_xml, "MamProxy").expect("parse mam proxy xml");
+        let asset = parsed
+            .media_assets
+            .iter()
+            .find(|a| a.path.ends_with("clip-uuid.mov"))
+            .expect("full-res asset");
+        assert_eq!(asset.name, "Archive Interview SD");
+        assert_eq!(
+            asset.proxy_path.as_deref(),
+            Some("/Media/clip-uuid-proxy-seg0,29.mp4")
+        );
+    }
+
+    #[test]
+    fn writes_proxy_media_audio_proxies_and_offline_reason_when_full_res_missing() {
+        use nle_core::{ConversionOptions, MediaAsset, MediaKind, NleFormat, Project};
+        use std::collections::BTreeMap;
+
+        // Create a real temp proxy file on disk while pointing full-res to a non-existent volume.
+        let tmp_proxy = std::env::temp_dir().join("nle_test_local_proxy_clip.mp4");
+        std::fs::write(&tmp_proxy, b"fake proxy").expect("write temp proxy");
+        let tmp_proxy_str = tmp_proxy.to_string_lossy().to_string();
+
+        let proj = Project {
+            name: "ProxyAndOffline".into(),
+            source_format: NleFormat::DaVinciResolve,
+            media_assets: vec![
+                MediaAsset {
+                    id: "m-offline".into(),
+                    name: "CamA_001.MP4".into(),
+                    path: "/Volumes/UnmountedShare/Media/cama_001_full.mp4".into(),
+                    proxy_path: Some(tmp_proxy_str.clone()),
+                    audio_stream_channels: Vec::new(),
+                    audio_track_mappings: Vec::new(),
+                    media_kind: MediaKind::Video,
+                    width: 1920,
+                    height: 1080,
+                    frame_rate: Rational::FPS_25,
+                    duration_frames: 500,
+                    source_tc_frame: 0,
+                    source_tc_string: "00:00:00:00".into(),
+                    audio_channels: 2,
+                    audio_sample_rate: 48_000,
+                    color_space: None,
+                    video_codec: None,
+                    audio_codec: None,
+                    alpha_mode: nle_core::AlphaMode::Default,
+                    data_levels: nle_core::DataLevels::Auto,
+                    pixel_aspect_ratio: None,
+                    rotation_deg: None,
+                    label_name: None,
+                    label_preset_index: None,
+                    mark_in: None,
+                    mark_out: None,
+                    markers: Vec::new(),
+                    metadata: BTreeMap::new(),
+                    custom_metadata: BTreeMap::new(),
+                },
+                MediaAsset {
+                    id: "m-both-missing".into(),
+                    name: "RemoteClip.mov".into(),
+                    path: "/Volumes/OtherMachine/RemoteClip.mov".into(),
+                    proxy_path: Some("/Volumes/OtherMachine/RemoteClip_proxy.mp4".into()),
+                    audio_stream_channels: Vec::new(),
+                    audio_track_mappings: Vec::new(),
+                    media_kind: MediaKind::Video,
+                    width: 1920,
+                    height: 1080,
+                    frame_rate: Rational::FPS_25,
+                    duration_frames: 250,
+                    source_tc_frame: 0,
+                    source_tc_string: "00:00:00:00".into(),
+                    audio_channels: 2,
+                    audio_sample_rate: 48_000,
+                    color_space: None,
+                    video_codec: None,
+                    audio_codec: None,
+                    alpha_mode: nle_core::AlphaMode::Default,
+                    data_levels: nle_core::DataLevels::Auto,
+                    pixel_aspect_ratio: None,
+                    rotation_deg: None,
+                    label_name: None,
+                    label_preset_index: None,
+                    mark_in: None,
+                    mark_out: None,
+                    markers: Vec::new(),
+                    metadata: BTreeMap::new(),
+                    custom_metadata: BTreeMap::new(),
+                },
+            ],
+            ..Default::default()
+        };
+
+        let opts = ConversionOptions {
+            target_format: NleFormat::PremierePro,
+            include_unused_media: true,
+            ..Default::default()
+        };
+        let (xml, _) = build_prproj_xml(&proj, &opts).expect("build prproj");
+        let _ = std::fs::remove_file(&tmp_proxy);
+
+        // Native proxy tags emitted for both assets
+        assert_eq!(xml.matches("<IsProxy>true</IsProxy>").count(), 2);
+        assert_eq!(xml.matches("<ProxyMedia ObjectURef=").count(), 6); // 2 video + 4 audio (2ch each)
+        assert_eq!(xml.matches("<AudioProxies Version=\"1\">").count(), 2);
+        assert_eq!(xml.matches("<AudioProxy ObjectID=").count(), 4);
+
+        // Full-res missing + local proxy on disk => <OfflineReason>1</OfflineReason> and <FilePath> omitted
+        assert_eq!(xml.matches("<OfflineReason>1</OfflineReason>").count(), 1);
+        assert!(xml.contains("<ActualMediaFilePath>/Volumes/UnmountedShare/Media/cama_001_full.mp4</ActualMediaFilePath>"));
+        assert!(!xml.contains("<FilePath>/Volumes/UnmountedShare/Media/cama_001_full.mp4</FilePath>"));
+        assert!(xml.contains(&format!("<FilePath>{tmp_proxy_str}</FilePath>")));
+
+        // Neither path exists on disk => keep <FilePath> (no false OfflineReason on cross-machine conversion)
+        assert!(xml.contains("<FilePath>/Volumes/OtherMachine/RemoteClip.mov</FilePath>"));
+
+        // Round-trip through reader preserves both full-res paths, proxy paths, and display names
+        let rt = parse_prproj_xml(&xml, "ProxyAndOfflineRT").expect("parse prproj");
+        assert_eq!(rt.media_assets.len(), 2, "proxy <Media> must not duplicate assets");
+        let a1 = rt
+            .media_assets
+            .iter()
+            .find(|a| a.path == "/Volumes/UnmountedShare/Media/cama_001_full.mp4")
+            .expect("offline asset");
+        assert_eq!(a1.name, "CamA_001.MP4");
+        assert_eq!(a1.proxy_path.as_deref(), Some(tmp_proxy_str.as_str()));
+        let a2 = rt
+            .media_assets
+            .iter()
+            .find(|a| a.path == "/Volumes/OtherMachine/RemoteClip.mov")
+            .expect("remote asset");
+        assert_eq!(a2.name, "RemoteClip.mov");
+        assert_eq!(
+            a2.proxy_path.as_deref(),
+            Some("/Volumes/OtherMachine/RemoteClip_proxy.mp4")
+        );
+    }
 }

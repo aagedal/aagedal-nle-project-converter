@@ -21,13 +21,12 @@ use crate::titles::{
 };
 use crate::windows::parse_resolve_ofx_and_windows_from_top;
 use nle_core::{
-    AlphaMode, BlendMode, Clip, ClipSourceKind, CustomMetadataType, DataLevels, EffectCategory,
-    EffectInstance, EffectParameter, Marker, MarkerScope, MediaAsset, MediaKind, MotionTransform,
-    NleError,
-    NleFormat, NleResult, PointKeyframe, Project, ProjectBin, ProjectReader, Rational,
-    RetimeInterpolation, ScalarKeyframe, Sequence, SequenceKind, SubtitleCue, SubtitleTrack,
-    TextStyle, TitleData, TitleKind, Track, TrackKind, Transition, frames_to_timecode,
-    slice_speed_curve,
+    ADOBE_TICKS_PER_SECOND, AlphaMode, BlendMode, Clip, ClipSourceKind, CustomMetadataType,
+    DataLevels, EffectCategory, EffectInstance, EffectParameter, Marker, MarkerScope, MediaAsset,
+    MediaKind, MotionTransform, NleError, NleFormat, NleResult, PointKeyframe, Project, ProjectBin,
+    ProjectReader, Rational, RetimeInterpolation, ScalarKeyframe, Sequence, SequenceKind,
+    SubtitleCue, SubtitleTrack, TextStyle, TitleData, TitleKind, Track, TrackKind, Transition,
+    frames_to_timecode, slice_speed_curve,
 };
 use roxmltree::{Document, Node, ParsingOptions};
 
@@ -1184,16 +1183,26 @@ fn parse_resolve_tracks(
                         sliced_source_range = Some((sliced.source_min_sec, sliced.source_max_sec));
                     }
                 }
-                let (effective_in_frame, effective_out_frame) = if is_still_clip {
-                    (0, dur.max(1))
+                let (
+                    effective_in_frame,
+                    effective_out_frame,
+                    effective_in_ticks,
+                    effective_out_ticks,
+                ) = if is_still_clip {
+                    (0, dur.max(1), None, None)
                 } else if let Some(hold_sec) = freeze_hold_sec {
                     let h = (hold_sec * clip_fps.as_f64()).round() as i64;
-                    (h, h.saturating_add(dur.max(1)))
+                    let h_ticks = (hold_sec.max(0.0) * ADOBE_TICKS_PER_SECOND as f64).round() as i64;
+                    (h, h.saturating_add(dur.max(1)), Some(h_ticks), None)
                 } else if let Some((s_min, s_max)) = sliced_source_range {
                     let s_in = (s_min.max(0.0) * clip_fps.as_f64()).round() as i64;
                     let s_out = ((s_max.max(s_min) * clip_fps.as_f64()).round() as i64)
                         .max(s_in.saturating_add(1));
-                    (s_in, s_out)
+                    let s_in_t = (s_min.max(0.0) * ADOBE_TICKS_PER_SECOND as f64).round() as i64;
+                    let s_out_t = ((s_max.max(s_min) * ADOBE_TICKS_PER_SECOND as f64).round()
+                        as i64)
+                        .max(s_in_t.saturating_add(1));
+                    (s_in, s_out, Some(s_in_t), Some(s_out_t))
                 } else if let Some(first_kf) = speed_keyframes.first() {
                     let s_in = (first_kf.source_sec.max(0.0) * clip_fps.as_f64()).round() as i64;
                     let s_max = speed_keyframes
@@ -1202,7 +1211,12 @@ fn parse_resolve_tracks(
                         .fold(first_kf.source_sec, f64::max);
                     let s_out = ((s_max.max(0.0) * clip_fps.as_f64()).round() as i64)
                         .max(s_in.saturating_add(1));
-                    (s_in, s_out)
+                    let s_in_t =
+                        (first_kf.source_sec.max(0.0) * ADOBE_TICKS_PER_SECOND as f64).round()
+                            as i64;
+                    let s_out_t = ((s_max.max(0.0) * ADOBE_TICKS_PER_SECOND as f64).round() as i64)
+                        .max(s_in_t.saturating_add(1));
+                    (s_in, s_out, Some(s_in_t), Some(s_out_t))
                 } else {
                     let fps_ratio = if seq_fps.as_f64() > 0.0
                         && clip_fps.as_f64() > 0.0
@@ -1219,9 +1233,21 @@ fn parse_resolve_tracks(
                     };
                     // Resolve stores `<In>` in record-domain frames (`source / source_fps / |speed| * seq_fps`,
                     // and measured backwards from media end when `reversed == true`). Normalize back into
-                    // canonical source-media frames here so all downstream writers see a uniform IR.
+                    // canonical source-media frames here AND preserve exact Adobe ticks so sub-source-frame
+                    // J/L-cut sync (e.g. 25fps clips on odd 50fps timeline frames) survives round-trips.
                     let scaled_in = ((in_frame_f64.max(0.0)) * fps_ratio * spd).round() as i64;
                     let s_dur = ((dur.max(1) as f64) * fps_ratio * spd).round().max(1.0) as i64;
+                    let ticks_per_seq_frame = if seq_fps.num > 0 && seq_fps.den > 0 {
+                        (ADOBE_TICKS_PER_SECOND as f64) * (seq_fps.den as f64)
+                            / (seq_fps.num as f64)
+                    } else {
+                        ADOBE_TICKS_PER_SECOND as f64 / 25.0
+                    };
+                    let scaled_in_ticks =
+                        (in_frame_f64.max(0.0) * spd * ticks_per_seq_frame).round() as i64;
+                    let s_dur_ticks = ((dur.max(1) as f64) * spd * ticks_per_seq_frame)
+                        .round()
+                        .max(1.0) as i64;
                     if reversed {
                         if source_kind.is_nested_container() {
                             pending_nested_reversals.push((
@@ -1232,7 +1258,7 @@ fn parse_resolve_tracks(
                                 scaled_in,
                                 s_dur,
                             ));
-                            (scaled_in, scaled_in.saturating_add(s_dur))
+                            (scaled_in, scaled_in.saturating_add(s_dur), None, None)
                         } else {
                             let asset_dur = media_assets
                                 .get(&media_id)
@@ -1241,13 +1267,27 @@ fn parse_resolve_tracks(
                             if asset_dur > 0 {
                                 let s_out = asset_dur.saturating_sub(scaled_in).max(s_dur);
                                 let s_in = s_out.saturating_sub(s_dur).max(0);
-                                (s_in, s_out)
+                                let asset_ticks = clip_fps.frames_to_adobe_ticks(asset_dur);
+                                let s_out_t =
+                                    asset_ticks.saturating_sub(scaled_in_ticks).max(s_dur_ticks);
+                                let s_in_t = s_out_t.saturating_sub(s_dur_ticks).max(0);
+                                (s_in, s_out, Some(s_in_t), Some(s_out_t))
                             } else {
-                                (scaled_in, scaled_in.saturating_add(s_dur))
+                                (
+                                    scaled_in,
+                                    scaled_in.saturating_add(s_dur),
+                                    Some(scaled_in_ticks),
+                                    Some(scaled_in_ticks.saturating_add(s_dur_ticks)),
+                                )
                             }
                         }
                     } else {
-                        (scaled_in, scaled_in.saturating_add(s_dur))
+                        (
+                            scaled_in,
+                            scaled_in.saturating_add(s_dur),
+                            Some(scaled_in_ticks),
+                            Some(scaled_in_ticks.saturating_add(s_dur_ticks)),
+                        )
                     }
                 };
 
@@ -1467,8 +1507,8 @@ fn parse_resolve_tracks(
                     end_frame: start.saturating_add(dur),
                     source_in_frame: effective_in_frame,
                     source_out_frame: effective_out_frame,
-                    source_in_ticks: None,
-                    source_out_ticks: None,
+                    source_in_ticks: effective_in_ticks,
+                    source_out_ticks: effective_out_ticks,
                     source_fps: clip_fps,
                     source_width: clip_w,
                     source_height: clip_h,

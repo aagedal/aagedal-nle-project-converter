@@ -2,7 +2,7 @@
 
 # Aagedal NLE Project Converter
 
-> **Latest Release: [`v0.8.1-beta.1`](https://github.com/aagedal/aagedal-nle-project-converter/releases/tag/v0.8.1-beta.1)** — Signed & notarized **macOS** desktop app (Apple Silicon & Intel `.dmg`/`.zip`) + **Linux** and **Windows** `nle-convert` CLI & `nle-mcp` server builds. ([All Releases](https://github.com/aagedal/aagedal-nle-project-converter/releases) · [Changelog](CHANGELOG.md))
+> **Latest Release: [`v0.8.2-beta.1`](https://github.com/aagedal/aagedal-nle-project-converter/releases/tag/v0.8.2-beta.1)** — Signed & notarized **macOS** desktop app (Apple Silicon & Intel `.dmg`/`.zip`) + **Linux** and **Windows** `nle-convert` CLI & `nle-mcp` server builds. ([All Releases](https://github.com/aagedal/aagedal-nle-project-converter/releases) · [Changelog](CHANGELOG.md))
 
 > **Beta Release** — Core Adobe Premiere Pro ↔ DaVinci Resolve, Final Cut Pro, Kdenlive, and Avid Media Composer conversions are actively tested against live NLE builds, though edge cases remain. **Always convert copies of production projects** and keep original project backups.
 
@@ -50,7 +50,7 @@ Traditional FCP7 XML and FCPXML round-trips drop critical editorial, color, audi
 
 ## Building & Running
 
-Pre-built signed & notarized macOS apps and Linux/Windows CLI & MCP archives are available on the **[Releases page](https://github.com/aagedal/aagedal-nle-project-converter/releases/tag/v0.8.1-beta.1)**.
+Pre-built signed & notarized macOS apps and Linux/Windows CLI & MCP archives are available on the **[Releases page](https://github.com/aagedal/aagedal-nle-project-converter/releases/tag/v0.8.2-beta.1)**.
 
 To build from source, you need the Rust toolchain (`cargo` / `rustc`, Rust edition 2024):
 

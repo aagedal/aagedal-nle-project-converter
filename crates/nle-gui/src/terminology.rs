@@ -156,7 +156,10 @@ pub const TERMINOLOGY_SECTIONS: &[TermSection] = &[
 /// Return the native singular name each NLE uses for an editable sequence/timeline.
 pub fn sequence_term(format: NleFormat) -> &'static str {
     match format {
-        NleFormat::PremierePro | NleFormat::AvidMediaComposer | NleFormat::Fcp7Xml => "Sequence",
+        NleFormat::PremierePro
+        | NleFormat::AvidMediaComposer
+        | NleFormat::FilmCraft
+        | NleFormat::Fcp7Xml => "Sequence",
         NleFormat::DaVinciResolve | NleFormat::OpenTimelineIo | NleFormat::Kdenlive => "Timeline",
         NleFormat::FinalCutPro => "Project",
         NleFormat::CapCut => "Draft",
@@ -167,7 +170,10 @@ pub fn sequence_term(format: NleFormat) -> &'static str {
 /// Return the native plural name each NLE uses for editable sequences/timelines.
 pub fn sequence_term_plural(format: NleFormat) -> &'static str {
     match format {
-        NleFormat::PremierePro | NleFormat::AvidMediaComposer | NleFormat::Fcp7Xml => "Sequences",
+        NleFormat::PremierePro
+        | NleFormat::AvidMediaComposer
+        | NleFormat::FilmCraft
+        | NleFormat::Fcp7Xml => "Sequences",
         NleFormat::DaVinciResolve | NleFormat::OpenTimelineIo | NleFormat::Kdenlive => "Timelines",
         NleFormat::FinalCutPro => "Projects",
         NleFormat::CapCut => "Drafts",

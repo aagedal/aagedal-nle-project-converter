@@ -106,7 +106,7 @@ impl From<ProberModeArg> for ProberMode {
 #[command(
     name = "nle-convert",
     version,
-    about = "Direct open-source NLE project converter (Premiere Pro ↔ DaVinci Resolve, Final Cut Pro, Avid Media Composer, CapCut, Kdenlive, OTIO, FCP7 XML, EDL, AAF)"
+    about = "Direct open-source NLE project converter (Premiere Pro ↔ DaVinci Resolve, Final Cut Pro, Avid Media Composer, CapCut, Kdenlive, FilmCraft, OTIO, FCP7 XML, EDL, AAF)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -115,10 +115,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Inspect a .prproj, .drp/.drt, .fcpxml/.fcpxmld, .fcpbundle, Avid project/.avp/.avb, CapCut draft folder/draft_info.json, .kdenlive, .otio/.otiod/.otioz, .xml, .edl, .aaf, or .nleproject/.nleprojz project
+    /// Inspect a .prproj, .drp/.drt, .fcpxml/.fcpxmld, .fcpbundle, Avid project/.avp/.avb, CapCut draft folder/draft_info.json, .kdenlive, .fcproj, .otio/.otiod/.otioz, .xml, .edl, .aaf, or .nleproject/.nleprojz project
     Inspect {
         input: PathBuf,
-        /// Target format for effect mapping analysis (drp, prproj, fcpxml, kdenlive, otio, xml, edl, aaf, nleproject; defaults automatically to the opposite NLE)
+        /// Target format for effect mapping analysis (drp, prproj, fcpxml, kdenlive, fcproj, otio, xml, edl, aaf, nleproject; defaults automatically to the opposite NLE)
         #[arg(long)]
         target: Option<String>,
         /// Optional sequence ID or exact name to scope effect / timeline inspection or saved preset (repeatable)
@@ -137,7 +137,7 @@ enum Commands {
         #[arg(long)]
         save_preset: Option<PathBuf>,
     },
-    /// Convert a .prproj, .drp/.drt, .fcpxml/.fcpxmld, .fcpbundle, Avid project/.avp/.avb, CapCut draft folder/draft_info.json, .kdenlive, .otio/.otiod/.otioz, .xml, .edl, or .aaf directly to .prproj, .drp, .fcpxml, .kdenlive, .otio, .xml, .edl, or .aaf
+    /// Convert a .prproj, .drp/.drt, .fcpxml/.fcpxmld, .fcpbundle, Avid project/.avp/.avb, CapCut draft folder/draft_info.json, .kdenlive, .fcproj, .otio/.otiod/.otioz, .xml, .edl, or .aaf directly to .prproj, .drp, .fcpxml, .kdenlive, .fcproj, .otio, .xml, .edl, or .aaf
     Convert {
         input: PathBuf,
         #[arg(short, long)]
@@ -260,11 +260,11 @@ enum Commands {
         #[arg(long, default_value_t = 8)]
         threads: usize,
     },
-    /// Assemble a DraftSpec JSON file into a native NLE project (.drp, .prproj, .fcpxml, .kdenlive, .otio, .xml, .edl, .aaf, .nleproject/.nleprojz)
+    /// Assemble a DraftSpec JSON file into a native NLE project (.drp, .prproj, .fcpxml, .kdenlive, .fcproj, .otio, .xml, .edl, .aaf, .nleproject/.nleprojz)
     Assemble {
         /// Path to DraftSpec JSON file (use "-" to read JSON from stdin)
         spec: PathBuf,
-        /// Output project file path (.drp, .prproj, .fcpxml, .kdenlive, .otio, .xml, .edl, .aaf, .nleproject, .nleprojz). Required unless --validate-only is set.
+        /// Output project file path (.drp, .prproj, .fcpxml, .kdenlive, .fcproj, .otio, .xml, .edl, .aaf, .nleproject, .nleprojz). Required unless --validate-only is set.
         #[arg(short, long)]
         output: Option<PathBuf>,
         /// Optional pre-scanned MediaManifest JSON from `nle-convert scan` (avoids re-probing media)
@@ -377,7 +377,7 @@ enum Commands {
     },
     /// Non-destructively apply declarative edits (markers, B-roll/audio tracks, subtitles, appended selects sequences) onto an existing .nleproject, .drp, .prproj, or .fcpxml while preserving all existing grades, masks, and audio buses
     Patch {
-        /// Existing input NLE project (.nleproject, .nleprojz, .drp, .prproj, .fcpxml, .kdenlive, .otio, .xml, .edl, .aaf)
+        /// Existing input NLE project (.nleproject, .nleprojz, .drp, .prproj, .fcpxml, .kdenlive, .fcproj, .otio, .xml, .edl, .aaf)
         input: PathBuf,
         /// Path to PatchSpec JSON file (use "-" to read JSON from stdin)
         patch: PathBuf,
@@ -486,7 +486,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let target_fmt = match target {
                 Some(t) => writable_format_from_ext(&t).ok_or_else(|| {
                     format!(
-                        "Unsupported target format '{t}'. Supported: drp, prproj, fcpxml, kdenlive, otio, xml, edl, aaf, nleproject"
+                        "Unsupported target format '{t}'. Supported: drp, prproj, fcpxml, kdenlive, fcproj, otio, xml, edl, aaf, nleproject"
                     )
                 })?,
                 None => default_target_for_source(project.source_format),
@@ -672,7 +672,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let out_ext = output.extension().and_then(|s| s.to_str()).unwrap_or("");
             let target_fmt = writable_format_from_ext(out_ext).ok_or_else(|| {
                 format!(
-                    "Unsupported output extension '.{out_ext}'. Supported writable outputs: .drp, .prproj, .fcpxml, .kdenlive, .otio, .xml, .edl, .aaf, .nleproject, .nleprojz"
+                    "Unsupported output extension '.{out_ext}'. Supported writable outputs: .drp, .prproj, .fcpxml, .kdenlive, .fcproj, .otio, .xml, .edl, .aaf, .nleproject, .nleprojz"
                 )
             })?;
             let premiere_target_version = match premiere_version {
@@ -1134,7 +1134,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let out_ext = out_path.extension().and_then(|s| s.to_str()).unwrap_or("");
                 Some(writable_format_from_ext(out_ext).ok_or_else(|| {
                     format!(
-                        "Unsupported output extension '.{out_ext}'. Supported writable outputs: .nleproject, .nleprojz, .drp, .prproj, .fcpxml, .kdenlive, .otio, .xml, .edl, .aaf"
+                        "Unsupported output extension '.{out_ext}'. Supported writable outputs: .nleproject, .nleprojz, .drp, .prproj, .fcpxml, .kdenlive, .fcproj, .otio, .xml, .edl, .aaf"
                     )
                 })?)
             } else {
@@ -1492,7 +1492,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let out_ext = out_path.extension().and_then(|s| s.to_str()).unwrap_or("");
                 Some(writable_format_from_ext(out_ext).ok_or_else(|| {
                     format!(
-                        "Unsupported output extension '.{out_ext}'. Supported writable outputs: .drp, .prproj, .fcpxml, .kdenlive, .otio, .xml, .edl, .aaf, .nleproject, .nleprojz"
+                        "Unsupported output extension '.{out_ext}'. Supported writable outputs: .drp, .prproj, .fcpxml, .kdenlive, .fcproj, .otio, .xml, .edl, .aaf, .nleproject, .nleprojz"
                     )
                 })?)
             } else {

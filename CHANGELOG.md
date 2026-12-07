@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.1-beta.1] - 2026-12-07
+
+### Added
+- **FilmCraft (`.fcproj`) Project Format Read & Write Support** ([#53](https://github.com/aagedal/aagedal-nle-project-converter/pull/53)):
+  - Added a pure-Rust FilmCraft (`.fcproj`) reader (schema v1–v19+, including format-less v8–v11 envelopes, legacy v1 bare projects, legacy `audio` objects, `audio_streams`, and `null` auto `Vec2` coordinates) and schema v19 writer in `crates/nle-interchange/src/filmcraft/`.
+  - Preserves exact 254,016,000,000 ticks/sec rational timing, bins, linked proxies & relative/`saved_media_paths` resolution, subclips, nested/compound/multicam sequences, graphics titles (`graphic_text`), caption tracks, adjustment layers, solid mattes, keyframed Motion/Opacity/Blend/Crop/Flip/Volume/Pan/Pitch, freeze/reverse/`time_remap` speed ramps, full Lumetri Color Grading (Basic, Creative, RGB/Luma & Hue/Sat curves, 3-way wheels, masks), Bezier effect masks + keyframes, transitions (including single-sided fades), audio submixes/sends, markers, notes, and open/active sequence state.
+  - Added `NleFormat::FilmCraft`, cross-NLE FilmCraft effect & transition catalog rules (`nle-effects`), and full end-to-end integration across `nle-pipeline`, `nle-cli` (`nle-convert`), `nle-mcp`, `nle-gui` (file dialogs, target picker, Settings, About, Terminology), and macOS app bundle `.fcproj` document type registration.
+
 ## [0.8.0-beta.1] - 2026-12-06
 
 ### Added
@@ -194,7 +202,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Pure-Rust Final Cut Pro `.fcpbundle` & FCPXML reader and FCPXML 1.11 writer.
   - App icon, keyboard shortcuts, About window, Settings page, macOS `.app`/`.dmg`/`.zip` packaging, and GitHub Actions CI & release workflows.
 
-[Unreleased]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.8.0-beta.1...HEAD
+[Unreleased]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.8.1-beta.1...HEAD
+[0.8.1-beta.1]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.8.0-beta.1...v0.8.1-beta.1
 [0.8.0-beta.1]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.7.0-beta.1...v0.8.0-beta.1
 [0.7.0-beta.1]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.6.0-beta.1...v0.7.0-beta.1
 [0.6.0-beta.1]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.5.0-beta.1...v0.6.0-beta.1

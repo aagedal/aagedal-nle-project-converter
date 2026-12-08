@@ -160,7 +160,10 @@ pub fn sequence_term(format: NleFormat) -> &'static str {
         | NleFormat::AvidMediaComposer
         | NleFormat::FilmCraft
         | NleFormat::Fcp7Xml => "Sequence",
-        NleFormat::DaVinciResolve | NleFormat::OpenTimelineIo | NleFormat::Kdenlive => "Timeline",
+        NleFormat::DaVinciResolve
+        | NleFormat::OpenTimelineIo
+        | NleFormat::Kdenlive
+        | NleFormat::OpenShot => "Timeline",
         NleFormat::FinalCutPro => "Project",
         NleFormat::CapCut => "Draft",
         NleFormat::Edl | NleFormat::Aaf | NleFormat::NleProject => "Sequence / Timeline",
@@ -174,7 +177,10 @@ pub fn sequence_term_plural(format: NleFormat) -> &'static str {
         | NleFormat::AvidMediaComposer
         | NleFormat::FilmCraft
         | NleFormat::Fcp7Xml => "Sequences",
-        NleFormat::DaVinciResolve | NleFormat::OpenTimelineIo | NleFormat::Kdenlive => "Timelines",
+        NleFormat::DaVinciResolve
+        | NleFormat::OpenTimelineIo
+        | NleFormat::Kdenlive
+        | NleFormat::OpenShot => "Timelines",
         NleFormat::FinalCutPro => "Projects",
         NleFormat::CapCut => "Drafts",
         NleFormat::Edl | NleFormat::Aaf | NleFormat::NleProject => "Sequences",

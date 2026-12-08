@@ -3111,6 +3111,7 @@ impl ConverterApp {
                             "avb",
                             "kdenlive",
                             "fcproj",
+                            "osp",
                             "otio",
                             "otiod",
                             "otioz",
@@ -3131,6 +3132,7 @@ impl ConverterApp {
                     .add_filter("Avid Media Composer Project / Bin", &["avp", "avb"])
                     .add_filter("Kdenlive Project", &["kdenlive"])
                     .add_filter("FilmCraft Project", &["fcproj"])
+                    .add_filter("OpenShot Project", &["osp"])
                     .add_filter("CapCut Draft (draft_info.json)", &["json"])
                     .add_filter("OpenTimelineIO", &["otio", "otiod", "otioz"])
                     .add_filter("FCP7 XML (XMEML)", &["xml"])
@@ -4436,7 +4438,7 @@ impl ConverterApp {
                                     .text_color(rgb(theme::MUTED))
                                     .text_center()
                                     .child(
-                                        "Premiere Pro (+ Productions) · DaVinci Resolve · Final Cut Pro · Avid · CapCut · Kdenlive · FilmCraft · OTIO · XML · EDL · AAF",
+                                        "Premiere Pro (+ Productions) · DaVinci Resolve · Final Cut Pro · Avid · CapCut · Kdenlive · FilmCraft · OpenShot · OTIO · XML · EDL · AAF",
                                     ),
                             ),
                     )

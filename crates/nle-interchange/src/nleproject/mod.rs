@@ -704,6 +704,8 @@ pub fn nleproject_json_schema() -> Value {
                     "avid_media_composer",
                     "cap_cut",
                     "kdenlive",
+                    "film_craft",
+                    "open_shot",
                     "fcp7_xml",
                     "open_timeline_io",
                     "edl",

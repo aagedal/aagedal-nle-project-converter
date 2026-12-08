@@ -710,7 +710,7 @@ pub fn handle_jsonrpc_message_with_config(msg: &Value, config: &McpServerConfig)
                         "name": SERVER_NAME,
                         "version": SERVER_VERSION
                     },
-                    "instructions": "Tools for scanning raw footage folders (with transcript pairing and timecode multicam sync detection), generating/validating/assembling DraftSpec rough cuts into native NLE projects (.drp, .prproj, .fcpxml, .kdenlive, .fcproj, .otio, .xml, .edl, .aaf, .nleproject/.nleprojz), inspecting clip-by-clip timelines, and converting between NLE formats."
+                    "instructions": "Tools for scanning raw footage folders (with transcript pairing and timecode multicam sync detection), generating/validating/assembling DraftSpec rough cuts into native NLE projects (.drp, .prproj, .fcpxml, .kdenlive, .fcproj, .osp, .otio, .xml, .edl, .aaf, .nleproject/.nleprojz), inspecting clip-by-clip timelines, and converting between NLE formats."
                 }),
             ))
         }
@@ -881,7 +881,7 @@ pub fn list_tools() -> Vec<Value> {
         }),
         json!({
             "name": "assemble_draft",
-            "description": "Compile a DraftSpec (inline JSON object or path) and export a native NLE project (.drp, .prproj, .fcpxml, .kdenlive, .fcproj, .otio, .xml, .edl, .aaf, .nleproject, or .nleprojz).",
+            "description": "Compile a DraftSpec (inline JSON object or path) and export a native NLE project (.drp, .prproj, .fcpxml, .kdenlive, .fcproj, .osp, .otio, .xml, .edl, .aaf, .nleproject, or .nleprojz).",
             "inputSchema": {
                 "type": "object",
                 "required": ["output_path"],
@@ -906,7 +906,7 @@ pub fn list_tools() -> Vec<Value> {
         }),
         json!({
             "name": "inspect_project",
-            "description": "Inspect any NLE project (.drp, .prproj, .fcpxml, .fcpbundle, Avid .avp/.avb, CapCut draft folder/draft_info.json, .kdenlive, .fcproj, .otio/.otioz, .xml, .edl, .aaf, .nleproject/.nleprojz). Pass timeline=true to include full clip-by-clip timeline structure (tracks, clips, multicam angles, transitions, titles, subtitles, markers).",
+            "description": "Inspect any NLE project (.drp, .prproj, .fcpxml, .fcpbundle, Avid .avp/.avb, CapCut draft folder/draft_info.json, .kdenlive, .fcproj, .osp, .otio/.otioz, .xml, .edl, .aaf, .nleproject/.nleprojz). Pass timeline=true to include full clip-by-clip timeline structure (tracks, clips, multicam angles, transitions, titles, subtitles, markers).",
             "inputSchema": {
                 "type": "object",
                 "required": ["path"],
@@ -920,7 +920,7 @@ pub fn list_tools() -> Vec<Value> {
         }),
         json!({
             "name": "convert_project",
-            "description": "Convert an NLE project directly between any supported formats (.prproj, .drp, .fcpxml, .kdenlive, .fcproj, .otio, .xml, .edl, .aaf, .nleproject, .nleprojz).",
+            "description": "Convert an NLE project directly between any supported formats (.prproj, .drp, .fcpxml, .kdenlive, .fcproj, .osp, .otio, .xml, .edl, .aaf, .nleproject, .nleprojz).",
             "inputSchema": {
                 "type": "object",
                 "required": ["input_path", "output_path"],
@@ -1367,7 +1367,7 @@ fn tool_assemble_draft(args: &Value, config: &McpServerConfig) -> Result<Value, 
     let out_ext = out_path.extension().and_then(|s| s.to_str()).unwrap_or("");
     let target_fmt = writable_format_from_ext(out_ext).ok_or_else(|| {
         format!(
-            "Unsupported output extension '.{out_ext}'. Supported: .drp, .prproj, .fcpxml, .kdenlive, .fcproj, .otio, .xml, .edl, .aaf, .nleproject, .nleprojz"
+            "Unsupported output extension '.{out_ext}'. Supported: .drp, .prproj, .fcpxml, .kdenlive, .fcproj, .osp, .otio, .xml, .edl, .aaf, .nleproject, .nleprojz"
         )
     })?;
 
@@ -1533,7 +1533,7 @@ fn tool_convert_project(args: &Value, config: &McpServerConfig) -> Result<Value,
         .unwrap_or("");
     let target_fmt = writable_format_from_ext(out_ext).ok_or_else(|| {
         format!(
-            "Unsupported output extension '.{out_ext}'. Supported: .drp, .prproj, .fcpxml, .kdenlive, .fcproj, .otio, .xml, .edl, .aaf, .nleproject, .nleprojz"
+            "Unsupported output extension '.{out_ext}'. Supported: .drp, .prproj, .fcpxml, .kdenlive, .fcproj, .osp, .otio, .xml, .edl, .aaf, .nleproject, .nleprojz"
         )
     })?;
 

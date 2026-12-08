@@ -4092,21 +4092,19 @@ fn decode_premiere_color_matte(
     arb_hash_index: &HashMap<String, Vec<u8>>,
 ) -> Option<SolidColorData> {
     let prefs = media.children().find(|n| n.has_tag_name("ImporterPrefs"))?;
-    let bytes: Vec<u8> = if let Some(text) = prefs.text() {
-        let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-        if !compact.is_empty() {
-            base64::engine::general_purpose::STANDARD
-                .decode(&compact)
-                .ok()?
-        } else if let Some(hash) = prefs.attribute("BinaryHash").map(str::trim) {
-            arb_hash_index.get(hash)?.clone()
-        } else {
-            return None;
-        }
-    } else if let Some(hash) = prefs.attribute("BinaryHash").map(str::trim) {
-        arb_hash_index.get(hash)?.clone()
+    let compact: String = prefs
+        .text()
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let bytes: Vec<u8> = if !compact.is_empty() {
+        base64::engine::general_purpose::STANDARD
+            .decode(&compact)
+            .ok()?
     } else {
-        return None;
+        let hash = prefs.attribute("BinaryHash").map(str::trim)?;
+        arb_hash_index.get(hash)?.clone()
     };
     if bytes.len() < 3 {
         return None;

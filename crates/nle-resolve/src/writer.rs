@@ -15,7 +15,8 @@ use crate::state::{
     append_lockable_blobs, build_sequence_setup_blob, clip_item_lockable_blob_xml,
     configure_project_color_blob, label_preset_to_resolve_folder_color,
     media_metadata_lockable_blob_xml, mp_item_lockable_blob_xml,
-    patch_project_setup_defaults, premiere_label_to_resolve_color, sequence_lockable_blob_xml,
+    patch_project_setup_defaults, premiere_label_to_resolve_color, resolve_setup_fps_code,
+    sequence_lockable_blob_xml,
 };
 use crate::timemap::{
     STILL_SOURCE_IN, build_freeze_timemap, build_media_timemap, build_speed_ramp_timemap,
@@ -23,13 +24,15 @@ use crate::timemap::{
 };
 use crate::titles::{
     encode_adjustment_clip_fields_blob, encode_fusion_text_plus_composition,
-    encode_fusion_title_fields_blob, encode_rich_title_filter_bytes, encode_subtitle_fields_blob,
+    encode_fusion_title_fields_blob, encode_rich_title_filter_bytes,
+    encode_solid_color_filter_bytes, encode_subtitle_fields_blob,
 };
 use nle_core::{
     ADOBE_TICKS_PER_SECOND, AlphaMode, Clip, ClipSourceKind, ConversionMessage, ConversionOptions,
-    ConversionReport, DataLevels, MediaKind, NleError, NleFormat, NleResult, Project,
-    ProjectWriter, RetimeInterpolation, Sequence, SequenceKind, Severity, SubtitleTrack, TitleData,
-    TitleKind, collect_target_sequences, flatten_nested_and_multicam_clips, xml_escape,
+    ConversionReport, DataLevels, KeyframeInterpolation, MediaKind, NleError, NleFormat,
+    NleResult, Project, ProjectWriter, RetimeInterpolation, Sequence, SequenceKind, Severity,
+    SubtitleTrack, TitleData, TitleKind, collect_target_sequences,
+    flatten_nested_and_multicam_clips, xml_escape,
 };
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -332,7 +335,9 @@ pub fn write_drp_file(
     } else {
         (1920, 1080, nle_core::Rational::FPS_25)
     };
-    let default_fps_int = default_fps.timebase().max(1) as u32;
+    let default_fps_code = resolve_setup_fps_code(default_fps);
+    let default_df = primary_seq.and_then(|s| s.drop_frame());
+    let default_interlaced = primary_seq.is_some_and(|s| s.is_interlaced());
 
     for seq in &selected_sequences {
         let sids = &seq_resolve_ids[seq.id.as_str()];
@@ -414,15 +419,71 @@ pub fn write_drp_file(
                 let abs_start = tc_offset + clip.start_frame.max(0);
                 let dur_frames = clip.duration_frames().max(1);
 
-                // Skip SolidColor synthetic generators rather than creating bogus offline MediaPool items
+                // Emit native DaVinci Resolve 21.2 <Sm2TiGenerator PrettyType="Solid Color">
+                // with Filter 10 Param 6 Qt QColor payload (+ any Transform/Crop/Opacity/Fade filters).
                 if clip.source_kind == ClipSourceKind::SolidColor {
-                    messages.push(ConversionMessage {
-                        severity: Severity::Warning,
-                        code: "SOLID_COLOR_UNSUPPORTED".into(),
-                        sequence: Some(seq.name.clone()),
-                        clip: Some(clip.name.clone()),
-                        message: "Solid Color generator clip skipped (native Resolve Solid Color generator synthesis is not yet supported).".into(),
+                    let solid = clip.solid_color.unwrap_or_default();
+                    let solid_filter = encode_solid_color_filter_bytes(solid);
+                    let mut outer_fields = vec![ProtoField::bytes(1, solid_filter)];
+                    if let Some(extra_hex) = build_video_effects_payload(
+                        clip,
+                        0,
+                        seq_fps,
+                        (seq.width, seq.height),
+                        1.0,
+                        (seq.width, seq.height),
+                    ) && let Ok(raw) = decode_wrapper_hex(&extra_hex)
+                        && let Ok(extra_pf) = decode_protobuf(&raw)
+                    {
+                        outer_fields.extend(extra_pf);
+                    }
+                    let ef_hex = encode_wrapper_hex(&encode_protobuf(&outer_fields));
+                    let flags = if clip.enabled { 0 } else { 2 };
+                    let gen_name = xml_escape(if clip.name.is_empty() {
+                        "Solid Color"
+                    } else {
+                        &clip.name
                     });
+                    let node = format!(
+                        "<Sm2TiGenerator DbId=\"{clip_db_id}\">\
+                         <FieldsBlob>000000020000000d800a0a1a08080410a0bec0e404</FieldsBlob>\
+                         <PrettyType>Solid Color</PrettyType>\
+                         <Name>{gen_name}</Name>\
+                         <Start>{abs_start}</Start>\
+                         <Duration>{dur_frames}</Duration>\
+                         <LinkedItemSync/>\
+                         <WasDisbanded>false</WasDisbanded>\
+                         <MarkersBA/>\
+                         <UiMemento>0</UiMemento>\
+                         <Flags>{flags}</Flags>\
+                         <PriorityIndex>0</PriorityIndex>\
+                         <EffectFiltersBA>{ef_hex}</EffectFiltersBA>\
+                         <ImportExportMetadataBA/>\
+                         <RenderTextEnabled>true</RenderTextEnabled>\
+                         <RenderTextGanged>true</RenderTextGanged>\
+                         <RenderTextPrefixed>true</RenderTextPrefixed>\
+                         <In/>\
+                        </Sm2TiGenerator>"
+                    );
+                    let resolve_color = if options.include_clip_colors {
+                        clip.label_preset_index
+                            .and_then(premiere_label_to_resolve_color)
+                    } else {
+                        None
+                    };
+                    let clip_markers: &[nle_core::Marker] = if options.include_markers {
+                        &clip.markers
+                    } else {
+                        &[]
+                    };
+                    if let Some(blob) =
+                        clip_item_lockable_blob_xml(&clip_db_id, clip_markers, resolve_color)
+                    {
+                        lockable_blobs.push(blob);
+                        total_markers += clip_markers.len();
+                    }
+                    timed_items.push((abs_start, 0, format!("<Element>{node}</Element>")));
+                    total_video_clips += 1;
                     continue;
                 }
 
@@ -1164,13 +1225,26 @@ pub fn write_drp_file(
                 let clip_db_id = audio_clip_db_ids[t_idx][c_idx].clone();
                 let mut node = replace_root_db_id(chosen_tpl, &clip_db_id);
                 let abs_start = tc_offset + clip.start_frame.max(0);
+                let start_str = if let Some(st_ticks) = clip.start_ticks.filter(|&t| t >= 0) {
+                    let exact_start =
+                        tc_offset as f64 + (st_ticks as f64 * seq_fps) / ADOBE_TICKS_PER_SECOND as f64;
+                    format_resolve_subframe_val(exact_start)
+                } else {
+                    abs_start.to_string()
+                };
+                let dur_str = if let (Some(st_ticks), Some(en_ticks)) =
+                    (clip.start_ticks.filter(|&t| t >= 0), clip.end_ticks)
+                    && en_ticks > st_ticks
+                {
+                    let exact_dur = ((en_ticks - st_ticks) as f64 * seq_fps)
+                        / ADOBE_TICKS_PER_SECOND as f64;
+                    format_resolve_subframe_val(exact_dur.max(1e-4))
+                } else {
+                    clip.duration_frames().max(1).to_string()
+                };
                 node = set_child_text(&node, "Name", &xml_escape(&clip.name));
-                node = set_child_text(&node, "Start", &abs_start.to_string());
-                node = set_child_text(
-                    &node,
-                    "Duration",
-                    &clip.duration_frames().max(1).to_string(),
-                );
+                node = set_child_text(&node, "Start", &start_str);
+                node = set_child_text(&node, "Duration", &dur_str);
                 let is_multicam_inner = seq.kind == SequenceKind::MulticamClip;
                 let is_multicam_ref = container_target.is_some_and(|t| t.is_multicam);
                 let mc_has_split_channels = is_multicam_ref
@@ -1478,7 +1552,13 @@ pub fn write_drp_file(
             let escaped_seq_name = xml_escape(&seq.name);
             let mut fr_hex_bytes = Vec::with_capacity(16);
             fr_hex_bytes.extend_from_slice(&seq_fps.to_le_bytes());
-            fr_hex_bytes.extend_from_slice(&[0u8; 8]);
+            let supports_df = seq.frame_rate.is_ntsc() && matches!(seq.frame_rate.timebase(), 30 | 60);
+            let df_u64: u64 = if supports_df && seq.drop_frame().unwrap_or(true) {
+                1
+            } else {
+                0
+            };
+            fr_hex_bytes.extend_from_slice(&df_u64.to_be_bytes());
             let fr_hex = hex_encode(&fr_hex_bytes);
 
             let mut res_bytes = Vec::with_capacity(16);
@@ -1601,7 +1681,13 @@ pub fn write_drp_file(
             // Update FrameRate, Resolution, MediaExtents, Marks
             let mut fr_hex_bytes = Vec::with_capacity(16);
             fr_hex_bytes.extend_from_slice(&seq_fps.to_le_bytes());
-            fr_hex_bytes.extend_from_slice(&[0u8; 8]);
+            let supports_df = seq.frame_rate.is_ntsc() && matches!(seq.frame_rate.timebase(), 30 | 60);
+            let df_u64: u64 = if supports_df && seq.drop_frame().unwrap_or(true) {
+                1
+            } else {
+                0
+            };
+            fr_hex_bytes.extend_from_slice(&df_u64.to_be_bytes());
             tl_block = set_child_text(&tl_block, "FrameRate", &hex_encode(&fr_hex_bytes));
 
             let mut res_bytes = Vec::with_capacity(16);
@@ -1629,10 +1715,16 @@ pub fn write_drp_file(
                 tl_block = set_child_text(&tl_block, &format!("MarkOut{kind}"), &mark_out_str);
             }
 
-            // Rebuild Fairlight audio model and inject custom SequenceSetup (when timeline res/fps differs from project default)
-            let seq_fps_int = seq.frame_rate.timebase().max(1) as u32;
-            let needs_custom_setup =
-                seq.width != default_w || seq.height != default_h || seq_fps_int != default_fps_int;
+            // Rebuild Fairlight audio model and inject custom SequenceSetup (when timeline res/fps/DF/interlaced differs or needs explicit flags)
+            let seq_interlaced = seq.is_interlaced();
+            let seq_df = seq.drop_frame();
+            let needs_custom_setup = seq.width != default_w
+                || seq.height != default_h
+                || seq.frame_rate != default_fps
+                || seq_df != default_df
+                || seq_interlaced != default_interlaced
+                || seq_interlaced
+                || (supports_df && seq_df.is_some());
             if (!seq.audio_tracks.is_empty() || !seq.audio_buses.is_empty() || needs_custom_setup)
                 && let Some((blob_start, blob_end)) =
                     find_first_hex_fields_blob_after_tag(&tl_block, "Sm2Sequence")
@@ -1726,8 +1818,13 @@ pub fn write_drp_file(
                     if needs_custom_setup && let Ok(mut kfields) = decode_keyed_fields(&blob_bytes)
                     {
                         kfields.retain(|(k, _, _)| k != "SequenceSetup");
-                        let setup_blob =
-                            build_sequence_setup_blob(seq.width, seq.height, seq_fps_int);
+                        let setup_blob = build_sequence_setup_blob(
+                            seq.width,
+                            seq.height,
+                            seq.frame_rate,
+                            seq_df,
+                            seq_interlaced,
+                        );
                         let insert_pos = usize::from(!kfields.is_empty());
                         kfields.insert(insert_pos, ("SequenceSetup".into(), 12, setup_blob));
                         blob_bytes = encode_keyed_fields(&kfields);
@@ -2017,7 +2114,7 @@ pub fn write_drp_file(
         &project_xml,
         default_w,
         default_h,
-        default_fps_int,
+        default_fps_code,
         default_fps.as_f64(),
         &project.color_config,
     )?;
@@ -3770,33 +3867,111 @@ fn build_clip_fields_blob(sibling_ids: &[String], active_angle: Option<&str>) ->
     Some(encode_wrapper_hex(&outer))
 }
 
-/// Encode a Resolve compact `param.f10` scalar keyframe array (`flags = 0x000C`, 16 bytes/entry).
-fn encode_resolve_f10_scalar(points: &[(i64, f64)]) -> Vec<u8> {
-    let body_len = points.len() * 16;
-    let mut out = Vec::with_capacity(4 + body_len);
-    out.extend_from_slice(&(body_len as u32).wrapping_neg().to_be_bytes());
-    for &(frame, val) in points {
-        out.extend_from_slice(&(frame.clamp(0, i32::MAX as i64) as i32).to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&0x000Cu16.to_le_bytes());
-        out.extend_from_slice(&val.to_le_bytes());
+/// Format a frame position or duration for Resolve's `<Start>` / `<Duration>` tags,
+/// emitting `whole|<f64le hex>` when sub-frame precision is needed (e.g. sample-accurate audio trims).
+fn format_resolve_subframe_val(frames: f64) -> String {
+    let clamped = frames.max(0.0);
+    let whole = clamped.floor() as i64;
+    let frac = clamped - (whole as f64);
+    if frac > 1e-6 && frac < 1.0 - 1e-6 {
+        format!("{whole}|{}", hex_encode(&frac.to_le_bytes()))
+    } else {
+        (clamped.round() as i64).to_string()
     }
+}
+
+/// Encode a Resolve compact `param.f10` scalar keyframe array:
+/// - `Linear`: `flags = 0x000C` (16 bytes/entry)
+/// - `Bezier`: `flags = 0x000D` (64 bytes/entry = 16B scalar + 48B Easy Ease tangent handles)
+/// - `Hold`: emits `0x000C` at `frame` plus a step hold point at `next_frame - 1` when separated by > 1 frame.
+fn encode_resolve_f10_scalar(points: &[(i64, f64, KeyframeInterpolation)]) -> Vec<u8> {
+    let mut expanded: Vec<(i64, f64, KeyframeInterpolation)> = Vec::with_capacity(points.len());
+    for (i, &(frame, val, interp)) in points.iter().enumerate() {
+        expanded.push((frame, val, interp));
+        if interp == KeyframeInterpolation::Hold
+            && let Some(&(next_frame, _, _)) = points.get(i + 1)
+            && next_frame > frame + 1
+        {
+            expanded.push((next_frame - 1, val, KeyframeInterpolation::Linear));
+        }
+    }
+    let mut body = Vec::with_capacity(expanded.len() * 16);
+    for (i, &(frame, val, interp)) in expanded.iter().enumerate() {
+        body.extend_from_slice(&(frame.clamp(0, i32::MAX as i64) as i32).to_le_bytes());
+        body.extend_from_slice(&0u16.to_le_bytes());
+        if interp == KeyframeInterpolation::Bezier {
+            body.extend_from_slice(&0x000Du16.to_le_bytes());
+            body.extend_from_slice(&val.to_le_bytes());
+            let left_dx = if i > 0 {
+                -((frame - expanded[i - 1].0).max(0) as f64 / 3.0)
+            } else {
+                0.0
+            };
+            let right_dx = if i + 1 < expanded.len() {
+                (expanded[i + 1].0 - frame).max(0) as f64 / 3.0
+            } else {
+                0.0
+            };
+            for handle in [left_dx, 0.0, right_dx, 0.0, 0.0, 0.0] {
+                body.extend_from_slice(&handle.to_le_bytes());
+            }
+        } else {
+            body.extend_from_slice(&0x000Cu16.to_le_bytes());
+            body.extend_from_slice(&val.to_le_bytes());
+        }
+    }
+    let mut out = Vec::with_capacity(4 + body.len());
+    out.extend_from_slice(&(body.len() as u32).wrapping_neg().to_be_bytes());
+    out.extend_from_slice(&body);
     out
 }
 
-/// Encode a Resolve compact `param.f10` 2D point keyframe array (`flags = 0x0034`, 24 bytes/entry,
-/// used by Filter 4 Param 48 `AnchorPoint`).
-fn encode_resolve_f10_point(points: &[(i64, f64, f64)]) -> Vec<u8> {
-    let body_len = points.len() * 24;
-    let mut out = Vec::with_capacity(4 + body_len);
-    out.extend_from_slice(&(body_len as u32).wrapping_neg().to_be_bytes());
-    for &(frame, x, y) in points {
-        out.extend_from_slice(&(frame.clamp(0, i32::MAX as i64) as i32).to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&0x0034u16.to_le_bytes());
-        out.extend_from_slice(&x.to_le_bytes());
-        out.extend_from_slice(&y.to_le_bytes());
+/// Encode a Resolve compact `param.f10` 2D point keyframe array (used by Filter 4 Param 48 `AnchorPoint`):
+/// - `Linear`: `flags = 0x0034` (24 bytes/entry)
+/// - `Bezier`: `flags = 0x0035` (72 bytes/entry = 24B point + 48B Easy Ease tangent handles)
+/// - `Hold`: emits `0x0034` at `frame` plus a step hold point at `next_frame - 1` when separated by > 1 frame.
+fn encode_resolve_f10_point(points: &[(i64, f64, f64, KeyframeInterpolation)]) -> Vec<u8> {
+    let mut expanded: Vec<(i64, f64, f64, KeyframeInterpolation)> =
+        Vec::with_capacity(points.len());
+    for (i, &(frame, x, y, interp)) in points.iter().enumerate() {
+        expanded.push((frame, x, y, interp));
+        if interp == KeyframeInterpolation::Hold
+            && let Some(&(next_frame, _, _, _)) = points.get(i + 1)
+            && next_frame > frame + 1
+        {
+            expanded.push((next_frame - 1, x, y, KeyframeInterpolation::Linear));
+        }
     }
+    let mut body = Vec::with_capacity(expanded.len() * 24);
+    for (i, &(frame, x, y, interp)) in expanded.iter().enumerate() {
+        body.extend_from_slice(&(frame.clamp(0, i32::MAX as i64) as i32).to_le_bytes());
+        body.extend_from_slice(&0u16.to_le_bytes());
+        if interp == KeyframeInterpolation::Bezier {
+            body.extend_from_slice(&0x0035u16.to_le_bytes());
+            body.extend_from_slice(&x.to_le_bytes());
+            body.extend_from_slice(&y.to_le_bytes());
+            let left_dx = if i > 0 {
+                -((frame - expanded[i - 1].0).max(0) as f64 / 3.0)
+            } else {
+                0.0
+            };
+            let right_dx = if i + 1 < expanded.len() {
+                (expanded[i + 1].0 - frame).max(0) as f64 / 3.0
+            } else {
+                0.0
+            };
+            for handle in [left_dx, 0.0, right_dx, 0.0, 0.0, 0.0] {
+                body.extend_from_slice(&handle.to_le_bytes());
+            }
+        } else {
+            body.extend_from_slice(&0x0034u16.to_le_bytes());
+            body.extend_from_slice(&x.to_le_bytes());
+            body.extend_from_slice(&y.to_le_bytes());
+        }
+    }
+    let mut out = Vec::with_capacity(4 + body.len());
+    out.extend_from_slice(&(body.len() as u32).wrapping_neg().to_be_bytes());
+    out.extend_from_slice(&body);
     out
 }
 
@@ -3827,14 +4002,20 @@ fn encode_static_f64be_pair_param(pid: u64, x: f64, y: f64) -> Vec<u8> {
     encode_protobuf(&[ProtoField::varint(1, pid), ProtoField::bytes(3, curve)])
 }
 
-fn encode_keyframed_scalar_param(pid: u64, points: &[(i64, f64)]) -> Vec<u8> {
+fn encode_keyframed_scalar_param(
+    pid: u64,
+    points: &[(i64, f64, KeyframeInterpolation)],
+) -> Vec<u8> {
     encode_protobuf(&[
         ProtoField::varint(1, pid),
         ProtoField::bytes(10, encode_resolve_f10_scalar(points)),
     ])
 }
 
-fn encode_keyframed_point_param(pid: u64, points: &[(i64, f64, f64)]) -> Vec<u8> {
+fn encode_keyframed_point_param(
+    pid: u64,
+    points: &[(i64, f64, f64, KeyframeInterpolation)],
+) -> Vec<u8> {
     encode_protobuf(&[
         ProtoField::varint(1, pid),
         ProtoField::bytes(10, encode_resolve_f10_point(points)),
@@ -3951,11 +4132,11 @@ fn build_video_effects_payload(
         let mut slots: Vec<Vec<u8>> = vec![Vec::new(); 12];
 
         slots[0] = if has_scale_kfs {
-            let pts: Vec<(i64, f64)> = motion
+            let pts: Vec<(i64, f64, KeyframeInterpolation)> = motion
                 .scale_keyframes
                 .iter()
                 .filter(|kf| kf.time_sec.is_finite() && kf.value.is_finite())
-                .map(|kf| (to_frame(kf.time_sec), (kf.value / 100.0) / fit))
+                .map(|kf| (to_frame(kf.time_sec), (kf.value / 100.0) / fit, kf.interpolation))
                 .collect();
             encode_keyframed_scalar_param(42, &pts)
         } else {
@@ -3963,19 +4144,19 @@ fn build_video_effects_payload(
         };
 
         slots[1] = if has_scale_y_kfs {
-            let pts: Vec<(i64, f64)> = motion
+            let pts: Vec<(i64, f64, KeyframeInterpolation)> = motion
                 .scale_y_keyframes
                 .iter()
                 .filter(|kf| kf.time_sec.is_finite() && kf.value.is_finite())
-                .map(|kf| (to_frame(kf.time_sec), (kf.value / 100.0) / fit))
+                .map(|kf| (to_frame(kf.time_sec), (kf.value / 100.0) / fit, kf.interpolation))
                 .collect();
             encode_keyframed_scalar_param(43, &pts)
         } else if has_scale_kfs && scale_y_opt.is_none() {
-            let pts: Vec<(i64, f64)> = motion
+            let pts: Vec<(i64, f64, KeyframeInterpolation)> = motion
                 .scale_keyframes
                 .iter()
                 .filter(|kf| kf.time_sec.is_finite() && kf.value.is_finite())
-                .map(|kf| (to_frame(kf.time_sec), (kf.value / 100.0) / fit))
+                .map(|kf| (to_frame(kf.time_sec), (kf.value / 100.0) / fit, kf.interpolation))
                 .collect();
             encode_keyframed_scalar_param(43, &pts)
         } else {
@@ -3983,11 +4164,11 @@ fn build_video_effects_payload(
         };
 
         slots[3] = if has_pos_kfs {
-            let pts: Vec<(i64, f64)> = motion
+            let pts: Vec<(i64, f64, KeyframeInterpolation)> = motion
                 .position_keyframes
                 .iter()
                 .filter(|kf| kf.time_sec.is_finite() && kf.x.is_finite())
-                .map(|kf| (to_frame(kf.time_sec), kf.x))
+                .map(|kf| (to_frame(kf.time_sec), kf.x, kf.interpolation))
                 .collect();
             encode_keyframed_scalar_param(40, &pts)
         } else {
@@ -3995,11 +4176,11 @@ fn build_video_effects_payload(
         };
 
         slots[4] = if has_pos_kfs {
-            let pts: Vec<(i64, f64)> = motion
+            let pts: Vec<(i64, f64, KeyframeInterpolation)> = motion
                 .position_keyframes
                 .iter()
                 .filter(|kf| kf.time_sec.is_finite() && kf.y.is_finite())
-                .map(|kf| (to_frame(kf.time_sec), kf.y))
+                .map(|kf| (to_frame(kf.time_sec), kf.y, kf.interpolation))
                 .collect();
             encode_keyframed_scalar_param(41, &pts)
         } else {
@@ -4007,11 +4188,11 @@ fn build_video_effects_payload(
         };
 
         slots[5] = if has_rot_kfs {
-            let pts: Vec<(i64, f64)> = motion
+            let pts: Vec<(i64, f64, KeyframeInterpolation)> = motion
                 .rotation_keyframes
                 .iter()
                 .filter(|kf| kf.time_sec.is_finite() && kf.value.is_finite())
-                .map(|kf| (to_frame(kf.time_sec), -kf.value))
+                .map(|kf| (to_frame(kf.time_sec), -kf.value, kf.interpolation))
                 .collect();
             encode_keyframed_scalar_param(47, &pts)
         } else {
@@ -4019,15 +4200,18 @@ fn build_video_effects_payload(
         };
 
         if has_anchor_kfs {
-            let pts: Vec<(i64, f64, f64)> = motion
+            let pts: Vec<(i64, f64, f64, KeyframeInterpolation)> = motion
                 .anchor_keyframes
                 .iter()
                 .filter(|kf| kf.time_sec.is_finite() && kf.x.is_finite() && kf.y.is_finite())
-                .map(|kf| (to_frame(kf.time_sec), kf.x, -kf.y))
+                .map(|kf| (to_frame(kf.time_sec), kf.x, -kf.y, kf.interpolation))
                 .collect();
             slots[6] = encode_keyframed_point_param(48, &pts);
         } else if anc_x.abs() > 1e-6 || anc_y.abs() > 1e-6 {
-            slots[6] = encode_keyframed_point_param(48, &[(in_frame, anc_x, -anc_y)]);
+            slots[6] = encode_keyframed_point_param(
+                48,
+                &[(in_frame, anc_x, -anc_y, KeyframeInterpolation::Linear)],
+            );
         }
 
         if motion.pitch.is_finite() && motion.pitch.abs() > 1e-6 {
@@ -4068,10 +4252,16 @@ fn build_video_effects_payload(
         }
         for (pid, val, kfs) in crop_specs {
             if kfs.len() > 1 {
-                let pts: Vec<(i64, f64)> = kfs
+                let pts: Vec<(i64, f64, KeyframeInterpolation)> = kfs
                     .iter()
                     .filter(|k| k.time_sec.is_finite() && k.value.is_finite())
-                    .map(|k| (to_frame(k.time_sec), (k.value / 100.0).clamp(0.0, 1.0)))
+                    .map(|k| {
+                        (
+                            to_frame(k.time_sec),
+                            (k.value / 100.0).clamp(0.0, 1.0),
+                            k.interpolation,
+                        )
+                    })
                     .collect();
                 crop_fields.push(ProtoField::bytes(
                     9,
@@ -4104,11 +4294,11 @@ fn build_video_effects_payload(
             Vec::new()
         };
         let slot1 = if has_opacity_kfs {
-            let pts: Vec<(i64, f64)> = clip
+            let pts: Vec<(i64, f64, KeyframeInterpolation)> = clip
                 .opacity_keyframes
                 .iter()
                 .filter(|kf| kf.time_sec.is_finite() && kf.value.is_finite())
-                .map(|kf| (to_frame(kf.time_sec), kf.value.clamp(0.0, 100.0)))
+                .map(|kf| (to_frame(kf.time_sec), kf.value.clamp(0.0, 100.0), kf.interpolation))
                 .collect();
             encode_keyframed_scalar_param(1, &pts)
         } else if has_opacity {
@@ -4197,7 +4387,7 @@ fn build_audio_effects_payload(clip: &Clip, in_frame: i64, seq_fps: f64) -> Opti
 
     if has_vol || has_fade_in || has_fade_out {
         let slot0 = if has_vol_kfs {
-            let pts: Vec<(i64, f64)> = clip
+            let pts: Vec<(i64, f64, KeyframeInterpolation)> = clip
                 .volume_keyframes
                 .iter()
                 .filter(|kf| kf.time_sec.is_finite() && kf.value.is_finite())
@@ -4205,6 +4395,7 @@ fn build_audio_effects_payload(clip: &Clip, in_frame: i64, seq_fps: f64) -> Opti
                     (
                         to_frame(kf.time_sec),
                         kf.value.clamp(nle_core::AUDIO_SILENCE_DB, 24.0),
+                        kf.interpolation,
                     )
                 })
                 .collect();
@@ -4257,11 +4448,11 @@ fn build_audio_effects_payload(clip: &Clip, in_frame: i64, seq_fps: f64) -> Opti
 
     if has_pan {
         let slot0 = if has_pan_kfs {
-            let pts: Vec<(i64, f64)> = clip
+            let pts: Vec<(i64, f64, KeyframeInterpolation)> = clip
                 .pan_keyframes
                 .iter()
                 .filter(|kf| kf.time_sec.is_finite() && kf.value.is_finite())
-                .map(|kf| (to_frame(kf.time_sec), kf.value.clamp(-100.0, 100.0)))
+                .map(|kf| (to_frame(kf.time_sec), kf.value.clamp(-100.0, 100.0), kf.interpolation))
                 .collect();
             encode_keyframed_scalar_param(96, &pts)
         } else {
@@ -4580,6 +4771,8 @@ fn build_resolve_transition_xml(
         || id_lower.contains("fade to color")
         || nm_lower.contains("fade to color")
         || id_lower.contains("impact_blur_to_color")
+        || id_lower.contains("impact_dip_to_black")
+        || id_lower.contains("impact_dip_to_white")
     {
         ("Dip To Color Dissolve", false, None)
     } else if id_lower.contains("non-additive")
@@ -4594,6 +4787,7 @@ fn build_resolve_transition_xml(
         || nm_lower.contains("smooth cut")
         || id_lower.contains("morph cut")
         || nm_lower.contains("morph cut")
+        || id_lower.contains("morphcut")
         || id_lower.contains("flow")
         || nm_lower.contains("flow")
     {

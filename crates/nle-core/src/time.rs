@@ -219,11 +219,29 @@ impl fmt::Display for Rational {
 }
 
 /// Format an absolute frame count as SMPTE timecode (`HH:MM:SS:FF` or drop-frame `HH;MM;SS;FF`).
+/// Uses drop-frame by default for NTSC 29.97 and 59.94; pass explicit `drop_frame` to
+/// `frames_to_timecode_with_df` when NDF vs. DF is known from the sequence or media container.
 pub fn frames_to_timecode(total_frames: i64, fps: Rational) -> String {
+    frames_to_timecode_with_df(total_frames, fps, None)
+}
+
+/// Format an absolute frame count as SMPTE timecode with optional explicit drop-frame override.
+/// When `drop_frame` is `Some(true)`, uses drop-frame (`;`) if `fps` is an NTSC 30/60 timebase
+/// (29.97 / 59.94); when `Some(false)`, forces non-drop-frame (`:`); when `None`, defaults to
+/// drop-frame for 29.97 / 59.94 and non-drop-frame otherwise.
+pub fn frames_to_timecode_with_df(
+    total_frames: i64,
+    fps: Rational,
+    drop_frame: Option<bool>,
+) -> String {
     let total_frames = total_frames.max(0) as i128;
     let display_fps = fps.timebase().max(1) as i128;
     let is_ntsc = fps.is_ntsc();
-    let is_dropframe = is_ntsc && matches!(display_fps, 30 | 60);
+    let supports_df = is_ntsc && matches!(display_fps, 30 | 60);
+    let is_dropframe = match drop_frame {
+        Some(df) => df && supports_df,
+        None => supports_df,
+    };
     let sep = if is_dropframe { ';' } else { ':' };
 
     let display_frames = if is_dropframe {

@@ -146,6 +146,7 @@ fn extract_ctrl_keyframes(
         out.push(ScalarKeyframe {
             time_sec: clamped_frame / fps,
             value: total_db,
+            interpolation: Default::default(),
         });
     }
     out.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));

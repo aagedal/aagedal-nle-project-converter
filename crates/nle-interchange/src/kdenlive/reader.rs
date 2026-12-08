@@ -2693,6 +2693,7 @@ fn apply_clip_filters(
                     .map(|k| ScalarKeyframe {
                         time_sec: k.time_sec,
                         value: ((k.value - 0.5) * 200.0).clamp(-100.0, 100.0),
+                        interpolation: Default::default(),
                     })
                     .collect();
                 if mapped.len() == 1 {
@@ -3176,10 +3177,10 @@ fn apply_qtcrop_rect(
                 let right = ((seq_w - (x + w)) / seq_w * 100.0).clamp(0.0, 100.0);
                 let top = (y / seq_h * 100.0).clamp(0.0, 100.0);
                 let bottom = ((seq_h - (y + h)) / seq_h * 100.0).clamp(0.0, 100.0);
-                cl_kfs.push(ScalarKeyframe { time_sec, value: left });
-                cr_kfs.push(ScalarKeyframe { time_sec, value: right });
-                ct_kfs.push(ScalarKeyframe { time_sec, value: top });
-                cb_kfs.push(ScalarKeyframe { time_sec, value: bottom });
+                cl_kfs.push(ScalarKeyframe { time_sec, value: left, interpolation: Default::default() });
+                cr_kfs.push(ScalarKeyframe { time_sec, value: right, interpolation: Default::default() });
+                ct_kfs.push(ScalarKeyframe { time_sec, value: top, interpolation: Default::default() });
+                cb_kfs.push(ScalarKeyframe { time_sec, value: bottom, interpolation: Default::default() });
             }
         }
     }
@@ -3259,14 +3260,17 @@ fn apply_qtblend_transform(
                         time_sec,
                         x: px,
                         y: py,
+                        interpolation: Default::default(),
                     });
                     sx_kfs.push(ScalarKeyframe {
                         time_sec,
                         value: sx,
+                        interpolation: Default::default(),
                     });
                     sy_kfs.push(ScalarKeyframe {
                         time_sec,
                         value: sy,
+                        interpolation: Default::default(),
                     });
 
                     if let Some(op_tok) = nums.get(4)
@@ -3280,6 +3284,7 @@ fn apply_qtblend_transform(
                         op_kfs.push(ScalarKeyframe {
                             time_sec,
                             value: op_pct,
+                            interpolation: Default::default(),
                         });
                     }
                 }
@@ -3362,6 +3367,7 @@ fn apply_qtblend_transform(
                     time_sec,
                     x: ax - 0.5,
                     y: ay - 0.5,
+                    interpolation: Default::default(),
                 });
             }
         }
@@ -3479,7 +3485,7 @@ fn parse_mlt_scalar_keyframes(
     let mut out = Vec::new();
     for (time_sec, val_part) in parse_mlt_keyframe_segments(raw, entry_in_sec, fps) {
         if let Some(val) = parse_f64_locale(val_part) {
-            out.push(ScalarKeyframe { time_sec, value: val });
+            out.push(ScalarKeyframe { time_sec, value: val, interpolation: Default::default() });
         }
     }
     out.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
@@ -3703,11 +3709,13 @@ fn shift_scalar_keyframes_left(kfs: &mut Vec<ScalarKeyframe>, delta_sec: f64) {
             Some(ScalarKeyframe {
                 time_sec: 0.0,
                 value: b.value + (a.value - b.value) * frac,
+                interpolation: Default::default(),
             })
         }
         (Some(b), None) => Some(ScalarKeyframe {
             time_sec: 0.0,
             value: b.value,
+            interpolation: Default::default(),
         }),
         _ => None,
     };
@@ -3747,12 +3755,14 @@ fn shift_point_keyframes_left(kfs: &mut Vec<PointKeyframe>, delta_sec: f64) {
                 time_sec: 0.0,
                 x: b.x + (a.x - b.x) * frac,
                 y: b.y + (a.y - b.y) * frac,
+                interpolation: Default::default(),
             })
         }
         (Some(b), None) => Some(PointKeyframe {
             time_sec: 0.0,
             x: b.x,
             y: b.y,
+            interpolation: Default::default(),
         }),
         _ => None,
     };

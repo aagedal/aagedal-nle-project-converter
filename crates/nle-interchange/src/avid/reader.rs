@@ -1466,6 +1466,7 @@ fn parse_track_sequence(
                                 sampled_at_zero = Some(ScalarKeyframe {
                                     time_sec: 0.0,
                                     value: val,
+                                    interpolation: Default::default(),
                                 });
                             }
                         }

@@ -2,7 +2,7 @@ use crate::model::{
     AudioBus, BlendMode, Clip, ClipSourceKind, Marker, MediaAsset, NleFormat, Project, Sequence,
     SequenceKind, SubtitleCue, SubtitleTrack, Track, TrackKind, Transition,
 };
-use crate::time::{Rational, frames_to_timecode};
+use crate::time::{Rational, frames_to_timecode, frames_to_timecode_with_df};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -440,10 +440,8 @@ impl ProjectInspection {
                 let subtitle_cue_count: usize =
                     seq.subtitle_tracks.iter().map(|t| t.cues.len()).sum();
                 let audio_bus_count = seq.audio_buses.len();
-                let interlaced = seq
-                    .metadata
-                    .get("interlaced")
-                    .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
+                let interlaced = seq.is_interlaced();
+                let drop_frame = seq.drop_frame();
                 SequenceSummary {
                     id: seq.id.clone(),
                     name: seq.name.clone(),
@@ -452,7 +450,7 @@ impl ProjectInspection {
                     height: seq.height,
                     fps_label: seq.frame_rate.label(),
                     interlaced,
-                    duration_tc: frames_to_timecode(dur, seq.frame_rate),
+                    duration_tc: frames_to_timecode_with_df(dur, seq.frame_rate, drop_frame),
                     duration_frames: dur,
                     video_track_count: seq.video_tracks.len(),
                     audio_track_count: seq.audio_tracks.len(),
@@ -580,12 +578,21 @@ fn is_zero_i64(v: &i64) -> bool {
 }
 
 impl TimelineMarkerInspection {
-    fn from_marker(m: &Marker, seq_fps: Rational, seq_start_tc_frame: i64) -> Self {
+    fn from_marker(
+        m: &Marker,
+        seq_fps: Rational,
+        seq_start_tc_frame: i64,
+        drop_frame: Option<bool>,
+    ) -> Self {
         Self {
             frame: m.frame,
             duration_frames: m.duration_frames,
             time_sec: frames_to_sec(m.frame, seq_fps),
-            tc: frames_to_timecode(seq_start_tc_frame.saturating_add(m.frame), seq_fps),
+            tc: frames_to_timecode_with_df(
+                seq_start_tc_frame.saturating_add(m.frame),
+                seq_fps,
+                drop_frame,
+            ),
             name: m.name.clone(),
             comment: m.comment.clone(),
             color: m.color.clone(),
@@ -607,7 +614,12 @@ pub struct TimelineTransitionInspection {
 }
 
 impl TimelineTransitionInspection {
-    fn from_transition(t: &Transition, seq_fps: Rational, seq_start_tc_frame: i64) -> Self {
+    fn from_transition(
+        t: &Transition,
+        seq_fps: Rational,
+        seq_start_tc_frame: i64,
+        drop_frame: Option<bool>,
+    ) -> Self {
         let dur = t.end_frame.saturating_sub(t.start_frame).max(0);
         Self {
             name: t.name.clone(),
@@ -616,7 +628,11 @@ impl TimelineTransitionInspection {
             duration_frames: dur,
             start_sec: frames_to_sec(t.start_frame, seq_fps),
             duration_sec: frames_to_sec(dur, seq_fps),
-            start_tc: frames_to_timecode(seq_start_tc_frame.saturating_add(t.start_frame), seq_fps),
+            start_tc: frames_to_timecode_with_df(
+                seq_start_tc_frame.saturating_add(t.start_frame),
+                seq_fps,
+                drop_frame,
+            ),
             alignment: t.alignment.clone(),
         }
     }
@@ -692,6 +708,7 @@ impl TimelineClipInspection {
         clip: &Clip,
         seq_fps: Rational,
         seq_start_tc_frame: i64,
+        drop_frame: Option<bool>,
         assets_by_id: &HashMap<&str, &MediaAsset>,
         assets_by_path: &HashMap<&str, &MediaAsset>,
     ) -> Self {
@@ -737,7 +754,7 @@ impl TimelineClipInspection {
         let markers: Vec<TimelineMarkerInspection> = clip
             .markers
             .iter()
-            .map(|m| TimelineMarkerInspection::from_marker(m, seq_fps, clip_tc_base))
+            .map(|m| TimelineMarkerInspection::from_marker(m, seq_fps, clip_tc_base, drop_frame))
             .collect();
         Self {
             id: clip.id.clone(),
@@ -752,13 +769,15 @@ impl TimelineClipInspection {
             start_sec: frames_to_sec(clip.start_frame, seq_fps),
             end_sec: frames_to_sec(clip.end_frame, seq_fps),
             duration_sec: frames_to_sec(dur_frames, seq_fps),
-            start_tc: frames_to_timecode(
+            start_tc: frames_to_timecode_with_df(
                 seq_start_tc_frame.saturating_add(clip.start_frame),
                 seq_fps,
+                drop_frame,
             ),
-            end_tc: frames_to_timecode(
+            end_tc: frames_to_timecode_with_df(
                 seq_start_tc_frame.saturating_add(clip.end_frame),
                 seq_fps,
+                drop_frame,
             ),
             source_in_frame: clip.source_in_frame,
             source_out_frame: clip.source_out_frame,
@@ -819,6 +838,7 @@ impl TimelineTrackInspection {
         fallback_index: usize,
         seq_fps: Rational,
         seq_start_tc_frame: i64,
+        drop_frame: Option<bool>,
         assets_by_id: &HashMap<&str, &MediaAsset>,
         assets_by_path: &HashMap<&str, &MediaAsset>,
     ) -> Self {
@@ -830,6 +850,7 @@ impl TimelineTrackInspection {
                     c,
                     seq_fps,
                     seq_start_tc_frame,
+                    drop_frame,
                     assets_by_id,
                     assets_by_path,
                 )
@@ -839,12 +860,21 @@ impl TimelineTrackInspection {
         let transitions: Vec<TimelineTransitionInspection> = track
             .transitions
             .iter()
-            .map(|t| TimelineTransitionInspection::from_transition(t, seq_fps, seq_start_tc_frame))
+            .map(|t| {
+                TimelineTransitionInspection::from_transition(
+                    t,
+                    seq_fps,
+                    seq_start_tc_frame,
+                    drop_frame,
+                )
+            })
             .collect();
         let markers: Vec<TimelineMarkerInspection> = track
             .markers
             .iter()
-            .map(|m| TimelineMarkerInspection::from_marker(m, seq_fps, seq_start_tc_frame))
+            .map(|m| {
+                TimelineMarkerInspection::from_marker(m, seq_fps, seq_start_tc_frame, drop_frame)
+            })
             .collect();
         Self {
             index: fallback_index,
@@ -881,18 +911,28 @@ pub struct TimelineSubtitleCueInspection {
 }
 
 impl TimelineSubtitleCueInspection {
-    fn from_cue(cue: &SubtitleCue, seq_fps: Rational, seq_start_tc_frame: i64) -> Self {
+    fn from_cue(
+        cue: &SubtitleCue,
+        seq_fps: Rational,
+        seq_start_tc_frame: i64,
+        drop_frame: Option<bool>,
+    ) -> Self {
         Self {
             id: cue.id.clone(),
             start_frame: cue.start_frame,
             end_frame: cue.end_frame,
             start_sec: frames_to_sec(cue.start_frame, seq_fps),
             end_sec: frames_to_sec(cue.end_frame, seq_fps),
-            start_tc: frames_to_timecode(
+            start_tc: frames_to_timecode_with_df(
                 seq_start_tc_frame.saturating_add(cue.start_frame),
                 seq_fps,
+                drop_frame,
             ),
-            end_tc: frames_to_timecode(seq_start_tc_frame.saturating_add(cue.end_frame), seq_fps),
+            end_tc: frames_to_timecode_with_df(
+                seq_start_tc_frame.saturating_add(cue.end_frame),
+                seq_fps,
+                drop_frame,
+            ),
             text: cue.text.clone(),
             enabled: cue.enabled,
         }
@@ -910,7 +950,12 @@ pub struct TimelineSubtitleTrackInspection {
 }
 
 impl TimelineSubtitleTrackInspection {
-    fn from_track(track: &SubtitleTrack, seq_fps: Rational, seq_start_tc_frame: i64) -> Self {
+    fn from_track(
+        track: &SubtitleTrack,
+        seq_fps: Rational,
+        seq_start_tc_frame: i64,
+        drop_frame: Option<bool>,
+    ) -> Self {
         Self {
             index: track.index,
             name: track.name.clone(),
@@ -919,7 +964,14 @@ impl TimelineSubtitleTrackInspection {
             cues: track
                 .cues
                 .iter()
-                .map(|c| TimelineSubtitleCueInspection::from_cue(c, seq_fps, seq_start_tc_frame))
+                .map(|c| {
+                    TimelineSubtitleCueInspection::from_cue(
+                        c,
+                        seq_fps,
+                        seq_start_tc_frame,
+                        drop_frame,
+                    )
+                })
                 .collect(),
         }
     }
@@ -960,6 +1012,7 @@ impl TimelineInspection {
     ) -> Self {
         let dur = seq.computed_duration_frames();
         let fps = seq.frame_rate;
+        let drop_frame = seq.drop_frame();
         let v_zero_based = seq.video_tracks.iter().any(|t| t.index == 0);
         let video_tracks = seq
             .video_tracks
@@ -972,6 +1025,7 @@ impl TimelineInspection {
                     idx,
                     fps,
                     seq.start_tc_frame,
+                    drop_frame,
                     assets_by_id,
                     assets_by_path,
                 )
@@ -989,6 +1043,7 @@ impl TimelineInspection {
                     idx,
                     fps,
                     seq.start_tc_frame,
+                    drop_frame,
                     assets_by_id,
                     assets_by_path,
                 )
@@ -997,12 +1052,14 @@ impl TimelineInspection {
         let subtitle_tracks = seq
             .subtitle_tracks
             .iter()
-            .map(|st| TimelineSubtitleTrackInspection::from_track(st, fps, seq.start_tc_frame))
+            .map(|st| {
+                TimelineSubtitleTrackInspection::from_track(st, fps, seq.start_tc_frame, drop_frame)
+            })
             .collect();
         let markers = seq
             .markers
             .iter()
-            .map(|m| TimelineMarkerInspection::from_marker(m, fps, seq.start_tc_frame))
+            .map(|m| TimelineMarkerInspection::from_marker(m, fps, seq.start_tc_frame, drop_frame))
             .collect();
         Self {
             id: seq.id.clone(),
@@ -1012,11 +1069,11 @@ impl TimelineInspection {
             height: seq.height,
             fps: fps.to_string(),
             fps_value: round3(fps.as_f64()),
-            start_tc: frames_to_timecode(seq.start_tc_frame, fps),
+            start_tc: frames_to_timecode_with_df(seq.start_tc_frame, fps, drop_frame),
             start_tc_frame: seq.start_tc_frame,
             duration_frames: dur,
             duration_sec: frames_to_sec(dur, fps),
-            duration_tc: frames_to_timecode(dur, fps),
+            duration_tc: frames_to_timecode_with_df(dur, fps, drop_frame),
             audio_buses: seq.audio_buses.clone(),
             video_tracks,
             audio_tracks,

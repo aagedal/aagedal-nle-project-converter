@@ -610,6 +610,8 @@ fn roundtrips_fades_transitions_opacity_and_blend_modes_across_all_three_nles() 
         end_frame: end,
         source_in_frame: start,
         source_out_frame: end,
+        start_ticks: None,
+        end_ticks: None,
         source_in_ticks: None,
         source_out_ticks: None,
         source_fps: Rational::FPS_25,
@@ -1461,31 +1463,37 @@ fn roundtrips_keyframes_volume_and_fade_handles_across_formats() {
                                 time_sec: 0.0,
                                 x: -0.1,
                                 y: 0.05,
+                                interpolation: Default::default(),
                             },
                             PointKeyframe {
                                 time_sec: 4.0,
                                 x: 0.1,
                                 y: -0.05,
+                                interpolation: Default::default(),
                             },
                         ],
                         scale_keyframes: vec![
                             ScalarKeyframe {
                                 time_sec: 0.0,
                                 value: 100.0,
+                                interpolation: Default::default(),
                             },
                             ScalarKeyframe {
                                 time_sec: 4.0,
                                 value: 120.0,
+                                interpolation: Default::default(),
                             },
                         ],
                         rotation_keyframes: vec![
                             ScalarKeyframe {
                                 time_sec: 0.0,
                                 value: 0.0,
+                                interpolation: Default::default(),
                             },
                             ScalarKeyframe {
                                 time_sec: 4.0,
                                 value: 15.0,
+                                interpolation: Default::default(),
                             },
                         ],
                         crop_left: 10.0,
@@ -1494,20 +1502,24 @@ fn roundtrips_keyframes_volume_and_fade_handles_across_formats() {
                             ScalarKeyframe {
                                 time_sec: 0.0,
                                 value: 10.0,
+                                interpolation: Default::default(),
                             },
                             ScalarKeyframe {
                                 time_sec: 4.0,
                                 value: 25.0,
+                                interpolation: Default::default(),
                             },
                         ],
                         crop_bottom_keyframes: vec![
                             ScalarKeyframe {
                                 time_sec: 0.0,
                                 value: 5.0,
+                                interpolation: Default::default(),
                             },
                             ScalarKeyframe {
                                 time_sec: 4.0,
                                 value: 18.0,
+                                interpolation: Default::default(),
                             },
                         ],
                         ..Default::default()
@@ -1517,10 +1529,12 @@ fn roundtrips_keyframes_volume_and_fade_handles_across_formats() {
                         ScalarKeyframe {
                             time_sec: 0.0,
                             value: 20.0,
+                            interpolation: Default::default(),
                         },
                         ScalarKeyframe {
                             time_sec: 2.0,
                             value: 100.0,
+                            interpolation: Default::default(),
                         },
                     ],
                     fade_in_frames: 10,
@@ -1562,14 +1576,17 @@ fn roundtrips_keyframes_volume_and_fade_handles_across_formats() {
                         ScalarKeyframe {
                             time_sec: 0.0,
                             value: -6.0,
+                            interpolation: Default::default(),
                         },
                         ScalarKeyframe {
                             time_sec: 2.0,
                             value: 0.0,
+                            interpolation: Default::default(),
                         },
                         ScalarKeyframe {
                             time_sec: 4.0,
                             value: -12.0,
+                            interpolation: Default::default(),
                         },
                     ],
                     fade_in_frames: 15,
@@ -2054,14 +2071,17 @@ fn bidirectional_premiere_resolve_time_remapping_flip_pan_and_pitch() {
                             ScalarKeyframe {
                                 time_sec: 0.0,
                                 value: -80.0,
+                                interpolation: Default::default(),
                             },
                             ScalarKeyframe {
                                 time_sec: 2.0,
                                 value: 0.0,
+                                interpolation: Default::default(),
                             },
                             ScalarKeyframe {
                                 time_sec: 4.0,
                                 value: 80.0,
+                                interpolation: Default::default(),
                             },
                         ],
                         pitch_semitones: -3.5,
@@ -3487,10 +3507,12 @@ fn avid_media_composer_project_folder_converts_to_resolve_premiere_and_fcpxml() 
                             ScalarKeyframe {
                                 time_sec: 0.4,
                                 value: -11.6,
+                                interpolation: Default::default(),
                             },
                             ScalarKeyframe {
                                 time_sec: 2.0,
                                 value: -3.68,
+                                interpolation: Default::default(),
                             },
                         ],
                         ..Default::default()
@@ -4796,6 +4818,426 @@ fn capcut_project_folder_discovers_and_converts_to_resolve_premiere_and_fcpxml()
     )
     .expect("write .fcpxml from CapCut");
     assert!(fcp_out.is_file());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tier1_premiere_resolve_df_interlaced_subframe_solid_morph_keyframes_roundtrip() {
+    use nle_core::{
+        ADOBE_TICKS_PER_SECOND, AlphaMode, Clip, ClipSourceKind, ConversionOptions, DataLevels,
+        KeyframeInterpolation, MediaAsset, MediaKind, MotionTransform, NleFormat, PointKeyframe,
+        Project, Rational, ScalarKeyframe, Sequence, SequenceKind, SolidColorData, Track,
+        TrackKind, Transition,
+    };
+    use std::collections::BTreeMap;
+
+    let dir = std::env::temp_dir().join(format!(
+        "aagedal_nle_tier1_parity_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let fps_25 = Rational::FPS_25;
+    let frame_ticks_25 = fps_25.frames_to_adobe_ticks(1); // 10_160_640_000
+    // Sub-frame audio cut: starts at frame 10 + 0.375 frames, ends at frame 60 + 0.625 frames
+    let sub_start_ticks = 10 * frame_ticks_25 + (frame_ticks_25 * 3) / 8;
+    let sub_end_ticks = 60 * frame_ticks_25 + (frame_ticks_25 * 5) / 8;
+
+    let mut seq_main = Sequence {
+        id: "seq-main".into(),
+        name: "Main25p".into(),
+        kind: SequenceKind::Timeline,
+        width: 1920,
+        height: 1080,
+        frame_rate: fps_25,
+        duration_frames: 200,
+        start_tc_frame: 0,
+        mark_in: None,
+        mark_out: None,
+        video_tracks: vec![Track {
+            index: 1,
+            kind: TrackKind::Video,
+            name: "V1".into(),
+            enabled: true,
+            locked: false,
+            muted: false,
+            solo: false,
+            audio_channels: 0,
+            output_bus_id: None,
+            extra_output_bus_ids: Vec::new(),
+            send_bus_ids: Vec::new(),
+            volume_db: 0.0,
+            pan: 0.0,
+            clips: vec![
+                Clip {
+                    id: "v1".into(),
+                    name: "ShotA.mov".into(),
+                    media_id: "m-vid".into(),
+                    media_path: "/Media/ShotA.mov".into(),
+                    media_kind: MediaKind::Video,
+                    source_kind: ClipSourceKind::Media,
+                    start_frame: 0,
+                    end_frame: 80,
+                    source_in_frame: 0,
+                    source_out_frame: 80,
+                    source_fps: fps_25,
+                    source_width: 1920,
+                    source_height: 1080,
+                    motion: MotionTransform {
+                        scale: 100.0,
+                        scale_keyframes: vec![
+                            ScalarKeyframe::with_interpolation(
+                                0.0,
+                                100.0,
+                                KeyframeInterpolation::Bezier,
+                            ),
+                            ScalarKeyframe::with_interpolation(
+                                2.0,
+                                150.0,
+                                KeyframeInterpolation::Bezier,
+                            ),
+                        ],
+                        position_keyframes: vec![
+                            PointKeyframe::with_interpolation(
+                                0.0,
+                                0.0,
+                                0.0,
+                                KeyframeInterpolation::Hold,
+                            ),
+                            PointKeyframe::with_interpolation(
+                                2.0,
+                                0.25,
+                                0.0,
+                                KeyframeInterpolation::Linear,
+                            ),
+                        ],
+                        has_keyframes: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                Clip {
+                    id: "v2".into(),
+                    name: "Red Matte".into(),
+                    source_kind: ClipSourceKind::SolidColor,
+                    solid_color: Some(SolidColorData {
+                        color_rgb: [0xAD, 0x1A, 0x1A],
+                        alpha: 1.0,
+                    }),
+                    media_kind: MediaKind::Video,
+                    start_frame: 80,
+                    end_frame: 140,
+                    source_in_frame: 0,
+                    source_out_frame: 60,
+                    source_fps: fps_25,
+                    ..Default::default()
+                },
+            ],
+            transitions: vec![Transition {
+                name: "Morph Cut".into(),
+                effect_id: "AE.ADBE MorphCut".into(),
+                start_frame: 70,
+                end_frame: 90,
+                alignment: "center".into(),
+                parameters: BTreeMap::new(),
+            }],
+            markers: Vec::new(),
+        }],
+        audio_tracks: vec![Track {
+            index: 1,
+            kind: TrackKind::Audio,
+            name: "A1".into(),
+            enabled: true,
+            locked: false,
+            muted: false,
+            solo: false,
+            audio_channels: 1,
+            output_bus_id: None,
+            extra_output_bus_ids: Vec::new(),
+            send_bus_ids: Vec::new(),
+            volume_db: 0.0,
+            pan: -35.0,
+            clips: vec![Clip {
+                id: "a1".into(),
+                name: "Voice.wav".into(),
+                media_id: "m-aud".into(),
+                media_path: "/Media/Voice.wav".into(),
+                media_kind: MediaKind::Audio,
+                source_kind: ClipSourceKind::Media,
+                start_frame: 10,
+                end_frame: 61,
+                start_ticks: Some(sub_start_ticks),
+                end_ticks: Some(sub_end_ticks),
+                source_in_frame: 0,
+                source_out_frame: 51,
+                source_fps: fps_25,
+                audio_channel: 1,
+                ..Default::default()
+            }],
+            transitions: Vec::new(),
+            markers: Vec::new(),
+        }],
+        subtitle_tracks: Vec::new(),
+        audio_buses: Vec::new(),
+        markers: Vec::new(),
+        metadata: BTreeMap::new(),
+    };
+    seq_main.set_audio_sample_rate(Some(96_000));
+
+    let mut seq_2997_ndf = Sequence {
+        id: "seq-2997-ndf".into(),
+        name: "NTSC_2997_NDF".into(),
+        kind: SequenceKind::Timeline,
+        width: 1920,
+        height: 1080,
+        frame_rate: Rational::FPS_29_97,
+        duration_frames: 90,
+        start_tc_frame: 107_892,
+        mark_in: None,
+        mark_out: None,
+        video_tracks: Vec::new(),
+        audio_tracks: Vec::new(),
+        subtitle_tracks: Vec::new(),
+        audio_buses: Vec::new(),
+        markers: Vec::new(),
+        metadata: BTreeMap::new(),
+    };
+    seq_2997_ndf.set_drop_frame(Some(false));
+
+    let mut seq_5994_i_df = Sequence {
+        id: "seq-5994-i-df".into(),
+        name: "NTSC_5994i_DF".into(),
+        kind: SequenceKind::Timeline,
+        width: 1920,
+        height: 1080,
+        frame_rate: Rational::FPS_59_94,
+        duration_frames: 120,
+        start_tc_frame: 215_784,
+        mark_in: None,
+        mark_out: None,
+        video_tracks: Vec::new(),
+        audio_tracks: Vec::new(),
+        subtitle_tracks: Vec::new(),
+        audio_buses: Vec::new(),
+        markers: Vec::new(),
+        metadata: BTreeMap::new(),
+    };
+    seq_5994_i_df.set_drop_frame(Some(true));
+    seq_5994_i_df.set_interlaced(true);
+
+    let proj = Project {
+        name: "Tier1Parity".into(),
+        source_format: NleFormat::PremierePro,
+        media_assets: vec![
+            MediaAsset {
+                id: "m-vid".into(),
+                name: "ShotA.mov".into(),
+                path: "/Media/ShotA.mov".into(),
+                proxy_path: None,
+                audio_stream_channels: Vec::new(),
+                audio_track_mappings: Vec::new(),
+                media_kind: MediaKind::Video,
+                width: 1920,
+                height: 1080,
+                frame_rate: fps_25,
+                duration_frames: 200,
+                source_tc_frame: 0,
+                source_tc_string: "00:00:00:00".into(),
+                audio_channels: 2,
+                audio_sample_rate: 48_000,
+                color_space: None,
+                video_codec: None,
+                audio_codec: None,
+                alpha_mode: AlphaMode::Default,
+                data_levels: DataLevels::Auto,
+                pixel_aspect_ratio: None,
+                rotation_deg: None,
+                label_name: None,
+                label_preset_index: None,
+                mark_in: None,
+                mark_out: None,
+                markers: Vec::new(),
+                metadata: BTreeMap::new(),
+                custom_metadata: BTreeMap::new(),
+            },
+            MediaAsset {
+                id: "m-aud".into(),
+                name: "Voice.wav".into(),
+                path: "/Media/Voice.wav".into(),
+                proxy_path: None,
+                audio_stream_channels: vec![1],
+                audio_track_mappings: Vec::new(),
+                media_kind: MediaKind::Audio,
+                width: 0,
+                height: 0,
+                frame_rate: fps_25,
+                duration_frames: 200,
+                source_tc_frame: 0,
+                source_tc_string: "00:00:00:00".into(),
+                audio_channels: 1,
+                audio_sample_rate: 96_000,
+                color_space: None,
+                video_codec: None,
+                audio_codec: None,
+                alpha_mode: AlphaMode::Default,
+                data_levels: DataLevels::Auto,
+                pixel_aspect_ratio: None,
+                rotation_deg: None,
+                label_name: None,
+                label_preset_index: None,
+                mark_in: None,
+                mark_out: None,
+                markers: Vec::new(),
+                metadata: BTreeMap::new(),
+                custom_metadata: BTreeMap::new(),
+            },
+        ],
+        sequences: vec![seq_main, seq_2997_ndf, seq_5994_i_df],
+        ..Default::default()
+    };
+
+    // 1. Write Premiere (.prproj) -> Read back -> Verify 96kHz, DF/NDF, Interlaced, SolidColor, Mono Pan, Sub-frame ticks, Bezier/Hold, MorphCut
+    let pr1 = dir.join("tier1_in.prproj");
+    nle_premiere::write_prproj_file(
+        &proj,
+        &pr1,
+        &ConversionOptions {
+            target_format: NleFormat::PremierePro,
+            ..Default::default()
+        },
+    )
+    .expect("write pr1");
+    let p_in = nle_premiere::read_prproj_file(&pr1).expect("read pr1");
+
+    let p_main = p_in.sequences.iter().find(|s| s.name == "Main25p").unwrap();
+    assert_eq!(p_main.audio_sample_rate(), Some(96_000));
+    assert!((p_main.audio_tracks[0].pan - (-35.0)).abs() < 0.2);
+    assert_eq!(p_main.audio_tracks[0].clips[0].start_ticks, Some(sub_start_ticks));
+    assert_eq!(p_main.audio_tracks[0].clips[0].end_ticks, Some(sub_end_ticks));
+    assert_eq!(p_main.video_tracks[0].clips[1].source_kind, ClipSourceKind::SolidColor);
+    assert_eq!(
+        p_main.video_tracks[0].clips[1].solid_color.map(|c| c.color_rgb),
+        Some([0xAD, 0x1A, 0x1A])
+    );
+    assert_eq!(p_main.video_tracks[0].transitions[0].effect_id, "AE.ADBE MorphCut");
+    assert_eq!(
+        p_main.video_tracks[0].clips[0].motion.scale_keyframes[0].interpolation,
+        KeyframeInterpolation::Bezier
+    );
+    assert_eq!(
+        p_main.video_tracks[0].clips[0].motion.position_keyframes[0].interpolation,
+        KeyframeInterpolation::Hold
+    );
+
+    let p_ndf = p_in
+        .sequences
+        .iter()
+        .find(|s| s.name == "NTSC_2997_NDF")
+        .unwrap();
+    assert_eq!(p_ndf.drop_frame(), Some(false));
+    assert!(!p_ndf.is_interlaced());
+
+    let p_idf = p_in
+        .sequences
+        .iter()
+        .find(|s| s.name == "NTSC_5994i_DF")
+        .unwrap();
+    assert_eq!(p_idf.drop_frame(), Some(true));
+    assert!(p_idf.is_interlaced());
+
+    // 2. Convert Premiere -> Resolve (.drp) -> Read back
+    let drp_path = dir.join("tier1_mid.drp");
+    nle_resolve::write_drp_file(&p_in, &drp_path, &ConversionOptions::default())
+        .expect("write drp");
+    let d_mid = nle_resolve::read_drp_file(&drp_path).expect("read drp");
+
+    let d_main = d_mid.sequences.iter().find(|s| s.name == "Main25p").unwrap();
+    assert_eq!(d_main.video_tracks[0].clips[1].source_kind, ClipSourceKind::SolidColor);
+    assert_eq!(
+        d_main.video_tracks[0].clips[1].solid_color.map(|c| c.color_rgb),
+        Some([0xAD, 0x1A, 0x1A])
+    );
+    assert_eq!(d_main.video_tracks[0].transitions[0].name, "Smooth Cut");
+    assert_eq!(
+        d_main.video_tracks[0].clips[0].motion.scale_keyframes[0].interpolation,
+        KeyframeInterpolation::Bezier
+    );
+    // Hold step synthesized at frame 49 (before frame 50)
+    assert!(
+        d_main.video_tracks[0].clips[0].motion.position_keyframes.len() >= 3,
+        "Hold keyframe should emit step hold point before transition in Resolve"
+    );
+    let d_aud = &d_main.audio_tracks[0].clips[0];
+    let d_st = d_aud.start_ticks.expect("Resolve should preserve sub-frame start_ticks");
+    let d_en = d_aud.end_ticks.expect("Resolve should preserve sub-frame end_ticks");
+    let tol_ticks = ADOBE_TICKS_PER_SECOND / 10_000; // 0.1ms tolerance
+    assert!(
+        (d_st - sub_start_ticks).abs() < tol_ticks,
+        "sub-frame start_ticks drifted: expected {sub_start_ticks}, got {d_st}"
+    );
+    assert!(
+        (d_en - sub_end_ticks).abs() < tol_ticks,
+        "sub-frame end_ticks drifted: expected {sub_end_ticks}, got {d_en}"
+    );
+
+    let d_ndf = d_mid
+        .sequences
+        .iter()
+        .find(|s| s.name == "NTSC_2997_NDF")
+        .unwrap();
+    assert_eq!(d_ndf.drop_frame(), Some(false));
+    assert!(!d_ndf.is_interlaced());
+
+    let d_idf = d_mid
+        .sequences
+        .iter()
+        .find(|s| s.name == "NTSC_5994i_DF")
+        .unwrap();
+    assert_eq!(d_idf.drop_frame(), Some(true));
+    assert!(d_idf.is_interlaced());
+
+    // 3. Convert Resolve -> Premiere (.prproj) -> Read back
+    let pr2 = dir.join("tier1_out.prproj");
+    nle_premiere::write_prproj_file(
+        &d_mid,
+        &pr2,
+        &ConversionOptions {
+            target_format: NleFormat::PremierePro,
+            ..Default::default()
+        },
+    )
+    .expect("write pr2");
+    let p_out = nle_premiere::read_prproj_file(&pr2).expect("read pr2");
+
+    let p2_main = p_out.sequences.iter().find(|s| s.name == "Main25p").unwrap();
+    assert_eq!(p2_main.video_tracks[0].clips[1].source_kind, ClipSourceKind::SolidColor);
+    assert_eq!(
+        p2_main.video_tracks[0].clips[1].solid_color.map(|c| c.color_rgb),
+        Some([0xAD, 0x1A, 0x1A])
+    );
+    assert_eq!(p2_main.video_tracks[0].transitions[0].effect_id, "AE.ADBE MorphCut");
+    assert_eq!(
+        p2_main.video_tracks[0].clips[0].motion.scale_keyframes[0].interpolation,
+        KeyframeInterpolation::Bezier
+    );
+    let p2_st = p2_main.audio_tracks[0].clips[0].start_ticks.expect("sub-frame start_ticks back in Premiere");
+    assert!((p2_st - sub_start_ticks).abs() < tol_ticks);
+
+    let p2_ndf = p_out
+        .sequences
+        .iter()
+        .find(|s| s.name == "NTSC_2997_NDF")
+        .unwrap();
+    assert_eq!(p2_ndf.drop_frame(), Some(false));
+    let p2_idf = p_out
+        .sequences
+        .iter()
+        .find(|s| s.name == "NTSC_5994i_DF")
+        .unwrap();
+    assert_eq!(p2_idf.drop_frame(), Some(true));
+    assert!(p2_idf.is_interlaced());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

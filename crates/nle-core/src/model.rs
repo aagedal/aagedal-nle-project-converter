@@ -939,21 +939,88 @@ pub fn slice_speed_curve(
     })
 }
 
+/// Interpolation mode for a parameter animation keyframe (`Linear`, `Hold`, or `Bezier` / Easy Ease).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyframeInterpolation {
+    #[default]
+    Linear,
+    Hold,
+    Bezier,
+}
+
+impl KeyframeInterpolation {
+    pub fn is_linear(&self) -> bool {
+        matches!(self, Self::Linear)
+    }
+}
+
 /// Control point on a clip-local scalar parameter animation curve (opacity %, audio volume dB,
 /// scale %, rotation degrees). `time_sec` is 0-based seconds from the clip's timeline start.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct ScalarKeyframe {
     pub time_sec: f64,
     pub value: f64,
+    #[serde(default, skip_serializing_if = "KeyframeInterpolation::is_linear")]
+    pub interpolation: KeyframeInterpolation,
+}
+
+impl ScalarKeyframe {
+    pub fn linear(time_sec: f64, value: f64) -> Self {
+        Self {
+            time_sec,
+            value,
+            interpolation: KeyframeInterpolation::Linear,
+        }
+    }
+
+    pub fn with_interpolation(
+        time_sec: f64,
+        value: f64,
+        interpolation: KeyframeInterpolation,
+    ) -> Self {
+        Self {
+            time_sec,
+            value,
+            interpolation,
+        }
+    }
 }
 
 /// Control point on a clip-local 2D point animation curve (position or anchor point).
 /// `time_sec` is 0-based seconds from the clip's timeline start.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct PointKeyframe {
     pub time_sec: f64,
     pub x: f64,
     pub y: f64,
+    #[serde(default, skip_serializing_if = "KeyframeInterpolation::is_linear")]
+    pub interpolation: KeyframeInterpolation,
+}
+
+impl PointKeyframe {
+    pub fn linear(time_sec: f64, x: f64, y: f64) -> Self {
+        Self {
+            time_sec,
+            x,
+            y,
+            interpolation: KeyframeInterpolation::Linear,
+        }
+    }
+
+    pub fn with_interpolation(
+        time_sec: f64,
+        x: f64,
+        y: f64,
+        interpolation: KeyframeInterpolation,
+    ) -> Self {
+        Self {
+            time_sec,
+            x,
+            y,
+            interpolation,
+        }
+    }
 }
 
 /// Canonical silence floor in decibels used when converting between linear amplitude
@@ -1029,6 +1096,14 @@ impl MarkerType {
 pub const META_OPEN_SEQUENCE_IDS: &str = "open_sequence_ids";
 /// Metadata key on `Project.metadata` storing the currently active/focused sequence ID.
 pub const META_ACTIVE_SEQUENCE_ID: &str = "active_sequence_id";
+/// Metadata key on `Sequence.metadata` storing explicit drop-frame timecode flag (`"true"` / `"false"`).
+pub const META_SEQ_DROP_FRAME: &str = "drop_frame";
+/// Metadata key on `Sequence.metadata` storing interlaced field processing flag (`"true"` / `"false"`).
+pub const META_SEQ_INTERLACED: &str = "interlaced";
+/// Metadata key on `Sequence.metadata` storing sequence audio sample rate in Hz (e.g. `"48000"`, `"96000"`).
+pub const META_SEQ_AUDIO_SAMPLE_RATE: &str = "audio_sample_rate";
+/// Metadata key on `Sequence.metadata` storing sequence working color space name.
+pub const META_SEQ_COLOR_SPACE: &str = "color_space";
 
 /// Value type of a custom project metadata property (e.g. Premiere `Project.Metadata.Schema`
 /// `<xmp_property type="text|integer|real|boolean" .../>`).
@@ -1302,6 +1377,68 @@ pub struct Sequence {
 }
 
 impl Sequence {
+    /// Explicit drop-frame timecode setting (`Some(true)` = DF, `Some(false)` = NDF, `None` = rate default).
+    pub fn drop_frame(&self) -> Option<bool> {
+        let raw = self.metadata.get(META_SEQ_DROP_FRAME)?.trim();
+        if raw.eq_ignore_ascii_case("true") || raw == "1" {
+            Some(true)
+        } else if raw.eq_ignore_ascii_case("false") || raw == "0" {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    pub fn set_drop_frame(&mut self, drop_frame: Option<bool>) {
+        match drop_frame {
+            Some(v) => {
+                self.metadata
+                    .insert(META_SEQ_DROP_FRAME.into(), v.to_string());
+            }
+            None => {
+                self.metadata.remove(META_SEQ_DROP_FRAME);
+            }
+        }
+    }
+
+    /// True if this sequence uses interlaced field processing (e.g. `50i` / `25i` / `59.94i` / `29.97i`).
+    pub fn is_interlaced(&self) -> bool {
+        self.metadata
+            .get(META_SEQ_INTERLACED)
+            .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1")
+    }
+
+    pub fn set_interlaced(&mut self, interlaced: bool) {
+        if interlaced {
+            self.metadata
+                .insert(META_SEQ_INTERLACED.into(), "true".into());
+        } else {
+            self.metadata.remove(META_SEQ_INTERLACED);
+        }
+    }
+
+    /// Optional sequence audio sample rate in Hz (e.g. `48000`, `96000`).
+    pub fn audio_sample_rate(&self) -> Option<u32> {
+        self.metadata
+            .get(META_SEQ_AUDIO_SAMPLE_RATE)?
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|&hz| hz >= 8_000)
+    }
+
+    pub fn set_audio_sample_rate(&mut self, sample_rate: Option<u32>) {
+        match sample_rate.filter(|&hz| hz >= 8_000) {
+            Some(hz) => {
+                self.metadata
+                    .insert(META_SEQ_AUDIO_SAMPLE_RATE.into(), hz.to_string());
+            }
+            None => {
+                self.metadata.remove(META_SEQ_AUDIO_SAMPLE_RATE);
+            }
+        }
+    }
+
     pub fn total_clip_count(&self) -> usize {
         self.video_tracks
             .iter()
@@ -1406,6 +1543,15 @@ pub struct Clip {
     pub active_angle: Option<String>,
     pub start_frame: i64,
     pub end_frame: i64,
+    /// Optional sample-accurate timeline start offset in Adobe ticks (`254,016,000,000` ticks/sec),
+    /// 0-based relative to `Sequence.start_tc_frame`, used when an audio clip is trimmed to a
+    /// sub-frame position (Premiere "Show Audio Time Units" ↔ Resolve `frame|<f64le>` `<Start>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_ticks: Option<i64>,
+    /// Optional sample-accurate timeline exclusive end offset in Adobe ticks (`254,016,000,000` ticks/sec),
+    /// 0-based relative to `Sequence.start_tc_frame`, used for sub-frame audio trims.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_ticks: Option<i64>,
     pub source_in_frame: i64,
     pub source_out_frame: i64,
     pub source_in_ticks: Option<i64>,
@@ -1496,6 +1642,8 @@ impl Default for Clip {
             active_angle: None,
             start_frame: 0,
             end_frame: 0,
+            start_ticks: None,
+            end_ticks: None,
             source_in_frame: 0,
             source_out_frame: 0,
             source_in_ticks: None,

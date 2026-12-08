@@ -1023,6 +1023,7 @@ fn convert_track_item(
                                 kf.value.as_f64().map(|v| ScalarKeyframe {
                                     time_sec: ticks_to_sec(kf.time),
                                     value: (ti.gain_db + v).clamp(-96.0, 24.0),
+                                    interpolation: Default::default(),
                                 })
                             })
                             .collect();
@@ -1070,6 +1071,7 @@ fn convert_track_item(
                                 kf.value.as_f64().map(|v| ScalarKeyframe {
                                     time_sec: ticks_to_sec(kf.time),
                                     value: v.clamp(-100.0, 100.0),
+                                    interpolation: Default::default(),
                                 })
                             })
                             .collect();
@@ -1153,6 +1155,8 @@ fn convert_track_item(
         end_frame,
         source_in_frame,
         source_out_frame,
+        start_ticks: None,
+        end_ticks: None,
         source_in_ticks: Some(source_in_ticks),
         source_out_ticks: Some(source_out_ticks),
         source_fps,
@@ -1380,6 +1384,7 @@ fn parse_motion_effect(
                             time_sec: ticks_to_sec(kf.time),
                             x,
                             y,
+                            interpolation: Default::default(),
                         }
                     })
                 })
@@ -1411,6 +1416,7 @@ fn parse_motion_effect(
                             time_sec: ticks_to_sec(kf.time),
                             x,
                             y,
+                            interpolation: Default::default(),
                         }
                     })
                 })
@@ -1446,6 +1452,7 @@ fn parse_motion_effect(
                         kf.value.as_f64().map(|value| ScalarKeyframe {
                             time_sec: ticks_to_sec(kf.time),
                             value,
+                            interpolation: Default::default(),
                         })
                     })
                     .collect();
@@ -1479,6 +1486,7 @@ fn parse_motion_effect(
                     kf.value.as_f64().map(|value| ScalarKeyframe {
                         time_sec: ticks_to_sec(kf.time),
                         value,
+                        interpolation: Default::default(),
                     })
                 })
                 .collect();
@@ -1499,6 +1507,7 @@ fn parse_motion_effect(
                     kf.value.as_f64().map(|value| ScalarKeyframe {
                         time_sec: ticks_to_sec(kf.time),
                         value,
+                        interpolation: Default::default(),
                     })
                 })
                 .collect();
@@ -1523,6 +1532,7 @@ fn parse_motion_effect(
                     kf.value.as_f64().map(|value| ScalarKeyframe {
                         time_sec: ticks_to_sec(kf.time),
                         value,
+                        interpolation: Default::default(),
                     })
                 })
                 .collect();
@@ -1554,6 +1564,7 @@ fn parse_opacity_effect(
                     kf.value.as_f64().map(|v| ScalarKeyframe {
                         time_sec: ticks_to_sec(kf.time),
                         value: v.clamp(0.0, 100.0),
+                        interpolation: Default::default(),
                     })
                 })
                 .collect();
@@ -1583,6 +1594,7 @@ fn parse_crop_effect(fx: &FcEffectInstance, motion: &mut MotionTransform) {
                         kf.value.as_f64().map(|v| ScalarKeyframe {
                             time_sec: ticks_to_sec(kf.time),
                             value: v.clamp(0.0, 100.0),
+                            interpolation: Default::default(),
                         })
                     })
                     .collect();

@@ -14,11 +14,11 @@ use crate::{
 use nle_core::{
     ADOBE_TICKS_PER_SECOND, AUDIO_SILENCE_DB, AlphaMode, AudioBus, BlendMode, Clip, ClipSourceKind,
     ColorConfig, CustomMetadataType, DataLevels, EffectCategory, EffectInstance, EffectParameter,
-    LumetriData, Marker, MarkerScope, MarkerType, MediaAsset, MediaKind, MotionTransform, NleError,
-    NleFormat, NleResult, PointKeyframe, Project, ProjectBin, ProjectReader, Rational,
-    RetimeInterpolation, ScalarKeyframe, Sequence, SequenceKind, SpeedKeyframe, SubtitleCue,
-    SubtitleTrack, TextStyle, TitleData, TitleKind, Track, TrackKind, Transition,
-    frames_to_timecode, linear_to_db, slice_speed_curve,
+    KeyframeInterpolation, LumetriData, Marker, MarkerScope, MarkerType, MediaAsset, MediaKind,
+    MotionTransform, NleError, NleFormat, NleResult, PointKeyframe, Project, ProjectBin,
+    ProjectReader, Rational, RetimeInterpolation, ScalarKeyframe, Sequence, SequenceKind,
+    SolidColorData, SpeedKeyframe, SubtitleCue, SubtitleTrack, TextStyle, TitleData, TitleKind,
+    Track, TrackKind, Transition, frames_to_timecode, linear_to_db, slice_speed_curve,
 };
 
 const PREMIERE_SYNTHETIC_IMPL_ID: &str = "42008e7a-de6f-4270-96de-7e287abb9b4b";
@@ -1432,11 +1432,61 @@ fn extract_media_asset(
         .unwrap_or("")
         .to_ascii_lowercase();
 
+    let is_infinite = child_text(media, "Infinite")
+        .map(|s| s.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
     let has_video = media.children().any(|n| n.has_tag_name("VideoStream"));
-    let media_kind = if matches!(
-        ext.as_str(),
-        "png" | "jpg" | "jpeg" | "tif" | "tiff" | "psd" | "bmp" | "webp" | "heic" | "exr" | "tga" | "gif"
-    ) {
+    let is_image_seq_ext = matches!(ext.as_str(), "exr" | "dpx" | "cin");
+    let media_kind = if is_image_seq_ext && !is_infinite {
+        MediaKind::Video
+    } else if is_infinite
+        && matches!(
+            ext.as_str(),
+            "png"
+                | "jpg"
+                | "jpeg"
+                | "tif"
+                | "tiff"
+                | "psd"
+                | "bmp"
+                | "webp"
+                | "heic"
+                | "heif"
+                | "avif"
+                | "svg"
+                | "exr"
+                | "dpx"
+                | "tga"
+                | "gif"
+                | "arw"
+                | "cr2"
+                | "cr3"
+                | "nef"
+                | "dng"
+        )
+        || matches!(
+            ext.as_str(),
+            "png"
+                | "jpg"
+                | "jpeg"
+                | "tif"
+                | "tiff"
+                | "psd"
+                | "bmp"
+                | "webp"
+                | "heic"
+                | "heif"
+                | "avif"
+                | "svg"
+                | "tga"
+                | "gif"
+                | "arw"
+                | "cr2"
+                | "cr3"
+                | "nef"
+                | "dng"
+        )
+    {
         MediaKind::Image
     } else if has_video || width > 0 {
         MediaKind::Video
@@ -2066,7 +2116,7 @@ fn parse_sequence(
             c.working_space.or(c.output_space)
         });
     if let Some(cs) = seq_color {
-        metadata.insert("color_space".to_string(), cs);
+        metadata.insert(nle_core::META_SEQ_COLOR_SPACE.to_string(), cs);
     }
     let is_interlaced = video_tg
         .and_then(|tg| {
@@ -2081,11 +2131,34 @@ fn parse_sequence(
             let v = raw.trim().to_ascii_lowercase();
             matches!(v.as_str(), "1" | "2" | "upper" | "lower")
         });
-    if is_interlaced {
-        metadata.insert("interlaced".to_string(), "true".to_string());
-    }
 
-    Sequence {
+    // Premiere Pro `MZ.Sequence.VideoTimeDisplayFormat`:
+    // 102 = 29.97 DF, 103 = 29.97 NDF, 106 = 59.94 DF, 107 = 59.94 NDF
+    let drop_frame = nested_text(
+        seq_node,
+        &["Node", "Properties", "MZ.Sequence.VideoTimeDisplayFormat"],
+    )
+    .and_then(|s| s.trim().parse::<u32>().ok())
+    .and_then(|fmt| match fmt {
+        102 | 106 => Some(true),
+        103 | 107 => Some(false),
+        _ => None,
+    });
+
+    // Sequence audio sample rate from `AudioTrackGroup/TrackGroup/FrameRate`
+    // (ticks per sample: 5292000 = 48 kHz, 2646000 = 96 kHz, 5760000 = 44.1 kHz).
+    let seq_audio_sample_rate = audio_tg
+        .and_then(|tg| find_descendant(tg, "FrameRate"))
+        .and_then(|n| n.text())
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .filter(|&ticks| ticks > 0 && ticks < 1_000_000_000)
+        .map(|ticks| {
+            (ADOBE_TICKS_PER_SECOND as f64 / ticks as f64)
+                .round()
+                .clamp(8_000.0, 384_000.0) as u32
+        });
+
+    let mut seq = Sequence {
         id,
         name,
         kind: nle_core::SequenceKind::Timeline,
@@ -2102,7 +2175,13 @@ fn parse_sequence(
         audio_buses,
         markers,
         metadata,
+    };
+    if is_interlaced {
+        seq.set_interlaced(true);
     }
+    seq.set_drop_frame(drop_frame);
+    seq.set_audio_sample_rate(seq_audio_sample_rate);
+    seq
 }
 
 fn decode_formatted_text_node(
@@ -2496,6 +2575,15 @@ fn parse_transition(
         }
     }
 
+    let lower_tr = format!("{display_name} {match_name}").to_ascii_lowercase();
+    if !parameters.contains_key("dip_color") {
+        if lower_tr.contains("dip to white") || lower_tr.contains("impact_dip_to_white") {
+            parameters.insert("dip_color".to_string(), "#ffffff".to_string());
+        } else if lower_tr.contains("dip to black") || lower_tr.contains("impact_dip_to_black") {
+            parameters.insert("dip_color".to_string(), "#000000".to_string());
+        }
+    }
+
     Some(Transition {
         name: display_name,
         effect_id: if match_name.is_empty() {
@@ -2526,16 +2614,27 @@ fn parse_clip(
     media_map: &mut BTreeMap<String, MediaAsset>,
 ) -> Clip {
     let ti_inner = cti.children().find(|n| n.has_tag_name("TrackItem"));
-    let start_frame = ti_inner
+    let raw_start_ticks = ti_inner
         .and_then(|n| child_text(n, "Start"))
         .and_then(|s| s.trim().parse::<i64>().ok())
-        .map(|t| seq_fps.adobe_ticks_to_frames(t))
         .unwrap_or(0);
-    let end_frame = ti_inner
+    let raw_end_ticks = ti_inner
         .and_then(|n| child_text(n, "End"))
         .and_then(|s| s.trim().parse::<i64>().ok())
-        .map(|t| seq_fps.adobe_ticks_to_frames(t))
-        .unwrap_or(start_frame);
+        .unwrap_or(raw_start_ticks);
+    let start_frame = seq_fps.adobe_ticks_to_frames(raw_start_ticks);
+    let end_frame = seq_fps.adobe_ticks_to_frames(raw_end_ticks);
+    let (start_ticks, end_ticks) = if kind == TrackKind::Audio {
+        let q_start = seq_fps.frames_to_adobe_ticks(start_frame);
+        let q_end = seq_fps.frames_to_adobe_ticks(end_frame);
+        if (raw_start_ticks - q_start).abs() > 1_000 || (raw_end_ticks - q_end).abs() > 1_000 {
+            (Some(raw_start_ticks), Some(raw_end_ticks))
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
     let enabled = !ti_inner
         .and_then(|n| child_text(n, "Deactivated"))
         .map(|v| v.eq_ignore_ascii_case("true"))
@@ -2550,6 +2649,7 @@ fn parse_clip(
         MediaKind::Video
     };
     let mut source_kind = ClipSourceKind::Media;
+    let mut solid_color: Option<SolidColorData> = None;
     let mut active_angle: Option<String> = None;
     let mut source_fps = seq_fps;
     let mut source_w = seq_w;
@@ -2721,12 +2821,29 @@ fn parse_clip(
                 find_media_for_clip(clip_el, by_id, by_uid)
             {
                 if is_synthetic_media_node(media_node) {
-                    if path == "1196574294"
-                        || child_text(media_node, "Title")
-                            .map(|t| t.eq_ignore_ascii_case("Graphic"))
-                            .unwrap_or(false)
-                    {
+                    let mtitle = child_text(media_node, "Title").unwrap_or_default();
+                    if path == "1196574294" || mtitle.eq_ignore_ascii_case("Graphic") {
                         is_synthetic_graphic = true;
+                    } else if path == "1129270354" {
+                        // Premiere Pro Color Matte ('COLR'): ImporterPrefs = [R, G, B, 0x00, 0x01, 0x00, 0x00, 0x00]
+                        source_kind = ClipSourceKind::SolidColor;
+                        solid_color = decode_premiere_color_matte(media_node, arb_hash_index)
+                            .or(Some(SolidColorData::default()));
+                        if name == "(unnamed clip)" && !mtitle.is_empty() {
+                            name = mtitle;
+                        }
+                    } else if !is_adjustment_layer {
+                        // Black Video ('BLAK' 1112293707), Transparent Video ('TRNV' 1414680150),
+                        // Bars and Tone ('BARS' 1111577171), Counting Leader ('LEAD' 1279607108), etc.
+                        source_kind = ClipSourceKind::SolidColor;
+                        let alpha = if path == "1414680150" { 0.0 } else { 1.0 };
+                        solid_color = Some(SolidColorData {
+                            color_rgb: [0, 0, 0],
+                            alpha,
+                        });
+                        if name == "(unnamed clip)" && !mtitle.is_empty() {
+                            name = mtitle;
+                        }
                     }
                 } else {
                     media_path = path;
@@ -2739,11 +2856,36 @@ fn parse_clip(
                     .and_then(|s| s.to_str())
                     .unwrap_or("")
                     .to_ascii_lowercase();
+                let is_infinite = child_text(media_node, "Infinite")
+                    .map(|s| s.trim().eq_ignore_ascii_case("true"))
+                    .unwrap_or(false);
                 let has_vs = media_node.children().any(|n| n.has_tag_name("VideoStream"));
-                if matches!(
+                let is_image_seq_ext = matches!(ext.as_str(), "exr" | "dpx" | "cin");
+                if is_image_seq_ext && !is_infinite {
+                    media_kind = MediaKind::Video;
+                } else if matches!(
                     ext.as_str(),
-                    "png" | "jpg" | "jpeg" | "tif" | "tiff" | "psd" | "bmp" | "webp" | "heic" | "exr" | "tga" | "gif"
-                ) {
+                    "png"
+                        | "jpg"
+                        | "jpeg"
+                        | "tif"
+                        | "tiff"
+                        | "psd"
+                        | "bmp"
+                        | "webp"
+                        | "heic"
+                        | "heif"
+                        | "avif"
+                        | "svg"
+                        | "tga"
+                        | "gif"
+                        | "arw"
+                        | "cr2"
+                        | "cr3"
+                        | "nef"
+                        | "dng"
+                ) || (is_image_seq_ext && is_infinite)
+                {
                     media_kind = MediaKind::Image;
                 } else if has_vs {
                     media_kind = MediaKind::Video;
@@ -2998,10 +3140,15 @@ fn parse_clip(
     // Register or update media asset record
     if is_adjustment_layer && kind == TrackKind::Video {
         source_kind = ClipSourceKind::AdjustmentLayer;
+        solid_color = None;
         media_id.clear();
         media_path.clear();
     } else if is_synthetic_graphic && kind == TrackKind::Video {
         source_kind = ClipSourceKind::Title;
+        solid_color = None;
+        media_id.clear();
+        media_path.clear();
+    } else if source_kind == ClipSourceKind::SolidColor {
         media_id.clear();
         media_path.clear();
     }
@@ -3576,6 +3723,7 @@ fn parse_clip(
                 .map(|kf| ScalarKeyframe {
                     time_sec: kf.time_sec,
                     value: (base_op * kf.value.clamp(0.0, 100.0) / 100.0).clamp(0.0, 100.0),
+                    interpolation: Default::default(),
                 })
                 .collect();
         } else if geom_op_kfs.is_empty() && !opacity_keyframes.is_empty() {
@@ -3629,6 +3777,7 @@ fn parse_clip(
                     ScalarKeyframe {
                         time_sec: t,
                         value: (a * b / 100.0).clamp(0.0, 100.0),
+                        interpolation: Default::default(),
                     }
                 })
                 .collect();
@@ -3756,10 +3905,12 @@ fn parse_clip(
         media_path,
         media_kind,
         source_kind,
-        solid_color: None,
+        solid_color,
         active_angle,
         start_frame,
         end_frame,
+        start_ticks,
+        end_ticks,
         source_in_frame,
         source_out_frame,
         source_in_ticks,
@@ -3934,8 +4085,48 @@ impl PremiereKeyframeCtx {
     }
 }
 
+/// Decode Premiere Pro 2026 Color Matte (`'COLR'` / `1129270354`) `<ImporterPrefs>` 8-byte payload:
+/// `[R, G, B, 0x00, 0x01, 0x00, 0x00, 0x00]` (confirmed against live Premiere Pro 2026 `#AD1A1A`).
+fn decode_premiere_color_matte(
+    media: Node<'_, '_>,
+    arb_hash_index: &HashMap<String, Vec<u8>>,
+) -> Option<SolidColorData> {
+    let prefs = media.children().find(|n| n.has_tag_name("ImporterPrefs"))?;
+    let bytes: Vec<u8> = if let Some(text) = prefs.text() {
+        let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        if !compact.is_empty() {
+            base64::engine::general_purpose::STANDARD
+                .decode(&compact)
+                .ok()?
+        } else if let Some(hash) = prefs.attribute("BinaryHash").map(str::trim) {
+            arb_hash_index.get(hash)?.clone()
+        } else {
+            return None;
+        }
+    } else if let Some(hash) = prefs.attribute("BinaryHash").map(str::trim) {
+        arb_hash_index.get(hash)?.clone()
+    } else {
+        return None;
+    };
+    if bytes.len() < 3 {
+        return None;
+    }
+    Some(SolidColorData {
+        color_rgb: [bytes[0], bytes[1], bytes[2]],
+        alpha: 1.0,
+    })
+}
+
+fn parse_premiere_kf_interp(ktype: Option<&str>) -> KeyframeInterpolation {
+    match ktype.map(str::trim) {
+        Some("4") => KeyframeInterpolation::Hold,
+        Some("5") => KeyframeInterpolation::Bezier,
+        _ => KeyframeInterpolation::Linear,
+    }
+}
+
 fn parse_premiere_scalar_keyframes(raw_kf: &str, ctx: &PremiereKeyframeCtx) -> Vec<ScalarKeyframe> {
-    let mut raw: Vec<(i64, f64)> = Vec::new();
+    let mut raw: Vec<(i64, f64, KeyframeInterpolation)> = Vec::new();
     for entry in raw_kf.split(';') {
         let trimmed = entry.trim();
         if trimmed.is_empty() {
@@ -3944,6 +4135,7 @@ fn parse_premiere_scalar_keyframes(raw_kf: &str, ctx: &PremiereKeyframeCtx) -> V
         let mut parts = trimmed.split(',');
         let Some(t_str) = parts.next() else { continue };
         let Some(v_str) = parts.next() else { continue };
+        let ktype = parts.next();
         let Ok(t_ticks) = t_str.trim().parse::<i64>() else {
             continue;
         };
@@ -3953,19 +4145,20 @@ fn parse_premiere_scalar_keyframes(raw_kf: &str, ctx: &PremiereKeyframeCtx) -> V
         if !val.is_finite() {
             continue;
         }
-        raw.push((t_ticks, val));
+        raw.push((t_ticks, val, parse_premiere_kf_interp(ktype)));
     }
     if raw.is_empty() {
         return Vec::new();
     }
-    raw.sort_by_key(|(t, _)| *t);
-    let ticks_only: Vec<i64> = raw.iter().map(|(t, _)| *t).collect();
+    raw.sort_by_key(|(t, _, _)| *t);
+    let ticks_only: Vec<i64> = raw.iter().map(|(t, _, _)| *t).collect();
     let (origin, is_tl) = ctx.normalize_ticks(&ticks_only);
     let mut out: Vec<ScalarKeyframe> = raw
         .into_iter()
-        .map(|(t, v)| ScalarKeyframe {
+        .map(|(t, v, interpolation)| ScalarKeyframe {
             time_sec: ctx.ticks_to_local_sec(t, origin, is_tl),
             value: v,
+            interpolation,
         })
         .collect();
     out.dedup_by(|a, b| (a.time_sec - b.time_sec).abs() < 1e-5 && (a.value - b.value).abs() < 1e-6);
@@ -3973,7 +4166,7 @@ fn parse_premiere_scalar_keyframes(raw_kf: &str, ctx: &PremiereKeyframeCtx) -> V
 }
 
 fn parse_premiere_point_keyframes(raw_kf: &str, ctx: &PremiereKeyframeCtx) -> Vec<PointKeyframe> {
-    let mut raw: Vec<(i64, f64, f64)> = Vec::new();
+    let mut raw: Vec<(i64, f64, f64, KeyframeInterpolation)> = Vec::new();
     for entry in raw_kf.split(';') {
         let trimmed = entry.trim();
         if trimmed.is_empty() {
@@ -3982,6 +4175,7 @@ fn parse_premiere_point_keyframes(raw_kf: &str, ctx: &PremiereKeyframeCtx) -> Ve
         let mut parts = trimmed.split(',');
         let Some(t_str) = parts.next() else { continue };
         let Some(v_str) = parts.next() else { continue };
+        let ktype = parts.next();
         let Ok(t_ticks) = t_str.trim().parse::<i64>() else {
             continue;
         };
@@ -3993,20 +4187,21 @@ fn parse_premiere_point_keyframes(raw_kf: &str, ctx: &PremiereKeyframeCtx) -> Ve
         if coords.len() < 2 || !coords[0].is_finite() || !coords[1].is_finite() {
             continue;
         }
-        raw.push((t_ticks, coords[0], coords[1]));
+        raw.push((t_ticks, coords[0], coords[1], parse_premiere_kf_interp(ktype)));
     }
     if raw.is_empty() {
         return Vec::new();
     }
-    raw.sort_by_key(|(t, _, _)| *t);
-    let ticks_only: Vec<i64> = raw.iter().map(|(t, _, _)| *t).collect();
+    raw.sort_by_key(|(t, _, _, _)| *t);
+    let ticks_only: Vec<i64> = raw.iter().map(|(t, _, _, _)| *t).collect();
     let (origin, is_tl) = ctx.normalize_ticks(&ticks_only);
     let mut out: Vec<PointKeyframe> = raw
         .into_iter()
-        .map(|(t, x, y)| PointKeyframe {
+        .map(|(t, x, y, interpolation)| PointKeyframe {
             time_sec: ctx.ticks_to_local_sec(t, origin, is_tl),
             x,
             y,
+            interpolation,
         })
         .collect();
     out.dedup_by(|a, b| {
@@ -4123,6 +4318,7 @@ fn parse_volume_component(
                 .map(|kf| ScalarKeyframe {
                     time_sec: kf.time_sec,
                     value: to_db(kf.value),
+                    interpolation: kf.interpolation,
                 })
                 .collect();
             if let Some(first) = kfs.first() {
@@ -4250,6 +4446,7 @@ fn parse_panner_component(
                 .map(|kf| ScalarKeyframe {
                     time_sec: kf.time_sec,
                     value: to_canonical_pan(kf.value),
+                    interpolation: kf.interpolation,
                 })
                 .collect();
             if let Some(first) = kfs.first() {
@@ -4366,6 +4563,7 @@ fn parse_motion_component(
                             time_sec: kf.time_sec,
                             x: kf.x - 0.5,
                             y: -(kf.y - 0.5),
+                            interpolation: kf.interpolation,
                         })
                         .collect();
                     if let Some(first) = kfs.first() {
@@ -4414,6 +4612,7 @@ fn parse_motion_component(
                             time_sec: kf.time_sec,
                             x: kf.x - 0.5,
                             y: kf.y - 0.5,
+                            interpolation: kf.interpolation,
                         })
                         .collect();
                     if let Some(first) = kfs.first() {
@@ -4776,6 +4975,7 @@ fn parse_geometry2_component(
                             time_sec: kf.time_sec,
                             x: kf.x - 0.5,
                             y: kf.y - 0.5,
+                            interpolation: kf.interpolation,
                         })
                         .collect();
                     if let Some(first) = kfs.first() {
@@ -4794,6 +4994,7 @@ fn parse_geometry2_component(
                             time_sec: kf.time_sec,
                             x: kf.x - 0.5,
                             y: -(kf.y - 0.5),
+                            interpolation: kf.interpolation,
                         })
                         .collect();
                     if let Some(first) = kfs.first() {

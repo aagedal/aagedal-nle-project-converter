@@ -1043,6 +1043,8 @@ impl Fcp7ParseCtx {
             end_frame,
             source_in_frame,
             source_out_frame,
+            start_ticks: None,
+            end_ticks: None,
             source_in_ticks: None,
             source_out_ticks: None,
             source_fps,
@@ -1273,6 +1275,8 @@ impl Fcp7ParseCtx {
             end_frame,
             source_in_frame,
             source_out_frame,
+            start_ticks: None,
+            end_ticks: None,
             source_in_ticks: None,
             source_out_ticks: None,
             source_fps: seq_fps,
@@ -1808,6 +1812,7 @@ fn parse_fcp7_scalar_keyframes(
         .map(|(w, v)| ScalarKeyframe {
             time_sec: ((w - origin) / fps).clamp(0.0, clip_dur_sec),
             value: v,
+            interpolation: Default::default(),
         })
         .collect()
 }
@@ -1851,6 +1856,7 @@ fn parse_fcp7_point_keyframes(
             time_sec: ((w - origin) / fps).clamp(0.0, clip_dur_sec),
             x: h,
             y: v,
+            interpolation: Default::default(),
         })
         .collect()
 }
@@ -1908,6 +1914,7 @@ fn parse_basic_motion_filter(
                             time_sec: kf.time_sec,
                             x: kf.x,
                             y: -kf.y,
+                            interpolation: Default::default(),
                         })
                         .collect();
                 if let Some(first) = kfs.first() {
@@ -2066,6 +2073,7 @@ fn parse_audio_levels_filter(
                     .map(|kf| ScalarKeyframe {
                         time_sec: kf.time_sec,
                         value: linear_to_db(kf.value),
+                        interpolation: Default::default(),
                     })
                     .collect();
             if let Some(first) = kfs.first() {
@@ -2102,6 +2110,7 @@ fn parse_audio_pan_filter(
                     .map(|kf| ScalarKeyframe {
                         time_sec: kf.time_sec,
                         value: (kf.value * 100.0).clamp(-100.0, 100.0),
+                        interpolation: Default::default(),
                     })
                     .collect();
             if let Some(first) = kfs.first() {

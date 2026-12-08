@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-08
+
+### Added
+- **Premiere Pro ↔ DaVinci Resolve Tier 1 Format Parity** ([#57](https://github.com/aagedal/aagedal-nle-project-converter/pull/57)):
+  - **Drop-frame timecode, interlaced fields, audio sample rate & working color space (`nle-core`, `nle-premiere`, `nle-resolve`)**: Added typed `Sequence` accessors for `drop_frame`, `interlaced`, `audio_sample_rate`, and `color_space` plus explicit DF/NDF timecode formatting (`frames_to_timecode_with_df`). Wired DaVinci Resolve `<Sm2Sequence><FrameRate>` byte 15 DF flags and `SequenceSetup` NTSC FPS, DF, interlaced, and Video Monitoring Format fields alongside Premiere Pro `MZ.Sequence.VideoTimeDisplayFormat` (`100`–`110`, `998`), `<FieldType>1</FieldType>`, sequence audio sample rate (`AudioTrackGroup/TrackGroup/FrameRate`, e.g. 96 kHz), and per-sequence `<WorkingColorSpace>` JSON.
+  - **Sub-frame audio clip positioning (`nle-core`, `nle-premiere`, `nle-resolve`)**: Added `start_ticks` / `end_ticks` on `Clip` to preserve sample-accurate sub-frame `<AudioClipTrackItem>` ticks in Premiere Pro and `whole|<f64le hex>` `<Start>`/`<Duration>` values in DaVinci Resolve without dropping sub-frame audio clips.
+  - **Native Color Matte, synthetic generators & Fusion `Text+` Drop Shadow (`nle-premiere`, `nle-resolve`)**: Decoded and encoded native Premiere `'COLR'` Color Mattes (via `<ImporterPrefs>` `BinaryHash`) and Resolve `<Sm2TiGenerator PrettyType="Solid Color">` (Qt `QColor`), classified Premiere synthetic generators (`'BLAK'`, `'BARS'`, `'TRNV'`, `'LEAD'`, `'STRF'`) without leaking numeric FourCC entries into `media_assets`, decoded Resolve generator and Fusion Title template names from `<FieldsBlob>`, and emitted/preferred Shading Element 3 for Fusion `Text+` Drop Shadow.
+  - **Keyframe interpolation (`Linear` / `Hold` / `Bezier`) & transitions (`nle-core`, `nle-effects`, `nle-premiere`, `nle-resolve`)**: Added `KeyframeInterpolation` to `ScalarKeyframe` and `PointKeyframe` (honoring `Hold` during timeline flattening), round-tripped Premiere `ktype` (`0` Linear, `4` Hold, `5` Bezier Easy Ease) and Resolve `param.f10` Bezier handles / Hold step keyframes, mapped `AE.ADBE MorphCut` ↔ Resolve `Smooth Cut`, and registered Premiere 2026 Film Impact `AE.AE_Impact_Dip_To_Black` / `AE.AE_Impact_Dip_To_White` transitions (mapping to Resolve `Dip To Color Dissolve`).
+
+### Fixed
+- **EXR Image Sequences, Stills, Linked External WAV & Mono Track Pan** ([#57](https://github.com/aagedal/aagedal-nle-project-converter/pull/57)):
+  - Distinguished single-frame stills (`NumFrames == 1`, RAW photo extensions, `source_tc_frame = 0`, Premiere `<Infinite>true</Infinite>`) from multi-frame EXR/DPX image sequences so EXR sequences remain `MediaKind::Video`.
+  - Masked `0x0FFF_FFFF` on Resolve `VirtualAudioTrackBA` channel words so linked external WAV bit `0x2000_0000` decodes to `ch1` instead of `ch65537`.
+  - Emitted native `<MonoToStereoPanProcessor>` in Premiere Pro writer so mono track pan round-trips cleanly.
+
 ## [0.8.2-beta.1] - 2026-12-07
 
 ### Fixed
@@ -211,7 +226,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Pure-Rust Final Cut Pro `.fcpbundle` & FCPXML reader and FCPXML 1.11 writer.
   - App icon, keyboard shortcuts, About window, Settings page, macOS `.app`/`.dmg`/`.zip` packaging, and GitHub Actions CI & release workflows.
 
-[Unreleased]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.8.2-beta.1...HEAD
+[Unreleased]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.8.2-beta.1...v0.9.0
 [0.8.2-beta.1]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.8.1-beta.1...v0.8.2-beta.1
 [0.8.1-beta.1]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.8.0-beta.1...v0.8.1-beta.1
 [0.8.0-beta.1]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.7.0-beta.1...v0.8.0-beta.1

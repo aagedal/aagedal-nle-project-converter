@@ -9,7 +9,7 @@ const DRAFT_SPEC_SCHEMA_JSON: &str = r##"{
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "$id": "https://aagedal.github.io/nle-convert/schemas/draft-spec.v1.json",
         "title": "DraftSpec",
-        "description": "Declarative rough-cut / multi-track / multicam timeline specification compiled by `nle-convert assemble` into native NLE projects (.drp, .prproj, .fcpxml, .kdenlive, .otio, .xml, .edl, .aaf).",
+        "description": "Declarative rough-cut / multi-track / multicam timeline specification compiled by `nle-convert assemble` into native NLE projects (.drp, .prproj, .fcpxml, .kdenlive, .fcproj, .osp, .otio, .xml, .edl, .aaf).",
         "type": "object",
         "properties": {
             "schema_version": { "type": "integer", "const": 1, "default": 1 },

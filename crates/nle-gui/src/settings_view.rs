@@ -131,6 +131,7 @@ const MAPPING_SOURCE_NLES: &[(NleFormat, &str)] = &[
     (NleFormat::CapCut, "CapCut"),
     (NleFormat::Kdenlive, "Kdenlive"),
     (NleFormat::FilmCraft, "FilmCraft"),
+    (NleFormat::OpenShot, "OpenShot"),
 ];
 
 const MAPPING_TARGET_NLES: &[(NleFormat, &str)] = &[

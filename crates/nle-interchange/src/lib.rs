@@ -8,6 +8,7 @@ pub mod fcpxml;
 pub mod filmcraft;
 pub mod kdenlive;
 pub mod nleproject;
+pub mod openshot;
 pub mod otio;
 
 /// Hardened `roxmltree` parsing options used alongside [`nle_core::strip_safe_xml_doctype`]:
@@ -86,6 +87,10 @@ pub use nleproject::{
     NleProjectWriter, PortableMediaRef, nleproject_json_schema, parse_nleproject_document_str,
     parse_nleproject_str, read_nleproject_document, read_nleproject_file, read_nleprojz_sidecars,
     write_nleproject_file, write_nleproject_with_extensions,
+};
+pub use openshot::{
+    LIBOPENSHOT_VERSION, OPENSHOT_QT_VERSION, OpenShotReader, OpenShotWriter, encode_openshot_str,
+    parse_openshot_str, read_openshot_file, write_openshot_file,
 };
 pub use otio::{
     OtioReader, OtioWriter, extract_otioz_media, parse_otio_str, read_otio_file, write_otio_file,

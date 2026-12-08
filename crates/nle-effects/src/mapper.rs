@@ -685,7 +685,7 @@ where
                     NleFormat::DaVinciResolve | NleFormat::PremierePro | NleFormat::FilmCraft
                 ) || (matches!(
                     target_format,
-                    NleFormat::FinalCutPro | NleFormat::Kdenlive
+                    NleFormat::FinalCutPro | NleFormat::Kdenlive | NleFormat::OpenShot
                 ) && matches!(
                     rule.category,
                     EffectCategory::Transform | EffectCategory::Color

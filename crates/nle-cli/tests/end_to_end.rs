@@ -5241,3 +5241,80 @@ fn tier1_premiere_resolve_df_interlaced_subframe_solid_morph_keyframes_roundtrip
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn openshot_e2e_pipeline_to_resolve_and_premiere() {
+    let dir = std::env::temp_dir().join("aagedal_nle_openshot_e2e");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    // 1. Export demo Premiere project -> OpenShot .osp -> reload via pipeline
+    let demo = nle_pipeline::load_demo_project().expect("load demo project");
+    let osp_path = dir.join("studio_demo.osp");
+    let osp_rep = nle_pipeline::write_project(
+        &demo,
+        NleFormat::OpenShot,
+        &osp_path,
+        &ConversionOptions {
+            target_format: NleFormat::OpenShot,
+            ..Default::default()
+        },
+    )
+    .expect("write studio_demo.osp");
+    assert_eq!(osp_rep.target_format, NleFormat::OpenShot);
+    assert!(osp_rep.video_clips_converted > 0);
+
+    let loaded_osp = nle_pipeline::load_project(&osp_path).expect("load studio_demo.osp");
+    assert_eq!(loaded_osp.source_format, NleFormat::OpenShot);
+    assert_eq!(loaded_osp.sequences.len(), 1);
+    assert!(!loaded_osp.sequences[0].video_tracks.is_empty());
+
+    // 2. Analyze OpenShot effects & convert OpenShot .osp -> Resolve .drp
+    let mut for_resolve = loaded_osp.clone();
+    let plan_drp = analyze_project_effects(&for_resolve, &[], NleFormat::DaVinciResolve);
+    apply_effect_decisions(
+        &mut for_resolve,
+        &plan_drp,
+        &UserEffectDecisions::default(),
+        true,
+    );
+    let drp_path = dir.join("from_openshot.drp");
+    let drp_rep = nle_pipeline::write_project(
+        &for_resolve,
+        NleFormat::DaVinciResolve,
+        &drp_path,
+        &ConversionOptions::default(),
+    )
+    .expect("convert .osp -> .drp");
+    assert_eq!(drp_rep.sequences_converted, 1);
+    assert!(drp_rep.video_clips_converted > 0);
+    let reread_drp = nle_pipeline::load_project(&drp_path).expect("re-read .drp");
+    assert!(!reread_drp.sequences[0].video_tracks.is_empty());
+
+    // 3. Convert OpenShot .osp -> Premiere .prproj
+    let mut for_pr = loaded_osp.clone();
+    let plan_pr = analyze_project_effects(&for_pr, &[], NleFormat::PremierePro);
+    apply_effect_decisions(
+        &mut for_pr,
+        &plan_pr,
+        &UserEffectDecisions::default(),
+        true,
+    );
+    let pr_path = dir.join("from_openshot.prproj");
+    let pr_rep = nle_pipeline::write_project(
+        &for_pr,
+        NleFormat::PremierePro,
+        &pr_path,
+        &ConversionOptions {
+            target_format: NleFormat::PremierePro,
+            ..Default::default()
+        },
+    )
+    .expect("convert .osp -> .prproj");
+    assert_eq!(pr_rep.sequences_converted, 1);
+    assert!(pr_rep.video_clips_converted > 0);
+    let reread_pr = nle_pipeline::load_project(&pr_path).expect("re-read .prproj");
+    assert!(!reread_pr.sequences[0].video_tracks.is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

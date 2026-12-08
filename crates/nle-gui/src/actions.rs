@@ -62,7 +62,7 @@ pub const SHORTCUT_CATALOG: &[ShortcutEntry] = &[
     ShortcutEntry {
         category: "File & Project",
         label: "Open Project",
-        description: "Open a .prproj, .drp/.drt, .fcpbundle/.fcpxml, .avp/.avb, CapCut draft, .kdenlive, .fcproj, .otio/.otioz, .xml, .edl, or .aaf file",
+        description: "Open a .prproj, .drp/.drt, .fcpbundle/.fcpxml, .avp/.avb, CapCut draft, .kdenlive, .fcproj, .osp, .otio/.otioz, .xml, .edl, or .aaf file",
         keystroke: primary_key!("o"),
     },
     ShortcutEntry {

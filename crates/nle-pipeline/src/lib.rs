@@ -20,7 +20,7 @@ pub use nle_interchange::{
 
 /// Supported writable extensions list for consistent user-facing error messages.
 pub const SUPPORTED_WRITABLE_EXTS_MSG: &str =
-    ".drp, .prproj, .fcpxml, .kdenlive, .fcproj, .otio, .xml, .edl, .aaf, .nleproject, .nleprojz";
+    ".drp, .prproj, .fcpxml, .kdenlive, .fcproj, .osp, .otio, .xml, .edl, .aaf, .nleproject, .nleprojz";
 
 /// High-level policy applied to non-native effects when explicit per-effect overrides are absent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -56,6 +56,7 @@ pub fn writable_format_from_ext(ext: &str) -> Option<NleFormat> {
         "fcpxml" => Some(NleFormat::FinalCutPro),
         "kdenlive" => Some(NleFormat::Kdenlive),
         "fcproj" => Some(NleFormat::FilmCraft),
+        "osp" => Some(NleFormat::OpenShot),
         "otio" => Some(NleFormat::OpenTimelineIo),
         "xml" => Some(NleFormat::Fcp7Xml),
         "edl" => Some(NleFormat::Edl),
@@ -153,6 +154,7 @@ pub fn load_project(path: &Path) -> Result<Project, String> {
         "avp" | "avb" => nle_interchange::read_avid_project(path).map_err(|e| e.to_string()),
         "kdenlive" => nle_interchange::read_kdenlive_file(path).map_err(|e| e.to_string()),
         "fcproj" => nle_interchange::read_filmcraft_file(path).map_err(|e| e.to_string()),
+        "osp" => nle_interchange::read_openshot_file(path).map_err(|e| e.to_string()),
         "otio" | "otiod" | "otioz" => {
             nle_interchange::read_otio_file(path).map_err(|e| e.to_string())
         }
@@ -166,7 +168,7 @@ pub fn load_project(path: &Path) -> Result<Project, String> {
             nle_interchange::read_avid_project(path).map_err(|e| e.to_string())
         }
         _ => Err(format!(
-            "Unsupported input format '.{ext}'. Supported inputs: .prproj, .drp, .drt, .fcpxml, .fcpxmld, .fcpbundle, Avid project folder/.avp/.avb, CapCut draft folder/draft_info.json, .kdenlive, .fcproj, .otio, .otiod, .otioz, .xml, .edl, .aaf, .nleproject, .nleprojz"
+            "Unsupported input format '.{ext}'. Supported inputs: .prproj, .drp, .drt, .fcpxml, .fcpxmld, .fcpbundle, Avid project folder/.avp/.avb, CapCut draft folder/draft_info.json, .kdenlive, .fcproj, .osp, .otio, .otiod, .otioz, .xml, .edl, .aaf, .nleproject, .nleprojz"
         )),
     }
 }
@@ -198,6 +200,8 @@ pub fn write_project(
         }
         NleFormat::FilmCraft => nle_interchange::write_filmcraft_file(project, output, options)
             .map_err(|e| e.to_string()),
+        NleFormat::OpenShot => nle_interchange::write_openshot_file(project, output, options)
+            .map_err(|e| e.to_string()),
         NleFormat::OpenTimelineIo => {
             nle_interchange::write_otio_file(project, output, options).map_err(|e| e.to_string())
         }
@@ -216,7 +220,7 @@ pub fn write_project(
                 .to_string(),
         ),
         NleFormat::CapCut => Err(
-            "Writing native CapCut draft projects is not supported yet; convert CapCut projects to .drp, .prproj, .fcpxml, .kdenlive, .fcproj, .otio, .xml, .edl, .aaf, or .nleproject."
+            "Writing native CapCut draft projects is not supported yet; convert CapCut projects to .drp, .prproj, .fcpxml, .kdenlive, .fcproj, .osp, .otio, .xml, .edl, .aaf, or .nleproject."
                 .to_string(),
         ),
     }

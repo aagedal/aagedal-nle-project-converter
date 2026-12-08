@@ -952,25 +952,25 @@ mod tests {
                             ],
                             opacity: 20.0,
                             opacity_keyframes: vec![
-                                ScalarKeyframe { time_sec: 0.0, value: 20.0 },
-                                ScalarKeyframe { time_sec: 2.0, value: 100.0 },
+                                ScalarKeyframe { time_sec: 0.0, value: 20.0, interpolation: Default::default() },
+                                ScalarKeyframe { time_sec: 2.0, value: 100.0, interpolation: Default::default() },
                             ],
                             motion: MotionTransform {
                                 position_keyframes: vec![
-                                    PointKeyframe { time_sec: 0.0, x: -0.2, y: 0.1 },
-                                    PointKeyframe { time_sec: 2.0, x: 0.2, y: -0.1 },
+                                    PointKeyframe { time_sec: 0.0, x: -0.2, y: 0.1, interpolation: Default::default() },
+                                    PointKeyframe { time_sec: 2.0, x: 0.2, y: -0.1, interpolation: Default::default() },
                                 ],
                                 scale_keyframes: vec![
-                                    ScalarKeyframe { time_sec: 0.0, value: 100.0 },
-                                    ScalarKeyframe { time_sec: 2.0, value: 150.0 },
+                                    ScalarKeyframe { time_sec: 0.0, value: 100.0, interpolation: Default::default() },
+                                    ScalarKeyframe { time_sec: 2.0, value: 150.0, interpolation: Default::default() },
                                 ],
                                 rotation_keyframes: vec![
-                                    ScalarKeyframe { time_sec: 0.0, value: 0.0 },
-                                    ScalarKeyframe { time_sec: 2.0, value: 45.0 },
+                                    ScalarKeyframe { time_sec: 0.0, value: 0.0, interpolation: Default::default() },
+                                    ScalarKeyframe { time_sec: 2.0, value: 45.0, interpolation: Default::default() },
                                 ],
                                 crop_left_keyframes: vec![
-                                    ScalarKeyframe { time_sec: 0.0, value: 0.0 },
-                                    ScalarKeyframe { time_sec: 2.0, value: 25.0 },
+                                    ScalarKeyframe { time_sec: 0.0, value: 0.0, interpolation: Default::default() },
+                                    ScalarKeyframe { time_sec: 2.0, value: 25.0, interpolation: Default::default() },
                                 ],
                                 has_keyframes: true,
                                 ..Default::default()
@@ -1073,12 +1073,12 @@ mod tests {
                         source_out_frame: 48,
                         source_fps: Rational::FPS_24,
                         volume_keyframes: vec![
-                            ScalarKeyframe { time_sec: 0.0, value: -12.0 },
-                            ScalarKeyframe { time_sec: 2.0, value: 0.0 },
+                            ScalarKeyframe { time_sec: 0.0, value: -12.0, interpolation: Default::default() },
+                            ScalarKeyframe { time_sec: 2.0, value: 0.0, interpolation: Default::default() },
                         ],
                         pan_keyframes: vec![
-                            ScalarKeyframe { time_sec: 0.0, value: -50.0 },
-                            ScalarKeyframe { time_sec: 2.0, value: 50.0 },
+                            ScalarKeyframe { time_sec: 0.0, value: -50.0, interpolation: Default::default() },
+                            ScalarKeyframe { time_sec: 2.0, value: 50.0, interpolation: Default::default() },
                         ],
                         fade_in_frames: 6,
                         fade_out_frames: 6,

@@ -577,9 +577,9 @@ mod tests {
                         link_group_id: Some("grp-1".into()),
                         volume_db: -3.0,
                         volume_keyframes: vec![
-                            ScalarKeyframe { time_sec: 0.0, value: -3.0 },
-                            ScalarKeyframe { time_sec: 2.0, value: -12.0 },
-                            ScalarKeyframe { time_sec: 4.0, value: 0.0 },
+                            ScalarKeyframe { time_sec: 0.0, value: -3.0, interpolation: Default::default() },
+                            ScalarKeyframe { time_sec: 2.0, value: -12.0, interpolation: Default::default() },
+                            ScalarKeyframe { time_sec: 4.0, value: 0.0, interpolation: Default::default() },
                         ],
                         pan: -50.0,
                         fade_in_frames: 12,
@@ -1069,8 +1069,8 @@ mod tests {
                                 anchor_y: 0.15,
                                 crop_left: 5.0,
                                 crop_left_keyframes: vec![
-                                    ScalarKeyframe { time_sec: 0.0, value: 5.0 },
-                                    ScalarKeyframe { time_sec: 2.0, value: 20.0 },
+                                    ScalarKeyframe { time_sec: 0.0, value: 5.0, interpolation: Default::default() },
+                                    ScalarKeyframe { time_sec: 2.0, value: 20.0, interpolation: Default::default() },
                                 ],
                                 ..Default::default()
                             },
@@ -1914,11 +1914,13 @@ mod tests {
                                         time_sec: 0.0,
                                         x: 0.0,
                                         y: 0.0,
+                                        interpolation: Default::default(),
                                     },
                                     PointKeyframe {
                                         time_sec: 2.0,
                                         x: 0.2,
                                         y: -0.1,
+                                        interpolation: Default::default(),
                                     },
                                 ],
                                 has_keyframes: true,
@@ -2002,10 +2004,12 @@ mod tests {
                                 ScalarKeyframe {
                                     time_sec: 0.0,
                                     value: -3.0,
+                                    interpolation: Default::default(),
                                 },
                                 ScalarKeyframe {
                                     time_sec: 2.0,
                                     value: -12.0,
+                                    interpolation: Default::default(),
                                 },
                             ],
                             ..Default::default()
@@ -2278,6 +2282,7 @@ mod tests {
                                         time_sec: 0.4,
                                         x: 0.1,
                                         y: -0.2,
+                                        interpolation: Default::default(),
                                     }],
                                     ..Default::default()
                                 },
@@ -2461,6 +2466,7 @@ mod tests {
                     .map(|value| ScalarKeyframe {
                         time_sec: 0.0,
                         value,
+                        interpolation: Default::default(),
                     })
                     .into_iter()
                     .collect()
@@ -2766,20 +2772,24 @@ mod tests {
             ScalarKeyframe {
                 time_sec: 0.0,
                 value: 100.0,
+                interpolation: Default::default(),
             },
             ScalarKeyframe {
                 time_sec: 2.0,
                 value: 150.0,
+                interpolation: Default::default(),
             },
         ];
         clip.motion.scale_y_keyframes = vec![
             ScalarKeyframe {
                 time_sec: 0.0,
                 value: 100.0,
+                interpolation: Default::default(),
             },
             ScalarKeyframe {
                 time_sec: 2.0,
                 value: 100.0,
+                interpolation: Default::default(),
             },
         ];
         let proj = Project {

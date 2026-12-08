@@ -11,7 +11,8 @@ pub use mask::*;
 pub use model::*;
 pub use report::*;
 pub use time::{
-    ADOBE_TICKS_PER_SECOND, Rational, convert_frames, frames_to_timecode, timecode_to_frames,
+    ADOBE_TICKS_PER_SECOND, Rational, convert_frames, frames_to_timecode,
+    frames_to_timecode_with_df, timecode_to_frames,
 };
 
 use std::borrow::Cow;

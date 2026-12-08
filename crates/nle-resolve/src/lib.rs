@@ -120,6 +120,8 @@ mod tests {
                         end_frame: 150,
                         source_in_frame: 25,
                         source_out_frame: 175,
+                        start_ticks: None,
+                        end_ticks: None,
                         source_in_ticks: None,
                         source_out_ticks: None,
                         source_fps: Rational::FPS_25,
@@ -182,6 +184,8 @@ mod tests {
                         end_frame: 150,
                         source_in_frame: 25,
                         source_out_frame: 175,
+                        start_ticks: None,
+                        end_ticks: None,
                         source_in_ticks: None,
                         source_out_ticks: None,
                         source_fps: Rational::FPS_25,
@@ -370,6 +374,8 @@ mod tests {
                         end_frame: 200,
                         source_in_frame: 10,
                         source_out_frame: 210,
+                        start_ticks: None,
+                        end_ticks: None,
                         source_in_ticks: None,
                         source_out_ticks: None,
                         source_fps: Rational::FPS_24,
@@ -482,7 +488,7 @@ mod tests {
         assert!(text.contains("FX A + FX B"));
         assert!(text.contains("Detail A\nDetail B"));
 
-        let setup = state::build_sequence_setup_blob(1080, 1920, 25);
+        let setup = state::build_sequence_setup_blob(1080, 1920, Rational::FPS_25, None, false);
         assert_eq!(setup.len(), 422);
         assert_eq!(u64::from_be_bytes(setup[40..48].try_into().unwrap()), 1080);
         assert_eq!(u64::from_be_bytes(setup[48..56].try_into().unwrap()), 1920);
@@ -490,7 +496,8 @@ mod tests {
         assert_eq!(u64::from_be_bytes(setup[228..236].try_into().unwrap()), 1080);
         assert_eq!(u64::from_be_bytes(setup[236..244].try_into().unwrap()), 1920);
 
-        let setup_uhd = state::build_sequence_setup_blob(3840, 2160, 24);
+        let setup_uhd =
+            state::build_sequence_setup_blob(3840, 2160, Rational::FPS_24, None, false);
         assert_eq!(u64::from_be_bytes(setup_uhd[40..48].try_into().unwrap()), 3840);
         assert_eq!(u64::from_be_bytes(setup_uhd[48..56].try_into().unwrap()), 2160);
         assert_eq!(u64::from_be_bytes(setup_uhd[76..84].try_into().unwrap()), 24);
@@ -498,6 +505,25 @@ mod tests {
         assert_eq!(u64::from_be_bytes(setup_uhd[236..244].try_into().unwrap()), 2160);
         assert_eq!(u64::from_be_bytes(setup_uhd[244..252].try_into().unwrap()), 0);
         assert_eq!(u64::from_be_bytes(setup_uhd[252..260].try_into().unwrap()), 0);
+
+        let setup_ntsc_df_i =
+            state::build_sequence_setup_blob(1920, 1080, Rational::FPS_59_94, Some(true), true);
+        assert_eq!(
+            u64::from_be_bytes(setup_ntsc_df_i[76..84].try_into().unwrap()),
+            59
+        );
+        assert_eq!(
+            u64::from_be_bytes(setup_ntsc_df_i[84..92].try_into().unwrap()),
+            1
+        );
+        assert_eq!(
+            u64::from_be_bytes(setup_ntsc_df_i[100..108].try_into().unwrap()),
+            2
+        );
+        assert_eq!(
+            u64::from_be_bytes(setup_ntsc_df_i[148..156].try_into().unwrap()),
+            37
+        );
     }
 
     #[test]
@@ -617,6 +643,8 @@ mod tests {
                             end_frame: 250,
                             source_in_frame: 0,
                             source_out_frame: 250,
+                            start_ticks: None,
+                            end_ticks: None,
                             source_in_ticks: None,
                             source_out_ticks: None,
                             source_fps: Rational::FPS_25,
@@ -686,6 +714,8 @@ mod tests {
                                 end_frame: 100,
                                 source_in_frame: 0,
                                 source_out_frame: 100,
+                                start_ticks: None,
+                                end_ticks: None,
                                 source_in_ticks: None,
                                 source_out_ticks: None,
                                 source_fps: Rational::FPS_25,
@@ -720,6 +750,8 @@ mod tests {
                                 end_frame: 200,
                                 source_in_frame: 50,
                                 source_out_frame: 150,
+                                start_ticks: None,
+                                end_ticks: None,
                                 source_in_ticks: None,
                                 source_out_ticks: None,
                                 source_fps: Rational::FPS_25,
@@ -772,6 +804,8 @@ mod tests {
                             end_frame: 100,
                             source_in_frame: 0,
                             source_out_frame: 100,
+                            start_ticks: None,
+                            end_ticks: None,
                             source_in_ticks: None,
                             source_out_ticks: None,
                             source_fps: Rational::FPS_25,
@@ -1232,6 +1266,8 @@ mod tests {
                         end_frame: 100,
                         source_in_frame: 0,
                         source_out_frame: 100,
+                        start_ticks: None,
+                        end_ticks: None,
                         source_in_ticks: None,
                         source_out_ticks: None,
                         source_fps: Rational::FPS_25,
@@ -1287,6 +1323,8 @@ mod tests {
                         end_frame: 100,
                         source_in_frame: 0,
                         source_out_frame: 100,
+                        start_ticks: None,
+                        end_ticks: None,
                         source_in_ticks: None,
                         source_out_ticks: None,
                         source_fps: Rational::FPS_25,
@@ -1450,6 +1488,8 @@ mod tests {
                             end_frame: 75,
                             source_in_frame: 0,
                             source_out_frame: 75,
+                            start_ticks: None,
+                            end_ticks: None,
                             source_in_ticks: None,
                             source_out_ticks: None,
                             source_fps: Rational::FPS_25,
@@ -1498,6 +1538,8 @@ mod tests {
                             end_frame: 150,
                             source_in_frame: 75,
                             source_out_frame: 150,
+                            start_ticks: None,
+                            end_ticks: None,
                             source_in_ticks: None,
                             source_out_ticks: None,
                             source_fps: Rational::FPS_25,
@@ -1668,6 +1710,8 @@ mod tests {
                         end_frame: 50,
                         source_in_frame: 0,
                         source_out_frame: 50,
+                        start_ticks: None,
+                        end_ticks: None,
                         source_in_ticks: None,
                         source_out_ticks: None,
                         source_fps: Rational::FPS_25,
@@ -1855,40 +1899,48 @@ mod tests {
                                     time_sec: 0.0,
                                     x: -0.1,
                                     y: 0.05,
+                                    interpolation: Default::default(),
                                 },
                                 PointKeyframe {
                                     time_sec: 3.0,
                                     x: 0.15,
                                     y: -0.05,
+                                    interpolation: Default::default(),
                                 },
                                 PointKeyframe {
                                     time_sec: 6.0,
                                     x: 0.0,
                                     y: 0.0,
+                                    interpolation: Default::default(),
                                 },
                             ],
                             scale_keyframes: vec![
                                 ScalarKeyframe {
                                     time_sec: 0.0,
                                     value: 100.0,
+                                    interpolation: Default::default(),
                                 },
                                 ScalarKeyframe {
                                     time_sec: 6.0,
                                     value: 145.0,
+                                    interpolation: Default::default(),
                                 },
                             ],
                             rotation_keyframes: vec![
                                 ScalarKeyframe {
                                     time_sec: 0.0,
                                     value: 0.0,
+                                    interpolation: Default::default(),
                                 },
                                 ScalarKeyframe {
                                     time_sec: 3.0,
                                     value: -8.5,
+                                    interpolation: Default::default(),
                                 },
                                 ScalarKeyframe {
                                     time_sec: 6.0,
                                     value: 12.0,
+                                    interpolation: Default::default(),
                                 },
                             ],
                             anchor_keyframes: vec![
@@ -1896,11 +1948,13 @@ mod tests {
                                     time_sec: 0.0,
                                     x: 0.05,
                                     y: -0.04,
+                                    interpolation: Default::default(),
                                 },
                                 PointKeyframe {
                                     time_sec: 6.0,
                                     x: -0.02,
                                     y: 0.08,
+                                    interpolation: Default::default(),
                                 },
                             ],
                             ..Default::default()
@@ -1910,14 +1964,17 @@ mod tests {
                             ScalarKeyframe {
                                 time_sec: 0.0,
                                 value: 100.0,
+                                interpolation: Default::default(),
                             },
                             ScalarKeyframe {
                                 time_sec: 2.0,
                                 value: 35.0,
+                                interpolation: Default::default(),
                             },
                             ScalarKeyframe {
                                 time_sec: 6.0,
                                 value: 85.0,
+                                interpolation: Default::default(),
                             },
                         ],
                         fade_in_frames: 25,
@@ -1958,14 +2015,17 @@ mod tests {
                             ScalarKeyframe {
                                 time_sec: 0.0,
                                 value: -6.5,
+                                interpolation: Default::default(),
                             },
                             ScalarKeyframe {
                                 time_sec: 2.0,
                                 value: 1.5,
+                                interpolation: Default::default(),
                             },
                             ScalarKeyframe {
                                 time_sec: 6.0,
                                 value: -18.0,
+                                interpolation: Default::default(),
                             },
                         ],
                         fade_in_frames: 15,
@@ -2347,14 +2407,17 @@ mod tests {
                                 ScalarKeyframe {
                                     time_sec: 0.0,
                                     value: -80.0,
+                                    interpolation: Default::default(),
                                 },
                                 ScalarKeyframe {
                                     time_sec: 2.0,
                                     value: 0.0,
+                                    interpolation: Default::default(),
                                 },
                                 ScalarKeyframe {
                                     time_sec: 4.0,
                                     value: 80.0,
+                                    interpolation: Default::default(),
                                 },
                             ],
                             pitch_semitones: -3.5,
@@ -6198,6 +6261,10 @@ mod tests {
                         id: "c-solid".into(),
                         name: "Red Matte".into(),
                         source_kind: ClipSourceKind::SolidColor,
+                        solid_color: Some(nle_core::SolidColorData {
+                            color_rgb: [0xAD, 0x1A, 0x1A],
+                            alpha: 1.0,
+                        }),
                         media_kind: MediaKind::Video,
                         start_frame: 0,
                         end_frame: 50,
@@ -6244,10 +6311,10 @@ mod tests {
         ));
         let rep = write_drp_file(&proj, &out, &ConversionOptions::default()).expect("write drp");
         assert!(
-            rep.messages
+            !rep.messages
                 .iter()
                 .any(|m| m.code == "SOLID_COLOR_UNSUPPORTED"),
-            "SolidColor should emit SOLID_COLOR_UNSUPPORTED warning"
+            "SolidColor should now synthesize a native Resolve Solid Color generator"
         );
         let rt = read_drp_file(&out).expect("read drp");
         let _ = std::fs::remove_file(&out);
@@ -6256,9 +6323,15 @@ mod tests {
             !rt.media_assets.iter().any(|a| a.path.contains("Red Matte")),
             "SolidColor must not create bogus MediaPool asset"
         );
-        assert_eq!(rt.sequences[0].video_tracks[0].clips.len(), 1);
+        assert_eq!(rt.sequences[0].video_tracks[0].clips.len(), 2);
+        let rt_solid = &rt.sequences[0].video_tracks[0].clips[0];
+        assert_eq!(rt_solid.source_kind, ClipSourceKind::SolidColor);
         assert_eq!(
-            rt.sequences[0].video_tracks[0].clips[0].media_path,
+            rt_solid.solid_color.map(|c| c.color_rgb),
+            Some([0xAD, 0x1A, 0x1A])
+        );
+        assert_eq!(
+            rt.sequences[0].video_tracks[0].clips[1].media_path,
             "/Volumes/Media/ShotA.mov"
         );
     }
@@ -6580,6 +6653,8 @@ mod tests {
                         end_frame: 268 + 194,
                         source_in_frame: 10, // rounded from 9.5 @25fps
                         source_out_frame: 107,
+                        start_ticks: None,
+                        end_ticks: None,
                         source_in_ticks: Some(v_in_ticks),
                         source_out_ticks: Some(v_out_ticks),
                         source_fps: Rational::FPS_25,
@@ -6605,6 +6680,8 @@ mod tests {
                         end_frame: 265 + 134,
                         source_in_frame: 8,
                         source_out_frame: 75,
+                        start_ticks: None,
+                        end_ticks: None,
                         source_in_ticks: Some(a_in_ticks),
                         source_out_ticks: Some(a_out_ticks),
                         source_fps: Rational::FPS_25,

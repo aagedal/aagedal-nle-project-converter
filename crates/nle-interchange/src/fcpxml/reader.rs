@@ -1388,6 +1388,8 @@ impl ParseContext {
                 end_frame,
                 source_in_frame: src_in_frame,
                 source_out_frame: src_out_frame,
+                start_ticks: None,
+                end_ticks: None,
                 source_in_ticks: None,
                 source_out_ticks: None,
                 source_fps: asset_fmt.fps,
@@ -1468,6 +1470,7 @@ impl ParseContext {
                 .map(|kf| ScalarKeyframe {
                     time_sec: kf.time_sec + parent_vol_shift,
                     value: kf.value,
+                    interpolation: Default::default(),
                 })
                 .collect();
 
@@ -1595,6 +1598,7 @@ impl ParseContext {
                             .map(|kf| ScalarKeyframe {
                                 time_sec: (kf.time_sec + shift).clamp(0.0, comp_dur_conf_sec),
                                 value: kf.value,
+                                interpolation: Default::default(),
                             })
                             .collect();
                         (adj.pan, kfs)
@@ -1626,6 +1630,8 @@ impl ParseContext {
                         end_frame: comp_end_frame,
                         source_in_frame: comp_src_in,
                         source_out_frame: comp_src_out,
+                        start_ticks: None,
+                        end_ticks: None,
                         source_in_ticks: None,
                         source_out_ticks: None,
                         source_fps: asset_fmt.fps,
@@ -1710,6 +1716,7 @@ impl ParseContext {
                         .map(|kf| ScalarKeyframe {
                             time_sec: (kf.time_sec + parent_vol_shift).clamp(0.0, audio_env_dur_sec),
                             value: kf.value,
+                            interpolation: Default::default(),
                         })
                         .collect()
                 } else {
@@ -1737,6 +1744,8 @@ impl ParseContext {
                     end_frame: a_end_frame,
                     source_in_frame: a_src_in,
                     source_out_frame: a_src_out,
+                    start_ticks: None,
+                    end_ticks: None,
                     source_in_ticks: None,
                     source_out_ticks: None,
                     source_fps: asset_fmt.fps,
@@ -2265,6 +2274,8 @@ impl ParseContext {
             end_frame,
             source_in_frame: src_in_frame,
             source_out_frame: src_out_frame,
+            start_ticks: None,
+            end_ticks: None,
             source_in_ticks: None,
             source_out_ticks: None,
             source_fps: asset_fmt.fps,
@@ -2483,6 +2494,8 @@ impl ParseContext {
                 end_frame,
                 source_in_frame: src_in_frame,
                 source_out_frame: src_out_frame,
+                start_ticks: None,
+                end_ticks: None,
                 source_in_ticks: None,
                 source_out_ticks: None,
                 source_fps: comp_seq.frame_rate,
@@ -2536,6 +2549,8 @@ impl ParseContext {
                 end_frame,
                 source_in_frame: src_in_frame,
                 source_out_frame: src_out_frame,
+                start_ticks: None,
+                end_ticks: None,
                 source_in_ticks: None,
                 source_out_ticks: None,
                 source_fps: comp_seq.frame_rate,
@@ -2746,6 +2761,8 @@ impl ParseContext {
                 end_frame,
                 source_in_frame: src_in_frame,
                 source_out_frame: src_out_frame,
+                start_ticks: None,
+                end_ticks: None,
                 source_in_ticks: None,
                 source_out_ticks: None,
                 source_fps: mc_seq.frame_rate,
@@ -2799,6 +2816,8 @@ impl ParseContext {
                 end_frame,
                 source_in_frame: src_in_frame,
                 source_out_frame: src_out_frame,
+                start_ticks: None,
+                end_ticks: None,
                 source_in_ticks: None,
                 source_out_ticks: None,
                 source_fps: mc_seq.frame_rate,
@@ -3333,6 +3352,7 @@ impl ParseContext {
                                         .map(|k| ScalarKeyframe {
                                             time_sec: k.time_sec,
                                             value: k.x.abs(),
+                                            interpolation: Default::default(),
                                         })
                                         .collect();
                                     if non_uniform {
@@ -3341,6 +3361,7 @@ impl ParseContext {
                                             .map(|k| ScalarKeyframe {
                                                 time_sec: k.time_sec,
                                                 value: k.y.abs(),
+                                                interpolation: Default::default(),
                                             })
                                             .collect();
                                     }
@@ -4517,6 +4538,7 @@ where
         .map(|(t, value)| ScalarKeyframe {
             time_sec: t - origin,
             value,
+            interpolation: Default::default(),
         })
         .collect();
     out.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
@@ -4594,6 +4616,7 @@ where
         .map(|(t, value)| ScalarKeyframe {
             time_sec: (t - origin).clamp(0.0, clip_dur_sec),
             value,
+            interpolation: Default::default(),
         })
         .collect();
     out.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
@@ -4669,6 +4692,7 @@ where
             time_sec: (t - origin).clamp(0.0, clip_dur_sec),
             x,
             y,
+            interpolation: Default::default(),
         })
         .collect();
     out.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));

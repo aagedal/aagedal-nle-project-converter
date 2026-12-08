@@ -2478,6 +2478,7 @@ fn builtin_transition_target(
         };
     }
     if lower.contains("morph cut")
+        || lower.contains("morphcut")
         || lower.contains("smooth cut")
         || lower.contains("flow")
         || lower.contains("fluidmorph")
@@ -2554,13 +2555,15 @@ pub fn known_items_for_nle(
             NleFormat::PremierePro => &[
                 ("Cross Dissolve", "AE.AE_Impact_Dissolve", false),
                 ("Cross Dissolve (Classic)", "AE.ADBE Cross Dissolve", false),
-                ("Dip to Black", "AE.ADBE Dip to Black", false),
-                ("Dip to White", "AE.ADBE Dip to White", false),
+                ("Dip to Black", "AE.AE_Impact_Dip_To_Black", false),
+                ("Dip to Black (Classic)", "AE.ADBE Dip to Black", false),
+                ("Dip to White", "AE.AE_Impact_Dip_To_White", false),
+                ("Dip to White (Classic)", "AE.ADBE Dip to White", false),
                 ("Dip to Color", "AE.AE_Impact_Blur_To_Color", false),
                 ("Film Dissolve", "AE.ADBE Film Dissolve", false),
                 ("Additive Dissolve", "AE.ADBE Additive Dissolve", false),
                 ("Non-Additive Dissolve", "AE.ADBE Non-Additive Dissolve", false),
-                ("Morph Cut", "AE.ADBE Morph Cut", false),
+                ("Morph Cut", "AE.ADBE MorphCut", false),
                 ("Push", "AE.AE_Impact_Push", false),
                 ("Slide", "AE.ADBE Slide", false),
                 ("Linear Wipe", "AE.AE_Impact_Linear_Wipe", false),

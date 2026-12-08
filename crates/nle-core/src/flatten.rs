@@ -612,6 +612,7 @@ fn expand_container_clip(
                         .map(|kf| crate::ScalarKeyframe {
                             time_sec: kf.time_sec,
                             value: kf.value * inner_sx,
+                            interpolation: Default::default(),
                         })
                         .collect();
                 }
@@ -642,6 +643,7 @@ fn expand_container_clip(
                             .map(|kf| crate::ScalarKeyframe {
                                 time_sec: kf.time_sec,
                                 value: kf.value * sy_mul,
+                                interpolation: Default::default(),
                             })
                             .collect();
                     } else if !outer_y_kfs.is_empty() {
@@ -651,6 +653,7 @@ fn expand_container_clip(
                             .map(|kf| crate::ScalarKeyframe {
                                 time_sec: kf.time_sec,
                                 value: kf.value * inner_sy,
+                                interpolation: Default::default(),
                             })
                             .collect();
                     }
@@ -685,6 +688,7 @@ fn expand_container_clip(
                             time_sec: kf.time_sec,
                             x: rx + kf.x,
                             y: ry + kf.y,
+                            interpolation: Default::default(),
                         })
                         .collect();
                 }
@@ -710,6 +714,7 @@ fn expand_container_clip(
                         .map(|kf| crate::ScalarKeyframe {
                             time_sec: kf.time_sec,
                             value: base_rot + kf.value,
+                            interpolation: Default::default(),
                         })
                         .collect();
                 }
@@ -731,6 +736,7 @@ fn expand_container_clip(
                             .map(|kf| crate::ScalarKeyframe {
                                 time_sec: kf.time_sec,
                                 value: inner_val.max(kf.value),
+                                interpolation: Default::default(),
                             })
                             .collect();
                     }
@@ -1106,6 +1112,7 @@ fn expand_container_clip(
                         .map(|kf| crate::ScalarKeyframe {
                             time_sec: kf.time_sec,
                             value: (kf.value * factor).clamp(0.0, 100.0),
+                            interpolation: Default::default(),
                         })
                         .collect();
                 } else {
@@ -1139,6 +1146,7 @@ fn expand_container_clip(
                         .map(|kf| crate::ScalarKeyframe {
                             time_sec: kf.time_sec,
                             value: (inner_vol_eff + kf.value).clamp(crate::AUDIO_SILENCE_DB, 24.0),
+                            interpolation: Default::default(),
                         })
                         .collect();
                 } else {
@@ -1172,6 +1180,7 @@ fn expand_container_clip(
                         .map(|kf| crate::ScalarKeyframe {
                             time_sec: kf.time_sec,
                             value: (inner_pan_eff + kf.value).clamp(-100.0, 100.0),
+                            interpolation: Default::default(),
                         })
                         .collect();
                 } else {
@@ -1512,6 +1521,7 @@ fn combine_scalar_curves(
         .map(|t| crate::ScalarKeyframe {
             time_sec: t,
             value: combine(eval_scalar_at(&sa, t), eval_scalar_at(&sb, t)),
+            interpolation: Default::default(),
         })
         .collect()
 }
@@ -1542,7 +1552,7 @@ fn combine_point_curves(
         .into_iter()
         .map(|t| {
             let (x, y) = combine(eval_point_at(&sa, t), eval_point_at(&sb, t));
-            crate::PointKeyframe { time_sec: t, x, y }
+            crate::PointKeyframe { time_sec: t, x, y, interpolation: Default::default() }
         })
         .collect()
 }
@@ -1562,6 +1572,10 @@ fn eval_scalar_at(sorted: &[crate::ScalarKeyframe], t: f64) -> f64 {
             let dt = w[1].time_sec - w[0].time_sec;
             if dt.abs() < 1e-9 {
                 return w[1].value;
+            }
+            if w[0].interpolation == crate::KeyframeInterpolation::Hold && t < w[1].time_sec - 1e-9
+            {
+                return w[0].value;
             }
             let frac = ((t - w[0].time_sec) / dt).clamp(0.0, 1.0);
             return w[0].value + (w[1].value - w[0].value) * frac;
@@ -1589,6 +1603,7 @@ fn remap_scalar_keyframes(
         sliced.push(crate::ScalarKeyframe {
             time_sec: t_start,
             value: eval_scalar_at(kfs, t_start),
+            interpolation: Default::default(),
         });
     }
     for kf in kfs.iter() {
@@ -1602,12 +1617,14 @@ fn remap_scalar_keyframes(
         sliced.push(crate::ScalarKeyframe {
             time_sec: t_end,
             value: eval_scalar_at(kfs, t_end),
+            interpolation: Default::default(),
         });
     }
     if sliced.is_empty() {
         sliced.push(crate::ScalarKeyframe {
             time_sec: t_start,
             value: eval_scalar_at(kfs, t_start),
+            interpolation: Default::default(),
         });
     }
     for kf in &mut sliced {
@@ -1635,6 +1652,10 @@ fn eval_point_at(sorted: &[crate::PointKeyframe], t: f64) -> (f64, f64) {
             let dt = w[1].time_sec - w[0].time_sec;
             if dt.abs() < 1e-9 {
                 return (w[1].x, w[1].y);
+            }
+            if w[0].interpolation == crate::KeyframeInterpolation::Hold && t < w[1].time_sec - 1e-9
+            {
+                return (w[0].x, w[0].y);
             }
             let frac = ((t - w[0].time_sec) / dt).clamp(0.0, 1.0);
             return (
@@ -1667,6 +1688,7 @@ fn remap_point_keyframes(
             time_sec: t_start,
             x,
             y,
+            interpolation: Default::default(),
         });
     }
     for kf in kfs.iter() {
@@ -1682,6 +1704,7 @@ fn remap_point_keyframes(
             time_sec: t_end,
             x,
             y,
+            interpolation: Default::default(),
         });
     }
     if sliced.is_empty() {
@@ -1690,6 +1713,7 @@ fn remap_point_keyframes(
             time_sec: t_start,
             x,
             y,
+            interpolation: Default::default(),
         });
     }
     for kf in &mut sliced {
@@ -1828,6 +1852,8 @@ mod tests {
             end_frame: end,
             source_in_frame: src_in,
             source_out_frame: src_out,
+            start_ticks: None,
+            end_ticks: None,
             source_in_ticks: None,
             source_out_ticks: None,
             source_fps: Rational::FPS_25,
@@ -2253,10 +2279,12 @@ mod tests {
             crate::ScalarKeyframe {
                 time_sec: 0.0,
                 value: 0.0,
+                interpolation: Default::default(),
             },
             crate::ScalarKeyframe {
                 time_sec: 4.0,
                 value: 100.0,
+                interpolation: Default::default(),
             },
         ];
 
@@ -2484,10 +2512,12 @@ mod tests {
             crate::ScalarKeyframe {
                 time_sec: 0.0,
                 value: 40.0,
+                interpolation: Default::default(),
             },
             crate::ScalarKeyframe {
                 time_sec: 4.0,
                 value: 80.0,
+                interpolation: Default::default(),
             },
         ];
         inner_v.motion.scale = 100.0;
@@ -2495,10 +2525,12 @@ mod tests {
             crate::ScalarKeyframe {
                 time_sec: 0.0,
                 value: 100.0,
+                interpolation: Default::default(),
             },
             crate::ScalarKeyframe {
                 time_sec: 1.0,
                 value: 150.0,
+                interpolation: Default::default(),
             },
         ];
 
@@ -2509,20 +2541,24 @@ mod tests {
             crate::ScalarKeyframe {
                 time_sec: 0.0,
                 value: 0.0,
+                interpolation: Default::default(),
             },
             crate::ScalarKeyframe {
                 time_sec: 4.0,
                 value: -6.0,
+                interpolation: Default::default(),
             },
         ];
         inner_a.pan_keyframes = vec![
             crate::ScalarKeyframe {
                 time_sec: 0.0,
                 value: -20.0,
+                interpolation: Default::default(),
             },
             crate::ScalarKeyframe {
                 time_sec: 4.0,
                 value: 20.0,
+                interpolation: Default::default(),
             },
         ];
 
@@ -2684,20 +2720,24 @@ mod tests {
             crate::ScalarKeyframe {
                 time_sec: 0.0,
                 value: 0.0,
+                interpolation: Default::default(),
             },
             crate::ScalarKeyframe {
                 time_sec: 2.0,
                 value: -6.0,
+                interpolation: Default::default(),
             },
         ];
         inner_kf.pan_keyframes = vec![
             crate::ScalarKeyframe {
                 time_sec: 0.0,
                 value: -10.0,
+                interpolation: Default::default(),
             },
             crate::ScalarKeyframe {
                 time_sec: 2.0,
                 value: 10.0,
+                interpolation: Default::default(),
             },
         ];
 
@@ -2874,10 +2914,12 @@ mod tests {
             crate::ScalarKeyframe {
                 time_sec: 0.0,
                 value: 0.0,
+                interpolation: Default::default(),
             },
             crate::ScalarKeyframe {
                 time_sec: 0.5,
                 value: 10.0,
+                interpolation: Default::default(),
             },
         ];
 
@@ -2909,10 +2951,12 @@ mod tests {
             crate::ScalarKeyframe {
                 time_sec: 0.0,
                 value: 0.0,
+                interpolation: Default::default(),
             },
             crate::ScalarKeyframe {
                 time_sec: 1.0,
                 value: 100.0,
+                interpolation: Default::default(),
             },
         ];
         // CW +90 deg rotation, scale_y = 200% with keyframes 200% -> 300%, and outer crop keyframes
@@ -2923,20 +2967,24 @@ mod tests {
             crate::ScalarKeyframe {
                 time_sec: 0.0,
                 value: 200.0,
+                interpolation: Default::default(),
             },
             crate::ScalarKeyframe {
                 time_sec: 2.0,
                 value: 300.0,
+                interpolation: Default::default(),
             },
         ];
         outer.motion.crop_left_keyframes = vec![
             crate::ScalarKeyframe {
                 time_sec: 0.0,
                 value: 5.0,
+                interpolation: Default::default(),
             },
             crate::ScalarKeyframe {
                 time_sec: 2.0,
                 value: 15.0,
+                interpolation: Default::default(),
             },
         ];
 
@@ -2996,10 +3044,12 @@ mod tests {
                 crate::ScalarKeyframe {
                     time_sec: 0.0,
                     value: 0.0,
+                    interpolation: Default::default(),
                 },
                 crate::ScalarKeyframe {
                     time_sec: 0.5,
                     value: 15.0,
+                    interpolation: Default::default(),
                 },
             ],
             ..Default::default()
@@ -3049,10 +3099,12 @@ mod tests {
             crate::ScalarKeyframe {
                 time_sec: 0.0,
                 value: 100.0,
+                interpolation: Default::default(),
             },
             crate::ScalarKeyframe {
                 time_sec: 4.0,
                 value: 200.0,
+                interpolation: Default::default(),
             },
         ];
 
@@ -3064,10 +3116,12 @@ mod tests {
             crate::ScalarKeyframe {
                 time_sec: 0.0,
                 value: 0.0,
+                interpolation: Default::default(),
             },
             crate::ScalarKeyframe {
                 time_sec: 1.0,
                 value: -12.0,
+                interpolation: Default::default(),
             },
         ];
         outer_audio.pan = 0.0;
@@ -3075,10 +3129,12 @@ mod tests {
             crate::ScalarKeyframe {
                 time_sec: 0.0,
                 value: 0.0,
+                interpolation: Default::default(),
             },
             crate::ScalarKeyframe {
                 time_sec: 1.0,
                 value: -50.0,
+                interpolation: Default::default(),
             },
         ];
 
@@ -3132,30 +3188,36 @@ mod tests {
             crate::ScalarKeyframe {
                 time_sec: 2.0,
                 value: 80.0,
+                interpolation: Default::default(),
             },
             crate::ScalarKeyframe {
                 time_sec: 0.0,
                 value: 20.0,
+                interpolation: Default::default(),
             },
         ];
         inner.volume_keyframes = vec![
             crate::ScalarKeyframe {
                 time_sec: 2.0,
                 value: 0.0,
+                interpolation: Default::default(),
             },
             crate::ScalarKeyframe {
                 time_sec: 0.0,
                 value: -12.0,
+                interpolation: Default::default(),
             },
         ];
         inner.pan_keyframes = vec![
             crate::ScalarKeyframe {
                 time_sec: 2.0,
                 value: 50.0,
+                interpolation: Default::default(),
             },
             crate::ScalarKeyframe {
                 time_sec: 0.0,
                 value: -50.0,
+                interpolation: Default::default(),
             },
         ];
 

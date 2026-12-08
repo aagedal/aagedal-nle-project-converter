@@ -434,6 +434,7 @@ pub(crate) fn parse_alphaspot_mask(
                 vec![nle_core::ScalarKeyframe {
                     time_sec: 0.0,
                     value: default_val,
+                    interpolation: Default::default(),
                 }]
             })
     };

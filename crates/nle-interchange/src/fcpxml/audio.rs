@@ -78,6 +78,7 @@ pub fn slice_db_curve(
         .map(|t| ScalarKeyframe {
             time_sec: t,
             value: eval_scalar_curve(default_db, &sorted, t).clamp(AUDIO_SILENCE_DB, 24.0),
+            interpolation: Default::default(),
         })
         .collect();
     simplify_db_curve(raw)
@@ -116,6 +117,7 @@ pub fn compose_fcp_volume_curves(
         .map(|kf| ScalarKeyframe {
             time_sec: kf.time_sec + parent_shift,
             value: kf.value,
+            interpolation: Default::default(),
         })
         .collect();
     parent_shifted.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
@@ -190,6 +192,7 @@ pub fn compose_fcp_volume_curves(
                 ScalarKeyframe {
                     time_sec: t,
                     value: sum_db(p, c),
+                    interpolation: Default::default(),
                 }
             })
             .collect();

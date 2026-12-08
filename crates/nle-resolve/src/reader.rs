@@ -12,21 +12,22 @@ use crate::grade::{
 };
 use crate::state::{
     decode_lockable_blob, decode_media_metadata_blob, decode_mp_item_lockable_blob,
-    resolve_color_to_premiere_label, resolve_folder_color_to_label,
+    decode_sequence_setup_blob, resolve_color_to_premiere_label, resolve_folder_color_to_label,
 };
 use crate::timemap::decode_media_timemap_full;
 use crate::titles::{
-    decode_edit_page_ofx_param, decode_fusion_text_plus_composition, decode_rich_title_blob,
+    decode_edit_page_ofx_param, decode_fusion_text_plus_composition,
+    decode_fusion_title_template_name, decode_rich_title_blob, decode_solid_color_qcolor,
     decode_subtitle_fields_text,
 };
 use crate::windows::parse_resolve_ofx_and_windows_from_top;
 use nle_core::{
     ADOBE_TICKS_PER_SECOND, AlphaMode, BlendMode, Clip, ClipSourceKind, CustomMetadataType,
-    DataLevels, EffectCategory, EffectInstance, EffectParameter, Marker, MarkerScope, MediaAsset,
-    MediaKind, MotionTransform, NleError, NleFormat, NleResult, PointKeyframe, Project, ProjectBin,
-    ProjectReader, Rational, RetimeInterpolation, ScalarKeyframe, Sequence, SequenceKind,
-    SubtitleCue, SubtitleTrack, TextStyle, TitleData, TitleKind, Track, TrackKind, Transition,
-    frames_to_timecode, slice_speed_curve,
+    DataLevels, EffectCategory, EffectInstance, EffectParameter, KeyframeInterpolation, Marker,
+    MarkerScope, MediaAsset, MediaKind, MotionTransform, NleError, NleFormat, NleResult,
+    PointKeyframe, Project, ProjectBin, ProjectReader, Rational, RetimeInterpolation,
+    ScalarKeyframe, Sequence, SequenceKind, SolidColorData, SubtitleCue, SubtitleTrack, TextStyle,
+    TitleData, TitleKind, Track, TrackKind, Transition, frames_to_timecode, slice_speed_curve,
 };
 use roxmltree::{Document, Node, ParsingOptions};
 
@@ -222,6 +223,8 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
         width: u32,
         height: u32,
         fps: Rational,
+        drop_frame: Option<bool>,
+        interlaced: bool,
         start_tc_frame: i64,
         mark_in: Option<i64>,
         mark_out: Option<i64>,
@@ -287,9 +290,9 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
                     if let Some(seq_el) = node.descendants().find(|n| n.has_tag_name("Sm2Sequence"))
                     {
                         let seq_id = seq_el.attribute("DbId").unwrap_or("").to_string();
-                        let fps = child_text(seq_el, "FrameRate")
-                            .and_then(|h| decode_resolve_fps(&h))
-                            .unwrap_or(Rational::FPS_25);
+                        let (fps, df_from_fr) = child_text(seq_el, "FrameRate")
+                            .and_then(|h| decode_resolve_fps_and_df(&h))
+                            .unwrap_or((Rational::FPS_25, false));
                         let (width, height) = child_text(seq_el, "Resolution")
                             .and_then(|h| decode_resolve_resolution(&h))
                             .unwrap_or((1920, 1080));
@@ -309,16 +312,31 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
                         let seq_fields_bytes =
                             child_text(seq_el, "FieldsBlob").and_then(|h| hex_decode(&h).ok());
                         let fairlight = seq_fields_bytes.as_deref().and_then(decode_fairlight_mixer);
+                        let mut df_from_setup: Option<bool> = None;
+                        let mut interlaced = false;
                         if !seq_id.is_empty() {
                             if let Some(ref b) = seq_fields_bytes
                                 && let Ok(fields) = decode_keyed_fields(b)
-                                && let Some((_, _, v)) =
-                                    fields.into_iter().find(|(k, _, _)| k == "SeqRef")
-                                && let Ok(cid) = decode_utf16be(&v)
-                                && !cid.is_empty()
                             {
-                                container_to_seq_id.insert(cid, seq_id.clone());
+                                for (k, _, v) in fields {
+                                    if k == "SeqRef"
+                                        && let Ok(cid) = decode_utf16be(&v)
+                                        && !cid.is_empty()
+                                    {
+                                        container_to_seq_id.insert(cid, seq_id.clone());
+                                    } else if k == "SequenceSetup" {
+                                        let (df_opt, is_int) = decode_sequence_setup_blob(&v);
+                                        df_from_setup = df_opt;
+                                        interlaced = is_int;
+                                    }
+                                }
                             }
+                            let supports_df = fps.is_ntsc() && matches!(fps.timebase(), 30 | 60);
+                            let drop_frame = if supports_df {
+                                Some(df_from_fr || df_from_setup.unwrap_or(false))
+                            } else {
+                                None
+                            };
                             if let Some(tl_id) = node
                                 .descendants()
                                 .find(|n| n.has_tag_name("Sm2Timeline"))
@@ -341,6 +359,8 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
                                     width,
                                     height,
                                     fps,
+                                    drop_frame,
+                                    interlaced,
                                     start_tc_frame,
                                     mark_in,
                                     mark_out,
@@ -485,12 +505,17 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
                         }
                     }
 
+                    // Distinguish single-frame still images from multi-frame EXR/DPX image sequences
+                    // (`NumFrames > 1` is an image sequence, not a still frame). Also normalize
+                    // Resolve's filename-derived `StartFrame` (e.g. `_TRA2069.tiff` -> 2069) back to 0.
                     if kind == MediaKind::Video
                         && !has_audio_info
-                        && (is_still_image_path(&full_path) || duration_frames == 1)
+                        && (duration_frames == 1
+                            || (duration_frames <= 0 && is_still_image_path(&full_path)))
                     {
                         kind = MediaKind::Image;
                         audio_channels = 0;
+                        source_tc_frame = 0;
                     }
 
                     let mut item_std_meta = BTreeMap::new();
@@ -721,7 +746,7 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
 
         let markers = seq_markers_by_id.remove(&seq_id).unwrap_or_default();
 
-        sequences.push(Sequence {
+        let mut seq = Sequence {
             id: seq_id,
             name: seq_name,
             kind: seq_kind,
@@ -738,7 +763,12 @@ pub fn read_drp_file(path: &Path) -> NleResult<Project> {
             audio_buses,
             markers,
             metadata: BTreeMap::new(),
-        });
+        };
+        if let Some(m) = meta {
+            seq.set_drop_frame(m.drop_frame);
+            seq.set_interlaced(m.interlaced);
+        }
+        sequences.push(seq);
     }
 
     if !pending_nested_reversals.is_empty() {
@@ -970,7 +1000,7 @@ fn parse_resolve_tracks(
                     continue;
                 }
 
-                // Basic Title (`<Sm2TiGenerator PrettyType="Rich">`) on video tracks
+                // Generators on video tracks: Basic Title (`Rich`), Solid Color, and test-pattern generators
                 if kind == TrackKind::Video
                     && let Some(gnode) = item_el
                         .children()
@@ -978,10 +1008,12 @@ fn parse_resolve_tracks(
                 {
                     let pretty = child_text(gnode, "PrettyType").unwrap_or_default();
                     let raw_start = child_text(gnode, "Start")
-                        .and_then(|s| s.trim().parse::<i64>().ok())
+                        .and_then(|s| parse_resolve_in_frames_f64(&s))
+                        .map(|v| v.round() as i64)
                         .unwrap_or(0);
                     let dur = child_text(gnode, "Duration")
-                        .and_then(|s| s.trim().parse::<i64>().ok())
+                        .and_then(|s| parse_resolve_in_frames_f64(&s))
+                        .map(|v| v.round() as i64)
                         .unwrap_or(0);
                     if dur > 0 {
                         let start = raw_start.saturating_sub(start_tc_frame).max(0);
@@ -1011,10 +1043,19 @@ fn parse_resolve_tracks(
                             .cloned()
                             .unwrap_or_default();
 
+                        let pretty_lower = pretty.to_ascii_lowercase();
+                        let is_solid_or_pattern = pretty_lower == "solid color"
+                            || fx.solid_color.is_some()
+                            || pretty_lower.contains("color bar")
+                            || pretty_lower.contains("grey scale")
+                            || pretty_lower.contains("gray scale")
+                            || pretty_lower.contains("window")
+                            || pretty_lower.contains("four color");
+
                         if let Some(title_data) = fx.rich_title.or_else(|| {
                             if pretty.eq_ignore_ascii_case("Rich")
                                 || pretty.eq_ignore_ascii_case("Text")
-                                || pretty.to_ascii_lowercase().contains("title")
+                                || pretty_lower.contains("title")
                             {
                                 Some(TitleData {
                                     text: g_name.clone(),
@@ -1061,6 +1102,35 @@ fn parse_resolve_tracks(
                                 title_data: Some(title_data),
                                 ..Default::default()
                             });
+                        } else if is_solid_or_pattern {
+                            clips.push(Clip {
+                                id: g_db_id,
+                                name: g_name,
+                                media_id: String::new(),
+                                media_path: String::new(),
+                                media_kind: MediaKind::Video,
+                                source_kind: ClipSourceKind::SolidColor,
+                                solid_color: Some(fx.solid_color.unwrap_or_default()),
+                                start_frame: start,
+                                end_frame: start.saturating_add(dur),
+                                source_in_frame: 0,
+                                source_out_frame: dur,
+                                source_fps: seq_fps,
+                                source_width: width,
+                                source_height: height,
+                                enabled: (g_flags & 2) == 0,
+                                label_name,
+                                label_preset_index,
+                                motion: fx.motion,
+                                opacity: fx.opacity,
+                                opacity_keyframes: fx.opacity_keyframes,
+                                blend_mode: fx.blend_mode,
+                                fade_in_frames: fx.video_fade_in_frames,
+                                fade_out_frames: fx.video_fade_out_frames,
+                                effects: fx.edit_ofx_effects,
+                                markers: clip_markers,
+                                ..Default::default()
+                            });
                         }
                     }
                     continue;
@@ -1069,16 +1139,37 @@ fn parse_resolve_tracks(
                 let Some(cnode) = item_el.children().find(|n| n.has_tag_name(clip_tag)) else {
                     continue;
                 };
-                let raw_start = child_text(cnode, "Start")
-                    .and_then(|s| s.trim().parse::<i64>().ok())
-                    .unwrap_or(0);
-                let start = raw_start.saturating_sub(start_tc_frame).max(0);
-                let dur = child_text(cnode, "Duration")
-                    .and_then(|s| s.trim().parse::<i64>().ok())
-                    .unwrap_or(0);
-                if dur <= 0 {
+                // Resolve writes sub-frame audio edits as `integer|<f64le hex>` on <Start>,
+                // <Duration>, and <In>. Parse all three with fractional precision so sub-frame
+                // audio clips are never dropped and exact tick boundaries survive to Premiere.
+                let raw_start_f64 = child_text(cnode, "Start")
+                    .and_then(|s| parse_resolve_in_frames_f64(&s))
+                    .unwrap_or(0.0);
+                let dur_f64 = child_text(cnode, "Duration")
+                    .and_then(|s| parse_resolve_in_frames_f64(&s))
+                    .unwrap_or(0.0);
+                if dur_f64 <= 0.0 {
                     continue;
                 }
+                let start_f64 = (raw_start_f64 - start_tc_frame as f64).max(0.0);
+                let end_f64 = start_f64 + dur_f64;
+                let start = start_f64.round() as i64;
+                let end = (end_f64.round() as i64).max(start.saturating_add(1));
+                let dur = (end - start).max(1);
+                let ticks_per_seq_frame = if seq_fps.num > 0 && seq_fps.den > 0 {
+                    (ADOBE_TICKS_PER_SECOND as f64) * (seq_fps.den as f64) / (seq_fps.num as f64)
+                } else {
+                    ADOBE_TICKS_PER_SECOND as f64 / 25.0
+                };
+                let has_subframe_timeline = (start_f64 - start as f64).abs() > 1e-4
+                    || (end_f64 - end as f64).abs() > 1e-4
+                    || (dur_f64 - dur as f64).abs() > 1e-4;
+                let clip_start_ticks = has_subframe_timeline
+                    .then(|| (start_f64 * ticks_per_seq_frame).round() as i64);
+                let clip_end_ticks = has_subframe_timeline.then(|| {
+                    ((end_f64 * ticks_per_seq_frame).round() as i64)
+                        .max(clip_start_ticks.unwrap_or(0).saturating_add(1))
+                });
                 let in_raw = child_text(cnode, "In");
                 let in_frame_f64 = in_raw
                     .as_deref()
@@ -1090,7 +1181,7 @@ fn parse_resolve_tracks(
                     .unwrap_or(seq_fps);
                 let media_path = child_text(cnode, "MediaFilePath").unwrap_or_default();
                 let media_id = child_text(cnode, "MediaRef").unwrap_or_else(|| media_path.clone());
-                let cname = child_text(cnode, "Name").unwrap_or_else(|| "Clip".into());
+                let mut cname = child_text(cnode, "Name").unwrap_or_else(|| "Clip".into());
                 let vat_hex = child_text(cnode, "VirtualAudioTrackBA");
                 let audio_source_channels = if kind == TrackKind::Audio {
                     vat_hex
@@ -1130,10 +1221,22 @@ fn parse_resolve_tracks(
                         title_data = comp_ba
                             .and_then(decode_fusion_text_plus_composition)
                             .or_else(|| {
+                                let (tpl_name, tpl_path) = child_text(cnode, "FieldsBlob")
+                                    .as_deref()
+                                    .and_then(decode_fusion_title_template_name)
+                                    .unwrap_or_else(|| (cname.clone(), None));
+                                if cname.eq_ignore_ascii_case("Fusion Title")
+                                    && !tpl_name.is_empty()
+                                {
+                                    cname = tpl_name.clone();
+                                }
                                 Some(TitleData {
-                                    text: cname.clone(),
+                                    text: tpl_name,
                                     kind: TitleKind::FusionTextPlus,
-                                    style: TextStyle::default(),
+                                    style: TextStyle {
+                                        template_name: tpl_path,
+                                        ..Default::default()
+                                    },
                                 })
                             });
                         (ClipSourceKind::Title, String::new())
@@ -1148,10 +1251,10 @@ fn parse_resolve_tracks(
                     child_text(cnode, "MediaTimemapBA")
                         .and_then(|h| decode_media_timemap_full(&h))
                         .unwrap_or((100.0, false, None, Vec::new()));
-                let asset_is_image = media_assets
-                    .get(&resolved_media_id)
-                    .is_some_and(|a| a.media_kind == MediaKind::Image)
-                    || is_still_image_path(&media_path);
+                let asset_is_image = match media_assets.get(&resolved_media_id) {
+                    Some(a) => a.media_kind == MediaKind::Image,
+                    None => is_still_image_path(&media_path),
+                };
                 let is_still_clip = kind == TrackKind::Video
                     && source_kind == ClipSourceKind::Media
                     && (asset_is_image
@@ -1236,16 +1339,10 @@ fn parse_resolve_tracks(
                     // canonical source-media frames here AND preserve exact Adobe ticks so sub-source-frame
                     // J/L-cut sync (e.g. 25fps clips on odd 50fps timeline frames) survives round-trips.
                     let scaled_in = ((in_frame_f64.max(0.0)) * fps_ratio * spd).round() as i64;
-                    let s_dur = ((dur.max(1) as f64) * fps_ratio * spd).round().max(1.0) as i64;
-                    let ticks_per_seq_frame = if seq_fps.num > 0 && seq_fps.den > 0 {
-                        (ADOBE_TICKS_PER_SECOND as f64) * (seq_fps.den as f64)
-                            / (seq_fps.num as f64)
-                    } else {
-                        ADOBE_TICKS_PER_SECOND as f64 / 25.0
-                    };
+                    let s_dur = ((dur_f64.max(1e-3)) * fps_ratio * spd).round().max(1.0) as i64;
                     let scaled_in_ticks =
                         (in_frame_f64.max(0.0) * spd * ticks_per_seq_frame).round() as i64;
-                    let s_dur_ticks = ((dur.max(1) as f64) * spd * ticks_per_seq_frame)
+                    let s_dur_ticks = (dur_f64.max(1e-3) * spd * ticks_per_seq_frame)
                         .round()
                         .max(1.0) as i64;
                     if reversed {
@@ -1380,6 +1477,7 @@ fn parse_resolve_tracks(
                                 .map(|kf| ScalarKeyframe {
                                     time_sec: kf.time_sec,
                                     value: (kf.value / fit_x) * fit_y,
+                                    interpolation: Default::default(),
                                 })
                                 .collect();
                         }
@@ -1504,7 +1602,9 @@ fn parse_resolve_tracks(
                     solid_color: None,
                     active_angle,
                     start_frame: start,
-                    end_frame: start.saturating_add(dur),
+                    end_frame: end,
+                    start_ticks: clip_start_ticks,
+                    end_ticks: clip_end_ticks,
                     source_in_frame: effective_in_frame,
                     source_out_frame: effective_out_frame,
                     source_in_ticks: effective_in_ticks,
@@ -1750,17 +1850,22 @@ fn child_text(node: Node<'_, '_>, tag: &str) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-fn decode_resolve_fps(hex: &str) -> Option<Rational> {
+fn decode_resolve_fps_and_df(hex: &str) -> Option<(Rational, bool)> {
     let bytes = hex_decode(hex).ok()?;
     if bytes.len() < 8 {
         return None;
     }
     let fps = f64::from_le_bytes(bytes[0..8].try_into().ok()?);
+    let drop_frame = bytes.len() >= 16 && bytes[15] != 0;
     if fps.is_finite() && fps > 0.0 {
-        Some(Rational::from_fps_approx(fps))
+        Some((Rational::from_fps_approx(fps), drop_frame))
     } else {
         None
     }
+}
+
+fn decode_resolve_fps(hex: &str) -> Option<Rational> {
+    decode_resolve_fps_and_df(hex).map(|(fps, _)| fps)
 }
 
 fn decode_resolve_resolution(hex: &str) -> Option<(u32, u32)> {
@@ -2397,6 +2502,7 @@ struct DecodedResolveEffects {
     audio_fade_in_curve: Option<[f64; 2]>,
     audio_fade_out_curve: Option<[f64; 2]>,
     rich_title: Option<TitleData>,
+    solid_color: Option<SolidColorData>,
     edit_ofx_effects: Vec<EffectInstance>,
 }
 
@@ -2421,6 +2527,7 @@ impl Default for DecodedResolveEffects {
             audio_fade_in_curve: None,
             audio_fade_out_curve: None,
             rich_title: None,
+            solid_color: None,
             edit_ofx_effects: Vec::new(),
         }
     }
@@ -2443,8 +2550,8 @@ fn resolve_f10_extra_bytes(flags: u16) -> usize {
 /// Decode Resolve's compact `param.f10` scalar keyframe array.
 /// Supports linear (`0x000C`, 16 B/entry), Bezier eased (`0x000D`, 64 B/entry — e.g. AI Smart Reframe
 /// Pan/Tilt & Dynamic Zoom), and audio curve tension (`0x020C`, 24 B/entry — e.g. Volume keyframes).
-/// Returns `(source_frame, value)` pairs sorted by frame.
-fn decode_resolve_f10_scalar(raw: &[u8]) -> Vec<(i64, f64)> {
+/// Returns `(source_frame, value, interpolation)` tuples sorted by frame.
+fn decode_resolve_f10_scalar(raw: &[u8]) -> Vec<(i64, f64, KeyframeInterpolation)> {
     if raw.len() < 4 + 16 {
         return Vec::new();
     }
@@ -2462,19 +2569,24 @@ fn decode_resolve_f10_scalar(raw: &[u8]) -> Vec<(i64, f64)> {
             break;
         }
         let val = f64::from_le_bytes(body[pos + 8..pos + 16].try_into().unwrap());
+        let interp = if (flags & 0x0001) != 0 {
+            KeyframeInterpolation::Bezier
+        } else {
+            KeyframeInterpolation::Linear
+        };
         if val.is_finite() {
-            out.push((frame, val));
+            out.push((frame, val, interp));
         }
         pos += step;
     }
-    out.sort_by_key(|(f, _)| *f);
+    out.sort_by_key(|(f, _, _)| *f);
     out
 }
 
 /// Decode Resolve's compact `param.f10` 2D point keyframe array (`(flags & 0x003C) == 0x0034`,
 /// 24 B/entry linear or 72 B/entry with Bezier handles `0x0035`, used by Filter 4 Param 48
-/// `AnchorPoint` and Filter 118 Param 60). Returns `(source_frame, x, y)` tuples sorted by frame.
-fn decode_resolve_f10_point(raw: &[u8]) -> Vec<(i64, f64, f64)> {
+/// `AnchorPoint` and Filter 118 Param 60). Returns `(source_frame, x, y, interpolation)` tuples sorted by frame.
+fn decode_resolve_f10_point(raw: &[u8]) -> Vec<(i64, f64, f64, KeyframeInterpolation)> {
     if raw.len() < 4 + 24 {
         return Vec::new();
     }
@@ -2493,12 +2605,17 @@ fn decode_resolve_f10_point(raw: &[u8]) -> Vec<(i64, f64, f64)> {
         }
         let x = f64::from_le_bytes(body[pos + 8..pos + 16].try_into().unwrap());
         let y = f64::from_le_bytes(body[pos + 16..pos + 24].try_into().unwrap());
+        let interp = if (flags & 0x0001) != 0 {
+            KeyframeInterpolation::Bezier
+        } else {
+            KeyframeInterpolation::Linear
+        };
         if x.is_finite() && y.is_finite() {
-            out.push((frame, x, y));
+            out.push((frame, x, y, interp));
         }
         pos += step;
     }
-    out.sort_by_key(|(f, _, _)| *f);
+    out.sort_by_key(|(f, _, _, _)| *f);
     out
 }
 
@@ -2522,7 +2639,7 @@ fn parse_resolve_in_frames_f64(raw: &str) -> Option<f64> {
     Some(whole + frac)
 }
 
-fn eval_scalar_curve_at(pts: &[(i64, f64)], frame: i64) -> f64 {
+fn eval_scalar_curve_at(pts: &[(i64, f64, KeyframeInterpolation)], frame: i64) -> f64 {
     if pts.is_empty() {
         return 0.0;
     }
@@ -2534,8 +2651,8 @@ fn eval_scalar_curve_at(pts: &[(i64, f64)], frame: i64) -> f64 {
         return last.1;
     }
     for w in pts.windows(2) {
-        let (f0, v0) = w[0];
-        let (f1, v1) = w[1];
+        let (f0, v0, _) = w[0];
+        let (f1, v1, _) = w[1];
         if frame >= f0 && frame <= f1 {
             if f1 == f0 {
                 return v1;
@@ -2547,7 +2664,7 @@ fn eval_scalar_curve_at(pts: &[(i64, f64)], frame: i64) -> f64 {
     last.1
 }
 
-fn eval_point_curve_at(pts: &[(i64, f64, f64)], frame: i64) -> (f64, f64) {
+fn eval_point_curve_at(pts: &[(i64, f64, f64, KeyframeInterpolation)], frame: i64) -> (f64, f64) {
     if pts.is_empty() {
         return (0.0, 0.0);
     }
@@ -2559,8 +2676,8 @@ fn eval_point_curve_at(pts: &[(i64, f64, f64)], frame: i64) -> (f64, f64) {
         return (last.1, last.2);
     }
     for w in pts.windows(2) {
-        let (f0, x0, y0) = w[0];
-        let (f1, x1, y1) = w[1];
+        let (f0, x0, y0, _) = w[0];
+        let (f1, x1, y1, _) = w[1];
         if frame >= f0 && frame <= f1 {
             if f1 == f0 {
                 return (x1, y1);
@@ -2575,7 +2692,7 @@ fn eval_point_curve_at(pts: &[(i64, f64, f64)], frame: i64) -> (f64, f64) {
 /// Trim a source-frame scalar keyframe curve into clip-local seconds `[0.0, dur / fps]`,
 /// linearly interpolating boundary values when keyframes lie outside `[in_frame, in_frame + dur]`.
 fn trim_scalar_curve_to_clip(
-    pts: &[(i64, f64)],
+    pts: &[(i64, f64, KeyframeInterpolation)],
     in_frame: i64,
     dur_frames: i64,
     fps: f64,
@@ -2584,38 +2701,51 @@ fn trim_scalar_curve_to_clip(
         return Vec::new();
     }
     let out_frame = in_frame.saturating_add(dur_frames.max(1));
-    let mut clipped: Vec<(i64, f64)> = Vec::new();
-    let has_before = pts.first().is_some_and(|(f, _)| *f < in_frame);
-    let has_after = pts.last().is_some_and(|(f, _)| *f > out_frame);
+    let mut clipped: Vec<(i64, f64, KeyframeInterpolation)> = Vec::new();
+    let has_before = pts.first().is_some_and(|(f, _, _)| *f < in_frame);
+    let has_after = pts.last().is_some_and(|(f, _, _)| *f > out_frame);
 
-    if has_before && !pts.iter().any(|(f, _)| *f == in_frame) {
-        clipped.push((in_frame, eval_scalar_curve_at(pts, in_frame)));
+    if has_before && !pts.iter().any(|(f, _, _)| *f == in_frame) {
+        clipped.push((
+            in_frame,
+            eval_scalar_curve_at(pts, in_frame),
+            KeyframeInterpolation::Linear,
+        ));
     }
-    for &(f, v) in pts {
+    for &(f, v, interp) in pts {
         if f >= in_frame && f <= out_frame {
-            clipped.push((f, v));
+            clipped.push((f, v, interp));
         }
     }
-    if has_after && !pts.iter().any(|(f, _)| *f == out_frame) {
-        clipped.push((out_frame, eval_scalar_curve_at(pts, out_frame)));
+    if has_after && !pts.iter().any(|(f, _, _)| *f == out_frame) {
+        clipped.push((
+            out_frame,
+            eval_scalar_curve_at(pts, out_frame),
+            KeyframeInterpolation::Linear,
+        ));
     }
     if clipped.is_empty() {
-        clipped.push((in_frame, eval_scalar_curve_at(pts, in_frame)));
+        clipped.push((
+            in_frame,
+            eval_scalar_curve_at(pts, in_frame),
+            KeyframeInterpolation::Linear,
+        ));
     }
-    clipped.sort_by_key(|(f, _)| *f);
-    clipped.dedup_by_key(|(f, _)| *f);
+    clipped.sort_by_key(|(f, _, _)| *f);
+    clipped.dedup_by_key(|(f, _, _)| *f);
     clipped
         .into_iter()
-        .map(|(f, v)| ScalarKeyframe {
+        .map(|(f, v, interpolation)| ScalarKeyframe {
             time_sec: (f.saturating_sub(in_frame) as f64 / fps.max(1.0)).max(0.0),
             value: v,
+            interpolation,
         })
         .collect()
 }
 
 /// Trim a source-frame 2D point keyframe curve into clip-local seconds `[0.0, dur / fps]`.
 fn trim_point_curve_to_clip(
-    pts: &[(i64, f64, f64)],
+    pts: &[(i64, f64, f64, KeyframeInterpolation)],
     in_frame: i64,
     dur_frames: i64,
     fps: f64,
@@ -2624,35 +2754,36 @@ fn trim_point_curve_to_clip(
         return Vec::new();
     }
     let out_frame = in_frame.saturating_add(dur_frames.max(1));
-    let mut clipped: Vec<(i64, f64, f64)> = Vec::new();
-    let has_before = pts.first().is_some_and(|(f, _, _)| *f < in_frame);
-    let has_after = pts.last().is_some_and(|(f, _, _)| *f > out_frame);
+    let mut clipped: Vec<(i64, f64, f64, KeyframeInterpolation)> = Vec::new();
+    let has_before = pts.first().is_some_and(|(f, _, _, _)| *f < in_frame);
+    let has_after = pts.last().is_some_and(|(f, _, _, _)| *f > out_frame);
 
-    if has_before && !pts.iter().any(|(f, _, _)| *f == in_frame) {
+    if has_before && !pts.iter().any(|(f, _, _, _)| *f == in_frame) {
         let (x, y) = eval_point_curve_at(pts, in_frame);
-        clipped.push((in_frame, x, y));
+        clipped.push((in_frame, x, y, KeyframeInterpolation::Linear));
     }
-    for &(f, x, y) in pts {
+    for &(f, x, y, interp) in pts {
         if f >= in_frame && f <= out_frame {
-            clipped.push((f, x, y));
+            clipped.push((f, x, y, interp));
         }
     }
-    if has_after && !pts.iter().any(|(f, _, _)| *f == out_frame) {
+    if has_after && !pts.iter().any(|(f, _, _, _)| *f == out_frame) {
         let (x, y) = eval_point_curve_at(pts, out_frame);
-        clipped.push((out_frame, x, y));
+        clipped.push((out_frame, x, y, KeyframeInterpolation::Linear));
     }
     if clipped.is_empty() {
         let (x, y) = eval_point_curve_at(pts, in_frame);
-        clipped.push((in_frame, x, y));
+        clipped.push((in_frame, x, y, KeyframeInterpolation::Linear));
     }
-    clipped.sort_by_key(|(f, _, _)| *f);
-    clipped.dedup_by_key(|(f, _, _)| *f);
+    clipped.sort_by_key(|(f, _, _, _)| *f);
+    clipped.dedup_by_key(|(f, _, _, _)| *f);
     clipped
         .into_iter()
-        .map(|(f, x, y)| PointKeyframe {
+        .map(|(f, x, y, interpolation)| PointKeyframe {
             time_sec: (f.saturating_sub(in_frame) as f64 / fps.max(1.0)).max(0.0),
             x,
             y,
+            interpolation,
         })
         .collect()
 }
@@ -2660,8 +2791,8 @@ fn trim_point_curve_to_clip(
 /// Merge two independent source-frame scalar curves (`x` and `y`) onto the sorted union of
 /// their timestamps (linearly interpolating the missing axis), then trim to clip-local seconds.
 fn merge_xy_curves_to_clip(
-    xs: &[(i64, f64)],
-    ys: &[(i64, f64)],
+    xs: &[(i64, f64, KeyframeInterpolation)],
+    ys: &[(i64, f64, KeyframeInterpolation)],
     static_x: f64,
     static_y: f64,
     in_frame: i64,
@@ -2670,15 +2801,15 @@ fn merge_xy_curves_to_clip(
 ) -> Vec<PointKeyframe> {
     let mut frames: Vec<i64> = xs
         .iter()
-        .map(|(f, _)| *f)
-        .chain(ys.iter().map(|(f, _)| *f))
+        .map(|(f, _, _)| *f)
+        .chain(ys.iter().map(|(f, _, _)| *f))
         .collect();
     frames.sort_unstable();
     frames.dedup();
     if frames.is_empty() {
         return Vec::new();
     }
-    let combined: Vec<(i64, f64, f64)> = frames
+    let combined: Vec<(i64, f64, f64, KeyframeInterpolation)> = frames
         .into_iter()
         .map(|f| {
             let x = if xs.is_empty() {
@@ -2691,7 +2822,16 @@ fn merge_xy_curves_to_clip(
             } else {
                 eval_scalar_curve_at(ys, f)
             };
-            (f, x, y)
+            let xi = xs.iter().find(|(xf, _, _)| *xf == f).map(|(_, _, i)| *i);
+            let yi = ys.iter().find(|(yf, _, _)| *yf == f).map(|(_, _, i)| *i);
+            let interp = match (xi, yi) {
+                (Some(KeyframeInterpolation::Bezier), _)
+                | (_, Some(KeyframeInterpolation::Bezier)) => KeyframeInterpolation::Bezier,
+                (Some(KeyframeInterpolation::Hold), _)
+                | (_, Some(KeyframeInterpolation::Hold)) => KeyframeInterpolation::Hold,
+                _ => KeyframeInterpolation::Linear,
+            };
+            (f, x, y, interp)
         })
         .collect();
     trim_point_curve_to_clip(&combined, in_frame, dur_frames, fps)
@@ -2718,14 +2858,14 @@ fn decode_effect_filters(
 
     let mut zoom_x: Option<f64> = None;
     let mut zoom_y: Option<f64> = None;
-    let mut zoom_x_kfs: Vec<(i64, f64)> = Vec::new();
-    let mut zoom_y_kfs: Vec<(i64, f64)> = Vec::new();
-    let mut pan_kfs: Vec<(i64, f64)> = Vec::new();
-    let mut tilt_kfs: Vec<(i64, f64)> = Vec::new();
+    let mut zoom_x_kfs: Vec<(i64, f64, KeyframeInterpolation)> = Vec::new();
+    let mut zoom_y_kfs: Vec<(i64, f64, KeyframeInterpolation)> = Vec::new();
+    let mut pan_kfs: Vec<(i64, f64, KeyframeInterpolation)> = Vec::new();
+    let mut tilt_kfs: Vec<(i64, f64, KeyframeInterpolation)> = Vec::new();
     let mut pitch_semitones_int: Option<f64> = None;
     let mut pitch_cents_int: Option<f64> = None;
-    let mut dz_center_kfs: Vec<(i64, f64, f64)> = Vec::new();
-    let mut dz_size_kfs: Vec<(i64, f64)> = Vec::new();
+    let mut dz_center_kfs: Vec<(i64, f64, f64, KeyframeInterpolation)> = Vec::new();
+    let mut dz_size_kfs: Vec<(i64, f64, KeyframeInterpolation)> = Vec::new();
     let mut clip_eq_params: Vec<EffectParameter> = Vec::new();
 
     for f in outer {
@@ -2861,10 +3001,11 @@ fn decode_effect_filters(
             }) {
                 if filter_id == 4 && pid == 48 {
                     // Filter 4 Param 48: 2D AnchorPoint (x right, y up -> IR anchor_y is +down)
-                    let pts: Vec<(i64, f64, f64)> = decode_resolve_f10_point(f10_bytes)
-                        .into_iter()
-                        .map(|(fr, x, y)| (fr, x, -y))
-                        .collect();
+                    let pts: Vec<(i64, f64, f64, KeyframeInterpolation)> =
+                        decode_resolve_f10_point(f10_bytes)
+                            .into_iter()
+                            .map(|(fr, x, y, interp)| (fr, x, -y, interp))
+                            .collect();
                     let trimmed = trim_point_curve_to_clip(&pts, in_frame, dur_frames, fps);
                     if let Some(first) = trimmed.first() {
                         out.motion.anchor_x = first.x;
@@ -2906,8 +3047,10 @@ fn decode_effect_filters(
                             tilt_kfs = pts;
                         }
                         (4, 47) => {
-                            let mapped: Vec<(i64, f64)> =
-                                pts.into_iter().map(|(fr, v)| (fr, -v)).collect();
+                            let mapped: Vec<(i64, f64, KeyframeInterpolation)> = pts
+                                .into_iter()
+                                .map(|(fr, v, interp)| (fr, -v, interp))
+                                .collect();
                             let trimmed =
                                 trim_scalar_curve_to_clip(&mapped, in_frame, dur_frames, fps);
                             if let Some(first) = trimmed.first() {
@@ -2919,9 +3062,9 @@ fn decode_effect_filters(
                             }
                         }
                         (2, 1) => {
-                            let mapped: Vec<(i64, f64)> = pts
+                            let mapped: Vec<(i64, f64, KeyframeInterpolation)> = pts
                                 .into_iter()
-                                .map(|(fr, v)| (fr, v.clamp(0.0, 100.0)))
+                                .map(|(fr, v, interp)| (fr, v.clamp(0.0, 100.0), interp))
                                 .collect();
                             let trimmed =
                                 trim_scalar_curve_to_clip(&mapped, in_frame, dur_frames, fps);
@@ -2933,9 +3076,11 @@ fn decode_effect_filters(
                             }
                         }
                         (124, 95) => {
-                            let mapped: Vec<(i64, f64)> = pts
+                            let mapped: Vec<(i64, f64, KeyframeInterpolation)> = pts
                                 .into_iter()
-                                .map(|(fr, v)| (fr, v.clamp(nle_core::AUDIO_SILENCE_DB, 24.0)))
+                                .map(|(fr, v, interp)| {
+                                    (fr, v.clamp(nle_core::AUDIO_SILENCE_DB, 24.0), interp)
+                                })
                                 .collect();
                             let trimmed =
                                 trim_scalar_curve_to_clip(&mapped, in_frame, dur_frames, fps);
@@ -2947,9 +3092,9 @@ fn decode_effect_filters(
                             }
                         }
                         (144, 96) => {
-                            let mapped: Vec<(i64, f64)> = pts
+                            let mapped: Vec<(i64, f64, KeyframeInterpolation)> = pts
                                 .into_iter()
-                                .map(|(fr, v)| (fr, v.clamp(-100.0, 100.0)))
+                                .map(|(fr, v, interp)| (fr, v.clamp(-100.0, 100.0), interp))
                                 .collect();
                             let trimmed =
                                 trim_scalar_curve_to_clip(&mapped, in_frame, dur_frames, fps);
@@ -2965,9 +3110,9 @@ fn decode_effect_filters(
                                 eval_scalar_curve_at(&pts, in_frame).clamp(-24.0, 24.0);
                         }
                         (6, 54) => {
-                            let mapped: Vec<(i64, f64)> = pts
+                            let mapped: Vec<(i64, f64, KeyframeInterpolation)> = pts
                                 .into_iter()
-                                .map(|(fr, v)| (fr, (v * 100.0).clamp(0.0, 100.0)))
+                                .map(|(fr, v, interp)| (fr, (v * 100.0).clamp(0.0, 100.0), interp))
                                 .collect();
                             let trimmed =
                                 trim_scalar_curve_to_clip(&mapped, in_frame, dur_frames, fps);
@@ -2980,9 +3125,9 @@ fn decode_effect_filters(
                             }
                         }
                         (6, 55) => {
-                            let mapped: Vec<(i64, f64)> = pts
+                            let mapped: Vec<(i64, f64, KeyframeInterpolation)> = pts
                                 .into_iter()
-                                .map(|(fr, v)| (fr, (v * 100.0).clamp(0.0, 100.0)))
+                                .map(|(fr, v, interp)| (fr, (v * 100.0).clamp(0.0, 100.0), interp))
                                 .collect();
                             let trimmed =
                                 trim_scalar_curve_to_clip(&mapped, in_frame, dur_frames, fps);
@@ -2995,9 +3140,9 @@ fn decode_effect_filters(
                             }
                         }
                         (6, 56) => {
-                            let mapped: Vec<(i64, f64)> = pts
+                            let mapped: Vec<(i64, f64, KeyframeInterpolation)> = pts
                                 .into_iter()
-                                .map(|(fr, v)| (fr, (v * 100.0).clamp(0.0, 100.0)))
+                                .map(|(fr, v, interp)| (fr, (v * 100.0).clamp(0.0, 100.0), interp))
                                 .collect();
                             let trimmed =
                                 trim_scalar_curve_to_clip(&mapped, in_frame, dur_frames, fps);
@@ -3010,9 +3155,9 @@ fn decode_effect_filters(
                             }
                         }
                         (6, 57) => {
-                            let mapped: Vec<(i64, f64)> = pts
+                            let mapped: Vec<(i64, f64, KeyframeInterpolation)> = pts
                                 .into_iter()
-                                .map(|(fr, v)| (fr, (v * 100.0).clamp(0.0, 100.0)))
+                                .map(|(fr, v, interp)| (fr, (v * 100.0).clamp(0.0, 100.0), interp))
                                 .collect();
                             let trimmed =
                                 trim_scalar_curve_to_clip(&mapped, in_frame, dur_frames, fps);
@@ -3058,6 +3203,29 @@ fn decode_effect_filters(
             let Ok(curve_fields) = decode_protobuf(curve_bytes) else {
                 continue;
             };
+
+            // Solid Color Generator Qt QColor payload (Filter 10, Param 6, c.f1.k.f6)
+            if filter_id == 10 && pid == 6 {
+                let qcolor_blob = curve_fields.iter().find_map(|cf| {
+                    if cf.number != 1 {
+                        return None;
+                    }
+                    let ProtoValue::Bytes(kf_bytes) = &cf.value else {
+                        return None;
+                    };
+                    let kf_sub = decode_protobuf(kf_bytes).ok()?;
+                    kf_sub.iter().find_map(|k| match (k.number, &k.value) {
+                        (6, ProtoValue::Bytes(b)) => Some(b.clone()),
+                        _ => None,
+                    })
+                });
+                if let Some(blob) = qcolor_blob
+                    && let Some(sc) = decode_solid_color_qcolor(&blob)
+                {
+                    out.solid_color = Some(sc);
+                }
+                continue;
+            }
 
             // Basic Title (`Rich`) binary text/style payload (Filter 48, Param 15, c.f1.k.f8)
             if filter_id == 48 && pid == 15 {
@@ -3320,8 +3488,14 @@ fn decode_effect_filters(
         }
     }
     if !zoom_x_kfs.is_empty() || !zoom_y_kfs.is_empty() {
-        let zx_pct: Vec<(i64, f64)> = zoom_x_kfs.iter().map(|&(f, v)| (f, v * 100.0)).collect();
-        let zy_pct: Vec<(i64, f64)> = zoom_y_kfs.iter().map(|&(f, v)| (f, v * 100.0)).collect();
+        let zx_pct: Vec<(i64, f64, KeyframeInterpolation)> = zoom_x_kfs
+            .iter()
+            .map(|&(f, v, interp)| (f, v * 100.0, interp))
+            .collect();
+        let zy_pct: Vec<(i64, f64, KeyframeInterpolation)> = zoom_y_kfs
+            .iter()
+            .map(|&(f, v, interp)| (f, v * 100.0, interp))
+            .collect();
         let sx_trimmed = if !zx_pct.is_empty() {
             trim_scalar_curve_to_clip(&zx_pct, in_frame, dur_frames, fps)
         } else {
@@ -3404,10 +3578,12 @@ fn decode_effect_filters(
                         ScalarKeyframe {
                             time_sec: 0.0,
                             value: scale0,
+                            interpolation: Default::default(),
                         },
                         ScalarKeyframe {
                             time_sec: dur_sec,
                             value: scale1,
+                            interpolation: Default::default(),
                         },
                     ];
                     out.motion.has_keyframes = true;
@@ -3422,8 +3598,8 @@ fn decode_effect_filters(
                 && out.motion.position_x.abs() <= 1e-6
                 && out.motion.position_y.abs() <= 1e-6
             {
-                let (_, rx0, ry0) = dz_center_kfs[0];
-                let (_, rx1, ry1) = dz_center_kfs[dz_center_kfs.len() - 1];
+                let (_, rx0, ry0, _) = dz_center_kfs[0];
+                let (_, rx1, ry1, _) = dz_center_kfs[dz_center_kfs.len() - 1];
                 let px0 = -rx0 / s0;
                 let py0 = -ry0 / s0;
                 let px1 = -rx1 / s1;
@@ -3444,11 +3620,13 @@ fn decode_effect_filters(
                             time_sec: 0.0,
                             x: px0,
                             y: py0,
+                            interpolation: Default::default(),
                         },
                         PointKeyframe {
                             time_sec: dur_sec,
                             x: px1,
                             y: py1,
+                            interpolation: Default::default(),
                         },
                     ];
                     out.motion.has_keyframes = true;
@@ -3479,6 +3657,13 @@ fn is_still_image_path(path: &str) -> bool {
             | "gif"
             | "heic"
             | "heif"
+            | "avif"
+            | "svg"
+            | "arw"
+            | "cr2"
+            | "cr3"
+            | "nef"
+            | "dng"
             | "exr"
             | "dpx"
             | "tga"

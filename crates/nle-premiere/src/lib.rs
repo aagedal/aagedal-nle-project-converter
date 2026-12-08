@@ -518,6 +518,8 @@ mod tests {
                             end_frame: 200,
                             source_in_frame: 0,
                             source_out_frame: 200,
+                            start_ticks: None,
+                            end_ticks: None,
                             source_in_ticks: None,
                             source_out_ticks: None,
                             source_fps: Rational::FPS_25,
@@ -587,6 +589,8 @@ mod tests {
                                 end_frame: 100,
                                 source_in_frame: 25,
                                 source_out_frame: 75,
+                                start_ticks: None,
+                                end_ticks: None,
                                 source_in_ticks: None,
                                 source_out_ticks: None,
                                 source_fps: Rational::FPS_25,
@@ -635,6 +639,8 @@ mod tests {
                                 end_frame: 200,
                                 source_in_frame: 0,
                                 source_out_frame: 100,
+                                start_ticks: None,
+                                end_ticks: None,
                                 source_in_ticks: None,
                                 source_out_ticks: None,
                                 source_fps: Rational::FPS_25,
@@ -694,6 +700,8 @@ mod tests {
                             end_frame: 100,
                             source_in_frame: 25,
                             source_out_frame: 75,
+                            start_ticks: None,
+                            end_ticks: None,
                             source_in_ticks: None,
                             source_out_ticks: None,
                             source_fps: Rational::FPS_25,
@@ -974,6 +982,8 @@ mod tests {
                         end_frame: 100,
                         source_in_frame: 0,
                         source_out_frame: 100,
+                        start_ticks: None,
+                        end_ticks: None,
                         source_in_ticks: None,
                         source_out_ticks: None,
                         source_fps: Rational::FPS_25,
@@ -1123,6 +1133,8 @@ mod tests {
                         end_frame: 100,
                         source_in_frame: 0,
                         source_out_frame: 100,
+                        start_ticks: None,
+                        end_ticks: None,
                         source_in_ticks: None,
                         source_out_ticks: None,
                         source_fps: Rational::FPS_25,
@@ -1331,36 +1343,43 @@ mod tests {
                                     time_sec: 0.0,
                                     x: -0.1,
                                     y: 0.05,
+                                    interpolation: Default::default(),
                                 },
                                 PointKeyframe {
                                     time_sec: 2.0,
                                     x: 0.15,
                                     y: -0.05,
+                                    interpolation: Default::default(),
                                 },
                                 PointKeyframe {
                                     time_sec: 4.0,
                                     x: 0.0,
                                     y: 0.0,
+                                    interpolation: Default::default(),
                                 },
                             ],
                             scale_keyframes: vec![
                                 ScalarKeyframe {
                                     time_sec: 0.0,
                                     value: 100.0,
+                                    interpolation: Default::default(),
                                 },
                                 ScalarKeyframe {
                                     time_sec: 4.0,
                                     value: 130.0,
+                                    interpolation: Default::default(),
                                 },
                             ],
                             rotation_keyframes: vec![
                                 ScalarKeyframe {
                                     time_sec: 0.0,
                                     value: 0.0,
+                                    interpolation: Default::default(),
                                 },
                                 ScalarKeyframe {
                                     time_sec: 4.0,
                                     value: 12.5,
+                                    interpolation: Default::default(),
                                 },
                             ],
                             anchor_keyframes: vec![
@@ -1368,11 +1387,13 @@ mod tests {
                                     time_sec: 0.0,
                                     x: 0.05,
                                     y: -0.05,
+                                    interpolation: Default::default(),
                                 },
                                 PointKeyframe {
                                     time_sec: 4.0,
                                     x: 0.10,
                                     y: 0.0,
+                                    interpolation: Default::default(),
                                 },
                             ],
                             ..Default::default()
@@ -1382,14 +1403,17 @@ mod tests {
                             ScalarKeyframe {
                                 time_sec: 0.0,
                                 value: 0.0,
+                                interpolation: Default::default(),
                             },
                             ScalarKeyframe {
                                 time_sec: 1.0,
                                 value: 100.0,
+                                interpolation: Default::default(),
                             },
                             ScalarKeyframe {
                                 time_sec: 4.0,
                                 value: 50.0,
+                                interpolation: Default::default(),
                             },
                         ],
                         fade_in_frames: 12,
@@ -1431,14 +1455,17 @@ mod tests {
                                 ScalarKeyframe {
                                     time_sec: 0.0,
                                     value: -12.0,
+                                    interpolation: Default::default(),
                                 },
                                 ScalarKeyframe {
                                     time_sec: 2.0,
                                     value: 3.5,
+                                    interpolation: Default::default(),
                                 },
                                 ScalarKeyframe {
                                     time_sec: 4.0,
                                     value: -6.0,
+                                    interpolation: Default::default(),
                                 },
                             ],
                             fade_in_frames: 10,
@@ -1744,14 +1771,17 @@ mod tests {
                                 ScalarKeyframe {
                                     time_sec: 0.0,
                                     value: -75.0,
+                                    interpolation: Default::default(),
                                 },
                                 ScalarKeyframe {
                                     time_sec: 2.0,
                                     value: 0.0,
+                                    interpolation: Default::default(),
                                 },
                                 ScalarKeyframe {
                                     time_sec: 4.0,
                                     value: 75.0,
+                                    interpolation: Default::default(),
                                 },
                             ],
                             pitch_semitones: -3.0,
@@ -2997,10 +3027,10 @@ mod tests {
         assert!(xml.contains("<OriginalImageOrientationType>6</OriginalImageOrientationType>"));
         assert!(
             !xml.contains("StereoToStereoPanProcessor"),
-            "Mono track must use DefaultPanProcessor, never StereoToStereoPanProcessor"
+            "Mono track must use MonoToStereoPanProcessor, never StereoToStereoPanProcessor"
         );
-        assert!(xml.contains("<DefaultPannerInputChannelType>0</DefaultPannerInputChannelType>"));
-        assert!(xml.contains("<DefaultPannerOutputChannelType>1</DefaultPannerOutputChannelType>"));
+        assert!(xml.contains("MonoToStereoPanProcessor"));
+        assert!(xml.contains("<ChannelType>0</ChannelType>"));
 
         let back = read_prproj_file(&out_path).expect("read back prproj");
         let _ = std::fs::remove_file(&out_path);
@@ -3140,10 +3170,12 @@ mod tests {
                             ScalarKeyframe {
                                 time_sec: 0.0,
                                 value: f64::NAN,
+                                interpolation: Default::default(),
                             },
                             ScalarKeyframe {
                                 time_sec: 1.0,
                                 value: f64::INFINITY,
+                                interpolation: Default::default(),
                             },
                         ],
                         ..Default::default()
@@ -3268,10 +3300,12 @@ mod tests {
                             ScalarKeyframe {
                                 time_sec: 2.0,
                                 value: 25.0,
+                                interpolation: Default::default(),
                             },
                             ScalarKeyframe {
                                 time_sec: 4.0,
                                 value: 90.0,
+                                interpolation: Default::default(),
                             },
                         ],
                         effects: vec![EffectInstance {
@@ -4279,14 +4313,19 @@ mod tests {
         let mut dec = flate2::read::GzDecoder::new(gz);
         let mut xml = String::new();
         std::io::Read::read_to_string(&mut dec, &mut xml).expect("gunzip");
+        let back = read_prproj_file(&out).expect("read back prproj");
         let _ = std::fs::remove_file(&out);
 
         assert!(
             !xml.contains("StereoToStereoPanProcessor"),
             "Mono track with pan=-50 must never emit StereoToStereoPanProcessor"
         );
-        assert!(xml.contains("DefaultPanProcessor"));
-        assert!(xml.contains("<DefaultPannerInputChannelType>0</DefaultPannerInputChannelType>"));
+        assert!(xml.contains("MonoToStereoPanProcessor"));
+        assert!(
+            (back.sequences[0].audio_tracks[0].pan - (-50.0)).abs() < 0.1,
+            "Mono track pan=-50 should round-trip via MonoToStereoPanProcessor, got {}",
+            back.sequences[0].audio_tracks[0].pan
+        );
     }
 
     #[test]
@@ -4539,10 +4578,12 @@ mod tests {
                                 ScalarKeyframe {
                                     time_sec: 0.0,
                                     value: 0.0,
+                                    interpolation: Default::default(),
                                 },
                                 ScalarKeyframe {
                                     time_sec: 4.0,
                                     value: 100.0,
+                                    interpolation: Default::default(),
                                 },
                             ],
                             enabled: true,
@@ -4814,6 +4855,8 @@ mod tests {
                             end_frame: 100,
                             source_in_frame: 25,
                             source_out_frame: 26,
+                            start_ticks: None,
+                            end_ticks: None,
                             source_in_ticks: Some(fps.frames_to_adobe_ticks(25)),
                             source_out_ticks: Some(fps.frames_to_adobe_ticks(25) + 1),
                             source_fps: fps,

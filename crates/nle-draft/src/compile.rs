@@ -4054,6 +4054,7 @@ fn apply_ducking_keyframes(
         kfs.push(ScalarKeyframe {
             time_sec: (tc * 1000.0).round() / 1000.0,
             value: v,
+            interpolation: Default::default(),
         });
     };
 

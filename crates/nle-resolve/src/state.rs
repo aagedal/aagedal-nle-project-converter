@@ -1055,16 +1055,97 @@ pub fn configure_project_color_blob(
     Ok(())
 }
 
-/// Build Resolve 21's 422-byte `SequenceSetup` blob for custom per-timeline resolution & frame rate.
-pub fn build_sequence_setup_blob(width: u32, height: u32, fps_int: u32) -> Vec<u8> {
+/// Map a canonical `Rational` frame rate to Resolve 21's `SequenceSetup` integer FPS code
+/// (offset `76..84` and `SetupBA` field 15): Resolve stores truncated `floor(fps)` so NTSC
+/// 1000/1001 rates (`23.976 -> 23`, `29.97 -> 29`, `47.952 -> 47`, `59.94 -> 59`, `119.88 -> 119`)
+/// are distinct from integer rates (`24`, `30`, `48`, `60`, `120`).
+pub fn resolve_setup_fps_code(fps: nle_core::Rational) -> u32 {
+    let tb = fps.timebase().max(1) as u32;
+    if fps.is_ntsc() {
+        match tb {
+            24 => 23,
+            30 => 29,
+            48 => 47,
+            60 => 59,
+            120 => 119,
+            other => other.saturating_sub(1).max(1),
+        }
+    } else {
+        tb
+    }
+}
+
+/// Map `(fps, interlaced)` to Resolve 21's `SequenceSetup` Video Monitoring Format enum (offset `148..156`),
+/// verified directly against live DaVinci Resolve Studio 21.2.1 (`TimelineFormats.drp`).
+fn resolve_monitoring_format_code(fps: nle_core::Rational, interlaced: bool) -> u64 {
+    let fps_code = resolve_setup_fps_code(fps);
+    match (fps_code, interlaced) {
+        (23, _) => 44,
+        (24, _) => 43,
+        (25, _) => 45,
+        (29, _) => 46,
+        (30, _) => 47,
+        (47, _) => 55,
+        (48, _) => 56,
+        (50, true) => 40,
+        (50, false) => 109,
+        (59, true) => 37,
+        (59, false) => 57,
+        (60, _) => 58,
+        (100, _) => 256,
+        (119, _) => 257,
+        (120, _) => 258,
+        _ => 43,
+    }
+}
+
+/// Decode Resolve 21's `SequenceSetup` binary blob for `(drop_frame, interlaced)`.
+/// - Offset `84..92` (`u64be`): Drop-Frame flag (`0` = NDF, `1` = DF)
+/// - Offset `100..108` (`u64be`): Field Processing (`1` = Progressive, `2` = Interlaced)
+pub fn decode_sequence_setup_blob(blob: &[u8]) -> (Option<bool>, bool) {
+    if blob.len() < 108 {
+        return (None, false);
+    }
+    let df_raw = u64::from_be_bytes(blob[84..92].try_into().unwrap());
+    let field_raw = u64::from_be_bytes(blob[100..108].try_into().unwrap());
+    let drop_frame = match df_raw {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    };
+    let interlaced = field_raw == 2;
+    (drop_frame, interlaced)
+}
+
+/// Build Resolve 21's `SequenceSetup` blob for custom per-timeline resolution, frame rate,
+/// drop-frame timecode, and interlaced field processing.
+pub fn build_sequence_setup_blob(
+    width: u32,
+    height: u32,
+    fps: nle_core::Rational,
+    drop_frame: Option<bool>,
+    interlaced: bool,
+) -> Vec<u8> {
     const BASE_HEX: &str = "00000000000000030000000000216e6200000000000000000000000000000064000000000000000600000000000004380000000000000780000000000000000000000000000000000000803f00000000000000190000000000000000ffffffffffffffff0000000000000001fffffffffffffffe0000000000000001000000000000000000000000000000c40000000000000005000000000000006d00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000a00000000000000000000000000000000000000000000000000000000000004380000000000000780000000000000000000000000000000000000803fffffffffffffffff00000000000000010000000000000221000000000000000000000000000000000000000000000000000000000000000000000000000000000000003f0000003f000000000000004e080a100e1800200840a00172134e6f204f7574707574205472616e73666f726d880144900101c00108e80101880208a80201b00202b8029003c80208e0020ee80202800304a00301a8030eb00301";
     let mut buf = hex_decode(BASE_HEX).expect("valid SequenceSetup template");
     let w = (width.max(16) as u64).to_be_bytes();
     let h = (height.max(16) as u64).to_be_bytes();
-    let f = (fps_int.max(1) as u64).to_be_bytes();
+    let fps_code = resolve_setup_fps_code(fps);
+    let f = (fps_code as u64).to_be_bytes();
+    let supports_df = fps.is_ntsc() && matches!(fps.timebase(), 30 | 60);
+    let df_flag: u64 = if supports_df && drop_frame.unwrap_or(true) {
+        1
+    } else {
+        0
+    };
+    let field_flag: u64 = if interlaced { 2 } else { 1 };
+    let mon_fmt = resolve_monitoring_format_code(fps, interlaced);
     buf[40..48].copy_from_slice(&w);
     buf[48..56].copy_from_slice(&h);
     buf[76..84].copy_from_slice(&f);
+    buf[84..92].copy_from_slice(&df_flag.to_be_bytes());
+    buf[100..108].copy_from_slice(&field_flag.to_be_bytes());
+    buf[148..156].copy_from_slice(&mon_fmt.to_be_bytes());
     buf[228..236].copy_from_slice(&w);
     buf[236..244].copy_from_slice(&h);
     buf

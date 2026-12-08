@@ -18,14 +18,17 @@ pub fn build_arb_binary_hash_index(root: Node<'_, '_>) -> HashMap<String, Vec<u8
         let tag = node.tag_name().name();
         if !matches!(
             tag,
-            "ArbVideoComponentParam" | "Block" | "CaptionDataClipTrack"
+            "ArbVideoComponentParam" | "Block" | "CaptionDataClipTrack" | "Media"
         ) {
             continue;
         }
         for ch in node.children().filter(|n| n.is_element()) {
             if !matches!(
                 ch.tag_name().name(),
-                "StartKeyframeValue" | "FormattedTextData" | "CaptionDataTemplateStyle"
+                "StartKeyframeValue"
+                    | "FormattedTextData"
+                    | "CaptionDataTemplateStyle"
+                    | "ImporterPrefs"
             ) {
                 continue;
             }

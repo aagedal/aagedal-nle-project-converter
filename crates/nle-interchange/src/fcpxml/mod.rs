@@ -919,14 +919,17 @@ mod tests {
             nle_core::ScalarKeyframe {
                 time_sec: 1.0,
                 value: 0.0,
+                interpolation: Default::default(),
             },
             nle_core::ScalarKeyframe {
                 time_sec: 3.0,
                 value: -6.0,
+                interpolation: Default::default(),
             },
             nle_core::ScalarKeyframe {
                 time_sec: 5.0,
                 value: 0.0,
+                interpolation: Default::default(),
             },
         ];
 
@@ -1124,6 +1127,8 @@ mod tests {
             end_frame: end,
             source_in_frame: src_in,
             source_out_frame: src_out,
+            start_ticks: None,
+            end_ticks: None,
             source_in_ticks: None,
             source_out_ticks: None,
             source_fps: Rational::FPS_25,

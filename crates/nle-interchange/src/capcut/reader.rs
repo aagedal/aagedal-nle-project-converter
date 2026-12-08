@@ -854,6 +854,8 @@ impl<'a> CapCutParseContext<'a> {
                             end_frame,
                             source_in_frame,
                             source_out_frame,
+                            start_ticks: None,
+                            end_ticks: None,
                             source_in_ticks: None,
                             source_out_ticks: None,
                             source_fps: src_fps,
@@ -903,6 +905,8 @@ impl<'a> CapCutParseContext<'a> {
                                 end_frame,
                                 source_in_frame,
                                 source_out_frame,
+                                start_ticks: None,
+                                end_ticks: None,
                                 source_in_ticks: None,
                                 source_out_ticks: None,
                                 source_fps: src_fps,
@@ -1079,6 +1083,8 @@ impl<'a> CapCutParseContext<'a> {
                             end_frame,
                             source_in_frame,
                             source_out_frame,
+                            start_ticks: None,
+                            end_ticks: None,
                             source_in_ticks: None,
                             source_out_ticks: None,
                             source_fps: fps,
@@ -1293,6 +1299,8 @@ impl<'a> CapCutParseContext<'a> {
                                 end_frame,
                                 source_in_frame: 0,
                                 source_out_frame: end_frame.saturating_sub(start_frame),
+                                start_ticks: None,
+                                end_ticks: None,
                                 source_in_ticks: None,
                                 source_out_ticks: None,
                                 source_fps: fps,
@@ -1412,6 +1420,8 @@ impl<'a> CapCutParseContext<'a> {
                             end_frame,
                             source_in_frame: 0,
                             source_out_frame: end_frame.saturating_sub(start_frame),
+                            start_ticks: None,
+                            end_ticks: None,
                             source_in_ticks: None,
                             source_out_ticks: None,
                             source_fps: fps,
@@ -1778,30 +1788,35 @@ fn parse_segment_motion_and_keyframes(
                         motion.scale_keyframes.push(ScalarKeyframe {
                             time_sec,
                             value: val * 100.0,
+                            interpolation: Default::default(),
                         });
                     }
                     "KFTypeScaleY" => {
                         motion.scale_y_keyframes.push(ScalarKeyframe {
                             time_sec,
                             value: val * 100.0,
+                            interpolation: Default::default(),
                         });
                     }
                     "KFTypeRotation" => {
                         motion.rotation_keyframes.push(ScalarKeyframe {
                             time_sec,
                             value: val,
+                            interpolation: Default::default(),
                         });
                     }
                     "KFTypeAlpha" => {
                         opacity_kfs.push(ScalarKeyframe {
                             time_sec,
                             value: (val * 100.0).clamp(0.0, 100.0),
+                            interpolation: Default::default(),
                         });
                     }
                     "KFTypeVolume" => {
                         volume_kfs.push(ScalarKeyframe {
                             time_sec,
                             value: linear_to_db(val),
+                            interpolation: Default::default(),
                         });
                     }
                     _ => {}
@@ -1842,6 +1857,7 @@ fn parse_segment_motion_and_keyframes(
                 time_sec: (t_us as f64) / 1_000_000.0,
                 x,
                 y,
+                interpolation: Default::default(),
             });
         }
     }

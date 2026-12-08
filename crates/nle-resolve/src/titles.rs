@@ -507,8 +507,13 @@ pub fn decode_fusion_text_plus_composition(comp_ba_hex: &str) -> Option<TitleDat
         };
     }
 
+    // Fusion Text+ Shading Element 3 is Drop Shadow (Element 2 is Outline).
+    // Accept Enabled3/Offset3 (canonical) as well as legacy Enabled2/Offset2 for compatibility.
+    let enabled3 = extract_lua_input_number(text_scope, "Enabled3").filter(|v| v.is_finite());
     let enabled2 = extract_lua_input_number(text_scope, "Enabled2").filter(|v| v.is_finite());
-    if enabled2.is_some_and(|v| v >= 0.5)
+    if enabled3.is_some_and(|v| v >= 0.5)
+        || (enabled3.is_none() && extract_lua_input_pair(text_scope, "Offset3").is_some())
+        || enabled2.is_some_and(|v| v >= 0.5)
         || (enabled2.is_none() && extract_lua_input_pair(text_scope, "Offset2").is_some())
     {
         style.shadow_enabled = true;
@@ -603,7 +608,8 @@ pub fn encode_fusion_text_plus_composition(
     }
 
     if style.shadow_enabled {
-        inputs.push_str(", Enabled2 = Input { Value = 1, }, Red2 = Input { Value = 0, }, Green2 = Input { Value = 0, }, Blue2 = Input { Value = 0, }, Thickness2 = Input { Value = 0.06, }, Offset2 = Input { Value = { 0, -0.02 }, }");
+        // Fusion Text+ Shading Element 3 is Drop Shadow (Element 2 is Outline).
+        inputs.push_str(", Enabled3 = Input { Value = 1, }, Red3 = Input { Value = 0, }, Green3 = Input { Value = 0, }, Blue3 = Input { Value = 0, }, Offset3 = Input { Value = { 0.005, -0.005 }, }");
     }
 
     if style.background_enabled {
@@ -872,6 +878,95 @@ pub fn decode_edit_page_ofx_param(param_fields: &[ProtoField]) -> Option<nle_cor
     }
     let _ = ofx_payload.take();
     None
+}
+
+/// Decode Resolve 21.2 11-byte Qt `QColor` payload (`Filter 10 Param 6 f6`) into `SolidColorData`:
+/// `[spec: u8 (1=RGB)][alpha: u16be][red: u16be][green: u16be][blue: u16be][pad: u16be]`.
+pub fn decode_solid_color_qcolor(raw: &[u8]) -> Option<nle_core::SolidColorData> {
+    if raw.len() < 9 || raw[0] != 1 {
+        return None;
+    }
+    let a16 = u16::from_be_bytes([raw[1], raw[2]]);
+    let r16 = u16::from_be_bytes([raw[3], raw[4]]);
+    let g16 = u16::from_be_bytes([raw[5], raw[6]]);
+    let b16 = u16::from_be_bytes([raw[7], raw[8]]);
+    let to_u8 = |v: u16| ((v as f64 / 65535.0) * 255.0).round().clamp(0.0, 255.0) as u8;
+    let alpha = (a16 as f64 / 65535.0).clamp(0.0, 1.0);
+    Some(nle_core::SolidColorData {
+        color_rgb: [to_u8(r16), to_u8(g16), to_u8(b16)],
+        alpha,
+    })
+}
+
+/// Encode `SolidColorData` into Resolve 21.2 `EffectFiltersBA` Filter `10` (Solid Color) bytes
+/// (`Param 6` carrying the 11-byte Qt `QColor` struct).
+pub fn encode_solid_color_filter_bytes(color: nle_core::SolidColorData) -> Vec<u8> {
+    let to_u16 = |c: u8| ((c as u16) << 8) | (c as u16);
+    let a16 = (color.alpha.clamp(0.0, 1.0) * 65535.0).round().clamp(0.0, 65535.0) as u16;
+    let [r, g, b] = color.color_rgb;
+    let mut qcolor = Vec::with_capacity(11);
+    qcolor.push(1u8); // QColor::Rgb
+    qcolor.extend_from_slice(&a16.to_be_bytes());
+    qcolor.extend_from_slice(&to_u16(r).to_be_bytes());
+    qcolor.extend_from_slice(&to_u16(g).to_be_bytes());
+    qcolor.extend_from_slice(&to_u16(b).to_be_bytes());
+    qcolor.extend_from_slice(&0u16.to_be_bytes());
+
+    let kf = encode_protobuf(&[ProtoField::bytes(6, qcolor)]);
+    let curve = encode_protobuf(&[ProtoField::bytes(1, kf)]);
+    let param6 = encode_protobuf(&[ProtoField::varint(1, 6), ProtoField::bytes(3, curve)]);
+    encode_protobuf(&[
+        ProtoField::varint(1, 10),
+        ProtoField::varint(3, 0),
+        ProtoField::varint(7, 0),
+        ProtoField::bytes(9, Vec::new()),
+        ProtoField::bytes(9, param6),
+    ])
+}
+
+/// Extract `(display_name, template_path)` from a Resolve 21.2 Fusion Title `<FieldsBlob>`
+/// (`f1.f1.f4` = display name e.g. `"Rotating 3D Text"`, `f1.f1.f9` = template path).
+pub fn decode_fusion_title_template_name(fields_blob_hex: &str) -> Option<(String, Option<String>)> {
+    let raw = crate::binary::decode_wrapper_hex(fields_blob_hex).ok()?;
+    let outer = decode_protobuf(&raw).ok()?;
+    let mut name: Option<String> = None;
+    let mut path: Option<String> = None;
+    for f in outer {
+        if f.number == 1
+            && let ProtoValue::Bytes(f1) = f.value
+            && let Ok(inner) = decode_protobuf(&f1)
+        {
+            for sf in inner {
+                if sf.number == 1
+                    && let ProtoValue::Bytes(f11) = sf.value
+                    && let Ok(sub) = decode_protobuf(&f11)
+                {
+                    for ssf in sub {
+                        if let ProtoValue::Bytes(b) = ssf.value
+                            && let Ok(s) = std::str::from_utf8(&b)
+                        {
+                            let trimmed = s.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            match ssf.number {
+                                4 => name = Some(trimmed.to_string()),
+                                9 => path = Some(trimmed.to_string()),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let display = name.or_else(|| {
+        path.as_deref()
+            .and_then(|p| p.rsplit('/').next())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    })?;
+    Some((display, path))
 }
 
 #[cfg(test)]

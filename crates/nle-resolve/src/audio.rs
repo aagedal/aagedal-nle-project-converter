@@ -44,13 +44,15 @@ fn bus_channels_to_fairlight_format(channels: u32) -> u32 {
 
 /// Unpack a Resolve 21 packed channel word `(stream_1based << 14) | chan_in_stream_1based`
 /// into `(stream_1based, chan_in_stream_1based)`.
+/// Strips high flag bits (e.g. `0x2000_0000` for linked external audio such as synced WAV on EXR).
 pub fn unpack_resolve_channel_word(raw: u32) -> (u32, u32) {
-    if raw >= 0x4000 {
-        let stream_idx = (raw >> 14).max(1);
-        let chan_in_stream = (raw & 0x3FFF).max(1);
+    let masked = raw & 0x0FFF_FFFF;
+    if masked >= 0x4000 {
+        let stream_idx = (masked >> 14).max(1);
+        let chan_in_stream = (masked & 0x3FFF).max(1);
         (stream_idx, chan_in_stream)
     } else {
-        (1, raw.max(1))
+        (1, masked.max(1))
     }
 }
 

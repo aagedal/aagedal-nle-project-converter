@@ -1,3 +1,4 @@
+use base64::Engine as _;
 use crate::escape_premiere_prop_tag;
 use crate::text::{
     PREMIERE_TITLE_BOX_H, PREMIERE_TITLE_BOX_W, encode_premiere_formatted_text_b64_with_hash,
@@ -8,10 +9,10 @@ use flate2::write::GzEncoder;
 use nle_core::{
     ADOBE_TICKS_PER_SECOND, AUDIO_SILENCE_DB, AlphaMode, BlendMode, Clip, ClipSourceKind,
     ConversionMessage, ConversionOptions, ConversionReport, CustomMetadataType, DataLevels,
-    LumetriData, Marker, MediaAsset, MediaKind, MotionTransform, NleError, NleFormat, NleResult,
-    PointKeyframe, Project, ProjectBin, ProjectWriter, Rational, RetimeInterpolation,
-    ScalarKeyframe, Sequence, SequenceKind, Severity, SpeedKeyframe, SubtitleTrack, TitleData,
-    TitleKind, Track, TrackKind, Transition, clamped_speed_ease_handles,
+    KeyframeInterpolation, LumetriData, Marker, MediaAsset, MediaKind, MotionTransform, NleError,
+    NleFormat, NleResult, PointKeyframe, Project, ProjectBin, ProjectWriter, Rational,
+    RetimeInterpolation, ScalarKeyframe, Sequence, SequenceKind, Severity, SpeedKeyframe,
+    SubtitleTrack, TitleData, TitleKind, Track, TrackKind, Transition, clamped_speed_ease_handles,
     flatten_nested_and_multicam_clips,
 };
 use std::borrow::Cow;
@@ -652,7 +653,7 @@ impl<'a> PrprojBuilder<'a> {
         let ps_acs_id = self.alloc_id();
         let capture_id = self.alloc_id();
         let def_seq_id = self.alloc_id();
-        let td = video_time_display_format(primary_fps);
+        let td = video_time_display_format(primary_fps, None);
         let scale_str = if scale_to_frame_size { "true" } else { "false" };
 
         self.push(format!(
@@ -1134,7 +1135,7 @@ impl<'a> PrprojBuilder<'a> {
 
         // ClipLoggingInfo
         let log_id = self.alloc_id();
-        let td = video_time_display_format(fps);
+        let td = video_time_display_format(fps, None);
         let media_out_ticks = start_tc_ticks.saturating_add(dur_ticks);
         let log_rate = if is_video { frame_ticks } else { sample_ticks };
         let mut extra_log = String::new();
@@ -1514,7 +1515,7 @@ impl<'a> PrprojBuilder<'a> {
         let zero_point_ticks = fps.frames_to_adobe_ticks(seq.start_tc_frame.max(0));
         let w = seq.width.max(16);
         let h = seq.height.max(16);
-        let td = video_time_display_format(fps);
+        let td = video_time_display_format(fps, seq.drop_frame());
         let escaped_name = xml_escape(&seq.name);
 
         // Collect links by group_id across all video + audio track items in this sequence
@@ -1631,6 +1632,17 @@ impl<'a> PrprojBuilder<'a> {
                 "\t\t\t\t<Track Index=\"{i}\" ObjectURef=\"{uid}\" />\n"
             ));
         }
+        let field_type_xml = if seq.is_interlaced() {
+            "\t\t<FieldType>1</FieldType>\n"
+        } else {
+            ""
+        };
+        let working_cs_xml = seq
+            .metadata
+            .get(nle_core::META_SEQ_COLOR_SPACE)
+            .and_then(|cs| premiere_working_color_space_json(cs))
+            .map(|json| format!("\t\t<WorkingColorSpace>{json}</WorkingColorSpace>\n"))
+            .unwrap_or_default();
         self.push(format!(
             "\t<VideoTrackGroup ObjectID=\"{vtg_id}\" ClassID=\"9e9abf7a-0918-49c2-91ae-991b5dde77bb\" Version=\"13\">\n\
              \t\t<TrackGroup Version=\"1\">\n\
@@ -1640,6 +1652,8 @@ impl<'a> PrprojBuilder<'a> {
              \t\t\t<NextTrackID>{}</NextTrackID>\n\
              \t\t\t<FrameRate>{frame_ticks}</FrameRate>\n\
              \t\t</TrackGroup>\n\
+             {field_type_xml}\
+             {working_cs_xml}\
              \t\t<ColorManagementSettings>{COLOR_MGMT_SEQ}</ColorManagementSettings>\n\
              \t\t<AutoInputGamutCompressionEnabled>true</AutoInputGamutCompressionEnabled>\n\
              \t\t<ToneMappingDesaturation>0.5</ToneMappingDesaturation>\n\
@@ -1709,6 +1723,11 @@ impl<'a> PrprojBuilder<'a> {
                 "\t\t\t\t<Track Index=\"{i}\" ObjectURef=\"{uid}\" />\n"
             ));
         }
+        let seq_audio_ticks = seq
+            .audio_sample_rate()
+            .filter(|&sr| (8_000..=384_000).contains(&sr))
+            .map(|sr| (ADOBE_TICKS_PER_SECOND / sr as i64).max(1))
+            .unwrap_or(TICKS_PER_48KHZ_SAMPLE);
         self.push(format!(
             "\t<AudioTrackGroup ObjectID=\"{atg_id}\" ClassID=\"9b9238b9-53a8-4cc3-b03f-b36246d052e6\" Version=\"6\">\n\
              \t\t<TrackGroup Version=\"1\">\n\
@@ -1716,7 +1735,7 @@ impl<'a> PrprojBuilder<'a> {
              {atg_tracks_xml}\
              \t\t\t</Tracks>\n\
              \t\t\t<NextTrackID>{}</NextTrackID>\n\
-             \t\t\t<FrameRate>{TICKS_PER_48KHZ_SAMPLE}</FrameRate>\n\
+             \t\t\t<FrameRate>{seq_audio_ticks}</FrameRate>\n\
              \t\t</TrackGroup>\n\
              \t\t<MasterTrack ObjectRef=\"{master_obj_id}\" />\n\
              {submix_tracks_xml}\
@@ -2427,7 +2446,37 @@ impl<'a> PrprojBuilder<'a> {
             0.5
         };
         let panner_id = self.alloc_id();
-        if is_master || ch_type != 1 {
+        if !is_master && ch_type == 0 {
+            // Native Premiere Pro 2026 mono-to-stereo panner (`MonoToStereoPanProcessor`)
+            let pan_param = self.alloc_id();
+            self.push(format!(
+                "\t<AudioComponentParam ObjectID=\"{pan_param}\" ClassID=\"a714635e-a628-4b27-9d59-77eba47dbc1a\" Version=\"10\">\n\
+                 \t\t<StartKeyframe>{START_KF_SENTINEL},{pan_norm:.6},0,0,0,0,0,0</StartKeyframe>\n\
+                 \t\t<CurrentValue>{pan_norm:.6}</CurrentValue>\n\
+                 \t\t<Name>Pan</Name>\n\
+                 \t\t<IsInverted>true</IsInverted>\n\
+                 \t</AudioComponentParam>"
+            ));
+            self.push(format!(
+                "\t<MonoToStereoPanProcessor ObjectID=\"{panner_id}\" ClassID=\"33a94283-ee2c-11d5-abc4-c1cd7f9e3c10\" Version=\"1\">\n\
+                 \t\t<PanProcessor Version=\"3\">\n\
+                 \t\t\t<AudioComponent Version=\"3\">\n\
+                 \t\t\t\t<Component Version=\"7\">\n\
+                 \t\t\t\t\t<Params Version=\"1\">\n\
+                 \t\t\t\t\t\t<Param Index=\"0\" ObjectRef=\"{pan_param}\" />\n\
+                 \t\t\t\t\t</Params>\n\
+                 \t\t\t\t\t<ID>4294967280</ID>\n\
+                 \t\t\t\t</Component>\n\
+                 \t\t\t\t<AudioChannelLayout>{LAYOUT_MONO}</AudioChannelLayout>\n\
+                 \t\t\t\t<AudioComponentType>0</AudioComponentType>\n\
+                 \t\t\t\t<FrameRate>{TICKS_PER_48KHZ_SAMPLE}</FrameRate>\n\
+                 \t\t\t\t<ChannelType>0</ChannelType>\n\
+                 \t\t\t</AudioComponent>\n\
+                 \t\t\t<OutputAudioChannelLayout>{LAYOUT_STEREO}</OutputAudioChannelLayout>\n\
+                 \t\t</PanProcessor>\n\
+                 \t</MonoToStereoPanProcessor>"
+            ));
+        } else if is_master || ch_type != 1 {
             let out_ch_type = if is_master || ch_type == 2 { ch_type } else { 1 };
             self.push(format!(
                 "\t<DefaultPanProcessor ObjectID=\"{panner_id}\" ClassID=\"33a94282-ee2c-11d5-abc4-c1cd7f9e3c10\" Version=\"2\">\n\
@@ -2639,7 +2688,8 @@ impl<'a> PrprojBuilder<'a> {
         has_out: bool,
         has_in: bool,
     ) -> u64 {
-        let (display_name, match_name) = map_video_transition(&tr.name, &tr.effect_id);
+        let (display_name, match_name) =
+            map_video_transition(&tr.name, &tr.effect_id, &tr.parameters);
         let ti_id = self.alloc_id();
         let start_el = if start_ticks > 0 {
             format!("\t\t\t\t<Start>{start_ticks}</Start>\n")
@@ -2726,6 +2776,30 @@ impl<'a> PrprojBuilder<'a> {
                         &clip.name
                     },
                     true,
+                    true,
+                    None,
+                    fps,
+                    seq_w,
+                    seq_h,
+                );
+                (sid, muid, mid, dur, None)
+            } else if clip.source_kind == ClipSourceKind::SolidColor {
+                let solid = clip.solid_color.unwrap_or_default();
+                let [r, g, b] = solid.color_rgb;
+                let prefs_bytes = [r, g, b, 0x00, 0x01, 0x00, 0x00, 0x00];
+                let prefs_b64 = base64::engine::general_purpose::STANDARD.encode(prefs_bytes);
+                let prefs_hash = premiere_binary_hash(&prefs_bytes);
+                let (sid, muid, mid, dur) = self.emit_synthetic_video_source(
+                    "1129270354",
+                    "Color Matte",
+                    if clip.name.is_empty() {
+                        "Color Matte"
+                    } else {
+                        &clip.name
+                    },
+                    false,
+                    true,
+                    Some((prefs_b64, prefs_hash)),
                     fps,
                     seq_w,
                     seq_h,
@@ -2737,6 +2811,8 @@ impl<'a> PrprojBuilder<'a> {
                     "Graphic",
                     "Graphic",
                     false,
+                    false,
+                    None,
                     fps,
                     seq_w,
                     seq_h,
@@ -2748,8 +2824,14 @@ impl<'a> PrprojBuilder<'a> {
 
         let start_f = clip.start_frame.max(0);
         let end_f = clip.end_frame.max(start_f.saturating_add(1));
-        let start_ticks = fps.frames_to_adobe_ticks(start_f);
-        let end_ticks = fps.frames_to_adobe_ticks(end_f);
+        let start_ticks = clip
+            .start_ticks
+            .filter(|&t| t >= 0)
+            .unwrap_or_else(|| fps.frames_to_adobe_ticks(start_f));
+        let end_ticks = clip
+            .end_ticks
+            .filter(|&t| t > start_ticks)
+            .unwrap_or_else(|| fps.frames_to_adobe_ticks(end_f));
         let clip_dur_sec = (end_f.saturating_sub(start_f).max(1) as f64) / fps.as_f64().max(1.0);
         let is_synthetic = clip.source_kind.is_synthetic();
         let native_tr = if is_synthetic {
@@ -2977,8 +3059,14 @@ impl<'a> PrprojBuilder<'a> {
 
         let start_f = clip.start_frame.max(0);
         let end_f = clip.end_frame.max(start_f.saturating_add(1));
-        let start_ticks = fps.frames_to_adobe_ticks(start_f);
-        let end_ticks = fps.frames_to_adobe_ticks(end_f);
+        let start_ticks = clip
+            .start_ticks
+            .filter(|&t| t >= 0)
+            .unwrap_or_else(|| fps.frames_to_adobe_ticks(start_f));
+        let end_ticks = clip
+            .end_ticks
+            .filter(|&t| t > start_ticks)
+            .unwrap_or_else(|| fps.frames_to_adobe_ticks(end_f));
         let (in_ticks, out_ticks, speed_xml, reverse_xml) = self.compute_clip_source_timing(
             clip,
             fps,
@@ -3251,6 +3339,8 @@ impl<'a> PrprojBuilder<'a> {
         media_title: &str,
         master_name: &str,
         is_adjustment_layer: bool,
+        add_to_bin: bool,
+        importer_prefs: Option<(String, String)>,
         fps: Rational,
         w: u32,
         h: u32,
@@ -3259,7 +3349,7 @@ impl<'a> PrprojBuilder<'a> {
         let dur_ticks = 10_973_491_200_000_000i64; // 12h synthetic infinite duration (matches Premiere Pro 2026)
 
         let vs_id = self.alloc_id();
-        let alpha_xml = if !is_adjustment_layer {
+        let alpha_xml = if !is_adjustment_layer && importer_prefs.is_none() {
             "\t\t<AlphaInfoIsUncertain>true</AlphaInfoIsUncertain>\n\t\t<AlphaType>1</AlphaType>\n"
         } else {
             ""
@@ -3278,12 +3368,18 @@ impl<'a> PrprojBuilder<'a> {
              \t</VideoStream>"
         ));
 
+        let prefs_xml = importer_prefs
+            .map(|(b64, hash)| {
+                format!("\t\t<ImporterPrefs Encoding=\"base64\" BinaryHash=\"{hash}\">{b64}</ImporterPrefs>\n")
+            })
+            .unwrap_or_default();
         let media_uid = Uuid::new_v4().to_string();
         self.push(format!(
             "\t<Media ObjectUID=\"{media_uid}\" ClassID=\"7a5c103e-f3ac-4391-b6b4-7cc3d2f9a7ff\" Version=\"30\">\n\
              \t\t<VideoStream ObjectRef=\"{vs_id}\" />\n\
              \t\t<ImplementationID>42008e7a-de6f-4270-96de-7e287abb9b4b</ImplementationID>\n\
              \t\t<Infinite>true</Infinite>\n\
+             {prefs_xml}\
              \t\t<ActualMediaFilePath>{fourcc_path}</ActualMediaFilePath>\n\
              \t\t<FilePath>{fourcc_path}</FilePath>\n\
              \t\t<Title>{}</Title>\n\
@@ -3304,7 +3400,7 @@ impl<'a> PrprojBuilder<'a> {
         ));
 
         let log_id = self.alloc_id();
-        let td = video_time_display_format(fps);
+        let td = video_time_display_format(fps, None);
         self.push(format!(
             "\t<ClipLoggingInfo ObjectID=\"{log_id}\" ClassID=\"77ab7fdd-dcdf-465d-9906-7a330ca1e738\" Version=\"10\">\n\
              \t\t<CaptureMode>2</CaptureMode>\n\
@@ -3362,10 +3458,10 @@ impl<'a> PrprojBuilder<'a> {
             xml_escape(master_name)
         ));
 
-        // Premiere Pro stores Adjustment Layer MasterClips in a bin ClipProjectItem (unlike
-        // Essential Graphics & Captions). Omitting this causes Premiere to create a
+        // Premiere Pro stores Adjustment Layer & Color Matte MasterClips in a bin ClipProjectItem
+        // (unlike Essential Graphics & Captions). Omitting this causes Premiere to create a
         // "Recovered Clips" bin on open.
-        if is_adjustment_layer {
+        if is_adjustment_layer || add_to_bin {
             let cpi_uid = Uuid::new_v4().to_string();
             self.push(format!(
                 "\t<ClipProjectItem ObjectUID=\"{cpi_uid}\" ClassID=\"cb4e0ed7-aca1-4171-8525-e3658dec06dd\" Version=\"1\">\n\
@@ -3994,7 +4090,8 @@ impl<'a> PrprojBuilder<'a> {
                         .round() as i64,
                 );
                 let amp = finite_or(db_to_premiere_clip_level(kf.value), 1.0);
-                kfs_str.push_str(&format!("{t},{amp:.12},0,0,0,0,0,0;"));
+                let suffix = premiere_scalar_kf_suffix(kf.interpolation);
+                kfs_str.push_str(&format!("{t},{amp:.12},{suffix};"));
             }
             let cur_amp = finite_or(db_to_premiere_clip_level(valid_vol_kfs[0].value), 1.0);
             self.push(format!(
@@ -4088,7 +4185,8 @@ impl<'a> PrprojBuilder<'a> {
                             .round() as i64,
                     );
                     let v = kf.value.clamp(-100.0, 100.0);
-                    kfs_str.push_str(&format!("{t},{v:.6},0,0,0,0,0,0;"));
+                    let suffix = premiere_scalar_kf_suffix(kf.interpolation);
+                    kfs_str.push_str(&format!("{t},{v:.6},{suffix};"));
                 }
                 let cur_v = valid_pan_kfs[0].value.clamp(-100.0, 100.0);
                 self.push(format!(
@@ -4537,6 +4635,7 @@ impl<'a> PrprojBuilder<'a> {
                 time_sec: kf.time_sec,
                 x: 0.5 + kf.x,
                 y: 0.5 - kf.y,
+                interpolation: kf.interpolation,
             })
             .collect();
         let anchor_kfs: Vec<PointKeyframe> = m
@@ -4546,6 +4645,7 @@ impl<'a> PrprojBuilder<'a> {
                 time_sec: kf.time_sec,
                 x: 0.5 + kf.x,
                 y: 0.5 + kf.y,
+                interpolation: kf.interpolation,
             })
             .collect();
         let scale_h_kfs: &[ScalarKeyframe] = if !uniform && m.scale_y_keyframes.len() > 1 {
@@ -4795,6 +4895,7 @@ impl<'a> PrprojBuilder<'a> {
                 time_sec: kf.time_sec,
                 x: 0.5 + kf.x,
                 y: 0.5 - kf.y,
+                interpolation: kf.interpolation,
             })
             .collect();
         let anchor_kfs: Vec<PointKeyframe> = m
@@ -4804,6 +4905,7 @@ impl<'a> PrprojBuilder<'a> {
                 time_sec: kf.time_sec,
                 x: 0.5 + kf.x,
                 y: 0.5 + kf.y,
+                interpolation: kf.interpolation,
             })
             .collect();
         let scale_h_kfs: &[ScalarKeyframe] = if !uniform && m.scale_y_keyframes.len() > 1 {
@@ -4979,6 +5081,7 @@ impl<'a> PrprojBuilder<'a> {
             .map(|kf| ScalarKeyframe {
                 time_sec: kf.time_sec,
                 value: kf.value.clamp(0.0, 100.0),
+                interpolation: kf.interpolation,
             })
             .collect();
         let p_op = self.emit_float_param_kf(
@@ -5820,10 +5923,8 @@ impl<'a> PrprojBuilder<'a> {
                         * ADOBE_TICKS_PER_SECOND as f64)
                         .round() as i64,
                 );
-                s.push_str(&format!(
-                    "{t},{:.6}:{:.6},0,0,0,0,0,0,5,4,0,0,0,0;",
-                    kf.x, kf.y
-                ));
+                let suffix = premiere_point_kf_suffix(kf.interpolation);
+                s.push_str(&format!("{t},{:.6}:{:.6},{suffix};", kf.x, kf.y));
             }
             (
                 "\t\t<IsTimeVarying>true</IsTimeVarying>\n".to_string(),
@@ -5885,7 +5986,8 @@ impl<'a> PrprojBuilder<'a> {
                         * ADOBE_TICKS_PER_SECOND as f64)
                         .round() as i64,
                 );
-                s.push_str(&format!("{t},{:.6},0,0,0,0,0,0;", kf.value));
+                let suffix = premiere_scalar_kf_suffix(kf.interpolation);
+                s.push_str(&format!("{t},{:.6},{suffix};", kf.value));
             }
             (
                 "\t\t<IsTimeVarying>true</IsTimeVarying>\n".to_string(),
@@ -6360,18 +6462,70 @@ fn normalize_uuid(raw: &str) -> String {
         .unwrap_or_else(|_| Uuid::new_v4().to_string())
 }
 
-fn video_time_display_format(fps: Rational) -> u32 {
+fn premiere_scalar_kf_suffix(interp: KeyframeInterpolation) -> &'static str {
+    match interp {
+        KeyframeInterpolation::Linear => "0,0,0,0,0,0",
+        KeyframeInterpolation::Hold => "4,0,0,0,0,0",
+        KeyframeInterpolation::Bezier => "5,2,0,0.33333333333333331,0,0.33333333333333331",
+    }
+}
+
+fn premiere_point_kf_suffix(interp: KeyframeInterpolation) -> &'static str {
+    match interp {
+        KeyframeInterpolation::Linear => "0,0,0,0,0,0,5,4,0,0,0,0",
+        KeyframeInterpolation::Hold => "4,0,0,0,0,0,5,4,0,0,0,0",
+        KeyframeInterpolation::Bezier => {
+            "5,2,0,0.33333333333333331,0,0.33333333333333331,5,4,0,0,0,0"
+        }
+    }
+}
+
+fn premiere_working_color_space_json(cs: &str) -> Option<&'static str> {
+    let lower = cs.trim().to_ascii_lowercase();
+    if lower.contains("acescct") {
+        Some(r#"{"baseColorProfile":{"colorProfileName":"ACEScct"},"baseProfileType":1}"#)
+    } else if lower.contains("hlg") {
+        Some(
+            r#"{"baseColorProfile":{"colorProfileName":"BT.2100 HLG RGB Full"},"baseProfileType":1}"#,
+        )
+    } else if lower.contains("pq") || lower.contains("2084") {
+        Some(
+            r#"{"baseColorProfile":{"colorProfileName":"BT.2100 PQ RGB Full"},"baseProfileType":1}"#,
+        )
+    } else {
+        None
+    }
+}
+
+/// Verified against live Adobe Premiere Pro 2026 (`TimelineFormat.prproj`):
+/// - `100` = 24p, `101` = 25p/25i, `102` = 29.97 DF, `103` = 29.97 NDF,
+/// - `104` = 30p/15p, `105` = 50p, `106` = 59.94 DF, `107` = 59.94 NDF,
+/// - `108` = 60p, `110` = 23.976p, `998` = custom non-standard rate.
+fn video_time_display_format(fps: Rational, drop_frame: Option<bool>) -> u32 {
     let tb = fps.timebase();
     let ntsc = fps.is_ntsc();
     match (tb, ntsc) {
-        (24, _) => 100,
+        (24, true) => 110,
+        (24, false) => 100,
         (25, _) => 101,
-        (30, true) => 102,
-        (30, false) => 104,
-        (50, _) => 108,
-        (60, true) => 109,
-        (60, false) => 110,
-        _ => 101,
+        (30, true) => {
+            if drop_frame == Some(false) {
+                103
+            } else {
+                102
+            }
+        }
+        (30, false) | (15, false) => 104,
+        (50, _) => 105,
+        (60, true) => {
+            if drop_frame == Some(false) {
+                107
+            } else {
+                106
+            }
+        }
+        (60, false) => 108,
+        _ => 998,
     }
 }
 
@@ -6396,23 +6550,42 @@ fn resolve_multicam_angle_index(active_angle: Option<&str>, track_names: &[Strin
     0
 }
 
-fn map_video_transition<'a>(name: &'a str, effect_id: &'a str) -> (&'a str, &'a str) {
+fn map_video_transition<'a>(
+    name: &'a str,
+    effect_id: &'a str,
+    parameters: &BTreeMap<String, String>,
+) -> (&'a str, &'a str) {
     let lower = format!("{name} {effect_id}").to_ascii_lowercase();
-    if lower.contains("dip to black")
+    let dip_is_white = parameters
+        .get("dip_color")
+        .map(|c| {
+            let lc = c.trim().to_ascii_lowercase();
+            lc == "#ffffff" || lc == "#fff" || lc == "white"
+        })
+        .unwrap_or(false);
+    if lower.contains("dip to white") || lower.contains("impact_dip_to_white") {
+        ("Dip to White", "AE.ADBE Dip to White")
+    } else if lower.contains("dip to black")
+        || lower.contains("impact_dip_to_black")
         || lower.contains("dip to color")
         || lower.contains("fade to color")
         || lower.contains("impact_blur_to_color")
     {
-        ("Dip to Black", "AE.ADBE Dip to Black")
-    } else if lower.contains("dip to white") {
-        ("Dip to White", "AE.ADBE Dip to White")
+        if dip_is_white {
+            ("Dip to White", "AE.ADBE Dip to White")
+        } else {
+            ("Dip to Black", "AE.ADBE Dip to Black")
+        }
     } else if lower.contains("non-additive") || lower.contains("non additive") {
         ("Non-Additive Dissolve", "AE.ADBE Non-Additive Dissolve")
     } else if lower.contains("additive") {
         ("Additive Dissolve", "AE.ADBE Additive Dissolve")
-    } else if lower.contains("morph cut") || lower.contains("smooth cut") || lower.contains("flow")
+    } else if lower.contains("morph cut")
+        || lower.contains("morphcut")
+        || lower.contains("smooth cut")
+        || lower.contains("flow")
     {
-        ("Morph Cut", "AE.ADBE Morph Cut")
+        ("Morph Cut", "AE.ADBE MorphCut")
     } else if lower.contains("film dissolve") {
         ("Film Dissolve", "AE.ADBE Film Dissolve")
     } else if lower.contains("wipe") {

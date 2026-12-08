@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-08
+
+### Added
+- **OpenShot (`.osp`) Project Format Read & Write Support** ([#59](https://github.com/aagedal/aagedal-nle-project-converter/pull/59)):
+  - Added a pure-Rust OpenShot 2.x–4.x JSON (`.osp`) reader and OpenShot 4.3 / `libopenshot` 1.3 writer in `crates/nle-interchange/src/openshot/`.
+  - Preserves unified layers ↔ linked video/audio tracks (`has_video`/`has_audio` overrides, layer stacking, lock, labels), `@assets`/relative path resolution (including legacy 30-char asset folder fallback), linked `proxy_reader`, clip tags, 1-based project-frame keyframe curves (`location_x`/`location_y` with gravity & `+Y` inversion, `scale_x`/`scale_y` including negative-scale H/V flip, `rotation`, `origin_x`/`origin_y` anchor, `perspective_c1..c4` corner pin, `alpha`, `composite` blend modes, `volume`, `channel_filter`), `time` speed ramps/reverse/freeze, `Crop` effect & legacy 2.5.x clip crop migration, `ColorGrade` + `Brightness`/`Saturation`/`Hue` color grading (sliders, wheels, RGB/luma curves, LUT notes), `Blur`/`Pixelate` region masks, `PitchShift` & audio effects, `QtTextReader`/`direct_text` & on-disk SVG titles, solid mattes, `Caption` WebVTT/SRT subtitle tracks, `Mask` transitions, and timeline markers (with auto-flattening of nested/multicam clips on write and clean rejection of legacy OpenShot 1.x binary pickle files).
+  - Added `NleFormat::OpenShot`, cross-NLE OpenShot effect & transition catalog mappings (`nle-effects`), full integration across `nle-pipeline`, `nle-cli` (`nle-convert`), `nle-mcp`, `nle-draft`, `nle-gui`, and macOS `.app` bundle `.osp` document type registration.
+
 ## [0.9.0] - 2026-12-08
 
 ### Added
@@ -226,7 +234,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Pure-Rust Final Cut Pro `.fcpbundle` & FCPXML reader and FCPXML 1.11 writer.
   - App icon, keyboard shortcuts, About window, Settings page, macOS `.app`/`.dmg`/`.zip` packaging, and GitHub Actions CI & release workflows.
 
-[Unreleased]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.9.1...HEAD
+[0.9.1]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.8.2-beta.1...v0.9.0
 [0.8.2-beta.1]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.8.1-beta.1...v0.8.2-beta.1
 [0.8.1-beta.1]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.8.0-beta.1...v0.8.1-beta.1

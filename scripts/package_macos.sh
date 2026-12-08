@@ -197,6 +197,14 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
     </dict>
     <dict>
       <key>CFBundleTypeName</key>
+      <string>OpenShot Project</string>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>CFBundleTypeExtensions</key>
+      <array><string>osp</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key>
       <string>OpenTimelineIO Project</string>
       <key>CFBundleTypeRole</key>
       <string>Viewer</string>

@@ -106,14 +106,15 @@ struct MainWindowRef {
 impl Global for MainWindowRef {}
 
 fn open_main_window(cx: &mut App) -> Option<(AnyWindowHandle, Entity<ConverterApp>)> {
-    let bounds = Bounds::centered(None, size(px(1220.), px(840.)), cx);
+    let bounds = Bounds::centered(None, size(px(1240.), px(820.)), cx);
     let mut options = TitleBar::window_options();
     options.window_bounds = Some(WindowBounds::Windowed(bounds));
-    options.window_min_size = Some(size(px(960.), px(640.)));
+    options.window_min_size = Some(size(px(960.), px(620.)));
+    options.window_background = theme::window_background_appearance();
     if let Some(titlebar) = options.titlebar.as_mut() {
         titlebar.title = Some("Aagedal NLE Project Converter".into());
-        // Center macOS traffic lights vertically inside the 40px unified title bar.
-        titlebar.traffic_light_position = Some(point(px(12.), px(12.)));
+        // Center macOS traffic lights inside the 46px unified Quiet header band.
+        titlebar.traffic_light_position = Some(point(px(14.), px(15.)));
     }
 
     match gpui_kit::open_window(options, cx, |window, cx| {
@@ -190,8 +191,9 @@ fn main() {
     app.run(move |cx| {
             gpui_kit::init(cx);
             assets::install_platform_app_icon();
-            theme::apply_app_theme(cx);
-            cx.set_global(AppSettingsGlobal(AppSettings::load()));
+            let loaded_settings = AppSettings::load();
+            theme::apply_appearance(loaded_settings.appearance, cx.window_appearance(), cx);
+            cx.set_global(AppSettingsGlobal(loaded_settings));
 
             // Global application actions
             cx.on_action(|_: &Quit, cx| {

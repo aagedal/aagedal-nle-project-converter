@@ -902,7 +902,12 @@ pub fn decode_solid_color_qcolor(raw: &[u8]) -> Option<nle_core::SolidColorData>
 /// (`Param 6` carrying the 11-byte Qt `QColor` struct).
 pub fn encode_solid_color_filter_bytes(color: nle_core::SolidColorData) -> Vec<u8> {
     let to_u16 = |c: u8| ((c as u16) << 8) | (c as u16);
-    let a16 = (color.alpha.clamp(0.0, 1.0) * 65535.0).round().clamp(0.0, 65535.0) as u16;
+    let alpha = if color.alpha.is_finite() {
+        color.alpha.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let a16 = (alpha * 65535.0).round().clamp(0.0, 65535.0) as u16;
     let [r, g, b] = color.color_rgb;
     let mut qcolor = Vec::with_capacity(11);
     qcolor.push(1u8); // QColor::Rgb

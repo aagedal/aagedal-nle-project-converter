@@ -1439,53 +1439,28 @@ fn extract_media_asset(
     let is_image_seq_ext = matches!(ext.as_str(), "exr" | "dpx" | "cin");
     let media_kind = if is_image_seq_ext && !is_infinite {
         MediaKind::Video
-    } else if is_infinite
-        && matches!(
-            ext.as_str(),
-            "png"
-                | "jpg"
-                | "jpeg"
-                | "tif"
-                | "tiff"
-                | "psd"
-                | "bmp"
-                | "webp"
-                | "heic"
-                | "heif"
-                | "avif"
-                | "svg"
-                | "exr"
-                | "dpx"
-                | "tga"
-                | "gif"
-                | "arw"
-                | "cr2"
-                | "cr3"
-                | "nef"
-                | "dng"
-        )
-        || matches!(
-            ext.as_str(),
-            "png"
-                | "jpg"
-                | "jpeg"
-                | "tif"
-                | "tiff"
-                | "psd"
-                | "bmp"
-                | "webp"
-                | "heic"
-                | "heif"
-                | "avif"
-                | "svg"
-                | "tga"
-                | "gif"
-                | "arw"
-                | "cr2"
-                | "cr3"
-                | "nef"
-                | "dng"
-        )
+    } else if matches!(
+        ext.as_str(),
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "tif"
+            | "tiff"
+            | "psd"
+            | "bmp"
+            | "webp"
+            | "heic"
+            | "heif"
+            | "avif"
+            | "svg"
+            | "tga"
+            | "gif"
+            | "arw"
+            | "cr2"
+            | "cr3"
+            | "nef"
+            | "dng"
+    ) || (is_image_seq_ext && is_infinite)
     {
         MediaKind::Image
     } else if has_video || width > 0 {
@@ -2824,7 +2799,7 @@ fn parse_clip(
                     let mtitle = child_text(media_node, "Title").unwrap_or_default();
                     if path == "1196574294" || mtitle.eq_ignore_ascii_case("Graphic") {
                         is_synthetic_graphic = true;
-                    } else if path == "1129270354" {
+                    } else if kind == TrackKind::Video && path == "1129270354" {
                         // Premiere Pro Color Matte ('COLR'): ImporterPrefs = [R, G, B, 0x00, 0x01, 0x00, 0x00, 0x00]
                         source_kind = ClipSourceKind::SolidColor;
                         solid_color = decode_premiere_color_matte(media_node, arb_hash_index)
@@ -2832,7 +2807,7 @@ fn parse_clip(
                         if name == "(unnamed clip)" && !mtitle.is_empty() {
                             name = mtitle;
                         }
-                    } else if !is_adjustment_layer {
+                    } else if kind == TrackKind::Video && !is_adjustment_layer {
                         // Black Video ('BLAK' 1112293707), Transparent Video ('TRNV' 1414680150),
                         // Bars and Tone ('BARS' 1111577171), Counting Leader ('LEAD' 1279607108), etc.
                         source_kind = ClipSourceKind::SolidColor;
@@ -3723,7 +3698,7 @@ fn parse_clip(
                 .map(|kf| ScalarKeyframe {
                     time_sec: kf.time_sec,
                     value: (base_op * kf.value.clamp(0.0, 100.0) / 100.0).clamp(0.0, 100.0),
-                    interpolation: Default::default(),
+                    interpolation: kf.interpolation,
                 })
                 .collect();
         } else if geom_op_kfs.is_empty() && !opacity_keyframes.is_empty() {

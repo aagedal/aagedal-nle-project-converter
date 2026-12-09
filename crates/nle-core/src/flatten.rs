@@ -612,7 +612,7 @@ fn expand_container_clip(
                         .map(|kf| crate::ScalarKeyframe {
                             time_sec: kf.time_sec,
                             value: kf.value * inner_sx,
-                            interpolation: Default::default(),
+                            interpolation: kf.interpolation,
                         })
                         .collect();
                 }
@@ -643,7 +643,7 @@ fn expand_container_clip(
                             .map(|kf| crate::ScalarKeyframe {
                                 time_sec: kf.time_sec,
                                 value: kf.value * sy_mul,
-                                interpolation: Default::default(),
+                                interpolation: kf.interpolation,
                             })
                             .collect();
                     } else if !outer_y_kfs.is_empty() {
@@ -653,7 +653,7 @@ fn expand_container_clip(
                             .map(|kf| crate::ScalarKeyframe {
                                 time_sec: kf.time_sec,
                                 value: kf.value * inner_sy,
-                                interpolation: Default::default(),
+                                interpolation: kf.interpolation,
                             })
                             .collect();
                     }
@@ -688,7 +688,7 @@ fn expand_container_clip(
                             time_sec: kf.time_sec,
                             x: rx + kf.x,
                             y: ry + kf.y,
-                            interpolation: Default::default(),
+                            interpolation: kf.interpolation,
                         })
                         .collect();
                 }
@@ -714,7 +714,7 @@ fn expand_container_clip(
                         .map(|kf| crate::ScalarKeyframe {
                             time_sec: kf.time_sec,
                             value: base_rot + kf.value,
-                            interpolation: Default::default(),
+                            interpolation: kf.interpolation,
                         })
                         .collect();
                 }
@@ -736,7 +736,7 @@ fn expand_container_clip(
                             .map(|kf| crate::ScalarKeyframe {
                                 time_sec: kf.time_sec,
                                 value: inner_val.max(kf.value),
-                                interpolation: Default::default(),
+                                interpolation: kf.interpolation,
                             })
                             .collect();
                     }
@@ -939,6 +939,8 @@ fn expand_container_clip(
             flat.id = cid;
             flat.start_frame = clipped_start;
             flat.end_frame = clipped_end;
+            flat.start_ticks = None;
+            flat.end_ticks = None;
             if is_freeze {
                 if inner.speed_keyframes.len() >= 2 {
                     let held_sec = crate::eval_speed_curve(&inner.speed_keyframes, inner_t_start);
@@ -1112,7 +1114,7 @@ fn expand_container_clip(
                         .map(|kf| crate::ScalarKeyframe {
                             time_sec: kf.time_sec,
                             value: (kf.value * factor).clamp(0.0, 100.0),
-                            interpolation: Default::default(),
+                            interpolation: kf.interpolation,
                         })
                         .collect();
                 } else {
@@ -1146,7 +1148,7 @@ fn expand_container_clip(
                         .map(|kf| crate::ScalarKeyframe {
                             time_sec: kf.time_sec,
                             value: (inner_vol_eff + kf.value).clamp(crate::AUDIO_SILENCE_DB, 24.0),
-                            interpolation: Default::default(),
+                            interpolation: kf.interpolation,
                         })
                         .collect();
                 } else {
@@ -1180,7 +1182,7 @@ fn expand_container_clip(
                         .map(|kf| crate::ScalarKeyframe {
                             time_sec: kf.time_sec,
                             value: (inner_pan_eff + kf.value).clamp(-100.0, 100.0),
-                            interpolation: Default::default(),
+                            interpolation: kf.interpolation,
                         })
                         .collect();
                 } else {
@@ -1599,11 +1601,19 @@ fn remap_scalar_keyframes(
     let mut sliced: Vec<crate::ScalarKeyframe> = Vec::with_capacity(kfs.len() + 2);
     let has_before = kfs.first().is_some_and(|k| k.time_sec < t_start - 1e-4);
     let has_after = kfs.last().is_some_and(|k| k.time_sec > t_end + 1e-4);
-    if has_before {
+    let has_at_start = kfs.iter().any(|k| (k.time_sec - t_start).abs() <= 1e-4);
+    let has_at_end = kfs.iter().any(|k| (k.time_sec - t_end).abs() <= 1e-4);
+    if has_before && !has_at_start {
+        let start_interp = kfs
+            .iter()
+            .rev()
+            .find(|k| k.time_sec < t_start - 1e-4)
+            .filter(|k| k.interpolation == crate::KeyframeInterpolation::Hold)
+            .map_or(crate::KeyframeInterpolation::Linear, |k| k.interpolation);
         sliced.push(crate::ScalarKeyframe {
             time_sec: t_start,
             value: eval_scalar_at(kfs, t_start),
-            interpolation: Default::default(),
+            interpolation: start_interp,
         });
     }
     for kf in kfs.iter() {
@@ -1613,7 +1623,7 @@ fn remap_scalar_keyframes(
             sliced.push(k);
         }
     }
-    if has_after {
+    if has_after && !has_at_end {
         sliced.push(crate::ScalarKeyframe {
             time_sec: t_end,
             value: eval_scalar_at(kfs, t_end),
@@ -1682,13 +1692,21 @@ fn remap_point_keyframes(
     let mut sliced: Vec<crate::PointKeyframe> = Vec::with_capacity(kfs.len() + 2);
     let has_before = kfs.first().is_some_and(|k| k.time_sec < t_start - 1e-4);
     let has_after = kfs.last().is_some_and(|k| k.time_sec > t_end + 1e-4);
-    if has_before {
+    let has_at_start = kfs.iter().any(|k| (k.time_sec - t_start).abs() <= 1e-4);
+    let has_at_end = kfs.iter().any(|k| (k.time_sec - t_end).abs() <= 1e-4);
+    if has_before && !has_at_start {
+        let start_interp = kfs
+            .iter()
+            .rev()
+            .find(|k| k.time_sec < t_start - 1e-4)
+            .filter(|k| k.interpolation == crate::KeyframeInterpolation::Hold)
+            .map_or(crate::KeyframeInterpolation::Linear, |k| k.interpolation);
         let (x, y) = eval_point_at(kfs, t_start);
         sliced.push(crate::PointKeyframe {
             time_sec: t_start,
             x,
             y,
-            interpolation: Default::default(),
+            interpolation: start_interp,
         });
     }
     for kf in kfs.iter() {
@@ -1698,7 +1716,7 @@ fn remap_point_keyframes(
             sliced.push(k);
         }
     }
-    if has_after {
+    if has_after && !has_at_end {
         let (x, y) = eval_point_at(kfs, t_end);
         sliced.push(crate::PointKeyframe {
             time_sec: t_end,
@@ -3294,5 +3312,101 @@ mod tests {
         let flat_freeze_a = &main.audio_tracks[0].clips[0];
         assert!((flat_freeze_a.volume_db - (-6.0)).abs() < 1e-4);
         assert!(flat_freeze_a.pan.abs() < 1e-4);
+    }
+
+    #[test]
+    fn flatten_clears_inner_subframe_ticks_and_preserves_interpolation() {
+        let fps = Rational::FPS_25;
+        let mut inner_a = make_media_clip("ia", "InnerAudio", "/media/a.wav", 0, 50, 0, 50);
+        inner_a.media_kind = MediaKind::Audio;
+        inner_a.start_ticks = Some(fps.frames_to_adobe_ticks(0) + 123_456);
+        inner_a.end_ticks = Some(fps.frames_to_adobe_ticks(50) - 123_456);
+
+        let mut inner_v = make_media_clip("iv", "InnerVideo", "/media/v.mov", 0, 50, 0, 50);
+        inner_v.motion.scale_keyframes = vec![
+            crate::ScalarKeyframe::with_interpolation(0.0, 100.0, crate::KeyframeInterpolation::Hold),
+            crate::ScalarKeyframe::with_interpolation(1.0, 150.0, crate::KeyframeInterpolation::Bezier),
+            crate::ScalarKeyframe::with_interpolation(2.0, 200.0, crate::KeyframeInterpolation::Linear),
+        ];
+
+        let comp_seq = Sequence {
+            id: "comp-sub".into(),
+            name: "Comp Sub".into(),
+            kind: SequenceKind::CompoundClip,
+            width: 1920,
+            height: 1080,
+            frame_rate: fps,
+            duration_frames: 50,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![make_track(1, "V1", TrackKind::Video, vec![inner_v])],
+            audio_tracks: vec![make_track(1, "A1", TrackKind::Audio, vec![inner_a])],
+            subtitle_tracks: Vec::new(),
+            audio_buses: Vec::new(),
+            markers: Vec::new(),
+            metadata: BTreeMap::new(),
+        };
+
+        let mut outer_a = make_media_clip("oa", "OuterAudio", "", 100, 150, 0, 50);
+        outer_a.source_kind = ClipSourceKind::CompoundClip;
+        outer_a.media_id = "comp-sub".into();
+        outer_a.media_kind = MediaKind::Audio;
+
+        // Trim inner_v from frame 10..50 (0.4s..2.0s) so 0.4s falls inside the Hold segment [0.0..1.0],
+        // and outer has Bezier opacity keyframes that should keep their Bezier interpolation.
+        let mut outer_v = make_media_clip("ov", "OuterVideo", "", 100, 140, 10, 50);
+        outer_v.source_kind = ClipSourceKind::CompoundClip;
+        outer_v.media_id = "comp-sub".into();
+        outer_v.opacity_keyframes = vec![
+            crate::ScalarKeyframe::with_interpolation(0.0, 50.0, crate::KeyframeInterpolation::Bezier),
+            crate::ScalarKeyframe::with_interpolation(1.6, 100.0, crate::KeyframeInterpolation::Linear),
+        ];
+
+        let main_seq = Sequence {
+            id: "main-sub".into(),
+            name: "Main Sub".into(),
+            kind: SequenceKind::Timeline,
+            width: 1920,
+            height: 1080,
+            frame_rate: fps,
+            duration_frames: 150,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![make_track(1, "V1", TrackKind::Video, vec![outer_v])],
+            audio_tracks: vec![make_track(1, "A1", TrackKind::Audio, vec![outer_a])],
+            subtitle_tracks: Vec::new(),
+            audio_buses: Vec::new(),
+            markers: Vec::new(),
+            metadata: BTreeMap::new(),
+        };
+
+        let mut proj = Project {
+            sequences: vec![comp_seq, main_seq],
+            ..Default::default()
+        };
+        flatten_nested_and_multicam_clips(&mut proj);
+
+        let main = proj.sequences.iter().find(|s| s.id == "main-sub").unwrap();
+        let flat_a = &main.audio_tracks[0].clips[0];
+        assert_eq!(flat_a.start_frame, 100);
+        assert_eq!(flat_a.end_frame, 150);
+        assert_eq!(flat_a.start_ticks, None);
+        assert_eq!(flat_a.end_ticks, None);
+
+        let flat_v = &main.video_tracks[0].clips[0];
+        assert_eq!(
+            flat_v.motion.scale_keyframes[0].interpolation,
+            crate::KeyframeInterpolation::Hold
+        );
+        assert_eq!(
+            flat_v.motion.scale_keyframes[1].interpolation,
+            crate::KeyframeInterpolation::Bezier
+        );
+        assert_eq!(
+            flat_v.opacity_keyframes[0].interpolation,
+            crate::KeyframeInterpolation::Bezier
+        );
     }
 }

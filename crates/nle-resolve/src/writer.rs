@@ -1225,22 +1225,34 @@ pub fn write_drp_file(
                 let clip_db_id = audio_clip_db_ids[t_idx][c_idx].clone();
                 let mut node = replace_root_db_id(chosen_tpl, &clip_db_id);
                 let abs_start = tc_offset + clip.start_frame.max(0);
-                let start_str = if let Some(st_ticks) = clip.start_ticks.filter(|&t| t >= 0) {
-                    let exact_start =
-                        tc_offset as f64 + (st_ticks as f64 * seq_fps) / ADOBE_TICKS_PER_SECOND as f64;
-                    format_resolve_subframe_val(exact_start)
-                } else {
-                    abs_start.to_string()
-                };
-                let dur_str = if let (Some(st_ticks), Some(en_ticks)) =
-                    (clip.start_ticks.filter(|&t| t >= 0), clip.end_ticks)
-                    && en_ticks > st_ticks
-                {
-                    let exact_dur = ((en_ticks - st_ticks) as f64 * seq_fps)
+                let has_subframe_ticks = clip.start_ticks.is_some_and(|t| t >= 0)
+                    || clip.end_ticks.is_some_and(|t| t > 0);
+                let (start_str, dur_str) = if has_subframe_ticks {
+                    let eff_start_ticks = clip
+                        .start_ticks
+                        .filter(|&t| t >= 0)
+                        .unwrap_or_else(|| seq.frame_rate.frames_to_adobe_ticks(clip.start_frame.max(0)));
+                    let eff_end_ticks = clip
+                        .end_ticks
+                        .filter(|&t| t > eff_start_ticks)
+                        .unwrap_or_else(|| {
+                            seq.frame_rate
+                                .frames_to_adobe_ticks(clip.end_frame.max(clip.start_frame.max(0).saturating_add(1)))
+                                .max(eff_start_ticks.saturating_add(1))
+                        });
+                    let exact_start = tc_offset as f64
+                        + (eff_start_ticks as f64 * seq_fps) / ADOBE_TICKS_PER_SECOND as f64;
+                    let exact_dur = ((eff_end_ticks - eff_start_ticks) as f64 * seq_fps)
                         / ADOBE_TICKS_PER_SECOND as f64;
-                    format_resolve_subframe_val(exact_dur.max(1e-4))
+                    (
+                        format_resolve_subframe_val(exact_start),
+                        format_resolve_subframe_val(exact_dur.max(1e-4)),
+                    )
                 } else {
-                    clip.duration_frames().max(1).to_string()
+                    (
+                        abs_start.to_string(),
+                        clip.duration_frames().max(1).to_string(),
+                    )
                 };
                 node = set_child_text(&node, "Name", &xml_escape(&clip.name));
                 node = set_child_text(&node, "Start", &start_str);
@@ -2535,12 +2547,16 @@ fn ensure_media_pool_item(
         .filter(|n| !n.trim().is_empty())
         .or_else(|| (!clip.name.trim().is_empty()).then_some(clip.name.as_str()));
 
-    let duration = asset
-        .map(|a| a.duration_frames)
-        .unwrap_or(0)
-        .max(clip.source_out_frame)
-        .max(clip.duration_frames())
-        .max(1);
+    let duration = if is_still {
+        1
+    } else {
+        asset
+            .map(|a| a.duration_frames)
+            .unwrap_or(0)
+            .max(clip.source_out_frame)
+            .max(clip.duration_frames())
+            .max(1)
+    };
     let fps = asset
         .map(|a| a.frame_rate.as_f64())
         .filter(|f| f.is_finite() && *f > 0.0)
@@ -2670,7 +2686,11 @@ fn ensure_media_pool_asset(
         .unwrap_or_else(|| asset.name.clone());
     let clip_display_name = (!asset.name.trim().is_empty()).then_some(asset.name.as_str());
 
-    let duration = asset.duration_frames.max(25);
+    let duration = if is_still {
+        1
+    } else {
+        asset.duration_frames.max(25)
+    };
     let raw_fps = asset.frame_rate.as_f64();
     let fps = if raw_fps.is_finite() && raw_fps > 0.0 {
         raw_fps
@@ -3885,12 +3905,14 @@ fn format_resolve_subframe_val(frames: f64) -> String {
 /// - `Bezier`: `flags = 0x000D` (64 bytes/entry = 16B scalar + 48B Easy Ease tangent handles)
 /// - `Hold`: emits `0x000C` at `frame` plus a step hold point at `next_frame - 1` when separated by > 1 frame.
 fn encode_resolve_f10_scalar(points: &[(i64, f64, KeyframeInterpolation)]) -> Vec<u8> {
-    let mut expanded: Vec<(i64, f64, KeyframeInterpolation)> = Vec::with_capacity(points.len());
-    for (i, &(frame, val, interp)) in points.iter().enumerate() {
+    let mut sorted = points.to_vec();
+    sorted.sort_by_key(|p| p.0);
+    let mut expanded: Vec<(i64, f64, KeyframeInterpolation)> = Vec::with_capacity(sorted.len());
+    for (i, &(frame, val, interp)) in sorted.iter().enumerate() {
         expanded.push((frame, val, interp));
         if interp == KeyframeInterpolation::Hold
-            && let Some(&(next_frame, _, _)) = points.get(i + 1)
-            && next_frame > frame + 1
+            && let Some(&(next_frame, _, _)) = sorted.get(i + 1)
+            && next_frame > frame.saturating_add(1)
         {
             expanded.push((next_frame - 1, val, KeyframeInterpolation::Linear));
         }
@@ -3931,13 +3953,15 @@ fn encode_resolve_f10_scalar(points: &[(i64, f64, KeyframeInterpolation)]) -> Ve
 /// - `Bezier`: `flags = 0x0035` (72 bytes/entry = 24B point + 48B Easy Ease tangent handles)
 /// - `Hold`: emits `0x0034` at `frame` plus a step hold point at `next_frame - 1` when separated by > 1 frame.
 fn encode_resolve_f10_point(points: &[(i64, f64, f64, KeyframeInterpolation)]) -> Vec<u8> {
+    let mut sorted = points.to_vec();
+    sorted.sort_by_key(|p| p.0);
     let mut expanded: Vec<(i64, f64, f64, KeyframeInterpolation)> =
-        Vec::with_capacity(points.len());
-    for (i, &(frame, x, y, interp)) in points.iter().enumerate() {
+        Vec::with_capacity(sorted.len());
+    for (i, &(frame, x, y, interp)) in sorted.iter().enumerate() {
         expanded.push((frame, x, y, interp));
         if interp == KeyframeInterpolation::Hold
-            && let Some(&(next_frame, _, _, _)) = points.get(i + 1)
-            && next_frame > frame + 1
+            && let Some(&(next_frame, _, _, _)) = sorted.get(i + 1)
+            && next_frame > frame.saturating_add(1)
         {
             expanded.push((next_frame - 1, x, y, KeyframeInterpolation::Linear));
         }

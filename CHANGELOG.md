@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.5] - 2026-12-10
+
+### Added
+- **Desktop GUI Quiet Redesign, System/Light/Dark Theme & Faster Media Scrolling** ([#62](https://github.com/aagedal/aagedal-nle-project-converter/pull/62)):
+  - Redesigned the GPUI desktop app (`nle-gui`) with a calm two-pane shell featuring a translucent macOS sidebar (`WindowBackgroundAppearance::Blurred`, opaque in fullscreen and on Windows/Linux), a full-bleed workspace plane, and a unified 46px borderless header with centered macOS traffic lights.
+  - Added full **System / Light / Dark** appearance support (`AppAppearance` persisted in `settings.json`) with live OS appearance tracking (`observe_window_appearance`), a Settings segmented selector, a quick-cycle sidebar footer toggle, and unified shadcn Neutral design tokens across Settings, About, Terminology, Effect Mapping, Media Linking, CapCut browser, Production downgrade, and Conversion Report views.
+  - Accelerated virtualized Media Linking scrolling by isolating `MediaLinkListView`, `SidebarPane`, and `MainHeaderPane` with `Entity::cached(...)`, adding epoch-guarded O(1) cache/count fast paths, consolidating row hitboxes/tooltips, and replacing heavy full-viewport blurred shadows with 1pt hairline borders.
+
+### Fixed
+- **Tier 1 Premiere Pro / DaVinci Resolve Parity Follow-Ups** ([#61](https://github.com/aagedal/aagedal-nle-project-converter/pull/61)):
+  - Cleared stale inner `start_ticks`/`end_ticks` and preserved `KeyframeInterpolation` (`Bezier`/`Hold`) across nested/multicam timeline flattening (`nle-core`).
+  - Fixed Resolve MediaPool still `NumFrames = 1` round-tripping, audio-only sub-frame tick extraction, single-sided tick writing, sorted `f10` keyframe curves, aspect-mismatched `scale_y_keyframes` interpolation, and non-finite `SolidColorData.alpha` guards (`nle-resolve`).
+  - Fixed Premiere `<WorkingColorSpace>` fallback to project color config, native Transparent Video (`1414680150`) emission for transparent solids, video frame alignment, audio fallback tick clamping, video-only synthetic `SolidColor` classification, `Geometry2` opacity interpolation, and `.cin` still classification (`nle-premiere`).
+- **OpenShot (`.osp`) Reader, Writer, Effect Mapping & Hardening** ([#61](https://github.com/aagedal/aagedal-nle-project-converter/pull/61)):
+  - Hardened `.osp` path resolution and schema parsing: `is_ascii()` hex color guard, UNC path rejection and `local_media_probe_allowed` checks for SVG titles/media probes, strict `@assets`/`@transitions`/`@colors`/`@emojis` token boundaries and `..`/drive-letter traversal blocking, cross-platform path normalization, legacy 2.5.x `-1.0` crop sentinel handling, retimed/reversed clip `source_min_sec`/`source_max_sec` ordering, `INTERP_CONSTANT` boundary evaluation, `[start_x, end_x]` curve slicing, explicit `OsLayer.number == 0`, trimmed `Caption` cue filtering, and overflow/non-finite float guards.
+  - Fixed `.osp` writer stereo/multi-channel `channel_filter = -1` and mono `LAYOUT_MONO` preservation, `include_lumetri_grades = false` handling, `source_fps` fallback, synthetic `Title`/`SolidColor` start times, static `scale_y` with animated `scale_x`, global wheel `offset_rgb` chroma scaling, ascending overlapping fade points, asset deduplication, disabled subtitle track skipping, and `ChromaKey` / `ParametricEQ` / `Blur` / `Pixelate` mask preservation.
+  - Fixed Resolve OFX match names, added Premiere 2026 `AE.Impact_Blur_FX` / `AE.Impact_Mosaic_FX` and OpenShot catalog/mapper rules (`nle-effects`), included `NleFormat::OpenShot` in GUI `auto_flat_target`, and updated `nle-mcp` `patch_project` supported extensions.
+
 ## [0.9.1] - 2026-12-08
 
 ### Added
@@ -234,7 +252,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Pure-Rust Final Cut Pro `.fcpbundle` & FCPXML reader and FCPXML 1.11 writer.
   - App icon, keyboard shortcuts, About window, Settings page, macOS `.app`/`.dmg`/`.zip` packaging, and GitHub Actions CI & release workflows.
 
-[Unreleased]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.9.1...HEAD
+[Unreleased]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.9.5...HEAD
+[0.9.5]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.9.1...v0.9.5
 [0.9.1]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.8.2-beta.1...v0.9.0
 [0.8.2-beta.1]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.8.1-beta.1...v0.8.2-beta.1

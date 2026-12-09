@@ -4254,7 +4254,7 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "nle-cli"
-version = "0.9.1"
+version = "0.9.5"
 dependencies = [
  "clap",
  "nle-core",
@@ -4269,7 +4269,7 @@ dependencies = [
 
 [[package]]
 name = "nle-core"
-version = "0.9.1"
+version = "0.9.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -4278,7 +4278,7 @@ dependencies = [
 
 [[package]]
 name = "nle-draft"
-version = "0.9.1"
+version = "0.9.5"
 dependencies = [
  "nle-core",
  "serde",
@@ -4288,7 +4288,7 @@ dependencies = [
 
 [[package]]
 name = "nle-effects"
-version = "0.9.1"
+version = "0.9.5"
 dependencies = [
  "nle-core",
  "roxmltree 0.20.0",
@@ -4298,7 +4298,7 @@ dependencies = [
 
 [[package]]
 name = "nle-gui"
-version = "0.9.1"
+version = "0.9.5"
 dependencies = [
  "dirs 6.0.0",
  "gpui-kit",
@@ -4316,7 +4316,7 @@ dependencies = [
 
 [[package]]
 name = "nle-interchange"
-version = "0.9.1"
+version = "0.9.5"
 dependencies = [
  "base64 0.22.1",
  "nle-core",
@@ -4329,7 +4329,7 @@ dependencies = [
 
 [[package]]
 name = "nle-mcp"
-version = "0.9.1"
+version = "0.9.5"
 dependencies = [
  "nle-core",
  "nle-draft",
@@ -4342,7 +4342,7 @@ dependencies = [
 
 [[package]]
 name = "nle-pipeline"
-version = "0.9.1"
+version = "0.9.5"
 dependencies = [
  "nle-core",
  "nle-effects",
@@ -4355,7 +4355,7 @@ dependencies = [
 
 [[package]]
 name = "nle-premiere"
-version = "0.9.1"
+version = "0.9.5"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -4368,7 +4368,7 @@ dependencies = [
 
 [[package]]
 name = "nle-resolve"
-version = "0.9.1"
+version = "0.9.5"
 dependencies = [
  "flate2",
  "nle-core",

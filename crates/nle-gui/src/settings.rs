@@ -4,6 +4,40 @@ use nle_effects::CustomMappingRule;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+/// Application appearance preference.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppAppearance {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl AppAppearance {
+    pub const ALL: &'static [(Self, &'static str)] = &[
+        (Self::System, "System"),
+        (Self::Light, "Light"),
+        (Self::Dark, "Dark"),
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::System => Self::Light,
+            Self::Light => Self::Dark,
+            Self::Dark => Self::System,
+        }
+    }
+}
+
 /// Default policy applied to detected effects when opening a project.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -31,6 +65,8 @@ pub const MAX_RECENT_PROJECTS: usize = 6;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
+    #[serde(default)]
+    pub appearance: AppAppearance,
     pub default_target_format: NleFormat,
     pub default_effect_policy: DefaultEffectPolicy,
     pub auto_reveal_output: bool,
@@ -64,6 +100,7 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            appearance: AppAppearance::System,
             default_target_format: NleFormat::DaVinciResolve,
             default_effect_policy: DefaultEffectPolicy::Recommended,
             auto_reveal_output: false,
@@ -226,6 +263,7 @@ mod tests {
         let path = dir.join("nested").join("settings.json");
 
         let s = AppSettings {
+            appearance: AppAppearance::Light,
             default_target_format: NleFormat::PremierePro,
             default_effect_policy: DefaultEffectPolicy::MarkerOnly,
             auto_reveal_output: true,
@@ -249,6 +287,7 @@ mod tests {
         let partial = r#"{"auto_reveal_output": true}"#;
         let parsed: AppSettings = serde_json::from_str(partial).expect("parse partial json");
         assert!(parsed.auto_reveal_output);
+        assert_eq!(parsed.appearance, AppAppearance::System);
         assert_eq!(parsed.default_target_format, NleFormat::DaVinciResolve);
         assert!(parsed.default_include_bins);
         assert!(parsed.show_shortcut_hints);

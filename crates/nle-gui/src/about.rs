@@ -122,8 +122,8 @@ impl Render for AboutWindow {
             .id("about-window-root")
             .track_focus(&self.focus_handle)
             .size_full()
-            .bg(rgb(theme::BG))
-            .text_color(rgb(theme::TEXT))
+            .bg(theme::canvas())
+            .text_color(theme::text())
             .on_action(|_: &CloseWindow, window, _| window.remove_window())
             .on_action(|_: &DismissOverlay, window, _| window.remove_window())
             .on_action(|_: &MinimizeWindow, window, _| window.minimize_window())
@@ -139,22 +139,20 @@ impl Render for AboutWindow {
                         v_flex()
                             .w_full()
                             .px(px(28.))
-                            .pt(px(26.))
-                            .pb(px(22.))
+                            .pt(px(28.))
+                            .pb(px(24.))
                             .items_center()
-                            .gap(px(16.))
+                            .gap(px(18.))
                             .child(
                                 div()
-                                    .p(px(4.))
-                                    .rounded(px(22.))
-                                    .bg(theme::color_alpha(theme::ACCENT, 0.14))
-                                    .border_1()
-                                    .border_color(theme::color_alpha(theme::ACCENT, 0.35))
+                                    .rounded(px(20.))
+                                    .bg(theme::surface())
+                                    .shadow(theme::shadow::rest())
                                     .child(
                                         img(assets::APP_ICON_ASSET)
-                                            .w(px(84.))
-                                            .h(px(84.))
-                                            .rounded(px(18.)),
+                                            .w(px(80.))
+                                            .h(px(80.))
+                                            .rounded(px(20.)),
                                     ),
                             )
                             .child(
@@ -163,9 +161,9 @@ impl Render for AboutWindow {
                                     .gap(px(6.))
                                     .child(
                                         div()
-                                            .text_size(px(20.))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(theme::TEXT))
+                                            .text_size(px(19.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::text())
                                             .text_center()
                                             .child("Aagedal NLE Project Converter"),
                                     )
@@ -176,13 +174,13 @@ impl Render for AboutWindow {
                                             .flex_wrap()
                                             .gap(px(6.))
                                             .child(theme::pill(
-                                                format!("Version {APP_VERSION}"),
-                                                PillTone::Purple,
+                                                format!("v{APP_VERSION}"),
+                                                PillTone::Neutral,
                                             ))
-                                            .child(theme::pill("Rust + GPUI", PillTone::Cyan))
+                                            .child(theme::pill("Rust + GPUI", PillTone::Neutral))
                                             .child(theme::pill(
                                                 "GPL-3.0-or-later",
-                                                PillTone::Green,
+                                                PillTone::Neutral,
                                             )),
                                     )
                                     .child(
@@ -190,7 +188,7 @@ impl Render for AboutWindow {
                                             .max_w(px(400.))
                                             .pt(px(4.))
                                             .text_xs()
-                                            .text_color(rgb(theme::MUTED))
+                                            .text_color(theme::muted())
                                             .text_center()
                                             .child(
                                                 "Direct native project conversion between Adobe Premiere Pro, DaVinci Resolve, Final Cut Pro, Avid Media Composer, CapCut, Kdenlive, FilmCraft, OpenShot, OpenTimelineIO, FCP7 XML, CMX 3600 EDL, and AAF — 100% local, zero cloud dependencies.",
@@ -198,12 +196,7 @@ impl Render for AboutWindow {
                                     ),
                             )
                             .child(
-                                v_flex()
-                                    .w_full()
-                                    .bg(rgb(theme::SURFACE))
-                                    .border_1()
-                                    .border_color(rgb(theme::BORDER))
-                                    .rounded(px(12.))
+                                theme::card()
                                     .px(px(16.))
                                     .py(px(14.))
                                     .gap(px(8.))
@@ -211,7 +204,7 @@ impl Render for AboutWindow {
                                         div()
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(theme::TEXT))
+                                            .text_color(theme::text())
                                             .child("Supported Formats"),
                                     )
                                     .child(
@@ -220,35 +213,35 @@ impl Render for AboutWindow {
                                             .gap(px(6.))
                                             .child(theme::pill(
                                                 "Premiere Pro (.prproj)",
-                                                PillTone::Purple,
+                                                PillTone::Neutral,
                                             ))
                                             .child(theme::pill(
                                                 "DaVinci Resolve (.drp / .drt)",
-                                                PillTone::Cyan,
+                                                PillTone::Neutral,
                                             ))
                                             .child(theme::pill(
                                                 "Final Cut Pro (.fcpbundle / .fcpxml)",
-                                                PillTone::Green,
+                                                PillTone::Neutral,
                                             ))
                                             .child(theme::pill(
                                                 "Avid Media Composer (.avp / .avb)",
-                                                PillTone::Purple,
+                                                PillTone::Neutral,
                                             ))
                                             .child(theme::pill(
                                                 "CapCut (draft_info.json)",
-                                                PillTone::Cyan,
+                                                PillTone::Neutral,
                                             ))
                                             .child(theme::pill(
                                                 "Kdenlive (.kdenlive)",
-                                                PillTone::Green,
+                                                PillTone::Neutral,
                                             ))
                                             .child(theme::pill(
                                                 "FilmCraft (.fcproj)",
-                                                PillTone::Purple,
+                                                PillTone::Neutral,
                                             ))
                                             .child(theme::pill(
                                                 "OpenShot (.osp)",
-                                                PillTone::Cyan,
+                                                PillTone::Neutral,
                                             ))
                                             .child(theme::pill(
                                                 "OpenTimelineIO (.otio)",
@@ -269,12 +262,7 @@ impl Render for AboutWindow {
                                     ),
                             )
                             .child(
-                                v_flex()
-                                    .w_full()
-                                    .bg(rgb(theme::SURFACE))
-                                    .border_1()
-                                    .border_color(rgb(theme::BORDER))
-                                    .rounded(px(12.))
+                                theme::card()
                                     .px(px(16.))
                                     .py(px(14.))
                                     .gap(px(6.))
@@ -282,13 +270,13 @@ impl Render for AboutWindow {
                                         div()
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(theme::TEXT))
+                                            .text_color(theme::text())
                                             .child("License & Third-Party Attributions"),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
-                                            .text_color(rgb(theme::MUTED))
+                                            .text_color(theme::muted())
                                             .child(
                                                 "Licensed under the GNU General Public License v3.0 (GPL-3.0-or-later).",
                                             ),
@@ -296,7 +284,7 @@ impl Render for AboutWindow {
                                     .child(
                                         div()
                                             .text_xs()
-                                            .text_color(rgb(theme::MUTED))
+                                            .text_color(theme::muted())
                                             .child(
                                                 "• Ersiter/pr2resolve (MIT) — DaVinci Resolve 21 native template & schema research",
                                             ),
@@ -304,7 +292,7 @@ impl Render for AboutWindow {
                                     .child(
                                         div()
                                             .text_xs()
-                                            .text_color(rgb(theme::MUTED))
+                                            .text_color(theme::muted())
                                             .child(
                                                 "• ChatOctopus/timeline (MIT) — Exact rational-time canonical IR inspiration",
                                             ),
@@ -312,7 +300,7 @@ impl Render for AboutWindow {
                                     .child(
                                         div()
                                             .text_xs()
-                                            .text_color(rgb(theme::MUTED))
+                                            .text_color(theme::muted())
                                             .child(
                                                 "• lucuma13/prem-down (MIT) — Premiere Pro downgrade version map & sparse-field research",
                                             ),
@@ -325,15 +313,13 @@ impl Render for AboutWindow {
                                     .justify_between()
                                     .px(px(14.))
                                     .py(px(10.))
-                                    .rounded(px(10.))
-                                    .bg(rgb(theme::SURFACE_2))
-                                    .border_1()
-                                    .border_color(rgb(theme::BORDER))
+                                    .rounded(px(theme::RADIUS_MD))
+                                    .bg(theme::surface_subtle())
                                     .child(
                                         div()
                                             .font_family(mono.clone())
                                             .text_xs()
-                                            .text_color(rgb(theme::MUTED))
+                                            .text_color(theme::muted())
                                             .child(format!(
                                                 "{} / {} · {}",
                                                 std::env::consts::OS,
@@ -347,16 +333,15 @@ impl Render for AboutWindow {
                             ),
                     ),
             )
+            .child(theme::separator())
             .child(
                 h_flex()
                     .w_full()
                     .items_center()
                     .justify_between()
                     .px(px(22.))
-                    .py(px(14.))
-                    .bg(rgb(theme::SURFACE))
-                    .border_t_1()
-                    .border_color(rgb(theme::BORDER))
+                    .py(px(12.))
+                    .bg(theme::canvas())
                     .child(
                         Button::new("about-copy-info")
                             .small()

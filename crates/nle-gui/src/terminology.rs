@@ -258,8 +258,8 @@ impl Render for TerminologyWindow {
             .id("terminology-window-root")
             .track_focus(&self.focus_handle)
             .size_full()
-            .bg(rgb(theme::BG))
-            .text_color(rgb(theme::TEXT))
+            .bg(theme::canvas())
+            .text_color(theme::text())
             .on_action(|_: &CloseWindow, window, _| window.remove_window())
             .on_action(|_: &DismissOverlay, window, _| window.remove_window())
             .on_action(|_: &MinimizeWindow, window, _| window.minimize_window())
@@ -269,9 +269,7 @@ impl Render for TerminologyWindow {
                     .w_full()
                     .px(px(24.))
                     .py(px(16.))
-                    .bg(rgb(theme::SURFACE))
-                    .border_b_1()
-                    .border_color(rgb(theme::BORDER))
+                    .bg(theme::canvas())
                     .items_center()
                     .justify_between()
                     .gap(px(12.))
@@ -285,16 +283,16 @@ impl Render for TerminologyWindow {
                                     .child(
                                         div()
                                             .text_base()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(theme::TEXT))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::text())
                                             .child("NLE Terminology Guide"),
                                     )
-                                    .child(theme::pill("Cross-NLE Glossary", PillTone::Purple)),
+                                    .child(theme::pill("Cross-NLE Glossary", PillTone::Neutral)),
                             )
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgb(theme::MUTED))
+                                    .text_color(theme::muted())
                                     .child("Different editing apps use different names for the same concepts — for example, a Sequence in Premiere is a Timeline in Resolve and a Project in Final Cut Pro."),
                             ),
                     )
@@ -306,47 +304,24 @@ impl Render for TerminologyWindow {
                             .on_click(|_, window, _| window.remove_window()),
                     ),
             )
+            .child(theme::separator())
             .child(
-                // Sticky column header bar
+                // Clean column header strip (Quiet table header: no heavy fill, crisp typography)
                 h_flex()
                     .w_full()
-                    .px(px(24.))
-                    .py(px(10.))
-                    .bg(rgb(theme::SURFACE_2))
-                    .border_b_1()
-                    .border_color(rgb(theme::BORDER))
+                    .px(px(38.))
+                    .py(px(9.))
+                    .bg(theme::surface_subtle())
                     .gap(px(12.))
-                    .text_xs()
+                    .text_size(px(11.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(
-                        div()
-                            .w(px(230.))
-                            .flex_shrink_0()
-                            .text_color(rgb(theme::MUTED))
-                            .child("CONCEPT"),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_color(rgb(theme::ACCENT_TEXT))
-                            .child("PREMIERE PRO"),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_color(rgb(theme::CYAN_TEXT))
-                            .child("DAVINCI RESOLVE"),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_color(rgb(theme::GREEN_TEXT))
-                            .child("FINAL CUT PRO"),
-                    ),
+                    .text_color(theme::muted())
+                    .child(div().w(px(216.)).flex_shrink_0().child("CONCEPT"))
+                    .child(div().flex_1().min_w_0().child("PREMIERE PRO"))
+                    .child(div().flex_1().min_w_0().child("DAVINCI RESOLVE"))
+                    .child(div().flex_1().min_w_0().child("FINAL CUT PRO")),
             )
+            .child(theme::separator())
             .child(
                 div()
                     .id("terminology-scroll")
@@ -358,38 +333,34 @@ impl Render for TerminologyWindow {
                         v_flex()
                             .w_full()
                             .px(px(24.))
-                            .py(px(18.))
-                            .gap(px(18.))
+                            .py(px(20.))
+                            .gap(px(22.))
                             .children(TERMINOLOGY_SECTIONS.iter().map(|section| {
                                 v_flex()
                                     .w_full()
                                     .gap(px(8.))
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .px(px(4.))
+                                            .text_size(px(11.))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(theme::MUTED))
+                                            .text_color(theme::muted())
                                             .child(section.title.to_uppercase()),
                                     )
                                     .child(
-                                        v_flex()
-                                            .w_full()
-                                            .bg(rgb(theme::SURFACE))
-                                            .border_1()
-                                            .border_color(rgb(theme::BORDER))
-                                            .rounded(px(10.))
+                                        theme::card()
                                             .overflow_hidden()
                                             .children(section.entries.iter().enumerate().map(
                                                 |(i, entry)| {
                                                     h_flex()
                                                         .w_full()
                                                         .px(px(14.))
-                                                        .py(px(10.))
+                                                        .py(px(11.))
                                                         .gap(px(12.))
                                                         .items_center()
                                                         .when(i > 0, |row| {
                                                             row.border_t_1()
-                                                                .border_color(rgb(theme::BORDER))
+                                                                .border_color(theme::row_divider())
                                                         })
                                                         .child(
                                                             v_flex()
@@ -402,18 +373,14 @@ impl Render for TerminologyWindow {
                                                                         .font_weight(
                                                                             FontWeight::SEMIBOLD,
                                                                         )
-                                                                        .text_color(rgb(
-                                                                            theme::TEXT,
-                                                                        ))
+                                                                        .text_color(theme::text())
                                                                         .child(entry.concept),
                                                                 )
                                                                 .child(
                                                                     div()
-                                                                        .text_size(px(10.5))
-                                                                        .line_height(px(14.))
-                                                                        .text_color(rgb(
-                                                                            theme::MUTED,
-                                                                        ))
+                                                                        .text_size(px(11.))
+                                                                        .line_height(px(15.))
+                                                                        .text_color(theme::muted())
                                                                         .child(entry.description),
                                                                 ),
                                                         )
@@ -423,7 +390,7 @@ impl Render for TerminologyWindow {
                                                                 .min_w_0()
                                                                 .text_xs()
                                                                 .font_weight(FontWeight::MEDIUM)
-                                                                .text_color(rgb(theme::TEXT))
+                                                                .text_color(theme::text_secondary())
                                                                 .child(entry.premiere),
                                                         )
                                                         .child(
@@ -432,7 +399,7 @@ impl Render for TerminologyWindow {
                                                                 .min_w_0()
                                                                 .text_xs()
                                                                 .font_weight(FontWeight::MEDIUM)
-                                                                .text_color(rgb(theme::TEXT))
+                                                                .text_color(theme::text_secondary())
                                                                 .child(entry.resolve),
                                                         )
                                                         .child(
@@ -441,7 +408,7 @@ impl Render for TerminologyWindow {
                                                                 .min_w_0()
                                                                 .text_xs()
                                                                 .font_weight(FontWeight::MEDIUM)
-                                                                .text_color(rgb(theme::TEXT))
+                                                                .text_color(theme::text_secondary())
                                                                 .child(entry.fcp),
                                                         )
                                                 },

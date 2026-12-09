@@ -1,12 +1,10 @@
-use crate::about::open_about_window;
 use crate::actions::{DismissOverlay, SHORTCUT_CATALOG};
-use crate::assets;
 use crate::backend::SUPPORTED_TARGETS;
-use crate::settings::{AppSettings, AppSettingsGlobal, DefaultEffectPolicy};
+use crate::settings::{AppAppearance, AppSettings, AppSettingsGlobal, DefaultEffectPolicy};
 use crate::theme::{self, PillTone};
 use gpui_kit::{
     component::{
-        ActiveTheme as _, Icon, IconName, IndexPath, Selectable as _, Sizable as _,
+        ActiveTheme as _, IconName, IndexPath, Selectable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         h_flex,
         input::{Enter, Escape, Input, InputEvent, InputState, MoveDown, MoveUp},
@@ -25,8 +23,6 @@ use nle_effects::{
     builtin_effect_catalog_ref, known_items_for_nle,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
-
-const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 static RULE_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -211,11 +207,11 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    const ALL: &'static [(Self, &'static str, &'static str, IconName)] = &[
+    pub const ALL: &'static [(Self, &'static str, &'static str, IconName)] = &[
         (
             Self::General,
             "General",
-            "Target format, workflow behavior, and UI preferences",
+            "Appearance, target format, and workflow preferences",
             IconName::Settings2,
         ),
         (
@@ -246,7 +242,7 @@ impl SettingsSection {
             Self::Plugins,
             "Installed Plugins",
             "Locally detected third-party plugins for direct cross-NLE attachment",
-            IconName::Settings,
+            IconName::Cpu,
         ),
         (
             Self::Shortcuts,
@@ -256,7 +252,7 @@ impl SettingsSection {
         ),
     ];
 
-    fn title(self) -> &'static str {
+    pub fn title(self) -> &'static str {
         Self::ALL
             .iter()
             .find(|(s, _, _, _)| *s == self)
@@ -264,7 +260,7 @@ impl SettingsSection {
             .unwrap_or("Settings")
     }
 
-    fn subtitle(self) -> &'static str {
+    pub fn subtitle(self) -> &'static str {
         Self::ALL
             .iter()
             .find(|(s, _, _, _)| *s == self)
@@ -278,7 +274,6 @@ pub enum SettingsViewEvent {
     Changed,
     ApplyDefaultsToProject,
     PluginsRescanned(Vec<CrossNlePluginSummary>),
-    BackToConverter,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -672,6 +667,10 @@ impl SettingsView {
         }
     }
 
+    pub fn active_section(&self) -> SettingsSection {
+        self.active_section
+    }
+
     pub fn set_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
         self.flush_pending_settings(cx);
         self.active_section = section;
@@ -810,6 +809,7 @@ impl SettingsView {
             state.set_value("", window, cx);
         });
 
+        let default_appearance = defaults.appearance;
         self.mutate_settings(cx, |s| {
             let recent_projects = std::mem::take(&mut s.recent_projects);
             let last_directory = s.last_directory.take();
@@ -817,6 +817,7 @@ impl SettingsView {
             s.recent_projects = recent_projects;
             s.last_directory = last_directory;
         });
+        theme::apply_appearance(default_appearance, window.appearance(), cx);
         self.save_feedback = Some("Restored all settings to their defaults.".to_string());
         cx.notify();
     }
@@ -832,9 +833,9 @@ impl SettingsView {
             .items_center()
             .justify_between()
             .gap(px(16.))
-            .py(px(12.))
-            .border_b_1()
-            .border_color(theme::color_alpha(0xffffff, 0.05))
+            .py(px(13.))
+            .border_t_1()
+            .border_color(theme::row_divider())
             .child(
                 v_flex()
                     .flex_1()
@@ -844,13 +845,13 @@ impl SettingsView {
                         div()
                             .text_sm()
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(theme::TEXT))
+                            .text_color(theme::text())
                             .child(title),
                     )
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(theme::MUTED))
+                            .text_color(theme::muted())
                             .child(description),
                     ),
             )
@@ -858,28 +859,23 @@ impl SettingsView {
     }
 
     fn render_card(&self, title: impl Into<SharedString>, subtitle: Option<&'static str>) -> Div {
-        v_flex()
-            .w_full()
-            .bg(rgb(theme::SURFACE))
-            .border_1()
-            .border_color(rgb(theme::BORDER))
-            .rounded(px(12.))
-            .px(px(20.))
+        theme::card()
+            .px(px(18.))
             .py(px(16.))
-            .gap(px(4.))
+            .gap(px(2.))
             .child(
                 v_flex()
-                    .pb(px(6.))
+                    .pb(px(10.))
                     .gap(px(2.))
                     .child(
                         div()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::TEXT))
+                            .text_color(theme::text())
                             .child(title.into()),
                     )
                     .when_some(subtitle, |col, sub| {
-                        col.child(div().text_xs().text_color(rgb(theme::MUTED)).child(sub))
+                        col.child(div().text_xs().text_color(theme::muted()).child(sub))
                     }),
             )
     }
@@ -891,9 +887,42 @@ impl SettingsView {
             .unwrap_or_else(|| "Unavailable".to_string());
         let config_path_reveal = AppSettings::settings_path();
 
+        let appearance_control = theme::segmented_track().children(
+            AppAppearance::ALL.iter().enumerate().map(|(idx, &(mode, label))| {
+                let active = settings.appearance == mode;
+                theme::segment_item(("set-appearance", idx), label, active).on_click(
+                    cx.listener(move |this, _, window, cx| {
+                        this.mutate_settings(cx, |s| s.appearance = mode);
+                        theme::apply_appearance(mode, window.appearance(), cx);
+                    }),
+                )
+            }),
+        );
+
         v_flex()
             .w_full()
-            .gap(px(16.))
+            .gap(px(18.))
+            .child(
+                self.render_card(
+                    "Appearance & Interface",
+                    Some("Theme mode and keyboard discoverability."),
+                )
+                .child(self.render_setting_row(
+                    "Appearance",
+                    "Follow your macOS/OS appearance or lock to Light or Dark mode.",
+                    appearance_control,
+                ))
+                .child(self.render_setting_row(
+                    "Show Keyboard Shortcut Hints",
+                    "Display compact shortcut keycaps next to primary actions.",
+                    Switch::new("set-shortcut-hints")
+                        .checked(settings.show_shortcut_hints)
+                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                            let val = *checked;
+                            this.mutate_settings(cx, |s| s.show_shortcut_hints = val);
+                        })),
+                )),
+            )
             .child(
                 self.render_card(
                     "Workflow & Output",
@@ -903,14 +932,14 @@ impl SettingsView {
                     "Default Target Format",
                     "Selected automatically on launch and when loading new projects (if different from source).",
                     div()
-                        .w(px(290.))
+                        .w(px(280.))
                         .child(Select::new(&self.default_target_select)),
                 ))
                 .child(self.render_setting_row(
                     "Default Effect Mapping Policy",
                     "Initial action assigned to detected effects whenever a new project is opened.",
                     div()
-                        .w(px(290.))
+                        .w(px(280.))
                         .child(Select::new(&self.default_policy_select)),
                 ))
                 .child(self.render_setting_row(
@@ -936,29 +965,15 @@ impl SettingsView {
             )
             .child(
                 self.render_card(
-                    "Interface",
-                    Some("Visual cues and keyboard discoverability."),
-                )
-                .child(self.render_setting_row(
-                    "Show Keyboard Shortcut Hints",
-                    "Display compact shortcut keycaps next to primary toolbar and workspace actions.",
-                    Switch::new("set-shortcut-hints")
-                        .checked(settings.show_shortcut_hints)
-                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                            let val = *checked;
-                            this.mutate_settings(cx, |s| s.show_shortcut_hints = val);
-                        })),
-                )),
-            )
-            .child(
-                self.render_card(
                     "Configuration File",
                     Some("Settings are saved automatically in JSON format on your machine."),
                 )
                 .child(
                     h_flex()
                         .w_full()
-                        .pt(px(8.))
+                        .pt(px(10.))
+                        .border_t_1()
+                        .border_color(theme::row_divider())
                         .items_center()
                         .justify_between()
                         .gap(px(12.))
@@ -968,13 +983,11 @@ impl SettingsView {
                                 .min_w_0()
                                 .px(px(12.))
                                 .py(px(8.))
-                                .rounded(px(8.))
-                                .bg(rgb(theme::BG))
-                                .border_1()
-                                .border_color(rgb(theme::BORDER))
+                                .rounded(px(theme::RADIUS_SM))
+                                .bg(theme::surface_subtle())
                                 .font_family(mono)
                                 .text_xs()
-                                .text_color(rgb(theme::MUTED))
+                                .text_color(theme::muted())
                                 .child(config_path_display),
                         )
                         .when_some(config_path_reveal, |row, path| {
@@ -1408,7 +1421,7 @@ impl SettingsView {
                                 div()
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(theme::MUTED))
+                                    .text_color(theme::muted())
                                     .child("→"),
                             )
                             .child(
@@ -1426,7 +1439,7 @@ impl SettingsView {
                                 div()
                                     .text_xs()
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(theme::MUTED))
+                                    .text_color(theme::muted())
                                     .child(source_label),
                             )
                             .child(
@@ -1538,10 +1551,9 @@ impl SettingsView {
                                 col.child(
                                     v_flex()
                                         .w_full()
-                                        .rounded(px(8.))
-                                        .bg(rgb(theme::SURFACE_2))
-                                        .border_1()
-                                        .border_color(theme::color_alpha(theme::ACCENT, 0.45))
+                                        .rounded(px(theme::RADIUS_SM))
+                                        .bg(theme::surface())
+                                        .shadow(theme::shadow::popover())
                                         .overflow_hidden()
                                         .children(source_suggestions.into_iter().enumerate().map(
                                             |(i, item)| {
@@ -1564,22 +1576,19 @@ impl SettingsView {
                                                     .id(("src-suggest", i))
                                                     .w_full()
                                                     .px(px(10.))
-                                                    .py(px(6.))
+                                                    .py(px(7.))
                                                     .gap(px(8.))
                                                     .items_center()
                                                     .justify_between()
                                                     .cursor_pointer()
                                                     .when(i > 0, |row| {
                                                         row.border_t_1()
-                                                            .border_color(rgb(theme::BORDER))
+                                                            .border_color(theme::row_divider())
                                                     })
                                                     .when(is_hi, |row| {
-                                                        row.bg(theme::color_alpha(
-                                                            theme::ACCENT,
-                                                            0.22,
-                                                        ))
+                                                        row.bg(theme::surface_selected())
                                                     })
-                                                    .hover(|s| s.bg(rgb(theme::SURFACE_HOVER)))
+                                                    .hover(|s| s.bg(theme::surface_hover()))
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
                                                             this.apply_source_suggestion(
@@ -1604,7 +1613,7 @@ impl SettingsView {
                                                                     } else {
                                                                         FontWeight::MEDIUM
                                                                     })
-                                                                    .text_color(rgb(theme::TEXT))
+                                                                    .text_color(theme::text())
                                                                     .child(
                                                                         item.display_name.clone(),
                                                                     ),
@@ -1614,9 +1623,7 @@ impl SettingsView {
                                                                     div()
                                                                         .font_family(mono.clone())
                                                                         .text_size(px(10.5))
-                                                                        .text_color(rgb(
-                                                                            theme::MUTED,
-                                                                        ))
+                                                                        .text_color(theme::muted())
                                                                         .truncate()
                                                                         .child(
                                                                             item.match_pattern
@@ -1637,9 +1644,7 @@ impl SettingsView {
                                                                 row.child(
                                                                     div()
                                                                         .text_size(px(10.5))
-                                                                        .text_color(rgb(
-                                                                            theme::ACCENT_TEXT,
-                                                                        ))
+                                                                        .text_color(theme::text())
                                                                         .child("↵"),
                                                                 )
                                                             }),
@@ -1659,7 +1664,7 @@ impl SettingsView {
                                 div()
                                     .text_xs()
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(theme::MUTED))
+                                    .text_color(theme::muted())
                                     .child("Default Action:"),
                             )
                             .child(
@@ -1706,7 +1711,7 @@ impl SettingsView {
                                     div()
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(theme::MUTED))
+                                        .text_color(theme::muted())
                                         .child(format!(
                                             "Target {} {target_kind_label} Name",
                                             self.map_target_nle.display_name()
@@ -1793,10 +1798,9 @@ impl SettingsView {
                                     box_el.child(
                                         v_flex()
                                             .w_full()
-                                            .rounded(px(8.))
-                                            .bg(rgb(theme::SURFACE_2))
-                                            .border_1()
-                                            .border_color(theme::color_alpha(theme::ACCENT, 0.45))
+                                            .rounded(px(theme::RADIUS_SM))
+                                            .bg(theme::surface())
+                                            .shadow(theme::shadow::popover())
                                             .overflow_hidden()
                                             .children(
                                                 target_suggestions.into_iter().enumerate().map(
@@ -1807,24 +1811,21 @@ impl SettingsView {
                                                             .id(("tgt-suggest", i))
                                                             .w_full()
                                                             .px(px(10.))
-                                                            .py(px(6.))
+                                                            .py(px(7.))
                                                             .gap(px(8.))
                                                             .items_center()
                                                             .justify_between()
                                                             .cursor_pointer()
                                                             .when(i > 0, |row| {
-                                                                row.border_t_1().border_color(rgb(
-                                                                    theme::BORDER,
-                                                                ))
+                                                                row.border_t_1().border_color(
+                                                                    theme::row_divider(),
+                                                                )
                                                             })
                                                             .when(is_hi, |row| {
-                                                                row.bg(theme::color_alpha(
-                                                                    theme::ACCENT,
-                                                                    0.22,
-                                                                ))
+                                                                row.bg(theme::surface_selected())
                                                             })
                                                             .hover(|s| {
-                                                                s.bg(rgb(theme::SURFACE_HOVER))
+                                                                s.bg(theme::surface_hover())
                                                             })
                                                             .on_click(cx.listener(
                                                                 move |this, _, window, cx| {
@@ -1843,7 +1844,7 @@ impl SettingsView {
                                                                     } else {
                                                                         FontWeight::MEDIUM
                                                                     })
-                                                                    .text_color(rgb(theme::TEXT))
+                                                                    .text_color(theme::text())
                                                                     .child(name),
                                                             )
                                                             .child(
@@ -1859,9 +1860,9 @@ impl SettingsView {
                                                                         row.child(
                                                                             div()
                                                                                 .text_size(px(10.5))
-                                                                                .text_color(rgb(
-                                                                                    theme::ACCENT_TEXT,
-                                                                                ))
+                                                                                .text_color(
+                                                                                    theme::text(),
+                                                                                )
                                                                                 .child("↵"),
                                                                         )
                                                                     }),
@@ -1881,7 +1882,7 @@ impl SettingsView {
                                             .child(
                                                 div()
                                                     .text_size(px(11.))
-                                                    .text_color(rgb(theme::MUTED))
+                                                    .text_color(theme::muted())
                                                     .child("Quick pick:"),
                                             )
                                             .children(quick_targets.iter().enumerate().map(
@@ -1911,7 +1912,7 @@ impl SettingsView {
                                     div()
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(theme::MUTED))
+                                        .text_color(theme::muted())
                                         .child("Optional Reminder Note (included in review marker)"),
                                 )
                                 .child(Input::new(&self.map_note_input)),
@@ -1924,7 +1925,7 @@ impl SettingsView {
                                 .child(
                                     div()
                                         .text_xs()
-                                        .text_color(rgb(theme::MUTED))
+                                        .text_color(theme::muted())
                                         .child("Place a purple review marker on the timeline when mapped"),
                                 )
                                 .child(
@@ -2009,7 +2010,7 @@ impl SettingsView {
                     .py(px(14.))
                     .text_center()
                     .text_xs()
-                    .text_color(rgb(theme::MUTED))
+                    .text_color(theme::muted())
                     .child("No known items match your search — you can still type any custom name or match name above.")
                     .into_any_element()
             } else {
@@ -2077,14 +2078,11 @@ impl SettingsView {
                                     .w_full()
                                     .px(px(10.))
                                     .py(px(8.))
-                                    .rounded(px(8.))
-                                    .bg(rgb(theme::SURFACE_2))
-                                    .border_1()
-                                    .border_color(rgb(theme::BORDER))
-                                    .hover(|s| {
-                                        s.border_color(rgb(theme::BORDER_STRONG))
-                                            .bg(rgb(theme::SURFACE_HOVER))
+                                    .rounded(px(theme::RADIUS_SM))
+                                    .when(idx > 0, |row| {
+                                        row.border_t_1().border_color(theme::row_divider())
                                     })
+                                    .hover(|s| s.bg(theme::surface_hover()))
                                     .cursor_pointer()
                                     .items_center()
                                     .justify_between()
@@ -2152,16 +2150,12 @@ impl SettingsView {
                                                         div()
                                                             .text_xs()
                                                             .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(rgb(theme::TEXT))
+                                                            .text_color(theme::text())
                                                             .child(item.display_name.clone()),
                                                     )
                                                     .child(theme::pill(
                                                         item.kind_label.clone(),
-                                                        if is_transition {
-                                                            PillTone::Cyan
-                                                        } else {
-                                                            PillTone::Purple
-                                                        },
+                                                        PillTone::Neutral,
                                                     )),
                                             )
                                             .when(show_pattern, |col| {
@@ -2169,7 +2163,7 @@ impl SettingsView {
                                                     div()
                                                         .font_family(mono.clone())
                                                         .text_size(px(10.5))
-                                                        .text_color(rgb(theme::MUTED))
+                                                        .text_color(theme::muted())
                                                         .truncate()
                                                         .child(item.match_pattern.clone()),
                                                 )
@@ -2203,7 +2197,7 @@ impl SettingsView {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(theme::MUTED))
+                            .text_color(theme::muted())
                             .child(empty_label),
                     )
                     .when(is_transition, |col| {
@@ -2268,12 +2262,10 @@ impl SettingsView {
                         h_flex()
                             .id(("saved-mapping-rule", idx))
                             .w_full()
-                            .px(px(12.))
+                            .px(px(6.))
                             .py(px(10.))
-                            .rounded(px(8.))
-                            .bg(rgb(theme::SURFACE_2))
-                            .border_1()
-                            .border_color(rgb(theme::BORDER))
+                            .border_t_1()
+                            .border_color(theme::row_divider())
                             .items_center()
                             .justify_between()
                             .gap(px(12.))
@@ -2299,14 +2291,14 @@ impl SettingsView {
                                                 div()
                                                     .text_sm()
                                                     .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(rgb(theme::TEXT))
+                                                    .text_color(theme::text())
                                                     .child(format!("\"{}\"", rule.source_pattern)),
                                             )
                                             .child(
                                                 div()
                                                     .text_xs()
                                                     .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(rgb(theme::GREEN_TEXT))
+                                                    .text_color(theme::green_text())
                                                     .child(action_desc),
                                             ),
                                     )
@@ -2314,7 +2306,7 @@ impl SettingsView {
                                         col.child(
                                             div()
                                                 .text_xs()
-                                                .text_color(rgb(theme::MUTED))
+                                                .text_color(theme::muted())
                                                 .child(format!("Note: {}", rule.note.trim())),
                                         )
                                     }),
@@ -2372,7 +2364,7 @@ impl SettingsView {
                                 div()
                                     .text_xs()
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(theme::TEXT))
+                                    .text_color(theme::text())
                                     .child("Default Source Prefix (From)"),
                             )
                             .child(Input::new(&self.relink_from_input)),
@@ -2384,7 +2376,7 @@ impl SettingsView {
                                 div()
                                     .text_xs()
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(theme::TEXT))
+                                    .text_color(theme::text())
                                     .child("Default Destination Prefix (To)"),
                             )
                             .child(Input::new(&self.relink_to_input)),
@@ -2484,7 +2476,7 @@ impl SettingsView {
                 .py(px(24.))
                 .text_center()
                 .text_xs()
-                .text_color(rgb(theme::MUTED))
+                .text_color(theme::muted())
                 .child("Scanning local MediaCore, OpenFX, FxPlug, AU, and VST3 directories...")
                 .into_any_element()
         } else if visible.is_empty() {
@@ -2493,7 +2485,7 @@ impl SettingsView {
                 .py(px(24.))
                 .text_center()
                 .text_xs()
-                .text_color(rgb(theme::MUTED))
+                .text_color(theme::muted())
                 .child(if self.show_all_plugins {
                     "No third-party NLE plugins detected in standard system plugin directories."
                 } else {
@@ -2532,7 +2524,7 @@ impl SettingsView {
                             div()
                                 .font_family(mono.clone())
                                 .text_xs()
-                                .text_color(rgb(theme::MUTED))
+                                .text_color(theme::muted())
                                 .child(inst.native_id.clone()),
                         )
                 });
@@ -2540,11 +2532,9 @@ impl SettingsView {
                 v_flex()
                     .id(("plugin-card", idx))
                     .w_full()
-                    .p(px(12.))
-                    .rounded(px(9.))
-                    .bg(rgb(theme::SURFACE_2))
-                    .border_1()
-                    .border_color(rgb(theme::BORDER))
+                    .py(px(11.))
+                    .border_t_1()
+                    .border_color(theme::row_divider())
                     .gap(px(6.))
                     .child(
                         h_flex()
@@ -2555,12 +2545,12 @@ impl SettingsView {
                                 div()
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(theme::TEXT))
+                                    .text_color(theme::text())
                                     .child(g.name.clone()),
                             )
                             .child(theme::pill(
                                 format!("{:?}", g.media_kind),
-                                PillTone::Purple,
+                                PillTone::Neutral,
                             )),
                     )
                     .child(v_flex().gap(px(4.)).children(host_rows))
@@ -2568,7 +2558,6 @@ impl SettingsView {
 
             v_flex()
                 .w_full()
-                .gap(px(8.))
                 .children(cards)
                 .into_any_element()
         };
@@ -2584,9 +2573,9 @@ impl SettingsView {
             .when(self.total_plugin_installations > 0, |card| {
                 card.child(
                     div()
-                        .pb(px(6.))
+                        .pb(px(8.))
                         .text_xs()
-                        .text_color(rgb(theme::MUTED))
+                        .text_color(theme::muted())
                         .child(format!(
                             "Scanned {} total plugin installations across Premiere MediaCore, Resolve OFX, FCP FxPlug/Motion, AU, and VST3.",
                             self.total_plugin_installations
@@ -2624,126 +2613,6 @@ impl Render for SettingsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let settings = cx.global::<AppSettingsGlobal>().0.clone();
 
-        let sidebar_items =
-            SettingsSection::ALL
-                .iter()
-                .enumerate()
-                .map(|(idx, &(section, title, _, ref icon))| {
-                    let is_active = self.active_section == section;
-                    h_flex()
-                        .id(("settings-nav", idx))
-                        .w_full()
-                        .items_center()
-                        .gap(px(10.))
-                        .px(px(12.))
-                        .py(px(9.))
-                        .rounded(px(9.))
-                        .cursor_pointer()
-                        .when(is_active, |el| {
-                            el.bg(theme::color_alpha(theme::ACCENT, 0.22))
-                                .border_1()
-                                .border_color(theme::color_alpha(theme::ACCENT, 0.48))
-                                .text_color(rgb(theme::TEXT))
-                        })
-                        .when(!is_active, |el| {
-                            el.border_1()
-                                .border_color(theme::color_alpha(0xffffff, 0.0))
-                                .text_color(rgb(theme::MUTED))
-                                .hover(|s| s.bg(rgb(theme::SURFACE_2)).text_color(rgb(theme::TEXT)))
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.set_section(section, cx);
-                        }))
-                        .child(Icon::new(icon.clone()).small())
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_sm()
-                                .font_weight(if is_active {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
-                                .child(title),
-                        )
-                });
-
-        let sidebar = v_flex()
-            .w(px(240.))
-            .flex_shrink_0()
-            .bg(rgb(theme::SURFACE))
-            .border_1()
-            .border_color(rgb(theme::BORDER))
-            .rounded(px(12.))
-            .p(px(14.))
-            .gap(px(12.))
-            .child(
-                v_flex()
-                    .px(px(6.))
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .text_size(px(15.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::TEXT))
-                            .child("Settings"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(theme::MUTED))
-                            .child("Changes save automatically"),
-                    ),
-            )
-            .child(v_flex().gap(px(4.)).children(sidebar_items))
-            .child(
-                v_flex()
-                    .mt(px(8.))
-                    .pt(px(12.))
-                    .border_t_1()
-                    .border_color(rgb(theme::BORDER))
-                    .gap(px(10.))
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap(px(10.))
-                            .px(px(4.))
-                            .child(
-                                img(assets::APP_ICON_ASSET)
-                                    .w(px(28.))
-                                    .h(px(28.))
-                                    .rounded(px(7.)),
-                            )
-                            .child(
-                                v_flex()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(theme::TEXT))
-                                            .child(format!("v{APP_VERSION}")),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(theme::MUTED))
-                                            .child("GPL-3.0-or-later"),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        Button::new("settings-open-about")
-                            .small()
-                            .icon(IconName::Info)
-                            .label("About App...")
-                            .on_click(|_, _, cx| {
-                                open_about_window(cx);
-                            }),
-                    ),
-            );
-
         let section_body = match self.active_section {
             SettingsSection::General => self.render_general_section(&settings, cx),
             SettingsSection::ConversionDefaults => {
@@ -2780,15 +2649,15 @@ impl Render for SettingsView {
                     .gap(px(2.))
                     .child(
                         div()
-                            .text_size(px(19.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(theme::TEXT))
+                            .text_size(px(20.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text())
                             .child(self.active_section.title()),
                     )
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(theme::MUTED))
+                            .text_color(theme::muted())
                             .child(self.active_section.subtitle()),
                     ),
             )
@@ -2822,6 +2691,7 @@ impl Render for SettingsView {
                             row.child(
                                 Button::new("settings-reset-defaults")
                                     .small()
+                                    .ghost()
                                     .icon(IconName::RotateCw)
                                     .label("Reset Defaults")
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -2829,73 +2699,54 @@ impl Render for SettingsView {
                                     })),
                             )
                         },
-                    )
-                    .child(
-                        Button::new("settings-back-btn")
-                            .small()
-                            .icon(IconName::ArrowLeft)
-                            .label("Back")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.flush_pending_settings(cx);
-                                cx.emit(SettingsViewEvent::BackToConverter);
-                            })),
                     ),
             );
 
-        h_flex()
+        v_flex()
             .w_full()
-            .items_start()
-            .gap(px(20.))
-            .child(sidebar)
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(16.))
-                    .child(content_header)
-                    .when_some(self.save_error.as_ref(), |col, err| {
-                        col.child(
-                            h_flex()
-                                .w_full()
-                                .px(px(14.))
-                                .py(px(10.))
-                                .rounded(px(9.))
-                                .bg(theme::color_alpha(theme::RED, 0.16))
-                                .border_1()
-                                .border_color(theme::color_alpha(theme::RED, 0.45))
-                                .text_xs()
-                                .text_color(rgb(theme::RED_BANNER_TEXT))
-                                .child(err.clone()),
-                        )
-                    })
-                    .when_some(self.save_feedback.as_ref(), |col, msg| {
-                        col.child(
-                            h_flex()
-                                .w_full()
-                                .items_center()
-                                .justify_between()
-                                .px(px(14.))
-                                .py(px(10.))
-                                .rounded(px(9.))
-                                .bg(theme::color_alpha(theme::GREEN, 0.16))
-                                .border_1()
-                                .border_color(theme::color_alpha(theme::GREEN, 0.45))
-                                .text_xs()
-                                .text_color(rgb(theme::GREEN_BANNER_TEXT))
-                                .child(msg.clone())
-                                .child(
-                                    Button::new("settings-dismiss-feedback")
-                                        .small()
-                                        .label("OK")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.save_feedback = None;
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
-                    })
-                    .child(section_body),
-            )
+            .max_w(px(780.))
+            .mx_auto()
+            .gap(px(18.))
+            .child(content_header)
+            .when_some(self.save_error.as_ref(), |col, err| {
+                col.child(
+                    h_flex()
+                        .w_full()
+                        .px(px(14.))
+                        .py(px(10.))
+                        .rounded(px(theme::RADIUS_MD))
+                        .bg(theme::red_soft())
+                        .text_xs()
+                        .text_color(theme::red_banner_text())
+                        .child(err.clone()),
+                )
+            })
+            .when_some(self.save_feedback.as_ref(), |col, msg| {
+                col.child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .px(px(14.))
+                        .py(px(10.))
+                        .rounded(px(theme::RADIUS_MD))
+                        .bg(theme::green_soft())
+                        .text_xs()
+                        .text_color(theme::green_banner_text())
+                        .child(msg.clone())
+                        .child(
+                            Button::new("settings-dismiss-feedback")
+                                .small()
+                                .ghost()
+                                .label("OK")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.save_feedback = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+            .child(section_body)
     }
 }
 

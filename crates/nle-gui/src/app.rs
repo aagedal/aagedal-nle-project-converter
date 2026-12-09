@@ -8,7 +8,7 @@ use crate::actions::{
 };
 use crate::assets;
 use crate::backend::{self, LoadedInput, LoadedPremiereProduction, LoadedProject, SUPPORTED_TARGETS};
-use crate::settings::{AppSettings, AppSettingsGlobal, DefaultEffectPolicy};
+use crate::settings::{AppAppearance, AppSettings, AppSettingsGlobal, DefaultEffectPolicy};
 use crate::settings_view::{SettingsSection, SettingsView, SettingsViewEvent};
 use crate::terminology::{
     open_terminology_window, sequence_pair_callout, sequence_term, sequence_term_plural,
@@ -16,8 +16,8 @@ use crate::terminology::{
 use crate::theme::{self, PillTone};
 use gpui_kit::{
     component::{
-        ActiveTheme as _, Disableable as _, Icon, IconName, IndexPath, Selectable as _,
-        Sizable as _, TitleBar, VirtualListScrollHandle,
+        ActiveTheme as _, Disableable as _, Icon, IconName, IndexPath, InteractiveElementExt as _,
+        Selectable as _, Sizable as _, VirtualListScrollHandle,
         button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
         h_flex,
@@ -253,21 +253,21 @@ struct CachedMediaLinkRow {
     status_label: &'static str,
     status_tone: PillTone,
     name: SharedString,
-    companion_badge: Option<(SharedString, PillTone, SharedString)>,
+    companion_badge: Option<(SharedString, PillTone)>,
     res_fps: SharedString,
     usage_label: SharedString,
-    usage_tooltip: SharedString,
     usage_tone: PillTone,
     orig_path_display: SharedString,
-    rewritten_display: Option<(SharedString, SharedString, bool)>,
+    rewritten_display: Option<(SharedString, bool)>,
+    row_tooltip: SharedString,
     can_locate: bool,
     locate_name: String,
     locate_old_path: String,
-    locate_tip: &'static str,
     default_target: RelinkTarget,
 }
 
 struct MediaLinkCache {
+    checked_app_epoch: u64,
     key: MediaLinkCacheKey,
     total_linked: usize,
     total_missing: usize,
@@ -277,8 +277,299 @@ struct MediaLinkCache {
     scoped_total: usize,
     scoped_linked: usize,
     scoped_missing: usize,
+}
+
+type MediaCountsCacheEntry = (u64, u64, bool, (usize, usize, usize), (usize, usize, usize));
+
+/// Cached sunken sidebar host view.
+///
+/// Embedded via `Entity::cached` so scrolling the media list (or any other child
+/// viewport) skips re-rendering, laying out, and repainting the sidebar.
+struct SidebarPane {
+    app: WeakEntity<ConverterApp>,
+    _app_obs: Subscription,
+}
+
+impl Render for SidebarPane {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(app) = self.app.upgrade() {
+            app.update(cx, |this, cx| this.render_sidebar(window, cx).into_any_element())
+        } else {
+            div().into_any_element()
+        }
+    }
+}
+
+/// Cached unified main-plane header view.
+struct MainHeaderPane {
+    app: WeakEntity<ConverterApp>,
+    _app_obs: Subscription,
+}
+
+impl Render for MainHeaderPane {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(app) = self.app.upgrade() {
+            app.update(cx, |this, cx| {
+                this.render_main_header(window, cx).into_any_element()
+            })
+        } else {
+            div().into_any_element()
+        }
+    }
+}
+
+/// Isolated virtualized media list view.
+///
+/// Owns its `VirtualListScrollHandle` so scroll events notify only this view
+/// rather than invalidating sibling cached panes (`SidebarPane`, `MainHeaderPane`).
+struct MediaLinkListView {
+    parent: WeakEntity<ConverterApp>,
+    scroll_handle: VirtualListScrollHandle,
     rows: Rc<Vec<CachedMediaLinkRow>>,
     item_sizes: Rc<Vec<Size<Pixels>>>,
+    empty_msg: SharedString,
+    can_reset_filters: bool,
+}
+
+impl MediaLinkListView {
+    fn new(parent: WeakEntity<ConverterApp>) -> Self {
+        Self {
+            parent,
+            scroll_handle: VirtualListScrollHandle::new(),
+            rows: Rc::new(Vec::new()),
+            item_sizes: Rc::new(Vec::new()),
+            empty_msg: SharedString::default(),
+            can_reset_filters: false,
+        }
+    }
+
+    fn set_data(
+        &mut self,
+        rows: Rc<Vec<CachedMediaLinkRow>>,
+        item_sizes: Rc<Vec<Size<Pixels>>>,
+        empty_msg: SharedString,
+        can_reset_filters: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.rows = rows;
+        self.item_sizes = item_sizes;
+        self.empty_msg = empty_msg;
+        self.can_reset_filters = can_reset_filters;
+        cx.notify();
+    }
+
+    fn scroll_to_top(&mut self, cx: &mut Context<Self>) {
+        self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
+        cx.notify();
+    }
+
+    fn render_row(
+        &self,
+        row: &CachedMediaLinkRow,
+        mono: &SharedString,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let media_idx = row.media_idx;
+        let row_tooltip = row.row_tooltip.clone();
+        let parent = self.parent.clone();
+
+        h_flex()
+            .id(("media-link-row", media_idx))
+            .w_full()
+            .h(row.row_height)
+            .overflow_hidden()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .px(px(16.))
+            .py(px(8.))
+            .border_b_1()
+            .border_color(theme::row_divider())
+            .hover(|s| s.bg(theme::surface_hover()))
+            .tooltip(move |window, cx| Tooltip::new(row_tooltip.clone()).build(window, cx))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(3.))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(theme::pill(row.status_label, row.status_tone))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::text())
+                                    .child(row.name.clone()),
+                            )
+                            .when_some(row.companion_badge.clone(), |el, (lbl, tone)| {
+                                el.child(theme::pill(lbl, tone))
+                            })
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family(mono.clone())
+                                    .text_xs()
+                                    .text_color(theme::muted())
+                                    .child(row.res_fps.clone()),
+                            )
+                            .child(theme::pill(row.usage_label.clone(), row.usage_tone)),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(mono.clone())
+                            .text_xs()
+                            .text_color(theme::muted())
+                            .child(row.orig_path_display.clone()),
+                    )
+                    .when_some(
+                        row.rewritten_display.clone(),
+                        |col, (display_line, exists)| {
+                            let color = if exists {
+                                theme::green_text()
+                            } else {
+                                theme::red_text()
+                            };
+                            col.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(mono.clone())
+                                    .text_xs()
+                                    .text_color(color)
+                                    .child(display_line),
+                            )
+                        },
+                    ),
+            )
+            .when(row.can_locate, |el| {
+                let locate_name = row.locate_name.clone();
+                let locate_old_path = row.locate_old_path.clone();
+                let default_target = row.default_target;
+                el.child(
+                    h_flex()
+                        .id(("media-locate", media_idx))
+                        .flex_shrink_0()
+                        .h(px(26.))
+                        .px(px(9.))
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(theme::RADIUS_SM))
+                        .cursor_pointer()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::text_secondary())
+                        .hover(|s| s.bg(theme::surface_selected()).text_color(theme::text()))
+                        .on_click(cx.listener(move |_, _, window, cx| {
+                            cx.stop_propagation();
+                            if let Some(app) = parent.upgrade() {
+                                app.update(cx, |this, cx| {
+                                    this.on_locate_media_file(
+                                        locate_name.clone(),
+                                        locate_old_path.clone(),
+                                        default_target,
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }
+                        }))
+                        .child("Locate..."),
+                )
+            })
+            .into_any_element()
+    }
+}
+
+impl Render for MediaLinkListView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.rows.is_empty() {
+            let parent = self.parent.clone();
+            return v_flex()
+                .size_full()
+                .bg(theme::surface())
+                .rounded(px(theme::RADIUS_CARD))
+                .border_1()
+                .border_color(theme::border())
+                .items_center()
+                .justify_center()
+                .gap(px(8.))
+                .p(px(28.))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme::muted())
+                        .child(self.empty_msg.clone()),
+                )
+                .when(self.can_reset_filters, |col| {
+                    col.child(
+                        Button::new("media-link-reset-filters")
+                            .small()
+                            .label("Reset Filters")
+                            .on_click(move |_, window, cx| {
+                                if let Some(app) = parent.upgrade() {
+                                    app.update(cx, |this, cx| {
+                                        this.reset_media_link_filters(window, cx);
+                                    });
+                                }
+                            }),
+                    )
+                })
+                .into_any_element();
+        }
+
+        let mono = cx.theme().mono_font_family.clone();
+        let rows = Rc::clone(&self.rows);
+        let item_sizes = Rc::clone(&self.item_sizes);
+
+        // Crisp hairline frame (no multi-pass full-area blur BoxShadow over a large scroll viewport).
+        div()
+            .relative()
+            .size_full()
+            .bg(theme::surface())
+            .rounded(px(theme::RADIUS_CARD))
+            .border_1()
+            .border_color(theme::border())
+            .overflow_hidden()
+            .child(
+                v_virtual_list(
+                    cx.entity().clone(),
+                    "media-link-list-scroll",
+                    item_sizes,
+                    move |this, visible_range, _window, cx| {
+                        visible_range
+                            .filter_map(|row_ix| {
+                                let row = rows.get(row_ix)?;
+                                Some(this.render_row(row, &mono, cx))
+                            })
+                            .collect()
+                    },
+                )
+                .size_full()
+                .pr(px(10.))
+                .track_scroll(&self.scroll_handle),
+            )
+            .child(
+                div().absolute().inset_0().child(
+                    Scrollbar::vertical(&self.scroll_handle)
+                        .id("media-link-list-scrollbar")
+                        .mode(ScrollbarMode::Always)
+                        .viewport_from_layout(),
+                ),
+            )
+            .into_any_element()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -441,19 +732,17 @@ fn shortcut_hint_badge(keystroke: &'static str, on_primary: bool) -> Option<impl
             .ml(px(4.))
             .px(px(5.))
             .py(px(1.))
-            .text_size(px(11.))
-            .rounded(px(4.))
-            .border_1();
+            .text_size(px(10.5))
+            .rounded(px(4.));
         if on_primary {
+            let fg = theme::accent_fg();
             kbd = kbd
-                .bg(theme::color_alpha(0xffffff, 0.16))
-                .border_color(theme::color_alpha(0xffffff, 0.24))
-                .text_color(theme::color_alpha(0xffffff, 0.92));
+                .bg(theme::with_alpha(fg, 0.14))
+                .text_color(theme::with_alpha(fg, 0.85));
         } else {
             kbd = kbd
-                .bg(theme::color_alpha(0xffffff, 0.06))
-                .border_color(theme::color_alpha(0xffffff, 0.12))
-                .text_color(rgb(theme::MUTED));
+                .bg(theme::surface_subtle())
+                .text_color(theme::muted());
         }
         kbd
     })
@@ -676,6 +965,12 @@ fn resolve_reanalyzed_effect_decisions(
 pub struct ConverterApp {
     focus_handle: FocusHandle,
     active_page: ActivePage,
+    sidebar_open: bool,
+    options_expanded: bool,
+    window_drag_pending: bool,
+    app_notify_epoch: u64,
+    sidebar_view: Entity<SidebarPane>,
+    header_view: Entity<MainHeaderPane>,
     settings_view: Entity<SettingsView>,
 
     loaded: Option<LoadedProject>,
@@ -725,8 +1020,9 @@ pub struct ConverterApp {
     capcut_custom_root: Option<PathBuf>,
     capcut_search_input: Entity<InputState>,
     media_link_tab: MediaLinkTab,
-    media_list_scroll_handle: VirtualListScrollHandle,
+    media_list_view: Entity<MediaLinkListView>,
     media_link_cache: Option<MediaLinkCache>,
+    media_counts_cache: std::cell::Cell<Option<MediaCountsCacheEntry>>,
     media_status_filter: MediaStatusFilter,
     media_timeline_filter: MediaTimelineFilter,
     media_relink_status: HashMap<String, (Option<String>, bool)>,
@@ -742,6 +1038,7 @@ pub struct ConverterApp {
 
     // Subscriptions
     _base_subscriptions: Vec<Subscription>,
+    _appearance_subscription: Subscription,
     _premiere_ver_subscription: Subscription,
     _production_ver_subscription: Subscription,
     _media_timeline_subscription: Subscription,
@@ -773,6 +1070,15 @@ impl ConverterApp {
             .try_global::<AppSettingsGlobal>()
             .map(|g| g.0.clone())
             .unwrap_or_default();
+
+        // Sync appearance with actual window appearance on open, and track live OS changes.
+        theme::apply_appearance(initial_settings.appearance, window.appearance(), cx);
+        let appearance_sub = cx.observe_window_appearance(window, |this, window, cx| {
+            let pref = this.current_settings(cx).appearance;
+            if pref == AppAppearance::System {
+                theme::apply_appearance(pref, window.appearance(), cx);
+            }
+        });
 
         let targets = target_items();
         let initial_target_row = targets
@@ -993,9 +1299,6 @@ impl ConverterApp {
                     }
                     cx.notify();
                 }
-                SettingsViewEvent::BackToConverter => {
-                    this.close_settings(window, cx);
-                }
             },
         );
 
@@ -1015,9 +1318,36 @@ impl ConverterApp {
         })
         .detach();
 
+        let app_entity = cx.entity().clone();
+        let app_weak = app_entity.downgrade();
+        let self_obs = cx.observe(&app_entity, |this, _, _| {
+            this.app_notify_epoch = this.app_notify_epoch.wrapping_add(1);
+        });
+        let sidebar_view = cx.new(|cx| {
+            let obs = cx.observe(&app_entity, |_, _, cx| cx.notify());
+            SidebarPane {
+                app: app_weak.clone(),
+                _app_obs: obs,
+            }
+        });
+        let header_view = cx.new(|cx| {
+            let obs = cx.observe(&app_entity, |_, _, cx| cx.notify());
+            MainHeaderPane {
+                app: app_weak.clone(),
+                _app_obs: obs,
+            }
+        });
+        let media_list_view = cx.new(|_| MediaLinkListView::new(app_weak));
+
         Self {
             focus_handle,
             active_page: ActivePage::Converter,
+            sidebar_open: true,
+            options_expanded: true,
+            window_drag_pending: false,
+            app_notify_epoch: 0,
+            sidebar_view,
+            header_view,
             settings_view,
             loaded: None,
             loaded_production: None,
@@ -1062,8 +1392,9 @@ impl ConverterApp {
             capcut_custom_root: None,
             capcut_search_input,
             media_link_tab: MediaLinkTab::HiRes,
-            media_list_scroll_handle: VirtualListScrollHandle::new(),
+            media_list_view,
             media_link_cache: None,
+            media_counts_cache: std::cell::Cell::new(None),
             media_status_filter: MediaStatusFilter::All,
             media_timeline_filter: MediaTimelineFilter::All,
             media_relink_status: HashMap::new(),
@@ -1077,6 +1408,7 @@ impl ConverterApp {
             media_relink_feedback: None,
             expanded_info: HashSet::new(),
             _base_subscriptions: vec![
+                self_obs,
                 target_sub,
                 settings_sub,
                 seq_search_obs,
@@ -1084,6 +1416,7 @@ impl ConverterApp {
                 media_search_obs,
                 capcut_search_obs,
             ],
+            _appearance_subscription: appearance_sub,
             _premiere_ver_subscription: premiere_ver_sub,
             _production_ver_subscription: production_ver_sub,
             _media_timeline_subscription: media_timeline_sub,
@@ -1103,6 +1436,20 @@ impl ConverterApp {
             report: None,
             cross_plugins: None,
         }
+    }
+
+    fn cycle_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = self.current_settings(cx).appearance.next();
+        if cx.has_global::<AppSettingsGlobal>() {
+            let updated = {
+                let g = cx.global_mut::<AppSettingsGlobal>();
+                g.0.appearance = next;
+                g.0.clone()
+            };
+            Self::persist_settings_coalesced(updated, cx);
+        }
+        theme::apply_appearance(next, window.appearance(), cx);
+        cx.notify();
     }
 
     fn set_toast(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
@@ -1637,6 +1984,43 @@ impl ConverterApp {
         } else {
             Some((None, media.proxy_exists_on_disk))
         }
+    }
+
+    /// Returns cached `((hires_linked, hires_missing, hires_relinked), (proxy_linked, proxy_missing, proxy_relinked))`.
+    fn cached_effective_media_counts(
+        &self,
+        loaded: &LoadedProject,
+    ) -> ((usize, usize, usize), (usize, usize, usize)) {
+        if let Some((proj_ep, verify_ep, verifying, hires, proxy)) = self.media_counts_cache.get()
+            && proj_ep == self.project_epoch
+            && verify_ep == self.media_verify_epoch
+            && verifying == self.media_verifying
+        {
+            return (hires, proxy);
+        }
+        let hires = self.effective_media_counts(loaded);
+        let proxy = self.effective_proxy_counts(loaded);
+        self.media_counts_cache.set(Some((
+            self.project_epoch,
+            self.media_verify_epoch,
+            self.media_verifying,
+            hires,
+            proxy,
+        )));
+        (hires, proxy)
+    }
+
+    fn reset_media_link_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.media_status_filter = MediaStatusFilter::All;
+        self.media_timeline_filter = MediaTimelineFilter::All;
+        self.media_list_view.update(cx, |list, cx| list.scroll_to_top(cx));
+        self.media_timeline_select.update(cx, |s, cx| {
+            s.set_selected_value(&MediaTimelineFilter::All, window, cx);
+        });
+        self.media_search_input.update(cx, |i, cx| {
+            i.set_value("", window, cx);
+        });
+        cx.notify();
     }
 
     /// Returns `(linked_count, missing_count, relinked_verified_count)` across all project HiRes media.
@@ -4022,258 +4406,1095 @@ impl ConverterApp {
         .detach();
     }
 
-    fn render_topbar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let show_hints = self.current_settings(cx).show_shortcut_hints;
-        let in_settings = self.active_page == ActivePage::Settings;
-        let right_pad = if cfg!(target_os = "macos") {
-            px(12.)
+    fn decorate_drag_header(
+        &self,
+        id: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        h_flex()
+            .id(id)
+            .w_full()
+            .h(px(theme::HEADER_HEIGHT))
+            .flex_shrink_0()
+            .items_center()
+            .justify_between()
+            .window_control_area(WindowControlArea::Drag)
+            .when(cfg!(target_os = "macos"), |el| {
+                el.on_double_click(|_, window, _| window.titlebar_double_click())
+            })
+            .when(cfg!(target_os = "linux"), |el| {
+                el.on_double_click(|_, window, _| window.zoom_window())
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, _| {
+                    this.window_drag_pending = !window.default_prevented();
+                }),
+            )
+            .on_mouse_down_out(cx.listener(|this, _, _, _| {
+                this.window_drag_pending = false;
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    this.window_drag_pending = false;
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                if event.pressed_button != Some(MouseButton::Left) {
+                    this.window_drag_pending = false;
+                    return;
+                }
+                if this.window_drag_pending {
+                    this.window_drag_pending = false;
+                    cx.stop_active_drag(window);
+                    window.start_window_move();
+                }
+            }))
+    }
+
+    fn render_window_controls(&self, window: &Window) -> Option<Div> {
+        if cfg!(target_os = "macos") {
+            return None;
+        }
+        let is_windows = cfg!(target_os = "windows");
+        let is_linux = cfg!(target_os = "linux");
+        let max_icon = if window.is_maximized() {
+            IconName::WindowRestore
         } else {
-            px(8.)
+            IconName::WindowMaximize
         };
 
-        TitleBar::new()
-            .h(px(40.))
-            .bg(rgb(theme::SURFACE))
-            .border_color(rgb(theme::BORDER))
-            .when(cfg!(target_os = "macos") && window.is_fullscreen(), |tb| {
-                tb.pl(px(14.))
+        let make_btn = |id: &'static str, icon: IconName, area: WindowControlArea, danger: bool| {
+            div()
+                .id(id)
+                .w(px(36.))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(theme::muted())
+                .hover(move |s| {
+                    if danger {
+                        s.bg(theme::red()).text_color(rgb(0xffffff))
+                    } else {
+                        s.bg(theme::surface_hover()).text_color(theme::text())
+                    }
+                })
+                .when(is_windows, |el| el.window_control_area(area))
+                .when(is_linux, |el| {
+                    el.on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    })
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        match area {
+                            WindowControlArea::Min => window.minimize_window(),
+                            WindowControlArea::Max => window.zoom_window(),
+                            WindowControlArea::Close => window.remove_window(),
+                            _ => {}
+                        }
+                    })
+                })
+                .child(Icon::new(icon).small())
+        };
+
+        Some(
+            h_flex()
+                .h_full()
+                .flex_shrink_0()
+                .items_center()
+                .child(make_btn(
+                    "win-ctrl-min",
+                    IconName::WindowMinimize,
+                    WindowControlArea::Min,
+                    false,
+                ))
+                .child(make_btn(
+                    "win-ctrl-max",
+                    max_icon,
+                    WindowControlArea::Max,
+                    false,
+                ))
+                .child(make_btn(
+                    "win-ctrl-close",
+                    IconName::WindowClose,
+                    WindowControlArea::Close,
+                    true,
+                )),
+        )
+    }
+
+    fn sidebar_nav_row(
+        id: impl Into<ElementId>,
+        icon: IconName,
+        label: impl Into<SharedString>,
+        active: bool,
+        trailing: Option<AnyElement>,
+    ) -> Stateful<Div> {
+        h_flex()
+            .id(id)
+            .w_full()
+            .h(px(32.))
+            .px(px(10.))
+            .gap(px(9.))
+            .items_center()
+            .rounded(px(theme::RADIUS_SM))
+            .cursor_pointer()
+            .when(active, |el| {
+                el.bg(theme::surface_selected()).text_color(theme::text())
+            })
+            .when(!active, |el| {
+                el.text_color(theme::sidebar_text())
+                    .hover(|s| s.bg(theme::surface_hover()).text_color(theme::text()))
             })
             .child(
-                h_flex()
-                    .id("topbar-brand")
-                    .items_center()
-                    .gap(px(8.))
+                Icon::new(icon)
+                    .small()
+                    .text_color(if active { theme::text() } else { theme::muted() }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(13.))
+                    .font_weight(if active {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .child(label.into()),
+            )
+            .when_some(trailing, |row, el| row.child(el))
+    }
+
+    fn render_sidebar_project_content(
+        &self,
+        loaded: &LoadedProject,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let insp = &loaded.inspection;
+        let mono = cx.theme().mono_font_family.clone();
+
+        let seq_query = self
+            .seq_search_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        let visible_seq_indices = visible_sequence_indices(
+            &insp.sequences,
+            &loaded.project.sequences,
+            &seq_query,
+            self.seq_sort_order,
+        );
+        let filtered_seqs: Vec<_> = visible_seq_indices
+            .into_iter()
+            .map(|idx| (idx, &insp.sequences[idx]))
+            .collect();
+
+        let open_seq_set: HashSet<String> =
+            loaded.project.open_sequence_ids().into_iter().collect();
+        let active_seq_id = loaded.project.active_sequence_id().map(str::to_string);
+
+        let sequence_rows = filtered_seqs.into_iter().map(|(idx, seq)| {
+            let sid = seq.id.clone();
+            let is_selected = self.selected_seq_ids.contains(&sid);
+            let format_spec = format_timeline_spec(seq);
+            let scan_word = if seq.interlaced {
+                "interlaced"
+            } else {
+                "progressive"
+            };
+            let mut stats_parts: Vec<String> = vec![
+                format!("V:{} ({})", seq.video_track_count, seq.video_clip_count),
+                format!("A:{} ({})", seq.audio_track_count, seq.audio_clip_count),
+            ];
+            let mut stats_tooltip_parts: Vec<String> = vec![
+                format!(
+                    "{}×{} · {} fps ({scan_word})",
+                    seq.width, seq.height, seq.fps_label
+                ),
+                format!(
+                    "{} video track(s), {} clip(s)",
+                    seq.video_track_count, seq.video_clip_count
+                ),
+                format!(
+                    "{} audio track(s), {} clip(s)",
+                    seq.audio_track_count, seq.audio_clip_count
+                ),
+            ];
+            if let Some(raw_cs) = seq.color_space.as_deref().filter(|s| !s.trim().is_empty()) {
+                stats_tooltip_parts.insert(1, raw_cs.to_string());
+            }
+            if seq.effect_count > 0 {
+                stats_parts.push(format!("{} fx", seq.effect_count));
+                stats_tooltip_parts.push(format!("{} effect(s)", seq.effect_count));
+            }
+            if seq.marker_count > 0 {
+                stats_parts.push(format!("{} mk", seq.marker_count));
+                stats_tooltip_parts.push(format!("{} marker(s)", seq.marker_count));
+            }
+            if seq.transition_count > 0 {
+                stats_parts.push(format!("{} tr", seq.transition_count));
+                stats_tooltip_parts.push(format!("{} transition(s)", seq.transition_count));
+            }
+            if seq.retimed_clip_count > 0 {
+                stats_parts.push(format!("{} spd", seq.retimed_clip_count));
+                stats_tooltip_parts.push(format!("{} retimed clip(s)", seq.retimed_clip_count));
+            }
+            if seq.nested_clip_count > 0 {
+                stats_parts.push(format!("{} nest", seq.nested_clip_count));
+                stats_tooltip_parts.push(format!("{} nested clip(s)", seq.nested_clip_count));
+            }
+            if seq.title_clip_count > 0 {
+                stats_parts.push(format!("{} txt", seq.title_clip_count));
+                stats_tooltip_parts.push(format!("{} title(s)", seq.title_clip_count));
+            }
+            if seq.adjustment_layer_count > 0 {
+                stats_parts.push(format!("{} adj", seq.adjustment_layer_count));
+                stats_tooltip_parts
+                    .push(format!("{} adjustment layer(s)", seq.adjustment_layer_count));
+            }
+            if seq.subtitle_cue_count > 0 {
+                stats_parts.push(format!(
+                    "ST:{} ({})",
+                    seq.subtitle_track_count, seq.subtitle_cue_count
+                ));
+                stats_tooltip_parts.push(format!(
+                    "{} subtitle track(s), {} cue(s)",
+                    seq.subtitle_track_count, seq.subtitle_cue_count
+                ));
+            }
+            let meta_line = format!("{format_spec} · {}", stats_parts.join(" · "));
+            let meta_tooltip = stats_tooltip_parts.join(" · ");
+
+            let kind_badge = match seq.kind {
+                SequenceKind::CompoundClip => {
+                    Some(theme::pill("Compound", PillTone::Cyan).h(px(17.)).px(px(6.)).text_size(px(10.)))
+                }
+                SequenceKind::MulticamClip => {
+                    Some(theme::pill("Multicam", PillTone::Purple).h(px(17.)).px(px(6.)).text_size(px(10.)))
+                }
+                SequenceKind::Timeline => None,
+            };
+            let is_open_in_source = open_seq_set.contains(&sid)
+                || active_seq_id.as_deref() == Some(sid.as_str());
+            let open_badge = is_open_in_source.then(|| {
+                theme::pill("Open", PillTone::Green)
+                    .h(px(17.))
+                    .px(px(6.))
+                    .text_size(px(10.))
+                    .id(("seq-open-badge", idx))
+                    .tooltip(|window, cx| {
+                        Tooltip::new(
+                            "Open in source project — transferred as the active timeline/sequence when converting",
+                        )
+                        .build(window, cx)
+                    })
+            });
+
+            let sid_text = sid.clone();
+            let full_seq_name = seq.name.clone();
+            let duration_tc = seq.duration_tc.clone();
+
+            h_flex()
+                .id(("seq-row", idx))
+                .w_full()
+                .overflow_hidden()
+                .items_start()
+                .gap(px(8.))
+                .px(px(8.))
+                .py(px(6.))
+                .rounded(px(theme::RADIUS_SM))
+                .hover(|s| s.bg(theme::surface_hover()))
+                .child(
+                    div().pt(px(2.)).child(
+                        Checkbox::new(("seq-chk", idx))
+                            .checked(is_selected)
+                            .on_click(cx.listener(move |this, checked: &bool, window, cx| {
+                                if *checked {
+                                    this.selected_seq_ids.insert(sid.clone());
+                                } else {
+                                    this.selected_seq_ids.remove(&sid);
+                                }
+                                this.reanalyze_effects(window, cx);
+                            })),
+                    ),
+                )
+                .child(
+                    v_flex()
+                        .id(("seq-info", idx))
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(2.))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if this.selected_seq_ids.contains(&sid_text) {
+                                this.selected_seq_ids.remove(&sid_text);
+                            } else {
+                                this.selected_seq_ids.insert(sid_text.clone());
+                            }
+                            this.reanalyze_effects(window, cx);
+                        }))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.))
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .child(
+                                            div()
+                                                .id(("seq-name", idx))
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(12.5))
+                                                .font_weight(if is_selected {
+                                                    FontWeight::MEDIUM
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(if is_selected {
+                                                    theme::text()
+                                                } else {
+                                                    theme::muted()
+                                                })
+                                                .tooltip(move |window, cx| {
+                                                    Tooltip::new(full_seq_name.clone())
+                                                        .build(window, cx)
+                                                })
+                                                .child(seq.name.clone()),
+                                        )
+                                        .when_some(open_badge, |row, badge| row.child(badge))
+                                        .when_some(kind_badge, |row, badge| row.child(badge)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_family(mono.clone())
+                                        .text_size(px(10.5))
+                                        .text_color(theme::muted())
+                                        .child(duration_tc),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(("seq-meta", idx))
+                                .w_full()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(mono.clone())
+                                .text_size(px(10.5))
+                                .text_color(theme::muted())
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(meta_tooltip.clone()).build(window, cx)
+                                })
+                                .child(meta_line),
+                        ),
+                )
+        });
+
+        let src_term_plural = sequence_term_plural(loaded.project.source_format);
+        let src_term_plural_lower = src_term_plural.to_ascii_lowercase();
+        let src_term = sequence_term(loaded.project.source_format);
+        let tgt_term = sequence_term(self.target_format);
+        let total_seq_count = insp.sequences.len();
+        let non_empty_count = insp
+            .sequences
+            .iter()
+            .filter(|s| s.duration_frames > 0)
+            .count();
+        let sort_order = self.seq_sort_order;
+        let term_info_open = self.is_info_open("seq_terminology");
+        let term_tooltip = format!(
+            "NLE terminology: {src_term} ({}) → {tgt_term} ({})",
+            loaded.project.source_format.display_name(),
+            self.target_format.display_name(),
+        );
+
+        let project_title = insp
+            .source_path
+            .as_deref()
+            .and_then(|p| Path::new(p).file_name().and_then(|s| s.to_str()))
+            .map(str::to_string)
+            .unwrap_or_else(|| insp.name.clone());
+        let project_path_tip = insp.source_path.clone();
+
+        let auto_flat_target = matches!(
+            self.target_format,
+            NleFormat::OpenTimelineIo | NleFormat::Fcp7Xml | NleFormat::Edl | NleFormat::OpenShot
+        );
+        let limited_edl = self.target_format == NleFormat::Edl;
+        let bins_label = if limited_edl {
+            "Preserve bins (not in EDL)"
+        } else {
+            "Preserve nested project bins"
+        };
+        let unused_label = if limited_edl {
+            "Preserve unused media (not in EDL)"
+        } else {
+            "Preserve unplaced bin media"
+        };
+        let grades_label = if limited_edl {
+            "Translate color grades (not in EDL)"
+        } else {
+            "Translate color grades (Lumetri ↔ Resolve)"
+        };
+        let flatten_label = if auto_flat_target {
+            "Flatten nested & multicam (auto)"
+        } else {
+            "Flatten nested, compound & multicam"
+        };
+
+        v_flex()
+            .w_full()
+            .gap(px(14.))
+            // Compact project identity block (flat on sunken sidebar, no card box)
+            .child(
+                v_flex()
+                    .w_full()
+                    .px(px(8.))
+                    .gap(px(4.))
                     .child(
-                        img(assets::APP_ICON_ASSET)
-                            .w(px(20.))
-                            .h(px(20.))
-                            .rounded(px(5.)),
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .id("sidebar-project-title")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::text())
+                                    .when_some(project_path_tip.clone(), |el, p| {
+                                        el.tooltip(move |window, cx| {
+                                            Tooltip::new(p.clone()).build(window, cx)
+                                        })
+                                    })
+                                    .child(project_title),
+                            )
+                            .child(
+                                Button::new("close-project-btn")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::Close)
+                                    .tooltip("Close project and return to start screen")
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.trigger_close_project(window, cx);
+                                    })),
+                            ),
                     )
                     .child(
                         div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::TEXT))
-                            .child("Aagedal NLE Project Converter"),
+                            .text_size(px(11.5))
+                            .text_color(theme::muted())
+                            .child(format!(
+                                "{} {} · {} bins · {} media",
+                                insp.sequences.len(),
+                                src_term_plural_lower,
+                                insp.bin_count,
+                                insp.media_count
+                            )),
                     ),
             )
+            // Media Linking flat row
+            .when(insp.media_count > 0, |col| {
+                let ((linked_count, missing_count, _), (proxy_linked, proxy_missing, _)) =
+                    self.cached_effective_media_counts(loaded);
+                let dot_color = if missing_count > 0 {
+                    theme::amber()
+                } else {
+                    theme::green()
+                };
+                let summary_str = if insp.proxy_count > 0 {
+                    format!(
+                        "HiRes {linked_count}/{} · Proxy {proxy_linked}/{}",
+                        linked_count + missing_count,
+                        proxy_linked + proxy_missing
+                    )
+                } else if missing_count > 0 {
+                    format!("{missing_count} missing · {linked_count} linked")
+                } else {
+                    format!("{linked_count} linked")
+                };
+                let is_active = self.show_media_link_overlay;
+
+                col.child(
+                    h_flex()
+                        .id("open-media-link")
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .gap(px(9.))
+                        .items_center()
+                        .rounded(px(theme::RADIUS_SM))
+                        .cursor_pointer()
+                        .when(is_active, |el| el.bg(theme::surface_selected()))
+                        .when(!is_active, |el| {
+                            el.hover(|s| s.bg(theme::surface_hover()))
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.media_link_cache = None;
+                            this.show_media_link_overlay = !this.show_media_link_overlay;
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        }))
+                        .child(theme::status_dot(dot_color))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(1.))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::text())
+                                        .child("Media Linking"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(if missing_count > 0 {
+                                            theme::amber_text()
+                                        } else {
+                                            theme::muted()
+                                        })
+                                        .truncate()
+                                        .child(summary_str),
+                                ),
+                        )
+                        .child(Icon::new(IconName::ChevronRight).xsmall().text_color(theme::muted())),
+                )
+            })
+            .when(loaded.otioz_embedded_media_count > 0, |col| {
+                col.child(
+                    div()
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(theme::RADIUS_SM))
+                        .bg(theme::cyan_soft())
+                        .text_size(px(11.))
+                        .text_color(theme::cyan_text())
+                        .child(format!(
+                            "{} embedded .otioz media file(s) will be extracted alongside output.",
+                            loaded.otioz_embedded_media_count
+                        )),
+                )
+            })
+            .child(theme::separator())
+            // Timelines / Sequences section
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap(px(6.))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .px(px(8.))
+                            .items_center()
+                            .justify_between()
+                            .gap(px(4.))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::muted())
+                                            .child(format!(
+                                                "{} ({}/{})",
+                                                src_term_plural.to_uppercase(),
+                                                self.selected_seq_ids.len(),
+                                                total_seq_count
+                                            )),
+                                    )
+                                    .child(
+                                        Button::new("info-seq-terminology")
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(IconName::Info)
+                                            .selected(term_info_open)
+                                            .tooltip(term_tooltip)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_info("seq_terminology", cx);
+                                            })),
+                                    ),
+                            )
+                            .when(total_seq_count > 1, |row| {
+                                row.child(
+                                    Button::new("seq-sort-duration")
+                                        .xsmall()
+                                        .ghost()
+                                        .selected(sort_order != SequenceSortOrder::ProjectOrder)
+                                        .label(sort_order.button_label())
+                                        .tooltip(sort_order.tooltip())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.seq_sort_order = this.seq_sort_order.next();
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
+                    )
+                    .when(term_info_open, |col| {
+                        let callout_text = sequence_pair_callout(
+                            loaded.project.source_format,
+                            self.target_format,
+                        );
+                        col.child(
+                            v_flex()
+                                .w_full()
+                                .px(px(4.))
+                                .gap(px(6.))
+                                .child(self.render_info_callout(callout_text))
+                                .child(
+                                    h_flex().justify_end().child(
+                                        Button::new("open-glossary-from-callout")
+                                            .xsmall()
+                                            .ghost()
+                                            .label("Open NLE Glossary...")
+                                            .on_click(|_, _, cx| {
+                                                open_terminology_window(cx);
+                                            }),
+                                    ),
+                                ),
+                        )
+                    })
+                    .when(total_seq_count > 1, |col| {
+                        col.child(
+                            h_flex()
+                                .w_full()
+                                .px(px(6.))
+                                .items_center()
+                                .gap(px(2.))
+                                .child(
+                                    Button::new("seq-select-all")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("All")
+                                        .tooltip(format!(
+                                            "Select all {total_seq_count} {src_term_plural_lower}"
+                                        ))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.trigger_select_all_sequences(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("seq-select-non-empty")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("Non-Empty")
+                                        .tooltip(format!(
+                                            "Select only {src_term_plural_lower} with duration > 0 ({non_empty_count}/{total_seq_count})"
+                                        ))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.trigger_select_non_empty_sequences(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("seq-select-none")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("None")
+                                        .tooltip(format!(
+                                            "Deselect all {src_term_plural_lower}"
+                                        ))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.trigger_deselect_all_sequences(window, cx);
+                                        })),
+                                ),
+                        )
+                    })
+                    .when(insp.sequences.len() > 5, |col| {
+                        col.child(
+                            div()
+                                .px(px(4.))
+                                .child(Input::new(&self.seq_search_input).small()),
+                        )
+                    })
+                    .child(v_flex().w_full().gap(px(2.)).children(sequence_rows)),
+            )
+            .child(theme::separator())
+            // Collapsible Conversion Options section
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap(px(6.))
+                    .child(
+                        h_flex()
+                            .id("sidebar-options-toggle")
+                            .w_full()
+                            .px(px(8.))
+                            .py(px(4.))
+                            .items_center()
+                            .justify_between()
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::surface_hover()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.options_expanded = !this.options_expanded;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::muted())
+                                    .child("CONVERSION OPTIONS"),
+                            )
+                            .child(
+                                Icon::new(if self.options_expanded {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .xsmall()
+                                .text_color(theme::muted()),
+                            ),
+                    )
+                    .when(self.options_expanded, |col| {
+                        col.child(
+                            v_flex()
+                                .w_full()
+                                .px(px(8.))
+                                .gap(px(8.))
+                                .child(
+                                    Checkbox::new("opt-bins")
+                                        .checked(self.include_bins && !limited_edl)
+                                        .disabled(limited_edl)
+                                        .label(bins_label)
+                                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                            this.include_bins = *checked;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Checkbox::new("opt-unused-media")
+                                        .checked(self.include_unused_media && !limited_edl)
+                                        .disabled(limited_edl)
+                                        .label(unused_label)
+                                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                            this.include_unused_media = *checked;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Checkbox::new("opt-lumetri")
+                                        .checked(self.include_lumetri && !limited_edl)
+                                        .disabled(limited_edl)
+                                        .label(grades_label)
+                                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                            this.include_lumetri = *checked;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Checkbox::new("opt-markers")
+                                        .checked(self.include_markers)
+                                        .label("Preserve timeline markers")
+                                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                            this.include_markers = *checked;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Checkbox::new("opt-colors")
+                                        .checked(self.include_clip_colors)
+                                        .label("Preserve clip label colors")
+                                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                            this.include_clip_colors = *checked;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Checkbox::new("opt-fx-markers")
+                                        .checked(self.inject_fx_markers)
+                                        .label("Inject effect review markers")
+                                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                            this.inject_fx_markers = *checked;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Checkbox::new("opt-flatten-nested")
+                                        .checked(
+                                            self.flatten_nested_and_multicam || auto_flat_target,
+                                        )
+                                        .disabled(auto_flat_target)
+                                        .label(flatten_label)
+                                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                            this.flatten_nested_and_multicam = *checked;
+                                            cx.notify();
+                                        })),
+                                )
+                                .when(loaded.otioz_embedded_media_count > 0, |opts| {
+                                    opts.child(
+                                        Checkbox::new("opt-extract-otioz")
+                                            .checked(self.extract_bundle_media)
+                                            .label(format!(
+                                                "Extract {} embedded .otioz media",
+                                                loaded.otioz_embedded_media_count
+                                            ))
+                                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                                this.extract_bundle_media = *checked;
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
+                                .when(limited_edl, |opts| {
+                                    let selected_timelines = insp
+                                        .sequences
+                                        .iter()
+                                        .filter(|s| {
+                                            self.selected_seq_ids.contains(&s.id)
+                                                && s.kind == SequenceKind::Timeline
+                                        })
+                                        .count();
+                                    let edl_file_count = if selected_timelines > 0 {
+                                        selected_timelines
+                                    } else {
+                                        self.selected_seq_ids.len()
+                                    };
+                                    opts.when(edl_file_count > 1, |opts| {
+                                        opts.child(
+                                            div()
+                                                .w_full()
+                                                .px(px(10.))
+                                                .py(px(7.))
+                                                .rounded(px(theme::RADIUS_SM))
+                                                .bg(theme::cyan_soft())
+                                                .text_size(px(11.))
+                                                .text_color(theme::cyan_text())
+                                                .child(format!(
+                                                    "EDL saves 1 timeline per file ({edl_file_count} .edl files)."
+                                                )),
+                                        )
+                                    })
+                                }),
+                        )
+                    }),
+            )
+    }
+
+    fn render_sidebar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let settings = self.current_settings(cx);
+        let in_settings = self.active_page == ActivePage::Settings;
+        let show_hints = settings.show_shortcut_hints;
+        let left_inset = if cfg!(target_os = "macos") && !window.is_fullscreen() {
+            px(80.)
+        } else {
+            px(12.)
+        };
+
+        let appearance_icon = match settings.appearance {
+            AppAppearance::Light => IconName::Sun,
+            AppAppearance::Dark => IconName::Moon,
+            AppAppearance::System => IconName::Palette,
+        };
+        let appearance_tip = format!(
+            "Appearance: {} (click to cycle System / Light / Dark)",
+            settings.appearance.label()
+        );
+
+        let top_bar = self
+            .decorate_drag_header("sidebar-top-bar", cx)
+            .pl(left_inset)
+            .pr(px(10.))
+            .child(div().flex_1())
             .child(
                 h_flex()
                     .items_center()
-                    .gap(px(6.))
-                    .pr(right_pad)
+                    .gap(px(2.))
                     .when(
                         !in_settings
                             && (self.loaded.is_some() || self.loaded_production.is_some()),
                         |row| {
                             row.child(
-                                Button::new("topbar-open")
-                                    .small()
+                                Button::new("sidebar-quick-open")
+                                    .xsmall()
+                                    .ghost()
                                     .icon(IconName::FolderOpen)
-                                    .label("Open Project...")
+                                    .tooltip("Open another project...")
                                     .disabled(self.busy)
-                                    .when(show_hints, |btn| {
-                                        btn.when_some(
-                                            shortcut_hint_badge(OPEN_PROJECT_KEYSTROKE, false),
-                                            |btn, kbd| btn.child(kbd),
-                                        )
-                                    })
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.on_open_file(window, cx);
                                     })),
                             )
-                            .child(
-                                Button::new("topbar-open-capcut")
-                                    .small()
-                                    .label("CapCut...")
-                                    .tooltip("Auto-detect and open a local CapCut desktop project")
-                                    .disabled(self.busy)
-                                    .selected(self.show_capcut_overlay)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.trigger_open_capcut_overlay(window, cx);
-                                    })),
-                            )
                         },
                     )
-                    .when(in_settings, |row| {
-                        row.child(
-                            Button::new("topbar-back-converter")
-                                .small()
-                                .primary()
-                                .icon(IconName::ArrowLeft)
-                                .label("Back to Converter")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.close_settings(window, cx);
-                                })),
-                        )
-                    })
                     .child(
-                        Button::new("topbar-settings")
-                            .small()
-                            .icon(IconName::Settings)
-                            .label("Settings")
-                            .selected(in_settings)
-                            .when(show_hints && !in_settings, |btn| {
-                                btn.when_some(
-                                    shortcut_hint_badge(SETTINGS_KEYSTROKE, false),
-                                    |btn, kbd| btn.child(kbd),
-                                )
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_settings_in_window(window, cx);
+                        Button::new("sidebar-collapse-btn")
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::PanelLeftClose)
+                            .tooltip("Hide sidebar")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sidebar_open = false;
+                                cx.notify();
                             })),
-                    )
-                    .child(
-                        Button::new("topbar-terminology")
-                            .small()
-                            .label("Glossary")
-                            .tooltip("NLE Terminology Guide (Sequence vs. Timeline vs. Project)")
-                            .on_click(|_, _, cx| {
-                                open_terminology_window(cx);
-                            }),
-                    )
-                    .child(
-                        Button::new("topbar-about")
-                            .small()
-                            .icon(IconName::Info)
-                            .tooltip("About Aagedal NLE Project Converter")
-                            .on_click(|_, _, cx| {
-                                open_about_window(cx);
-                            }),
                     ),
-            )
-    }
-
-    fn toggle_info(&mut self, key: &str, cx: &mut Context<Self>) {
-        if !self.expanded_info.remove(key) {
-            self.expanded_info.insert(key.to_string());
-        }
-        cx.notify();
-    }
-
-    fn is_info_open(&self, key: &str) -> bool {
-        self.expanded_info.contains(key)
-    }
-
-    fn render_info_callout(&self, text: impl Into<SharedString>) -> Div {
-        div()
-            .w_full()
-            .min_w_0()
-            .px(px(12.))
-            .py(px(8.))
-            .rounded(px(8.))
-            .bg(rgb(theme::SURFACE_2))
-            .border_1()
-            .border_color(rgb(theme::BORDER))
-            .text_xs()
-            .text_color(rgb(theme::MUTED))
-            .child(text.into())
-    }
-
-    fn render_banners(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let mut out = Vec::new();
-
-        if self.busy {
-            let label = self
-                .busy_label
-                .clone()
-                .unwrap_or_else(|| "Working...".into());
-            out.push(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap(px(10.))
-                    .px(px(16.))
-                    .py(px(11.))
-                    .rounded(px(10.))
-                    .bg(theme::color_alpha(theme::ACCENT, 0.16))
-                    .border_1()
-                    .border_color(theme::color_alpha(theme::ACCENT, 0.45))
-                    .text_color(rgb(theme::ACCENT_TEXT))
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(
-                        div()
-                            .w(px(8.))
-                            .h(px(8.))
-                            .flex_shrink_0()
-                            .rounded_full()
-                            .bg(rgb(theme::ACCENT_HOVER)),
-                    )
-                    .child(div().flex_1().min_w_0().child(label))
-                    .into_any_element(),
             );
-        }
 
-        if let Some(err) = &self.error_msg {
-            out.push(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.))
-                    .px(px(16.))
-                    .py(px(12.))
-                    .rounded(px(10.))
-                    .bg(theme::color_alpha(theme::RED, 0.16))
-                    .border_1()
-                    .border_color(theme::color_alpha(theme::RED, 0.45))
-                    .text_color(rgb(theme::RED_BANNER_TEXT))
-                    .text_sm()
-                    .child(div().flex_1().min_w_0().child(err.clone()))
-                    .child(
-                        Button::new("dismiss-err")
-                            .small()
-                            .label("Dismiss")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.error_msg = None;
-                                cx.notify();
+        let body: AnyElement = if in_settings {
+            let active_sec = self.settings_view.read(cx).active_section();
+            let nav_rows = SettingsSection::ALL.iter().enumerate().map(
+                |(idx, &(section, title, _, ref icon))| {
+                    Self::sidebar_nav_row(
+                        ("sidebar-settings-sec", idx),
+                        icon.clone(),
+                        title,
+                        active_sec == section,
+                        None,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.settings_view.update(cx, |view, cx| {
+                            view.set_section(section, cx);
+                        });
+                        cx.notify();
+                    }))
+                },
+            );
+            v_flex()
+                .w_full()
+                .gap(px(12.))
+                .child(
+                    Self::sidebar_nav_row(
+                        "sidebar-back-converter",
+                        IconName::ArrowLeft,
+                        "Back to Converter",
+                        false,
+                        None,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_settings(window, cx);
+                    })),
+                )
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .px(px(10.))
+                                .pb(px(4.))
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::muted())
+                                .child("SETTINGS"),
+                        )
+                        .children(nav_rows),
+                )
+                .into_any_element()
+        } else if let Some(loaded) = &self.loaded {
+            self.render_sidebar_project_content(loaded, cx)
+                .into_any_element()
+        } else if let Some(prod) = &self.loaded_production {
+            v_flex()
+                .w_full()
+                .gap(px(14.))
+                .child(
+                    v_flex()
+                        .w_full()
+                        .px(px(8.))
+                        .gap(px(4.))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::text())
+                                        .child(prod.name.clone()),
+                                )
+                                .child(
+                                    Button::new("sidebar-close-prod")
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(IconName::Close)
+                                        .tooltip("Close production")
+                                        .disabled(self.busy)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.trigger_close_project(window, cx);
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(theme::muted())
+                                .child(if prod.is_folder {
+                                    format!(
+                                        "{} · {} .prproj file(s)",
+                                        prod.version_info.release_label, prod.prproj_count
+                                    )
+                                } else {
+                                    format!(
+                                        "{} · .prodset settings",
+                                        prod.version_info.release_label
+                                    )
+                                }),
+                        ),
+                )
+                .child(theme::separator())
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap(px(2.))
+                        .child(
+                            Self::sidebar_nav_row(
+                                "sidebar-prod-open",
+                                IconName::FolderOpen,
+                                "Open Another Project...",
+                                false,
+                                None,
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.on_open_file(window, cx);
                             })),
-                    )
-                    .into_any_element(),
-            );
-        }
-
-        if let Some(msg) = &self.status_toast {
-            out.push(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.))
-                    .px(px(16.))
-                    .py(px(12.))
-                    .rounded(px(10.))
-                    .bg(theme::color_alpha(theme::GREEN, 0.16))
-                    .border_1()
-                    .border_color(theme::color_alpha(theme::GREEN, 0.45))
-                    .text_color(rgb(theme::GREEN_BANNER_TEXT))
-                    .text_sm()
-                    .child(div().flex_1().min_w_0().child(msg.clone()))
-                    .child(
-                        Button::new("dismiss-toast")
-                            .small()
-                            .label("OK")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.status_toast = None;
-                                cx.notify();
+                        )
+                        .child(
+                            Self::sidebar_nav_row(
+                                "sidebar-prod-capcut",
+                                IconName::LayoutDashboard,
+                                "CapCut Projects...",
+                                self.show_capcut_overlay,
+                                None,
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.trigger_open_capcut_overlay(window, cx);
                             })),
-                    )
-                    .into_any_element(),
-            );
-        }
-
-        out
-    }
-
-    fn render_hero(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mono = cx.theme().mono_font_family.clone();
-        let settings = self.current_settings(cx);
-        let recent_projects = settings.recent_projects;
-        let show_hints = settings.show_shortcut_hints;
-
-        let recent_card = (!recent_projects.is_empty()).then(|| {
-            let rows = recent_projects.iter().enumerate().map(|(idx, raw_path)| {
+                        ),
+                )
+                .into_any_element()
+        } else {
+            // Start screen sunken sidebar: Quiet-style app identity, primary actions, and recent files
+            let recent_projects = settings.recent_projects;
+            let recent_rows = recent_projects.iter().enumerate().map(|(idx, raw_path)| {
                 let path_buf = PathBuf::from(raw_path);
                 let file_name = path_buf
                     .file_name()
@@ -4296,108 +5517,811 @@ impl ConverterApp {
                         }
                     });
                 let click_path = path_buf.clone();
+                let tip_path = raw_path.clone();
 
-                h_flex()
-                    .id(("recent-proj", idx))
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.))
-                    .px(px(12.))
-                    .py(px(9.))
-                    .rounded(px(9.))
-                    .bg(rgb(theme::SURFACE_2))
-                    .border_1()
-                    .border_color(rgb(theme::BORDER))
-                    .cursor_pointer()
-                    .hover(|s| {
-                        s.bg(rgb(theme::SURFACE_HOVER))
-                            .border_color(rgb(theme::BORDER_STRONG))
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_project_path(click_path.clone(), window, cx);
-                    }))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(theme::TEXT))
-                                    .child(file_name),
-                            )
-                            .child(
-                                div()
-                                    .font_family(mono.clone())
-                                    .text_xs()
-                                    .text_color(rgb(theme::MUTED))
-                                    .child(raw_path.clone()),
-                            ),
-                    )
-                    .child(theme::pill(fmt_badge, PillTone::Neutral))
+                Self::sidebar_nav_row(
+                    ("recent-proj", idx),
+                    IconName::File,
+                    file_name,
+                    false,
+                    Some(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(10.5))
+                            .text_color(theme::muted())
+                            .child(fmt_badge)
+                            .into_any_element(),
+                    ),
+                )
+                .tooltip(move |window, cx| Tooltip::new(tip_path.clone()).build(window, cx))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_project_path(click_path.clone(), window, cx);
+                }))
             });
 
             v_flex()
                 .w_full()
-                .max_w(px(620.))
-                .bg(rgb(theme::SURFACE))
-                .border_1()
-                .border_color(rgb(theme::BORDER))
-                .rounded(px(14.))
-                .px(px(22.))
-                .py(px(16.))
-                .gap(px(10.))
+                .gap(px(14.))
                 .child(
                     h_flex()
                         .w_full()
+                        .px(px(10.))
+                        .pt(px(2.))
                         .items_center()
-                        .justify_between()
+                        .gap(px(9.))
                         .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(theme::MUTED))
-                                .child("RECENT PROJECTS"),
+                            img(assets::APP_ICON_ASSET)
+                                .w(px(20.))
+                                .h(px(20.))
+                                .rounded(px(5.)),
                         )
                         .child(
-                            Button::new("recent-clear")
-                                .small()
-                                .label("Clear")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.clear_recent_projects(cx);
-                                })),
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text())
+                                .child("Aagedal NLE"),
                         ),
                 )
-                .child(v_flex().w_full().gap(px(6.)).children(rows))
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap(px(2.))
+                        .child(
+                            Self::sidebar_nav_row(
+                                "sidebar-open-file",
+                                IconName::FolderOpen,
+                                "Open Project...",
+                                false,
+                                show_hints
+                                    .then(|| shortcut_hint_badge(OPEN_PROJECT_KEYSTROKE, false))
+                                    .flatten()
+                                    .map(|el| el.into_any_element()),
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.on_open_file(window, cx);
+                            })),
+                        )
+                        .child(
+                            Self::sidebar_nav_row(
+                                "sidebar-open-folder",
+                                IconName::Folder,
+                                "Open Bundle / Production...",
+                                false,
+                                None,
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.on_open_folder(window, cx);
+                            })),
+                        )
+                        .child(
+                            Self::sidebar_nav_row(
+                                "sidebar-open-capcut",
+                                IconName::LayoutDashboard,
+                                "CapCut Projects...",
+                                self.show_capcut_overlay,
+                                show_hints
+                                    .then(|| shortcut_hint_badge(OPEN_CAPCUT_KEYSTROKE, false))
+                                    .flatten()
+                                    .map(|el| el.into_any_element()),
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.trigger_open_capcut_overlay(window, cx);
+                            })),
+                        ),
+                )
+                .when(!recent_projects.is_empty(), |col| {
+                    col.child(
+                        v_flex()
+                            .w_full()
+                            .gap(px(3.))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .px(px(10.))
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::muted())
+                                            .child("RECENT"),
+                                    )
+                                    .child(
+                                        Button::new("recent-clear")
+                                            .xsmall()
+                                            .ghost()
+                                            .label("Clear")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.clear_recent_projects(cx);
+                                            })),
+                                    ),
+                            )
+                            .child(v_flex().w_full().gap(px(1.)).children(recent_rows)),
+                    )
+                })
+                .into_any_element()
+        };
+
+        // Pinned Quiet-style sidebar footer
+        let footer = h_flex()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(10.))
+            .py(px(8.))
+            .border_t_1()
+            .border_color(theme::row_divider())
+            .items_center()
+            .justify_between()
+            .gap(px(4.))
+            .child(
+                div().flex_1().min_w_0().child(
+                    Self::sidebar_nav_row(
+                        "sidebar-footer-settings",
+                        IconName::Settings,
+                        "Settings",
+                        in_settings,
+                        (show_hints && !in_settings)
+                            .then(|| shortcut_hint_badge(SETTINGS_KEYSTROKE, false))
+                            .flatten()
+                            .map(|el| el.into_any_element()),
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_settings_in_window(window, cx);
+                    })),
+                ),
+            )
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(2.))
+                    .child(
+                        Button::new("sidebar-glossary")
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::BookOpen)
+                            .tooltip("NLE Terminology Guide (Sequence vs. Timeline vs. Project)")
+                            .on_click(|_, _, cx| {
+                                open_terminology_window(cx);
+                            }),
+                    )
+                    .child(
+                        Button::new("sidebar-appearance")
+                            .xsmall()
+                            .ghost()
+                            .icon(appearance_icon)
+                            .tooltip(appearance_tip)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.cycle_appearance(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("sidebar-about")
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::Info)
+                            .tooltip("About Aagedal NLE Project Converter")
+                            .on_click(|_, _, cx| {
+                                open_about_window(cx);
+                            }),
+                    ),
+            );
+
+        v_flex()
+            .id("quiet-sidebar")
+            .w(px(theme::SIDEBAR_WIDTH))
+            .h_full()
+            .flex_shrink_0()
+            .bg(theme::sidebar_bg())
+            .child(top_bar)
+            .child(
+                div()
+                    .id("sidebar-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scrollbar()
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .px(px(10.))
+                            .pt(px(4.))
+                            .pb(px(16.))
+                            .child(body),
+                    ),
+            )
+            .child(footer)
+    }
+
+    fn render_main_header(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let show_hints = self.current_settings(cx).show_shortcut_hints;
+        let in_settings = self.active_page == ActivePage::Settings;
+        let media_link_active =
+            self.show_media_link_overlay && !in_settings && self.loaded.is_some();
+        let capcut_active = self.show_capcut_overlay && !in_settings;
+
+        let left_pad = if !self.sidebar_open && cfg!(target_os = "macos") && !window.is_fullscreen()
+        {
+            px(80.)
+        } else {
+            px(18.)
+        };
+
+        let sidebar_expand_btn = (!self.sidebar_open).then(|| {
+            Button::new("header-expand-sidebar")
+                .xsmall()
+                .ghost()
+                .icon(IconName::PanelLeftOpen)
+                .tooltip("Show sidebar")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.sidebar_open = true;
+                    cx.notify();
+                }))
         });
+
+        let (left_content, right_content): (AnyElement, AnyElement) = if in_settings {
+            let section_title = self.settings_view.read(cx).active_section().title();
+            (
+                h_flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .when_some(sidebar_expand_btn, |row, btn| row.child(btn))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(theme::muted())
+                            .child("Settings"),
+                    )
+                    .child(
+                        Icon::new(IconName::ChevronRight)
+                            .xsmall()
+                            .text_color(theme::muted()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::text())
+                            .child(section_title),
+                    )
+                    .into_any_element(),
+                h_flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        Button::new("header-settings-done")
+                            .small()
+                            .ghost()
+                            .icon(IconName::ArrowLeft)
+                            .label("Back to Converter")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.close_settings(window, cx);
+                            })),
+                    )
+                    .into_any_element(),
+            )
+        } else if capcut_active {
+            let total_count = self.capcut_projects.len();
+            let status_pill: AnyElement = if self.capcut_scanning {
+                theme::pill("Scanning...", PillTone::Cyan).into_any_element()
+            } else if total_count == 0 {
+                theme::pill("None Found", PillTone::Amber).into_any_element()
+            } else {
+                theme::pill(
+                    format!(
+                        "{total_count} Local Project{}",
+                        if total_count == 1 { "" } else { "s" }
+                    ),
+                    PillTone::Green,
+                )
+                .into_any_element()
+            };
+            (
+                h_flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .when_some(sidebar_expand_btn, |row, btn| row.child(btn))
+                    .child(
+                        Button::new("capcut-header-back")
+                            .small()
+                            .ghost()
+                            .icon(IconName::ArrowLeft)
+                            .tooltip("Close CapCut browser")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.show_capcut_overlay = false;
+                                window.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text())
+                            .child("CapCut Projects"),
+                    )
+                    .child(status_pill)
+                    .into_any_element(),
+                h_flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        Button::new("capcut-refresh")
+                            .small()
+                            .ghost()
+                            .icon(IconName::RotateCw)
+                            .label("Refresh")
+                            .disabled(self.capcut_scanning)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.scan_capcut_projects(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("capcut-browse")
+                            .small()
+                            .icon(IconName::FolderOpen)
+                            .label("Browse Folder...")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.on_browse_capcut_folder(window, cx);
+                            })),
+                    )
+                    .into_any_element(),
+            )
+        } else if media_link_active {
+            let loaded = self.loaded.as_ref().expect("media link requires loaded project");
+            let insp = &loaded.inspection;
+            let is_proxy = self.media_link_tab.is_proxy();
+            (
+                h_flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .when_some(sidebar_expand_btn, |row, btn| row.child(btn))
+                    .child(
+                        Button::new("media-link-header-back")
+                            .small()
+                            .ghost()
+                            .icon(IconName::ArrowLeft)
+                            .tooltip("Return to project workspace")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.show_media_link_overlay = false;
+                                window.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text())
+                            .child("Media Linking"),
+                    )
+                    .child(
+                        theme::segmented_track()
+                            .child(
+                                theme::segment_item(
+                                    "media-tab-hires",
+                                    format!("HiRes ({})", insp.media_count),
+                                    !is_proxy,
+                                )
+                                .tooltip(|window, cx| {
+                                    Tooltip::new(
+                                        "Relink full-resolution / camera original media paths",
+                                    )
+                                    .build(window, cx)
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if this.media_link_tab != MediaLinkTab::HiRes {
+                                        this.media_link_tab = MediaLinkTab::HiRes;
+                                        this.media_list_view
+                                            .update(cx, |list, cx| list.scroll_to_top(cx));
+                                        cx.notify();
+                                    }
+                                })),
+                            )
+                            .child(
+                                theme::segment_item(
+                                    "media-tab-proxies",
+                                    format!("Proxies ({})", insp.proxy_count),
+                                    is_proxy,
+                                )
+                                .tooltip(|window, cx| {
+                                    Tooltip::new(
+                                        "Relink attached proxy media paths (kept as proxies on export)",
+                                    )
+                                    .build(window, cx)
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if this.media_link_tab != MediaLinkTab::Proxies {
+                                        this.media_link_tab = MediaLinkTab::Proxies;
+                                        this.media_list_view
+                                            .update(cx, |list, cx| list.scroll_to_top(cx));
+                                        cx.notify();
+                                    }
+                                })),
+                            ),
+                    )
+                    .into_any_element(),
+                h_flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .when(self.media_folder_scanning || self.media_verifying, |row| {
+                        row.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::muted())
+                                .child(if self.media_folder_scanning {
+                                    "Searching folder..."
+                                } else {
+                                    "Verifying..."
+                                }),
+                        )
+                    })
+                    .child(
+                        Button::new("media-link-close")
+                            .primary()
+                            .small()
+                            .label("Done")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.show_media_link_overlay = false;
+                                window.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element(),
+            )
+        } else if let Some(loaded) = &self.loaded {
+            let insp = &loaded.inspection;
+            let direct_downgrade = self.is_direct_premiere_downgrade();
+            let convert_label: SharedString = if self.busy {
+                self.busy_label
+                    .clone()
+                    .unwrap_or_else(|| "Converting...".into())
+            } else if direct_downgrade {
+                "Downgrade & Save...".into()
+            } else {
+                "Convert & Save...".into()
+            };
+            let same_format = insp.source_format == self.target_format;
+            let source_badge = if let Some(ver) = &insp.source_version {
+                if ver
+                    .to_ascii_lowercase()
+                    .starts_with(&insp.source_format.short_name().to_ascii_lowercase())
+                {
+                    ver.clone()
+                } else {
+                    format!("{} · {}", insp.source_format.short_name(), ver)
+                }
+            } else {
+                insp.source_format.display_name().to_string()
+            };
+
+            (
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap(px(8.))
+                    .when_some(sidebar_expand_btn, |row, btn| row.child(btn))
+                    .child(
+                        div()
+                            .w(px(190.))
+                            .flex_shrink_0()
+                            .child(Input::new(&self.output_name_input).small()),
+                    )
+                    .child(theme::pill(source_badge, PillTone::Neutral))
+                    .when(same_format && !direct_downgrade, |row| {
+                        row.child(theme::pill("Same Format", PillTone::Amber))
+                    })
+                    .into_any_element(),
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        Icon::new(IconName::ArrowRight)
+                            .xsmall()
+                            .text_color(theme::muted()),
+                    )
+                    .child(
+                        div()
+                            .w(px(205.))
+                            .child(Select::new(&self.target_select).small().disabled(self.busy)),
+                    )
+                    .when(self.target_format == NleFormat::PremierePro, |row| {
+                        row.child(
+                            div().w(px(178.)).child(
+                                Select::new(&self.premiere_version_select)
+                                    .small()
+                                    .disabled(self.busy),
+                            ),
+                        )
+                    })
+                    .child(
+                        Button::new("convert-btn")
+                            .primary()
+                            .small()
+                            .label(convert_label)
+                            .disabled(
+                                self.busy
+                                    || (!direct_downgrade
+                                        && (self.analyzing_effects
+                                            || self.selected_seq_ids.is_empty())),
+                            )
+                            .when(show_hints, |btn| {
+                                btn.when_some(
+                                    shortcut_hint_badge(CONVERT_KEYSTROKE, true),
+                                    |btn, kbd| btn.child(kbd),
+                                )
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.on_convert(window, cx);
+                            })),
+                    )
+                    .into_any_element(),
+            )
+        } else if let Some(prod) = &self.loaded_production {
+            let can_downgrade = self.production_target_version < prod.version_info.project_version
+                && self.production_target_version
+                    >= nle_pipeline::PREMIERE_FIRST_PRODUCTION_VERSION;
+            let btn_label: SharedString = if self.busy {
+                self.busy_label
+                    .clone()
+                    .unwrap_or_else(|| "Downgrading...".into())
+            } else if prod.is_folder {
+                "Downgrade Production...".into()
+            } else {
+                "Downgrade .prodset...".into()
+            };
+            (
+                h_flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .when_some(sidebar_expand_btn, |row, btn| row.child(btn))
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text())
+                            .child(prod.name.clone()),
+                    )
+                    .child(theme::pill(
+                        prod.version_info.release_label.clone(),
+                        PillTone::Neutral,
+                    ))
+                    .into_any_element(),
+                h_flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div().w(px(195.)).child(
+                            Select::new(&self.production_version_select)
+                                .small()
+                                .disabled(self.busy),
+                        ),
+                    )
+                    .child(
+                        Button::new("header-downgrade-prod")
+                            .primary()
+                            .small()
+                            .label(btn_label)
+                            .disabled(self.busy || !can_downgrade)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.on_downgrade_production(window, cx);
+                            })),
+                    )
+                    .into_any_element(),
+            )
+        } else {
+            // Calm, minimal Quiet-style start header
+            (
+                h_flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .when_some(sidebar_expand_btn, |row, btn| row.child(btn))
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::text())
+                            .child("Project Converter"),
+                    )
+                    .into_any_element(),
+                h_flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(
+                        Button::new("header-open-project")
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::FolderOpen)
+                            .tooltip("Open Project...")
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.on_open_file(window, cx);
+                            })),
+                    )
+                    .when(!self.sidebar_open, |row| {
+                        row.child(
+                            Button::new("header-settings")
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::Settings)
+                                .tooltip("Settings")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_settings_in_window(window, cx);
+                                })),
+                        )
+                    })
+                    .into_any_element(),
+            )
+        };
+
+        let win_controls = self.render_window_controls(window);
+        let right_pad = if win_controls.is_some() {
+            px(4.)
+        } else {
+            px(16.)
+        };
+
+        self.decorate_drag_header("main-plane-header", cx)
+            .pl(left_pad)
+            .pr(right_pad)
+            .gap(px(12.))
+            .border_b_1()
+            .border_color(theme::row_divider())
+            .child(left_content)
+            .child(
+                h_flex()
+                    .h_full()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(right_content)
+                    .when_some(win_controls, |row, ctrls| row.child(ctrls)),
+            )
+    }
+
+    fn toggle_info(&mut self, key: &str, cx: &mut Context<Self>) {
+        if !self.expanded_info.remove(key) {
+            self.expanded_info.insert(key.to_string());
+        }
+        cx.notify();
+    }
+
+    fn is_info_open(&self, key: &str) -> bool {
+        self.expanded_info.contains(key)
+    }
+
+    fn render_info_callout(&self, text: impl Into<SharedString>) -> Div {
+        div()
+            .w_full()
+            .min_w_0()
+            .px(px(12.))
+            .py(px(9.))
+            .rounded(px(theme::RADIUS_SM))
+            .bg(theme::surface_subtle())
+            .text_xs()
+            .text_color(theme::muted())
+            .child(text.into())
+    }
+
+    fn render_banners(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut out = Vec::new();
+
+        if self.busy {
+            let label = self
+                .busy_label
+                .clone()
+                .unwrap_or_else(|| "Working...".into());
+            out.push(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(px(10.))
+                    .px(px(14.))
+                    .py(px(10.))
+                    .rounded(px(theme::RADIUS_MD))
+                    .bg(theme::surface_subtle())
+                    .text_color(theme::text())
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(theme::status_dot(theme::accent()))
+                    .child(div().flex_1().min_w_0().child(label))
+                    .into_any_element(),
+            );
+        }
+
+        if let Some(err) = &self.error_msg {
+            out.push(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .px(px(14.))
+                    .py(px(11.))
+                    .rounded(px(theme::RADIUS_MD))
+                    .bg(theme::red_soft())
+                    .text_color(theme::red_banner_text())
+                    .text_sm()
+                    .child(div().flex_1().min_w_0().child(err.clone()))
+                    .child(
+                        Button::new("dismiss-err")
+                            .small()
+                            .ghost()
+                            .label("Dismiss")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.error_msg = None;
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        if let Some(msg) = &self.status_toast {
+            out.push(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .px(px(14.))
+                    .py(px(10.))
+                    .rounded(px(theme::RADIUS_MD))
+                    .bg(theme::green_soft())
+                    .text_color(theme::green_banner_text())
+                    .text_sm()
+                    .child(div().flex_1().min_w_0().child(msg.clone()))
+                    .child(
+                        Button::new("dismiss-toast")
+                            .small()
+                            .ghost()
+                            .label("OK")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.status_toast = None;
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        out
+    }
+
+    fn render_hero(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let show_hints = self.current_settings(cx).show_shortcut_hints;
 
         v_flex()
             .w_full()
             .items_center()
-            .gap(px(18.))
-            .pt(px(56.))
+            .pt(px(88.))
+            .pb(px(40.))
             .child(
                 v_flex()
                     .id("hero-dropzone")
                     .w_full()
-                    .max_w(px(620.))
-                    .bg(rgb(theme::SURFACE))
+                    .max_w(px(540.))
+                    .bg(theme::surface())
                     .border_1()
                     .border_dashed()
-                    .border_color(rgb(theme::BORDER_STRONG))
+                    .border_color(theme::border_strong())
                     .rounded(px(16.))
                     .px(px(40.))
                     .py(px(52.))
                     .items_center()
                     .gap(px(14.))
-                    .hover(|s| s.border_color(theme::color_alpha(theme::ACCENT, 0.7)))
+                    .hover(|s| s.border_color(theme::ring()))
                     .drag_over::<ExternalPaths>(|style, _, _, _| {
                         style
-                            .border_color(rgb(theme::ACCENT_HOVER))
-                            .bg(theme::color_alpha(theme::ACCENT, 0.10))
+                            .border_color(theme::accent())
+                            .bg(theme::accent_soft())
                     })
                     .child(
                         v_flex()
@@ -4414,28 +6338,27 @@ impl ConverterApp {
                                     .w(px(48.))
                                     .h(px(48.))
                                     .rounded(px(12.))
-                                    .bg(rgb(theme::SURFACE_2))
-                                    .border_1()
-                                    .border_color(rgb(theme::BORDER))
+                                    .bg(theme::surface_subtle())
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_color(rgb(theme::MUTED))
+                                    .text_color(theme::muted())
                                     .child(Icon::new(IconName::FolderOpen)),
                             )
                             .child(
                                 div()
-                                    .text_size(px(20.))
+                                    .text_size(px(19.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(theme::TEXT))
+                                    .text_color(theme::text())
                                     .text_center()
                                     .child("Drop a project file or bundle here"),
                             )
                             .child(
                                 div()
-                                    .max_w(px(500.))
+                                    .max_w(px(440.))
                                     .text_xs()
-                                    .text_color(rgb(theme::MUTED))
+                                    .line_height(px(18.))
+                                    .text_color(theme::muted())
                                     .text_center()
                                     .child(
                                         "Premiere Pro (+ Productions) · DaVinci Resolve · Final Cut Pro · Avid · CapCut · Kdenlive · FilmCraft · OpenShot · OTIO · XML · EDL · AAF",
@@ -4468,7 +6391,7 @@ impl ConverterApp {
                             .child(
                                 Button::new("hero-open-capcut")
                                     .icon(IconName::LayoutDashboard)
-                                    .label("Open CapCut Project...")
+                                    .label("CapCut Projects...")
                                     .disabled(self.busy)
                                     .when(show_hints, |btn| {
                                         btn.when_some(
@@ -4482,7 +6405,6 @@ impl ConverterApp {
                             ),
                     ),
             )
-            .when_some(recent_card, |col, card| col.child(card))
     }
 
     fn stat_box(
@@ -4493,25 +6415,24 @@ impl ConverterApp {
     ) -> Div {
         v_flex()
             .flex_1()
-            .min_w(px(96.))
-            .bg(rgb(theme::SURFACE_2))
-            .border_1()
-            .border_color(rgb(theme::BORDER))
-            .rounded(px(8.))
-            .p(px(10.))
+            .min_w(px(88.))
+            .bg(theme::surface_subtle())
+            .rounded(px(theme::RADIUS_SM))
+            .px(px(11.))
+            .py(px(9.))
             .gap(px(2.))
             .child(
                 div()
                     .font_family(mono.clone())
-                    .text_size(px(18.))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(theme::TEXT))
+                    .text_size(px(17.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text())
                     .child(value.into()),
             )
             .child(
                 div()
-                    .text_size(px(11.))
-                    .text_color(rgb(theme::MUTED))
+                    .text_size(px(10.5))
+                    .text_color(theme::muted())
                     .child(label.to_uppercase()),
             )
     }
@@ -4535,29 +6456,16 @@ impl ConverterApp {
         let log_btn_label: SharedString = if show_log {
             "Hide Log".into()
         } else if err_count > 0 && warn_count > 0 {
-            format!("Show Log ({err_count} err, {warn_count} warn)").into()
+            format!("Log ({err_count} err, {warn_count} warn)").into()
         } else if err_count > 0 {
-            format!(
-                "Show Log ({err_count} error{})",
-                if err_count == 1 { "" } else { "s" }
-            )
-            .into()
+            format!("Log ({err_count} err)").into()
         } else if warn_count > 0 {
-            format!(
-                "Show Log ({warn_count} warning{})",
-                if warn_count == 1 { "" } else { "s" }
-            )
-            .into()
+            format!("Log ({warn_count} warn)").into()
         } else {
             "Show Log".into()
         };
 
-        v_flex()
-            .w_full()
-            .bg(rgb(theme::SURFACE))
-            .border_1()
-            .border_color(theme::color_alpha(theme::GREEN, 0.65))
-            .rounded(px(12.))
+        theme::card()
             .overflow_hidden()
             .child(
                 h_flex()
@@ -4568,49 +6476,46 @@ impl ConverterApp {
                     .gap(px(12.))
                     .px(px(18.))
                     .py(px(14.))
-                    .bg(theme::color_alpha(theme::GREEN, 0.12))
-                    .border_b_1()
-                    .border_color(theme::color_alpha(theme::GREEN, 0.24))
+                    .bg(theme::green_soft())
                     .child(
                         h_flex()
                             .flex_1()
                             .min_w_0()
                             .items_center()
-                            .gap(px(12.))
+                            .gap(px(10.))
                             .child(
                                 div()
-                                    .w(px(28.))
-                                    .h(px(28.))
+                                    .w(px(24.))
+                                    .h(px(24.))
                                     .flex_shrink_0()
                                     .rounded_full()
-                                    .bg(theme::color_alpha(theme::GREEN, 0.24))
-                                    .border_1()
-                                    .border_color(theme::color_alpha(theme::GREEN, 0.55))
+                                    .bg(theme::green())
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_color(rgb(theme::GREEN_TEXT))
-                                    .child(Icon::new(IconName::Check).small()),
+                                    .text_color(rgb(0xffffff))
+                                    .child(Icon::new(IconName::Check).xsmall()),
                             )
                             .child(
                                 v_flex()
                                     .flex_1()
                                     .min_w_0()
-                                    .gap(px(2.))
+                                    .gap(px(1.))
                                     .child(
                                         div()
-                                            .text_size(px(17.))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(theme::GREEN_BANNER_TEXT))
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::green_banner_text())
                                             .child("Conversion Complete"),
                                     )
                                     .child(
                                         div()
                                             .w_full()
                                             .min_w_0()
+                                            .truncate()
                                             .font_family(mono.clone())
                                             .text_xs()
-                                            .text_color(rgb(theme::MUTED))
+                                            .text_color(theme::green_text())
                                             .child(rep.output_path.clone()),
                                     ),
                             ),
@@ -4618,12 +6523,13 @@ impl ConverterApp {
                     .child(
                         h_flex()
                             .items_center()
-                            .gap(px(8.))
+                            .gap(px(6.))
                             .flex_shrink_0()
                             .when(!rep.messages.is_empty(), |row| {
                                 row.child(
                                     Button::new("report-toggle-log")
                                         .small()
+                                        .ghost()
                                         .icon(IconName::SquareTerminal)
                                         .selected(show_log)
                                         .label(log_btn_label)
@@ -4642,14 +6548,19 @@ impl ConverterApp {
                                         cx.reveal_path(Path::new(&out_path_reveal));
                                     }),
                             )
-                            .child(Button::new("report-hide").small().label("Hide").on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.report = None;
-                                    this.report_severity_filter = None;
-                                    this.show_report_log = false;
-                                    cx.notify();
-                                }),
-                            )),
+                            .child(
+                                Button::new("report-hide")
+                                    .small()
+                                    .ghost()
+                                    .icon(IconName::Close)
+                                    .tooltip("Dismiss report")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.report = None;
+                                        this.report_severity_filter = None;
+                                        this.show_report_log = false;
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             )
             .child(
@@ -4706,9 +6617,9 @@ impl ConverterApp {
                             .enumerate()
                             .map(|(idx, m)| {
                                 let color = match m.severity {
-                                    Severity::Info => rgb(theme::INFO_LOG),
-                                    Severity::Warning => rgb(theme::AMBER_TEXT),
-                                    Severity::Error => rgb(theme::RED_TEXT),
+                                    Severity::Info => theme::info_log(),
+                                    Severity::Warning => theme::amber_text(),
+                                    Severity::Error => theme::red_text(),
                                 };
                                 let prefix = match (&m.sequence, &m.clip) {
                                     (Some(s), Some(c)) => format!("[{s} · {c}] "),
@@ -4717,9 +6628,10 @@ impl ConverterApp {
                                 };
                                 div()
                                     .id(("log-entry", idx))
-                                    .py(px(3.))
-                                    .border_b_1()
-                                    .border_color(theme::color_alpha(0xffffff, 0.04))
+                                    .py(px(4.))
+                                    .when(idx > 0, |row| {
+                                        row.border_t_1().border_color(theme::row_divider())
+                                    })
                                     .font_family(mono.clone())
                                     .text_xs()
                                     .text_color(color)
@@ -4735,132 +6647,76 @@ impl ConverterApp {
                                     .justify_between()
                                     .flex_wrap()
                                     .gap(px(8.))
-                                    .child(
-                                        h_flex()
-                                            .flex_wrap()
-                                            .gap(px(6.))
-                                            .when(warn_count > 0 || err_count > 0, |row| {
-                                                row.child(
-                                                    div()
-                                                        .id("log-filter-all")
-                                                        .cursor_pointer()
-                                                        .rounded(px(999.))
-                                                        .border_1()
-                                                        .border_color(if sev_filter.is_none() {
-                                                            theme::color_alpha(theme::ACCENT, 1.0)
-                                                        } else {
-                                                            theme::color_alpha(0xffffff, 0.0)
-                                                        })
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.report_severity_filter = None;
-                                                            cx.notify();
-                                                        }))
-                                                        .child(theme::pill(
-                                                            format!("All ({})", rep.messages.len()),
-                                                            PillTone::Neutral,
-                                                        )),
+                                    .child(if warn_count > 0 || err_count > 0 {
+                                        theme::segmented_track()
+                                            .child(
+                                                theme::segment_item(
+                                                    "log-filter-all",
+                                                    format!("All ({})", rep.messages.len()),
+                                                    sev_filter.is_none(),
                                                 )
-                                                .when(warn_count > 0, |row| {
-                                                    row.child(
-                                                        div()
-                                                            .id("log-filter-warn")
-                                                            .cursor_pointer()
-                                                            .rounded(px(999.))
-                                                            .border_1()
-                                                            .border_color(
-                                                                if sev_filter
-                                                                    == Some(Severity::Warning)
-                                                                {
-                                                                    theme::color_alpha(
-                                                                        theme::AMBER,
-                                                                        1.0,
-                                                                    )
-                                                                } else {
-                                                                    theme::color_alpha(
-                                                                        0xffffff, 0.0,
-                                                                    )
-                                                                },
-                                                            )
-                                                            .on_click(cx.listener(
-                                                                |this, _, _, cx| {
-                                                                    this.report_severity_filter =
-                                                                        if this
-                                                                            .report_severity_filter
-                                                                            == Some(
-                                                                                Severity::Warning,
-                                                                            )
-                                                                        {
-                                                                            None
-                                                                        } else {
-                                                                            Some(Severity::Warning)
-                                                                        };
-                                                                    cx.notify();
-                                                                },
-                                                            ))
-                                                            .child(theme::pill(
-                                                                format!("Warnings ({warn_count})"),
-                                                                PillTone::Amber,
-                                                            )),
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.report_severity_filter = None;
+                                                    cx.notify();
+                                                })),
+                                            )
+                                            .when(warn_count > 0, |track| {
+                                                track.child(
+                                                    theme::segment_item(
+                                                        "log-filter-warn",
+                                                        format!("Warnings ({warn_count})"),
+                                                        sev_filter == Some(Severity::Warning),
                                                     )
-                                                })
-                                                .when(err_count > 0, |row| {
-                                                    row.child(
-                                                        div()
-                                                            .id("log-filter-err")
-                                                            .cursor_pointer()
-                                                            .rounded(px(999.))
-                                                            .border_1()
-                                                            .border_color(
-                                                                if sev_filter
-                                                                    == Some(Severity::Error)
-                                                                {
-                                                                    theme::color_alpha(
-                                                                        theme::RED,
-                                                                        1.0,
-                                                                    )
-                                                                } else {
-                                                                    theme::color_alpha(
-                                                                        0xffffff, 0.0,
-                                                                    )
-                                                                },
-                                                            )
-                                                            .on_click(cx.listener(
-                                                                |this, _, _, cx| {
-                                                                    this.report_severity_filter =
-                                                                        if this
-                                                                            .report_severity_filter
-                                                                            == Some(Severity::Error)
-                                                                        {
-                                                                            None
-                                                                        } else {
-                                                                            Some(Severity::Error)
-                                                                        };
-                                                                    cx.notify();
-                                                                },
-                                                            ))
-                                                            .child(theme::pill(
-                                                                format!("Errors ({err_count})"),
-                                                                PillTone::Red,
-                                                            )),
-                                                    )
-                                                })
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.report_severity_filter =
+                                                            if this.report_severity_filter
+                                                                == Some(Severity::Warning)
+                                                            {
+                                                                None
+                                                            } else {
+                                                                Some(Severity::Warning)
+                                                            };
+                                                        cx.notify();
+                                                    })),
+                                                )
                                             })
-                                            .when(warn_count == 0 && err_count == 0, |row| {
-                                                row.child(
-                                                    div()
-                                                        .text_xs()
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(rgb(theme::MUTED))
-                                                        .child(format!(
-                                                            "Conversion Log ({} entries)",
-                                                            rep.messages.len()
-                                                        )),
+                                            .when(err_count > 0, |track| {
+                                                track.child(
+                                                    theme::segment_item(
+                                                        "log-filter-err",
+                                                        format!("Errors ({err_count})"),
+                                                        sev_filter == Some(Severity::Error),
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.report_severity_filter =
+                                                            if this.report_severity_filter
+                                                                == Some(Severity::Error)
+                                                            {
+                                                                None
+                                                            } else {
+                                                                Some(Severity::Error)
+                                                            };
+                                                        cx.notify();
+                                                    })),
                                                 )
-                                            }),
-                                    )
+                                            })
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::muted())
+                                            .child(format!(
+                                                "Conversion Log ({} entries)",
+                                                rep.messages.len()
+                                            ))
+                                            .into_any_element()
+                                    })
                                     .child(
                                         Button::new("report-copy-log")
                                             .small()
+                                            .ghost()
+                                            .icon(IconName::Copy)
                                             .label("Copy Log")
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.trigger_copy_conversion_log(cx);
@@ -4871,16 +6727,14 @@ impl ConverterApp {
                                 div()
                                     .w_full()
                                     .max_h(px(220.))
-                                    .bg(rgb(theme::BG))
-                                    .border_1()
-                                    .border_color(rgb(theme::BORDER))
-                                    .rounded(px(8.))
+                                    .bg(theme::surface_subtle())
+                                    .rounded(px(theme::RADIUS_SM))
                                     .px(px(12.))
-                                    .py(px(10.))
+                                    .py(px(8.))
                                     .child(
                                         v_flex()
                                             .id("report-log-scroll")
-                                            .max_h(px(198.))
+                                            .max_h(px(200.))
                                             .overflow_y_scrollbar()
                                             .children(filtered_entries),
                                     ),
@@ -4889,895 +6743,10 @@ impl ConverterApp {
             )
     }
 
-    fn render_sticky_convert_bar(
-        &self,
-        loaded: &LoadedProject,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let insp = &loaded.inspection;
-        let mono = cx.theme().mono_font_family.clone();
-
-        let direct_downgrade = self.is_direct_premiere_downgrade();
-        let convert_label: SharedString = if self.busy {
-            self.busy_label
-                .clone()
-                .unwrap_or_else(|| "Converting...".into())
-        } else if direct_downgrade {
-            "Downgrade & Save...".into()
-        } else {
-            "Convert & Save...".into()
-        };
-
-        let same_format = insp.source_format == self.target_format;
-        let source_badge = if let Some(ver) = &insp.source_version {
-            if ver
-                .to_ascii_lowercase()
-                .starts_with(&insp.source_format.short_name().to_ascii_lowercase())
-            {
-                ver.clone()
-            } else {
-                format!("{} · {}", insp.source_format.short_name(), ver)
-            }
-        } else {
-            insp.source_format.display_name().to_string()
-        };
-
-        div()
-            .w_full()
-            .bg(rgb(theme::SURFACE))
-            .border_b_1()
-            .border_color(rgb(theme::BORDER))
-            .px(px(22.))
-            .py(px(12.))
-            .child(
-                v_flex()
-                    .w_full()
-                    .max_w(px(1320.))
-                    .mx_auto()
-                    .gap(px(8.))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_start()
-                            .justify_between()
-                            .flex_wrap()
-                            .gap(px(12.))
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w(px(260.))
-                                    .gap(px(6.))
-                                    .child(
-                                        h_flex()
-                                            .items_center()
-                                            .flex_wrap()
-                                            .gap(px(8.))
-                                            .child(
-                                                h_flex()
-                                                    .items_center()
-                                                    .gap(px(8.))
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(rgb(theme::MUTED))
-                                                            .child("Export name:"),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .w(px(220.))
-                                                            .child(
-                                                                Input::new(&self.output_name_input)
-                                                                    .small(),
-                                                            ),
-                                                    ),
-                                            )
-                                            .child(theme::pill(source_badge, PillTone::Purple))
-                                            .when(same_format && !direct_downgrade, |row| {
-                                                row.child(theme::pill(
-                                                    "Same as Source Format",
-                                                    PillTone::Amber,
-                                                ))
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .items_start()
-                                    .flex_wrap()
-                                    .gap(px(8.))
-                                    .child(
-                                        v_flex()
-                                            .gap(px(6.))
-                                            .child(
-                                                h_flex()
-                                                    .items_center()
-                                                    .gap(px(8.))
-                                                    .child(
-                                                        div()
-                                                            .w(px(68.))
-                                                            .text_right()
-                                                            .text_xs()
-                                                            .text_color(rgb(theme::MUTED))
-                                                            .child("Convert to:"),
-                                                    )
-                                                    .child(
-                                                        div().w(px(260.)).child(
-                                                            Select::new(&self.target_select)
-                                                                .disabled(self.busy),
-                                                        ),
-                                                    ),
-                                            )
-                                            .when(self.target_format == NleFormat::PremierePro, |col| {
-                                                col.child(
-                                                    h_flex()
-                                                        .items_center()
-                                                        .gap(px(8.))
-                                                        .child(
-                                                            div()
-                                                                .w(px(68.))
-                                                                .text_right()
-                                                                .text_xs()
-                                                                .text_color(rgb(theme::MUTED))
-                                                                .child("Version:"),
-                                                        )
-                                                        .child(
-                                                            div().w(px(260.)).child(
-                                                                Select::new(
-                                                                    &self.premiere_version_select,
-                                                                )
-                                                                .disabled(self.busy),
-                                                            ),
-                                                        ),
-                                                )
-                                            }),
-                                    )
-                                    .child(
-                                        Button::new("convert-btn")
-                                            .primary()
-                                            .label(convert_label)
-                                            .disabled(
-                                                self.busy
-                                                    || (!direct_downgrade
-                                                        && (self.analyzing_effects
-                                                            || self.selected_seq_ids.is_empty())),
-                                            )
-                                            .when(self.current_settings(cx).show_shortcut_hints, |btn| {
-                                                btn.when_some(
-                                                    shortcut_hint_badge(CONVERT_KEYSTROKE, true),
-                                                    |btn, kbd| btn.child(kbd),
-                                                )
-                                            })
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.on_convert(window, cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("close-project-btn")
-                                            .label("Close")
-                                            .tooltip("Close current project and return to start screen")
-                                            .disabled(self.busy)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.trigger_close_project(window, cx);
-                                            })),
-                                    ),
-                            ),
-                    )
-                    .when_some(insp.source_path.clone(), |col, path| {
-                        col.child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .font_family(mono.clone())
-                                .text_xs()
-                                .text_color(rgb(theme::MUTED))
-                                .child(path),
-                        )
-                    }),
-            )
-    }
-
     fn render_workspace(&self, loaded: &LoadedProject, cx: &mut Context<Self>) -> impl IntoElement {
-        let insp = &loaded.inspection;
         let plan = &loaded.effect_plan;
         let mono = cx.theme().mono_font_family.clone();
 
-        // LEFT COLUMN
-        let seq_query = self
-            .seq_search_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_ascii_lowercase();
-        let visible_seq_indices = visible_sequence_indices(
-            &insp.sequences,
-            &loaded.project.sequences,
-            &seq_query,
-            self.seq_sort_order,
-        );
-        let filtered_seqs: Vec<_> = visible_seq_indices
-            .into_iter()
-            .map(|idx| (idx, &insp.sequences[idx]))
-            .collect();
-
-        let open_seq_set: HashSet<String> =
-            loaded.project.open_sequence_ids().into_iter().collect();
-        let active_seq_id = loaded.project.active_sequence_id().map(str::to_string);
-
-        let sequence_rows = filtered_seqs.into_iter().map(|(idx, seq)| {
-            let sid = seq.id.clone();
-            let is_selected = self.selected_seq_ids.contains(&sid);
-            let format_spec = format_timeline_spec(seq);
-            let scan_word = if seq.interlaced {
-                "interlaced"
-            } else {
-                "progressive"
-            };
-            let format_tooltip = match seq.color_space.as_deref().filter(|s| !s.trim().is_empty()) {
-                Some(raw_cs) => format!(
-                    "{}×{} · {} fps ({scan_word}) · {raw_cs}",
-                    seq.width, seq.height, seq.fps_label
-                ),
-                None => format!(
-                    "{}×{} · {} fps ({scan_word})",
-                    seq.width, seq.height, seq.fps_label
-                ),
-            };
-
-            let mut stats_parts: Vec<String> = vec![
-                format!("V:{} ({})", seq.video_track_count, seq.video_clip_count),
-                format!("A:{} ({})", seq.audio_track_count, seq.audio_clip_count),
-            ];
-            let mut stats_tooltip_parts: Vec<String> = vec![
-                format!(
-                    "{} video track(s), {} clip(s)",
-                    seq.video_track_count, seq.video_clip_count
-                ),
-                format!(
-                    "{} audio track(s), {} clip(s)",
-                    seq.audio_track_count, seq.audio_clip_count
-                ),
-            ];
-            if seq.effect_count > 0 {
-                stats_parts.push(format!("{} fx", seq.effect_count));
-                stats_tooltip_parts.push(format!("{} effect(s)", seq.effect_count));
-            }
-            if seq.marker_count > 0 {
-                stats_parts.push(format!("{} mk", seq.marker_count));
-                stats_tooltip_parts.push(format!("{} marker(s)", seq.marker_count));
-            }
-            if seq.transition_count > 0 {
-                stats_parts.push(format!("{} tr", seq.transition_count));
-                stats_tooltip_parts.push(format!("{} transition(s)", seq.transition_count));
-            }
-            if seq.retimed_clip_count > 0 {
-                stats_parts.push(format!("{} spd", seq.retimed_clip_count));
-                stats_tooltip_parts.push(format!("{} retimed clip(s)", seq.retimed_clip_count));
-            }
-            if seq.nested_clip_count > 0 {
-                stats_parts.push(format!("{} nest", seq.nested_clip_count));
-                stats_tooltip_parts.push(format!("{} nested clip(s)", seq.nested_clip_count));
-            }
-            if seq.title_clip_count > 0 {
-                stats_parts.push(format!("{} txt", seq.title_clip_count));
-                stats_tooltip_parts.push(format!("{} title(s)", seq.title_clip_count));
-            }
-            if seq.adjustment_layer_count > 0 {
-                stats_parts.push(format!("{} adj", seq.adjustment_layer_count));
-                stats_tooltip_parts
-                    .push(format!("{} adjustment layer(s)", seq.adjustment_layer_count));
-            }
-            if seq.subtitle_cue_count > 0 {
-                stats_parts.push(format!(
-                    "ST:{} ({})",
-                    seq.subtitle_track_count, seq.subtitle_cue_count
-                ));
-                stats_tooltip_parts.push(format!(
-                    "{} subtitle track(s), {} cue(s)",
-                    seq.subtitle_track_count, seq.subtitle_cue_count
-                ));
-            }
-            let stats_line = stats_parts.join(" · ");
-            let stats_tooltip = stats_tooltip_parts.join(" · ");
-
-            let kind_badge = match seq.kind {
-                SequenceKind::CompoundClip => {
-                    Some(theme::pill("Compound", PillTone::Cyan).flex_shrink_0())
-                }
-                SequenceKind::MulticamClip => {
-                    Some(theme::pill("Multicam", PillTone::Purple).flex_shrink_0())
-                }
-                SequenceKind::Timeline => None,
-            };
-            let is_open_in_source = open_seq_set.contains(&sid)
-                || active_seq_id.as_deref() == Some(sid.as_str());
-            let open_badge = is_open_in_source.then(|| {
-                theme::pill("Open", PillTone::Green)
-                    .id(("seq-open-badge", idx))
-                    .flex_shrink_0()
-                    .tooltip(|window, cx| {
-                        Tooltip::new(
-                            "Open in source project — transferred as the active timeline/sequence when converting",
-                        )
-                        .build(window, cx)
-                    })
-            });
-
-            let sid_text = sid.clone();
-            let full_seq_name = seq.name.clone();
-            let duration_tc = seq.duration_tc.clone();
-            h_flex()
-                .id(("seq-row", idx))
-                .w_full()
-                .overflow_hidden()
-                .items_start()
-                .gap(px(10.))
-                .px(px(12.))
-                .py(px(8.))
-                .rounded(px(9.))
-                .bg(rgb(theme::SURFACE_2))
-                .border_1()
-                .border_color(rgb(theme::BORDER))
-                .hover(|s| s.border_color(rgb(theme::BORDER_STRONG)))
-                .child(
-                    div().pt(px(2.)).child(
-                        Checkbox::new(("seq-chk", idx))
-                            .checked(is_selected)
-                            .on_click(cx.listener(move |this, checked: &bool, window, cx| {
-                                if *checked {
-                                    this.selected_seq_ids.insert(sid.clone());
-                                } else {
-                                    this.selected_seq_ids.remove(&sid);
-                                }
-                                this.reanalyze_effects(window, cx);
-                            })),
-                    ),
-                )
-                .child(
-                    v_flex()
-                        .id(("seq-info", idx))
-                        .flex_1()
-                        .min_w_0()
-                        .gap(px(3.))
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if this.selected_seq_ids.contains(&sid_text) {
-                                this.selected_seq_ids.remove(&sid_text);
-                            } else {
-                                this.selected_seq_ids.insert(sid_text.clone());
-                            }
-                            this.reanalyze_effects(window, cx);
-                        }))
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .min_w_0()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(8.))
-                                .child(
-                                    h_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .items_center()
-                                        .gap(px(6.))
-                                        .child(
-                                            div()
-                                                .id(("seq-name", idx))
-                                                .flex_1()
-                                                .min_w_0()
-                                                .truncate()
-                                                .text_sm()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(theme::TEXT))
-                                                .tooltip(move |window, cx| {
-                                                    Tooltip::new(full_seq_name.clone())
-                                                        .build(window, cx)
-                                                })
-                                                .child(seq.name.clone()),
-                                        )
-                                        .when_some(open_badge, |row, badge| row.child(badge))
-                                        .when_some(kind_badge, |row, badge| row.child(badge)),
-                                )
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .font_family(mono.clone())
-                                        .text_size(px(11.))
-                                        .text_color(rgb(theme::MUTED))
-                                        .child(duration_tc),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id(("seq-spec", idx))
-                                .w_full()
-                                .min_w_0()
-                                .truncate()
-                                .font_family(mono.clone())
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme::color_alpha(theme::TEXT, 0.86))
-                                .tooltip(move |window, cx| {
-                                    Tooltip::new(format_tooltip.clone()).build(window, cx)
-                                })
-                                .child(format_spec),
-                        )
-                        .child(
-                            div()
-                                .id(("seq-stats", idx))
-                                .w_full()
-                                .min_w_0()
-                                .truncate()
-                                .font_family(mono.clone())
-                                .text_size(px(11.))
-                                .text_color(rgb(theme::MUTED))
-                                .tooltip(move |window, cx| {
-                                    Tooltip::new(stats_tooltip.clone()).build(window, cx)
-                                })
-                                .child(stats_line),
-                        ),
-                )
-        });
-
-        let overview_panel = v_flex()
-            .w_full()
-            .bg(rgb(theme::SURFACE))
-            .border_1()
-            .border_color(rgb(theme::BORDER))
-            .rounded(px(12.))
-            .px(px(18.))
-            .py(px(16.))
-            .gap(px(12.))
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::TEXT))
-                            .child("Project Overview"),
-                    )
-                    .when(insp.media_count > 0, |row| {
-                        let missing_info_open = self.is_info_open("missing_media");
-                        row.child(
-                            Button::new("info-missing-media")
-                                .xsmall()
-                                .ghost()
-                                .icon(IconName::Info)
-                                .selected(missing_info_open)
-                                .tooltip("About media linking & offline conversion")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_info("missing_media", cx);
-                                })),
-                        )
-                    }),
-            )
-            .child(
-                h_flex()
-                    .gap(px(8.))
-                    .child(self.stat_box(
-                        insp.sequences.len().to_string(),
-                        sequence_term_plural(loaded.project.source_format),
-                        &mono,
-                    ))
-                    .child(self.stat_box(insp.bin_count.to_string(), "Bins", &mono))
-                    .child(self.stat_box(insp.media_count.to_string(), "Media", &mono)),
-            )
-            .when(insp.media_count > 0, |panel| {
-                let (linked_count, missing_count, _relinked_verified) =
-                    self.effective_media_counts(loaded);
-                let (proxy_linked, proxy_missing, _proxy_relinked) =
-                    self.effective_proxy_counts(loaded);
-                let missing_info_open = self.is_info_open("missing_media");
-                let status_line = |label: &'static str, missing: usize, linked: usize| {
-                    h_flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .text_size(px(11.5))
-                        .line_height(px(15.))
-                        .whitespace_nowrap()
-                        .child(
-                            div()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(theme::MUTED))
-                                .child(label),
-                        )
-                        .child(
-                            div()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(if missing > 0 {
-                                    rgb(theme::AMBER_TEXT)
-                                } else {
-                                    rgb(theme::MUTED)
-                                })
-                                .child(format!("{missing} missing")),
-                        )
-                        .child(div().text_color(rgb(theme::BORDER_STRONG)).child("|"))
-                        .child(
-                            div()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(if linked > 0 {
-                                    rgb(theme::GREEN_TEXT)
-                                } else {
-                                    rgb(theme::MUTED)
-                                })
-                                .child(format!("{linked} linked")),
-                        )
-                };
-                panel
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.))
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap(px(2.))
-                                    .child(status_line("HighRes:", missing_count, linked_count))
-                                    .when(insp.proxy_count > 0, |col| {
-                                        col.child(status_line("Proxy:", proxy_missing, proxy_linked))
-                                    }),
-                            )
-                            .child(
-                                Button::new("open-media-link")
-                                    .small()
-                                    .icon(IconName::FolderOpen)
-                                    .label("Media Linking...")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.media_link_cache = None;
-                                        this.show_media_link_overlay = true;
-                                        window.focus(&this.focus_handle, cx);
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .when(missing_info_open, |panel| {
-                        panel.child(self.render_info_callout(
-                            "Open Media Linking to search a folder for missing HiRes or Proxy media separately, inspect per-rule match status, filter by timeline, or locate individual files. Offline conversion also works without local media.",
-                        ))
-                    })
-            })
-            .when(loaded.otioz_embedded_media_count > 0, |panel| {
-                panel.child(
-                    div()
-                        .w_full()
-                        .px(px(10.))
-                        .py(px(8.))
-                        .rounded(px(8.))
-                        .bg(theme::color_alpha(theme::CYAN, 0.12))
-                        .border_1()
-                        .border_color(theme::color_alpha(theme::CYAN, 0.35))
-                        .text_xs()
-                        .text_color(rgb(theme::CYAN_TEXT))
-                        .child(format!(
-                            "{} media file(s) are embedded inside this .otioz archive. Keep \"Extract embedded .otioz bundle media\" enabled below to unpack and link them next to the exported project.",
-                            loaded.otioz_embedded_media_count
-                        )),
-                )
-            })
-            .child({
-                let term_info_open = self.is_info_open("seq_terminology");
-                let src_term_plural = sequence_term_plural(loaded.project.source_format);
-                let src_term_plural_lower = src_term_plural.to_ascii_lowercase();
-                let src_term = sequence_term(loaded.project.source_format);
-                let tgt_term = sequence_term(self.target_format);
-                let total_seq_count = insp.sequences.len();
-                let non_empty_count = insp
-                    .sequences
-                    .iter()
-                    .filter(|s| s.duration_frames > 0)
-                    .count();
-                let sort_order = self.seq_sort_order;
-                let term_tooltip = format!(
-                    "NLE terminology: {src_term} ({}) → {tgt_term} ({})",
-                    loaded.project.source_format.display_name(),
-                    self.target_format.display_name(),
-                );
-                v_flex()
-                    .w_full()
-                    .gap(px(8.))
-                    .child(
-                        h_flex()
-                            .pt(px(4.))
-                            .items_center()
-                            .gap(px(4.))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(theme::TEXT))
-                                    .child(format!(
-                                        "{src_term_plural} to Convert ({}/{})",
-                                        self.selected_seq_ids.len(),
-                                        total_seq_count
-                                    )),
-                            )
-                            .child(
-                                Button::new("info-seq-terminology")
-                                    .xsmall()
-                                    .ghost()
-                                    .icon(IconName::Info)
-                                    .selected(term_info_open)
-                                    .tooltip(term_tooltip)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_info("seq_terminology", cx);
-                                    })),
-                            ),
-                    )
-                    .when(term_info_open, |col| {
-                        let callout_text = sequence_pair_callout(
-                            loaded.project.source_format,
-                            self.target_format,
-                        );
-                        col.child(
-                            v_flex()
-                                .w_full()
-                                .gap(px(6.))
-                                .child(self.render_info_callout(callout_text))
-                                .child(
-                                    h_flex().justify_end().child(
-                                        Button::new("open-glossary-from-callout")
-                                            .xsmall()
-                                            .label("Open Full NLE Terminology Guide...")
-                                            .on_click(|_, _, cx| {
-                                                open_terminology_window(cx);
-                                            }),
-                                    ),
-                                ),
-                        )
-                    })
-                    .when(total_seq_count > 1, |col| {
-                        col.child(
-                            h_flex()
-                                .w_full()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(6.))
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap(px(4.))
-                                        .child(
-                                            Button::new("seq-select-all")
-                                                .small()
-                                                .label("All")
-                                                .tooltip(format!(
-                                                    "Select all {total_seq_count} {src_term_plural_lower}"
-                                                ))
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.trigger_select_all_sequences(window, cx);
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("seq-select-non-empty")
-                                                .small()
-                                                .label("Non-Empty")
-                                                .tooltip(format!(
-                                                    "Select only {src_term_plural_lower} with duration > 0 ({non_empty_count}/{total_seq_count})"
-                                                ))
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.trigger_select_non_empty_sequences(
-                                                        window, cx,
-                                                    );
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("seq-select-none")
-                                                .small()
-                                                .label("None")
-                                                .tooltip(format!(
-                                                    "Deselect all {src_term_plural_lower}"
-                                                ))
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.trigger_deselect_all_sequences(
-                                                        window, cx,
-                                                    );
-                                                })),
-                                        ),
-                                )
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap(px(5.))
-                                        .flex_shrink_0()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(rgb(theme::MUTED))
-                                                .child("Sort"),
-                                        )
-                                        .child(
-                                            Button::new("seq-sort-duration")
-                                                .small()
-                                                .selected(
-                                                    sort_order != SequenceSortOrder::ProjectOrder,
-                                                )
-                                                .label(sort_order.button_label())
-                                                .tooltip(sort_order.tooltip())
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.seq_sort_order =
-                                                        this.seq_sort_order.next();
-                                                    cx.notify();
-                                                })),
-                                        ),
-                                ),
-                        )
-                    })
-            })
-            .when(insp.sequences.len() > 5, |panel| {
-                panel.child(Input::new(&self.seq_search_input).small())
-            })
-            .child(v_flex().gap(px(8.)).children(sequence_rows));
-
-        let auto_flat_target = matches!(
-            self.target_format,
-            NleFormat::OpenTimelineIo | NleFormat::Fcp7Xml | NleFormat::Edl | NleFormat::OpenShot
-        );
-        let limited_edl = self.target_format == NleFormat::Edl;
-        let bins_label = if limited_edl {
-            "Preserve nested project bins (not supported in EDL)"
-        } else {
-            "Preserve nested project bins (Media Pool folders)"
-        };
-        let unused_label = if limited_edl {
-            "Preserve unplaced project bin media (not supported in EDL)"
-        } else {
-            "Preserve unplaced project bin media"
-        };
-        let grades_label = if limited_edl {
-            "Translate color grades (not supported in EDL)"
-        } else {
-            "Translate color grades (Lumetri Basic + Color Wheels ↔ Resolve Primaries)"
-        };
-        let flatten_label = if auto_flat_target {
-            "Flatten nested sequences, compound & multicam clips (auto for this target)"
-        } else {
-            "Flatten nested sequences, compound & multicam clips to source media"
-        };
-
-        let options_panel = v_flex()
-            .w_full()
-            .bg(rgb(theme::SURFACE))
-            .border_1()
-            .border_color(rgb(theme::BORDER))
-            .rounded(px(12.))
-            .px(px(18.))
-            .py(px(16.))
-            .gap(px(10.))
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::TEXT))
-                    .child("Conversion Options"),
-            )
-            .child(
-                Checkbox::new("opt-bins")
-                    .checked(self.include_bins && !limited_edl)
-                    .disabled(limited_edl)
-                    .label(bins_label)
-                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                        this.include_bins = *checked;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Checkbox::new("opt-unused-media")
-                    .checked(self.include_unused_media && !limited_edl)
-                    .disabled(limited_edl)
-                    .label(unused_label)
-                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                        this.include_unused_media = *checked;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Checkbox::new("opt-lumetri")
-                    .checked(self.include_lumetri && !limited_edl)
-                    .disabled(limited_edl)
-                    .label(grades_label)
-                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                        this.include_lumetri = *checked;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Checkbox::new("opt-markers")
-                    .checked(self.include_markers)
-                    .label("Preserve sequence timeline markers")
-                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                        this.include_markers = *checked;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Checkbox::new("opt-colors")
-                    .checked(self.include_clip_colors)
-                    .label("Preserve clip label colors across NLEs")
-                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                        this.include_clip_colors = *checked;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Checkbox::new("opt-fx-markers")
-                    .checked(self.inject_fx_markers)
-                    .label("Inject color-coded timeline markers for mapped/unmapped effects")
-                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                        this.inject_fx_markers = *checked;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Checkbox::new("opt-flatten-nested")
-                    .checked(self.flatten_nested_and_multicam || auto_flat_target)
-                    .disabled(auto_flat_target)
-                    .label(flatten_label)
-                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                        this.flatten_nested_and_multicam = *checked;
-                        cx.notify();
-                    })),
-            )
-            .when(loaded.otioz_embedded_media_count > 0, |panel| {
-                panel.child(
-                    Checkbox::new("opt-extract-otioz")
-                        .checked(self.extract_bundle_media)
-                        .label(format!(
-                            "Extract {} embedded .otioz bundle media file(s) alongside output",
-                            loaded.otioz_embedded_media_count
-                        ))
-                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                            this.extract_bundle_media = *checked;
-                            cx.notify();
-                        })),
-                )
-            })
-            .when(limited_edl, |panel| {
-                let selected_timelines = insp
-                    .sequences
-                    .iter()
-                    .filter(|s| {
-                        self.selected_seq_ids.contains(&s.id) && s.kind == SequenceKind::Timeline
-                    })
-                    .count();
-                let edl_file_count = if selected_timelines > 0 {
-                    selected_timelines
-                } else {
-                    self.selected_seq_ids.len()
-                };
-                panel.when(edl_file_count > 1, |panel| {
-                    panel.child(
-                        div()
-                            .w_full()
-                            .px(px(10.))
-                            .py(px(8.))
-                            .rounded(px(8.))
-                            .bg(theme::color_alpha(theme::CYAN, 0.12))
-                            .border_1()
-                            .border_color(theme::color_alpha(theme::CYAN, 0.35))
-                            .text_xs()
-                            .text_color(rgb(theme::CYAN_TEXT))
-                            .child(format!(
-                                "CMX 3600 EDL stores one timeline per file — {edl_file_count} separate .edl files (<name>_<timeline>.edl) will be saved."
-                            )),
-                    )
-                })
-            });
-
-        let left_column = v_flex()
-            .w(px(380.))
-            .flex_shrink_0()
-            .gap(px(16.))
-            .child(overview_panel)
-            .child(options_panel);
-
-        // RIGHT COLUMN: Interactive Effect Mapping Review
         let active_filter = self.effect_filter;
         let effect_query = self
             .effect_search_input
@@ -5804,12 +6773,11 @@ impl ConverterApp {
         let fx_body: AnyElement = if plan.effects.is_empty() {
             div()
                 .w_full()
-                .p(px(24.))
-                .rounded(px(10.))
-                .bg(rgb(theme::SURFACE_2))
+                .px(px(24.))
+                .py(px(32.))
                 .text_center()
                 .text_sm()
-                .text_color(rgb(theme::MUTED))
+                .text_color(theme::muted())
                 .child(
                     "No non-default or app-exclusive effects detected in the selected sequences.",
                 )
@@ -5817,27 +6785,26 @@ impl ConverterApp {
         } else if filtered_effects.is_empty() {
             div()
                 .w_full()
-                .p(px(24.))
-                .rounded(px(10.))
-                .bg(rgb(theme::SURFACE_2))
+                .px(px(24.))
+                .py(px(32.))
                 .text_center()
                 .text_sm()
-                .text_color(rgb(theme::MUTED))
+                .text_color(theme::muted())
                 .child("No effects match the selected filter — click \"All\" above to show every detected effect.")
                 .into_any_element()
         } else {
-            let cards = filtered_effects.iter().enumerate().map(|(idx, fx)| {
-                let (accent_border, badge_tone, badge_txt) = match fx.fidelity {
+            let rows = filtered_effects.iter().enumerate().map(|(idx, fx)| {
+                let (dot_color, badge_tone, badge_txt) = match fx.fidelity {
                     MappingFidelity::AskUserSuggested => (
-                        rgb(theme::AMBER),
+                        theme::amber(),
                         PillTone::Amber,
-                        "Ask User · Equivalent Available",
+                        "Suggested Equivalent",
                     ),
                     MappingFidelity::Unmapped => {
-                        (rgb(theme::RED), PillTone::Red, "Unmapped / Plugin")
+                        (theme::red(), PillTone::Red, "Unmapped / Plugin")
                     }
                     MappingFidelity::NativeAutomatic => {
-                        (rgb(theme::GREEN), PillTone::Green, "Native Auto-Convert")
+                        (theme::green(), PillTone::Green, "Native Auto")
                     }
                 };
 
@@ -5856,7 +6823,7 @@ impl ConverterApp {
                 let select_el = self
                     .effect_selects
                     .get(&fx.key)
-                    .map(|state| Select::new(state).into_any_element());
+                    .map(|state| Select::new(state).small().into_any_element());
                 let has_notes = !fx.notes.trim().is_empty();
                 let fx_note_key = format!("fx_note_{}", fx.key);
                 let fx_note_open = self.is_info_open(&fx_note_key);
@@ -5865,208 +6832,176 @@ impl ConverterApp {
                 v_flex()
                     .id(("fx-card", idx))
                     .w_full()
-                    .bg(rgb(theme::SURFACE_2))
-                    .border_1()
-                    .border_color(rgb(theme::BORDER))
-                    .rounded(px(10.))
-                    .overflow_hidden()
+                    .px(px(18.))
+                    .py(px(14.))
+                    .gap(px(8.))
+                    .when(idx > 0, |row| {
+                        row.border_t_1().border_color(theme::row_divider())
+                    })
                     .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .w_full()
-                            .child(div().w(px(3.)).flex_shrink_0().bg(accent_border))
+                        h_flex()
+                            .items_start()
+                            .justify_between()
+                            .flex_wrap()
+                            .gap(px(10.))
                             .child(
                                 v_flex()
                                     .flex_1()
                                     .min_w_0()
-                                    .px(px(15.))
-                                    .py(px(14.))
-                                    .gap(px(8.))
+                                    .gap(px(2.))
                                     .child(
                                         h_flex()
-                                            .items_start()
-                                            .justify_between()
+                                            .items_center()
                                             .flex_wrap()
-                                            .gap(px(10.))
+                                            .gap(px(7.))
+                                            .child(theme::status_dot(dot_color))
                                             .child(
-                                                v_flex()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .gap(px(2.))
-                                                    .child(
-                                                        h_flex()
-                                                            .items_center()
-                                                            .flex_wrap()
-                                                            .gap(px(6.))
-                                                            .child(
-                                                                div()
-                                                                    .text_sm()
-                                                                    .font_weight(
-                                                                        FontWeight::SEMIBOLD,
-                                                                    )
-                                                                    .text_color(rgb(theme::TEXT))
-                                                                    .child(fx.display_name.clone()),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .text_xs()
-                                                                    .text_color(rgb(theme::MUTED))
-                                                                    .child(format!(
-                                                                        "×{} clips",
-                                                                        fx.clip_count
-                                                                    )),
-                                                            )
-                                                            .when(has_notes, |row| {
-                                                                row.child(
-                                                                    Button::new((
-                                                                        "fx-note-info",
-                                                                        idx,
-                                                                    ))
-                                                                    .xsmall()
-                                                                    .ghost()
-                                                                    .icon(IconName::Info)
-                                                                    .selected(fx_note_open)
-                                                                    .tooltip("Effect details")
-                                                                    .on_click(cx.listener(
-                                                                        move |this, _, _, cx| {
-                                                                            this.toggle_info(
-                                                                                &fx_note_click_key,
-                                                                                cx,
-                                                                            );
-                                                                        },
-                                                                    )),
-                                                                )
-                                                            }),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .font_family(mono.clone())
-                                                            .text_xs()
-                                                            .text_color(rgb(theme::MUTED))
-                                                            .child(match_line),
-                                                    ),
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme::text())
+                                                    .child(fx.display_name.clone()),
                                             )
-                                            .child(theme::pill(badge_txt, badge_tone)),
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme::muted())
+                                                    .child(format!("×{} clips", fx.clip_count)),
+                                            )
+                                            .when(has_notes, |row| {
+                                                row.child(
+                                                    Button::new(("fx-note-info", idx))
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .icon(IconName::Info)
+                                                        .selected(fx_note_open)
+                                                        .tooltip("Effect details")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.toggle_info(
+                                                                    &fx_note_click_key,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                            }),
                                     )
-                                    .when(has_notes && fx_note_open, |card| {
-                                        card.child(
-                                            div()
-                                                .w_full()
-                                                .min_w_0()
-                                                .text_xs()
-                                                .text_color(rgb(theme::MUTED))
-                                                .child(fx.notes.clone()),
-                                        )
-                                    })
-                                    .when_some(select_el, |card, el| {
-                                        let show_save_default =
-                                            fx.fidelity != MappingFidelity::NativeAutomatic;
-                                        let save_fx_key = fx.key.clone();
-                                        let save_fx_name = fx.display_name.clone();
-                                        let save_fx_match = fx.match_name.clone();
-                                        let save_is_tr = fx.category == EffectCategory::Transition;
-                                        let save_src_fmt = loaded.project.source_format;
-                                        let save_tgt_fmt = self.target_format;
-                                        card.child(
-                                            h_flex()
-                                                .w_full()
-                                                .items_center()
-                                                .gap(px(8.))
-                                                .child(div().flex_1().min_w_0().child(el))
-                                                .when(show_save_default, |row| {
-                                                    row.child(
-                                                        Button::new(("fx-save-default", idx))
-                                                            .small()
-                                                            .label("Save Default")
-                                                            .tooltip(
-                                                                "Save this choice as your default mapping in Settings",
-                                                            )
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    let Some(action) = this
-                                                                        .decisions
-                                                                        .get(&save_fx_key)
-                                                                        .cloned()
-                                                                    else {
-                                                                        return;
-                                                                    };
-                                                                    let pat = if save_fx_match
-                                                                        .trim()
-                                                                        .is_empty()
-                                                                    {
-                                                                        save_fx_name.clone()
-                                                                    } else {
-                                                                        save_fx_match.clone()
-                                                                    };
-                                                                    let ts = std::time::SystemTime::now()
-                                                                        .duration_since(
-                                                                            std::time::UNIX_EPOCH,
-                                                                        )
-                                                                        .map(|d| d.as_millis())
-                                                                        .unwrap_or(0);
-                                                                    let action_for_defaults =
-                                                                        action.clone();
-                                                                    let rule = CustomMappingRule {
-                                                                        id: format!(
-                                                                            "rule-{ts}-{}",
-                                                                            save_fx_key.len()
-                                                                        ),
-                                                                        source_nle: save_src_fmt,
-                                                                        target_nle: save_tgt_fmt,
-                                                                        is_transition: save_is_tr,
-                                                                        source_pattern: pat,
-                                                                        action,
-                                                                        note: String::new(),
-                                                                    };
-                                                                    if cx.has_global::<AppSettingsGlobal>() {
-                                                                        let updated = {
-                                                                            let g = cx.global_mut::<AppSettingsGlobal>();
-                                                                            g.0.upsert_custom_mapping_rule(rule);
-                                                                            g.0.clone()
-                                                                        };
-                                                                        Self::persist_settings_coalesced(
-                                                                            updated, cx,
-                                                                        );
-                                                                    }
-                                                                    this.effect_plan_defaults
-                                                                        .insert(
-                                                                            save_fx_key.clone(),
-                                                                            action_for_defaults,
-                                                                        );
-                                                                    this.last_custom_matched
-                                                                        .insert(save_fx_key.clone());
-                                                                    this.set_toast(
-                                                                        format!(
-                                                                            "Saved default mapping for '{}'",
-                                                                            save_fx_name
-                                                                        ),
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            )),
-                                                    )
-                                                }),
-                                        )
-                                    })
-                                    .when_some(sample_line, |card, line| {
-                                        card.child(
-                                            div()
-                                                .font_family(mono.clone())
-                                                .text_xs()
-                                                .text_color(rgb(theme::MUTED))
-                                                .child(line),
-                                        )
-                                    }),
-                            ),
+                                    .child(
+                                        div()
+                                            .pl(px(14.))
+                                            .font_family(mono.clone())
+                                            .text_xs()
+                                            .text_color(theme::muted())
+                                            .child(match_line),
+                                    ),
+                            )
+                            .child(theme::pill(badge_txt, badge_tone)),
                     )
+                    .when(has_notes && fx_note_open, |card| {
+                        card.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .pl(px(14.))
+                                .text_xs()
+                                .text_color(theme::muted())
+                                .child(fx.notes.clone()),
+                        )
+                    })
+                    .when_some(select_el, |card, el| {
+                        let show_save_default =
+                            fx.fidelity != MappingFidelity::NativeAutomatic;
+                        let save_fx_key = fx.key.clone();
+                        let save_fx_name = fx.display_name.clone();
+                        let save_fx_match = fx.match_name.clone();
+                        let save_is_tr = fx.category == EffectCategory::Transition;
+                        let save_src_fmt = loaded.project.source_format;
+                        let save_tgt_fmt = self.target_format;
+                        card.child(
+                            h_flex()
+                                .w_full()
+                                .pl(px(14.))
+                                .items_center()
+                                .gap(px(8.))
+                                .child(div().flex_1().min_w_0().child(el))
+                                .when(show_save_default, |row| {
+                                    row.child(
+                                        Button::new(("fx-save-default", idx))
+                                            .small()
+                                            .ghost()
+                                            .label("Save Default")
+                                            .tooltip(
+                                                "Save this choice as your default mapping in Settings",
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let Some(action) =
+                                                    this.decisions.get(&save_fx_key).cloned()
+                                                else {
+                                                    return;
+                                                };
+                                                let pat = if save_fx_match.trim().is_empty() {
+                                                    save_fx_name.clone()
+                                                } else {
+                                                    save_fx_match.clone()
+                                                };
+                                                let ts = std::time::SystemTime::now()
+                                                    .duration_since(std::time::UNIX_EPOCH)
+                                                    .map(|d| d.as_millis())
+                                                    .unwrap_or(0);
+                                                let action_for_defaults = action.clone();
+                                                let rule = CustomMappingRule {
+                                                    id: format!(
+                                                        "rule-{ts}-{}",
+                                                        save_fx_key.len()
+                                                    ),
+                                                    source_nle: save_src_fmt,
+                                                    target_nle: save_tgt_fmt,
+                                                    is_transition: save_is_tr,
+                                                    source_pattern: pat,
+                                                    action,
+                                                    note: String::new(),
+                                                };
+                                                if cx.has_global::<AppSettingsGlobal>() {
+                                                    let updated = {
+                                                        let g =
+                                                            cx.global_mut::<AppSettingsGlobal>();
+                                                        g.0.upsert_custom_mapping_rule(rule);
+                                                        g.0.clone()
+                                                    };
+                                                    Self::persist_settings_coalesced(updated, cx);
+                                                }
+                                                this.effect_plan_defaults.insert(
+                                                    save_fx_key.clone(),
+                                                    action_for_defaults,
+                                                );
+                                                this.last_custom_matched
+                                                    .insert(save_fx_key.clone());
+                                                this.set_toast(
+                                                    format!(
+                                                        "Saved default mapping for '{}'",
+                                                        save_fx_name
+                                                    ),
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                }),
+                        )
+                    })
+                    .when_some(sample_line, |card, line| {
+                        card.child(
+                            div()
+                                .pl(px(14.))
+                                .font_family(mono.clone())
+                                .text_size(px(11.))
+                                .text_color(theme::muted())
+                                .child(line),
+                        )
+                    })
             });
 
-            v_flex()
-                .w_full()
-                .gap(px(10.))
-                .children(cards)
-                .into_any_element()
+            v_flex().w_full().children(rows).into_any_element()
         };
 
         let installed_plugin_summary = self
@@ -6091,21 +7026,16 @@ impl ConverterApp {
             });
         let fx_info_open = self.is_info_open("fx_mapping_help");
 
-        let right_column = v_flex()
-            .flex_1()
-            .min_w_0()
-            .bg(rgb(theme::SURFACE))
-            .border_1()
-            .border_color(rgb(theme::BORDER))
-            .rounded(px(12.))
-            .px(px(18.))
-            .py(px(16.))
-            .gap(px(14.))
+        let effects_section = v_flex()
+            .w_full()
+            .gap(px(12.))
             .child(
                 h_flex()
+                    .w_full()
                     .items_center()
                     .justify_between()
-                    .gap(px(12.))
+                    .flex_wrap()
+                    .gap(px(10.))
                     .child(
                         h_flex()
                             .flex_1()
@@ -6115,9 +7045,9 @@ impl ConverterApp {
                             .gap(px(6.))
                             .child(
                                 div()
-                                    .text_sm()
+                                    .text_size(px(16.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(theme::TEXT))
+                                    .text_color(theme::text())
                                     .child("Effect Translation & Mapping"),
                             )
                             .child(
@@ -6152,11 +7082,12 @@ impl ConverterApp {
                     )
                     .child(
                         h_flex()
-                            .gap(px(8.))
+                            .gap(px(4.))
                             .flex_shrink_0()
                             .child(
                                 Button::new("open-default-mappings")
                                     .small()
+                                    .ghost()
                                     .label("Default Mappings...")
                                     .tooltip("Configure default effect and transition mappings in Settings")
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -6170,6 +7101,7 @@ impl ConverterApp {
                             .child(
                                 Button::new("load-preset")
                                     .small()
+                                    .ghost()
                                     .label("Load Preset")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.on_load_preset(window, cx);
@@ -6178,6 +7110,7 @@ impl ConverterApp {
                             .child(
                                 Button::new("save-preset")
                                     .small()
+                                    .ghost()
                                     .label("Save Preset")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.on_save_preset(window, cx);
@@ -6200,120 +7133,81 @@ impl ConverterApp {
             })
             .child(
                 h_flex()
+                    .w_full()
                     .items_center()
                     .justify_between()
                     .flex_wrap()
                     .gap(px(8.))
                     .child(
-                        h_flex()
-                            .flex_wrap()
-                            .gap(px(6.))
+                        theme::segmented_track()
                             .child(
-                                div()
-                                    .id("fx-filter-all")
-                                    .cursor_pointer()
-                                    .rounded(px(999.))
-                                    .border_1()
-                                    .border_color(if active_filter == EffectFilter::All {
-                                        theme::color_alpha(theme::ACCENT, 1.0)
-                                    } else {
-                                        theme::color_alpha(0xffffff, 0.0)
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.effect_filter = EffectFilter::All;
-                                        cx.notify();
-                                    }))
-                                    .child(theme::pill(
-                                        format!("All ({})", plan.effects.len()),
-                                        PillTone::Neutral,
-                                    )),
+                                theme::segment_item(
+                                    "fx-filter-all",
+                                    format!("All ({})", plan.effects.len()),
+                                    active_filter == EffectFilter::All,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.effect_filter = EffectFilter::All;
+                                    cx.notify();
+                                })),
                             )
                             .child(
-                                div()
-                                    .id("fx-filter-review")
-                                    .cursor_pointer()
-                                    .rounded(px(999.))
-                                    .border_1()
-                                    .border_color(if active_filter == EffectFilter::NeedsReview {
-                                        theme::color_alpha(theme::AMBER, 1.0)
-                                    } else {
-                                        theme::color_alpha(0xffffff, 0.0)
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.effect_filter =
-                                            if this.effect_filter == EffectFilter::NeedsReview {
-                                                EffectFilter::All
-                                            } else {
-                                                EffectFilter::NeedsReview
-                                            };
-                                        cx.notify();
-                                    }))
-                                    .child(theme::pill(
-                                        format!(
-                                            "{} Ask User / Suggested",
-                                            plan.needs_user_review_count
-                                        ),
-                                        PillTone::Amber,
-                                    )),
+                                theme::segment_item(
+                                    "fx-filter-review",
+                                    format!("Suggested ({})", plan.needs_user_review_count),
+                                    active_filter == EffectFilter::NeedsReview,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.effect_filter =
+                                        if this.effect_filter == EffectFilter::NeedsReview {
+                                            EffectFilter::All
+                                        } else {
+                                            EffectFilter::NeedsReview
+                                        };
+                                    cx.notify();
+                                })),
                             )
                             .child(
-                                div()
-                                    .id("fx-filter-unmapped")
-                                    .cursor_pointer()
-                                    .rounded(px(999.))
-                                    .border_1()
-                                    .border_color(if active_filter == EffectFilter::Unmapped {
-                                        theme::color_alpha(theme::RED, 1.0)
-                                    } else {
-                                        theme::color_alpha(0xffffff, 0.0)
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.effect_filter =
-                                            if this.effect_filter == EffectFilter::Unmapped {
-                                                EffectFilter::All
-                                            } else {
-                                                EffectFilter::Unmapped
-                                            };
-                                        cx.notify();
-                                    }))
-                                    .child(theme::pill(
-                                        format!("{} Unmapped / 3rd Party", plan.unmapped_count),
-                                        PillTone::Red,
-                                    )),
+                                theme::segment_item(
+                                    "fx-filter-unmapped",
+                                    format!("Unmapped ({})", plan.unmapped_count),
+                                    active_filter == EffectFilter::Unmapped,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.effect_filter =
+                                        if this.effect_filter == EffectFilter::Unmapped {
+                                            EffectFilter::All
+                                        } else {
+                                            EffectFilter::Unmapped
+                                        };
+                                    cx.notify();
+                                })),
                             )
                             .child(
-                                div()
-                                    .id("fx-filter-native")
-                                    .cursor_pointer()
-                                    .rounded(px(999.))
-                                    .border_1()
-                                    .border_color(if active_filter == EffectFilter::Native {
-                                        theme::color_alpha(theme::GREEN, 1.0)
-                                    } else {
-                                        theme::color_alpha(0xffffff, 0.0)
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.effect_filter =
-                                            if this.effect_filter == EffectFilter::Native {
-                                                EffectFilter::All
-                                            } else {
-                                                EffectFilter::Native
-                                            };
-                                        cx.notify();
-                                    }))
-                                    .child(theme::pill(
-                                        format!("{} Native Auto-Convert", plan.native_auto_count),
-                                        PillTone::Green,
-                                    )),
+                                theme::segment_item(
+                                    "fx-filter-native",
+                                    format!("Native ({})", plan.native_auto_count),
+                                    active_filter == EffectFilter::Native,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.effect_filter =
+                                        if this.effect_filter == EffectFilter::Native {
+                                            EffectFilter::All
+                                        } else {
+                                            EffectFilter::Native
+                                        };
+                                    cx.notify();
+                                })),
                             ),
                     )
                     .when(!plan.effects.is_empty(), |row| {
                         row.child(
                             h_flex()
-                                .gap(px(6.))
+                                .gap(px(4.))
                                 .child(
                                     Button::new("fx-bulk-recommended")
                                         .small()
+                                        .ghost()
                                         .label("Recommended")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.apply_bulk_effect_action(
@@ -6326,6 +7220,7 @@ impl ConverterApp {
                                 .child(
                                     Button::new("fx-bulk-markers")
                                         .small()
+                                        .ghost()
                                         .label("All → Markers")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.apply_bulk_effect_action(
@@ -6338,6 +7233,7 @@ impl ConverterApp {
                                 .child(
                                     Button::new("fx-bulk-skip")
                                         .small()
+                                        .ghost()
                                         .label("Skip All")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.apply_bulk_effect_action(
@@ -6353,55 +7249,39 @@ impl ConverterApp {
             .when(plan.effects.len() > 5, |col| {
                 col.child(Input::new(&self.effect_search_input).small())
             })
-            .child(fx_body);
+            .child(theme::card().overflow_hidden().child(fx_body));
 
         v_flex()
             .w_full()
-            .gap(px(18.))
+            .max_w(px(920.))
+            .mx_auto()
+            .gap(px(20.))
             .when_some(self.report.as_ref(), |el, rep| {
                 el.child(self.render_report_panel(rep, cx))
             })
             .when_some(self.render_downgrade_preview_card(cx), |el, card| {
                 el.child(card)
             })
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_start()
-                    .gap(px(18.))
-                    .child(left_column)
-                    .child(right_column),
-            )
+            .child(effects_section)
     }
 
     fn render_downgrade_preview_card(&self, cx: &mut Context<Self>) -> Option<Div> {
         let mono = cx.theme().mono_font_family.clone();
         if self.downgrade_preview_loading && self.downgrade_preview.is_none() {
             return Some(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap(px(10.))
-                    .bg(rgb(theme::SURFACE))
-                    .border_1()
-                    .border_color(rgb(theme::BORDER))
-                    .rounded(px(12.))
+                theme::card()
                     .px(px(18.))
                     .py(px(12.))
-                    .text_xs()
-                    .text_color(rgb(theme::MUTED))
-                    .child("Scanning project for Premiere Pro version compatibility..."),
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::muted())
+                            .child("Scanning project for Premiere Pro version compatibility..."),
+                    ),
             );
         }
 
         let preview = self.downgrade_preview.as_ref()?;
-        let border_color = if preview.loss_count > 0 {
-            theme::color_alpha(theme::RED, 0.45)
-        } else if preview.partial_count > 0 {
-            theme::color_alpha(theme::AMBER, 0.45)
-        } else {
-            theme::color_alpha(theme::GREEN, 0.40)
-        };
 
         let header_title = if preview.kind == "ir_export" {
             format!("Premiere Compatibility · → {}", preview.target_release)
@@ -6452,13 +7332,11 @@ impl ConverterApp {
                 v_flex()
                     .id(("dg-preview-item", idx))
                     .w_full()
-                    .bg(rgb(theme::SURFACE_2))
-                    .border_1()
-                    .border_color(rgb(theme::BORDER))
-                    .rounded(px(8.))
-                    .px(px(12.))
-                    .py(px(8.))
+                    .px(px(18.))
+                    .py(px(10.))
                     .gap(px(6.))
+                    .border_t_1()
+                    .border_color(theme::row_divider())
                     .child(
                         h_flex()
                             .w_full()
@@ -6478,7 +7356,7 @@ impl ConverterApp {
                                         div()
                                             .text_sm()
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(theme::TEXT))
+                                            .text_color(theme::text())
                                             .child(title_with_count),
                                     )
                                     .when_some(examples_inline, |row, ex| {
@@ -6487,7 +7365,7 @@ impl ConverterApp {
                                                 .min_w_0()
                                                 .font_family(mono.clone())
                                                 .text_xs()
-                                                .text_color(rgb(theme::MUTED))
+                                                .text_color(theme::muted())
                                                 .child(ex),
                                         )
                                     }),
@@ -6520,7 +7398,7 @@ impl ConverterApp {
                                 .w_full()
                                 .min_w_0()
                                 .text_xs()
-                                .text_color(rgb(theme::MUTED))
+                                .text_color(theme::muted())
                                 .child(item.detail.clone()),
                         )
                     })
@@ -6533,90 +7411,90 @@ impl ConverterApp {
             .then_some("Updating...");
 
         Some(
-            v_flex()
-                .w_full()
-                .bg(rgb(theme::SURFACE))
-                .border_1()
-                .border_color(border_color)
-                .rounded(px(12.))
-                .px(px(18.))
-                .py(px(14.))
-                .gap(px(10.))
+            theme::card()
+                .overflow_hidden()
                 .child(
-                    h_flex()
+                    v_flex()
                         .w_full()
-                        .items_center()
-                        .justify_between()
-                        .flex_wrap()
-                        .gap(px(8.))
+                        .px(px(18.))
+                        .py(px(14.))
+                        .gap(px(10.))
                         .child(
                             h_flex()
+                                .w_full()
                                 .items_center()
+                                .justify_between()
                                 .flex_wrap()
-                                .gap(px(6.))
+                                .gap(px(8.))
                                 .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(theme::TEXT))
-                                        .child(header_title),
+                                    h_flex()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::text())
+                                                .child(header_title),
+                                        )
+                                        .child(
+                                            Button::new("info-downgrade-preview")
+                                                .xsmall()
+                                                .ghost()
+                                                .icon(IconName::Info)
+                                                .selected(card_info_open)
+                                                .tooltip("About lossless Premiere Pro downgrading")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.toggle_info("downgrade_preview_help", cx);
+                                                })),
+                                        )
+                                        .when_some(scanning_note, |row, note| {
+                                            row.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme::muted())
+                                                    .child(note),
+                                            )
+                                        }),
                                 )
                                 .child(
-                                    Button::new("info-downgrade-preview")
-                                        .xsmall()
-                                        .ghost()
-                                        .icon(IconName::Info)
-                                        .selected(card_info_open)
-                                        .tooltip("About lossless Premiere Pro downgrading")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.toggle_info("downgrade_preview_help", cx);
-                                        })),
-                                )
-                                .when_some(scanning_note, |row, note| {
-                                    row.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(theme::MUTED))
-                                            .child(note),
-                                    )
-                                }),
+                                    h_flex()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .gap(px(6.))
+                                        .when(preview.loss_count > 0, |row| {
+                                            row.child(theme::pill(
+                                                format!("{} May Be Lost", preview.loss_count),
+                                                PillTone::Red,
+                                            ))
+                                        })
+                                        .when(preview.partial_count > 0, |row| {
+                                            row.child(theme::pill(
+                                                format!("{} Partial", preview.partial_count),
+                                                PillTone::Amber,
+                                            ))
+                                        })
+                                        .when(preview.auto_handled_count > 0, |row| {
+                                            row.child(theme::pill(
+                                                format!("{} Auto-Handled", preview.auto_handled_count),
+                                                PillTone::Green,
+                                            ))
+                                        })
+                                        .when(no_issues, |row| {
+                                            row.child(theme::pill(
+                                                "No Known Feature Loss",
+                                                PillTone::Green,
+                                            ))
+                                        }),
+                                ),
                         )
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .flex_wrap()
-                                .gap(px(6.))
-                                .when(preview.loss_count > 0, |row| {
-                                    row.child(theme::pill(
-                                        format!("{} May Be Lost", preview.loss_count),
-                                        PillTone::Red,
-                                    ))
-                                })
-                                .when(preview.partial_count > 0, |row| {
-                                    row.child(theme::pill(
-                                        format!("{} Partial", preview.partial_count),
-                                        PillTone::Amber,
-                                    ))
-                                })
-                                .when(preview.auto_handled_count > 0, |row| {
-                                    row.child(theme::pill(
-                                        format!("{} Auto-Handled", preview.auto_handled_count),
-                                        PillTone::Green,
-                                    ))
-                                })
-                                .when(no_issues, |row| {
-                                    row.child(theme::pill(
-                                        "No Known Feature Loss",
-                                        PillTone::Green,
-                                    ))
-                                }),
-                        ),
+                        .when(card_info_open, |card| {
+                            card.child(self.render_info_callout(card_info_text))
+                        }),
                 )
-                .when(card_info_open, |card| {
-                    card.child(self.render_info_callout(card_info_text))
-                })
                 .when(!preview.items.is_empty(), |card| {
-                    card.child(v_flex().w_full().gap(px(6.)).children(rows))
+                    card.child(v_flex().w_full().children(rows))
                 }),
         )
     }
@@ -6641,21 +7519,16 @@ impl ConverterApp {
 
         v_flex()
             .w_full()
-            .max_w(px(760.))
+            .max_w(px(780.))
             .mx_auto()
             .gap(px(18.))
             .when_some(self.report.as_ref(), |el, rep| {
                 el.child(self.render_report_panel(rep, cx))
             })
             .child(
-                v_flex()
-                    .w_full()
-                    .bg(rgb(theme::SURFACE))
-                    .border_1()
-                    .border_color(rgb(theme::BORDER))
-                    .rounded(px(14.))
-                    .px(px(24.))
-                    .py(px(22.))
+                theme::card()
+                    .px(px(22.))
+                    .py(px(20.))
                     .gap(px(16.))
                     .child(
                         h_flex()
@@ -6668,7 +7541,7 @@ impl ConverterApp {
                                 v_flex()
                                     .flex_1()
                                     .min_w_0()
-                                    .gap(px(6.))
+                                    .gap(px(4.))
                                     .child(
                                         h_flex()
                                             .items_center()
@@ -6676,9 +7549,9 @@ impl ConverterApp {
                                             .gap(px(8.))
                                             .child(
                                                 div()
-                                                    .text_size(px(18.))
+                                                    .text_size(px(17.))
                                                     .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(rgb(theme::TEXT))
+                                                    .text_color(theme::text())
                                                     .child(prod.name.clone()),
                                             )
                                             .child(theme::pill(
@@ -6687,7 +7560,7 @@ impl ConverterApp {
                                                 } else {
                                                     "Production Settings (.prodset)"
                                                 },
-                                                PillTone::Purple,
+                                                PillTone::Neutral,
                                             ))
                                             .child(theme::pill(
                                                 prod.version_info.release_label.clone(),
@@ -6709,17 +7582,9 @@ impl ConverterApp {
                                         div()
                                             .font_family(mono.clone())
                                             .text_xs()
-                                            .text_color(rgb(theme::MUTED))
+                                            .text_color(theme::muted())
                                             .child(prod.source_path.to_string_lossy().into_owned()),
                                     ),
-                            )
-                            .child(
-                                Button::new("close-production-btn")
-                                    .label("Close")
-                                    .disabled(self.busy)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.trigger_close_project(window, cx);
-                                    })),
                             ),
                     )
                     .when(self.is_info_open("production_help"), |card| {
@@ -6753,6 +7618,7 @@ impl ConverterApp {
                                 )),
                         )
                     })
+                    .child(theme::separator())
                     .child(
                         h_flex()
                             .w_full()
@@ -6760,7 +7626,6 @@ impl ConverterApp {
                             .justify_between()
                             .flex_wrap()
                             .gap(px(12.))
-                            .pt(px(4.))
                             .child(
                                 h_flex()
                                     .items_center()
@@ -6769,12 +7634,13 @@ impl ConverterApp {
                                         div()
                                             .text_sm()
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(theme::TEXT))
-                                            .child("Target Premiere Pro Version:"),
+                                            .text_color(theme::text())
+                                            .child("Target Premiere Pro Version"),
                                     )
                                     .child(
                                         div().w(px(210.)).child(
                                             Select::new(&self.production_version_select)
+                                                .small()
                                                 .disabled(self.busy),
                                         ),
                                     ),
@@ -6782,6 +7648,7 @@ impl ConverterApp {
                             .child(
                                 Button::new("downgrade-production-btn")
                                     .primary()
+                                    .small()
                                     .label(btn_label)
                                     .disabled(self.busy || !can_downgrade)
                                     .when(self.current_settings(cx).show_shortcut_hints, |btn| {
@@ -6799,7 +7666,7 @@ impl ConverterApp {
                         card.child(
                             div()
                                 .text_xs()
-                                .text_color(rgb(theme::AMBER_TEXT))
+                                .text_color(theme::amber_text())
                                 .child(format!(
                                     "Choose a target release older than {} (Premiere Pro 2020.1 / v38 is the oldest release that supports Productions).",
                                     prod.version_info.release_label
@@ -6812,7 +7679,13 @@ impl ConverterApp {
             })
     }
 
-    fn ensure_media_link_cache(&mut self, cx: &App) {
+    fn ensure_media_link_cache(&mut self, cx: &mut Context<Self>) {
+        if let Some(cache) = self.media_link_cache.as_ref()
+            && cache.checked_app_epoch == self.app_notify_epoch
+            && self.loaded.is_some()
+        {
+            return;
+        }
         let Some(loaded) = self.loaded.as_ref() else {
             self.media_link_cache = None;
             return;
@@ -6850,19 +7723,20 @@ impl ConverterApp {
             search_query,
             rules: rules_key,
         };
-        if self
-            .media_link_cache
-            .as_ref()
-            .is_some_and(|cache| cache.key == key)
+        if let Some(cache) = self.media_link_cache.as_mut()
+            && cache.key == key
         {
+            cache.checked_app_epoch = self.app_notify_epoch;
             return;
         }
 
         let insp = &loaded.inspection;
+        let ((hires_linked, hires_missing, hires_relinked), (proxy_linked, proxy_missing, proxy_relinked)) =
+            self.cached_effective_media_counts(loaded);
         let (total_linked, total_missing, relinked_verified) = if is_proxy {
-            self.effective_proxy_counts(loaded)
+            (proxy_linked, proxy_missing, proxy_relinked)
         } else {
-            self.effective_media_counts(loaded)
+            (hires_linked, hires_missing, hires_relinked)
         };
         let tab_active_rules: Vec<PathRelinkRule> = active_rules
             .into_iter()
@@ -6940,36 +7814,37 @@ impl ConverterApp {
                 ("Missing", PillTone::Amber)
             };
 
-            let companion_badge: Option<(SharedString, PillTone, SharedString)> = if is_proxy {
-                let (lbl, tone) = if hires_exists {
-                    (SharedString::from("HiRes ✓"), PillTone::Green)
+            let (companion_badge, companion_tip_line): (Option<(SharedString, PillTone)>, Option<String>) =
+                if is_proxy {
+                    let (lbl, tone) = if hires_exists {
+                        (SharedString::from("HiRes ✓"), PillTone::Green)
+                    } else {
+                        (SharedString::from("HiRes ✗"), PillTone::Neutral)
+                    };
+                    let tip = if m.path.is_empty() {
+                        "HiRes: (none)".to_string()
+                    } else if let Some(rw) = hires_rw {
+                        format!("HiRes (relinked): {rw}")
+                    } else {
+                        format!("HiRes: {}", m.path)
+                    };
+                    (Some((lbl, tone)), Some(tip))
+                } else if let Some((prw, pex)) = proxy_status {
+                    let (lbl, tone) = if pex {
+                        (SharedString::from("Proxy ✓"), PillTone::Green)
+                    } else {
+                        (SharedString::from("Proxy ✗"), PillTone::Neutral)
+                    };
+                    let ppath = prw.or(m.proxy_path.as_deref()).unwrap_or("(none)");
+                    let tip = if prw.is_some() {
+                        format!("Proxy (relinked): {ppath}")
+                    } else {
+                        format!("Proxy: {ppath}")
+                    };
+                    (Some((lbl, tone)), Some(tip))
                 } else {
-                    (SharedString::from("HiRes ✗"), PillTone::Neutral)
+                    (None, None)
                 };
-                let tip = if m.path.is_empty() {
-                    SharedString::from("HiRes path: (none)")
-                } else if let Some(rw) = hires_rw {
-                    SharedString::from(format!("HiRes path (relinked): {rw}"))
-                } else {
-                    SharedString::from(format!("HiRes path: {}", m.path))
-                };
-                Some((lbl, tone, tip))
-            } else if let Some((prw, pex)) = proxy_status {
-                let (lbl, tone) = if pex {
-                    (SharedString::from("Proxy ✓"), PillTone::Green)
-                } else {
-                    (SharedString::from("Proxy ✗"), PillTone::Neutral)
-                };
-                let ppath = prw.or(m.proxy_path.as_deref()).unwrap_or("(none)");
-                let tip = if prw.is_some() {
-                    SharedString::from(format!("Attached proxy (relinked): {ppath}"))
-                } else {
-                    SharedString::from(format!("Attached proxy: {ppath}"))
-                };
-                Some((lbl, tone, tip))
-            } else {
-                None
-            };
 
             let seq_names = loaded
                 .media_sequence_names
@@ -6980,11 +7855,6 @@ impl ConverterApp {
                 0 => SharedString::from("Unused"),
                 1 => SharedString::from("1 timeline"),
                 n => SharedString::from(format!("{n} timelines")),
-            };
-            let usage_tooltip = if seq_names.is_empty() {
-                SharedString::from("Not used in any timeline (bin media only)")
-            } else {
-                SharedString::from(format!("Used in: {}", seq_names.join(", ")))
             };
             let usage_tone = if seq_names.is_empty() {
                 PillTone::Neutral
@@ -7003,8 +7873,24 @@ impl ConverterApp {
                 } else {
                     SharedString::from(format!("✗ → {rewritten} (not found on disk)"))
                 };
-                (display_line, SharedString::from(rewritten.to_string()), exists)
+                (display_line, exists)
             });
+
+            let mut tip_lines = Vec::with_capacity(5);
+            tip_lines.push(m.name.clone());
+            tip_lines.push(format!("Path: {orig_path_display}"));
+            if let Some(rewritten) = rewritten_opt {
+                tip_lines.push(format!("Relinked: {rewritten}"));
+            }
+            if let Some(comp_line) = companion_tip_line {
+                tip_lines.push(comp_line);
+            }
+            if seq_names.is_empty() {
+                tip_lines.push("Not used in any timeline (bin media only)".to_string());
+            } else {
+                tip_lines.push(format!("Used in: {}", seq_names.join(", ")));
+            }
+            let row_tooltip = SharedString::from(tip_lines.join("\n"));
 
             rows.push(CachedMediaLinkRow {
                 media_idx,
@@ -7015,25 +7901,39 @@ impl ConverterApp {
                 companion_badge,
                 res_fps: SharedString::from(format!("{} · {} fps", m.resolution, m.fps_label)),
                 usage_label,
-                usage_tooltip,
                 usage_tone,
                 orig_path_display,
                 rewritten_display,
+                row_tooltip,
                 can_locate: !orig_path_str.is_empty(),
                 locate_name: m.name.clone(),
                 locate_old_path: orig_path_str.to_string(),
-                locate_tip: if is_proxy {
-                    "Locate this proxy file on disk (auto-creates a Proxy-only folder prefix rule)"
-                } else {
-                    "Locate this HiRes file on disk (auto-creates a HiRes-only folder prefix rule)"
-                },
                 default_target,
             });
             item_sizes.push(size(px(0.), row_height));
         }
 
+        let empty_msg: SharedString = if is_proxy && insp.proxy_count == 0 {
+            "No proxy media paths are recorded in this project.".into()
+        } else if is_proxy {
+            "No proxy media files match the current filters.".into()
+        } else {
+            "No HiRes media files match the current filters.".into()
+        };
+        let can_reset_filters = (!is_proxy || insp.proxy_count > 0)
+            && (key.status_filter != MediaStatusFilter::All
+                || !key.search_query.is_empty()
+                || key.timeline_filter != MediaTimelineFilter::All);
+
+        let rows_rc = Rc::new(rows);
+        let item_sizes_rc = Rc::new(item_sizes);
+        self.media_list_view.update(cx, |list, cx| {
+            list.set_data(rows_rc, item_sizes_rc, empty_msg, can_reset_filters, cx);
+        });
+
         let scoped_missing = scoped_total.saturating_sub(scoped_linked);
         self.media_link_cache = Some(MediaLinkCache {
+            checked_app_epoch: self.app_notify_epoch,
             key,
             total_linked,
             total_missing,
@@ -7043,167 +7943,7 @@ impl ConverterApp {
             scoped_total,
             scoped_linked,
             scoped_missing,
-            rows: Rc::new(rows),
-            item_sizes: Rc::new(item_sizes),
         });
-    }
-
-    fn render_media_link_row(
-        &self,
-        row: &CachedMediaLinkRow,
-        mono: &SharedString,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let media_idx = row.media_idx;
-        let full_name = row.name.clone();
-        let full_orig_path = row.orig_path_display.clone();
-        let usage_tooltip = row.usage_tooltip.clone();
-
-        div()
-            .w_full()
-            .h(row.row_height)
-            .pb(px(6.))
-            .child(
-                h_flex()
-                    .w_full()
-                    .h_full()
-                    .overflow_hidden()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.))
-                    .px(px(12.))
-                    .py(px(8.))
-                    .rounded(px(9.))
-                    .bg(rgb(theme::SURFACE_2))
-                    .border_1()
-                    .border_color(rgb(theme::BORDER))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(3.))
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .min_w_0()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(
-                                        theme::pill(row.status_label, row.status_tone)
-                                            .flex_shrink_0(),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(("media-link-name", media_idx))
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_sm()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(theme::TEXT))
-                                            .tooltip(move |window, cx| {
-                                                Tooltip::new(full_name.clone()).build(window, cx)
-                                            })
-                                            .child(row.name.clone()),
-                                    )
-                                    .when_some(
-                                        row.companion_badge.clone(),
-                                        |el, (lbl, tone, tip)| {
-                                            el.child(
-                                                div()
-                                                    .id(("media-link-companion", media_idx))
-                                                    .flex_shrink_0()
-                                                    .tooltip(move |window, cx| {
-                                                        Tooltip::new(tip.clone()).build(window, cx)
-                                                    })
-                                                    .child(theme::pill(lbl, tone)),
-                                            )
-                                        },
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .font_family(mono.clone())
-                                            .text_xs()
-                                            .text_color(rgb(theme::MUTED))
-                                            .child(row.res_fps.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(("media-link-usage", media_idx))
-                                            .flex_shrink_0()
-                                            .tooltip(move |window, cx| {
-                                                Tooltip::new(usage_tooltip.clone())
-                                                    .build(window, cx)
-                                            })
-                                            .child(theme::pill(
-                                                row.usage_label.clone(),
-                                                row.usage_tone,
-                                            )),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id(("media-link-path", media_idx))
-                                    .w_full()
-                                    .min_w_0()
-                                    .truncate()
-                                    .font_family(mono.clone())
-                                    .text_xs()
-                                    .text_color(rgb(theme::MUTED))
-                                    .tooltip(move |window, cx| {
-                                        Tooltip::new(full_orig_path.clone()).build(window, cx)
-                                    })
-                                    .child(row.orig_path_display.clone()),
-                            )
-                            .when_some(
-                                row.rewritten_display.clone(),
-                                |col, (display_line, full_rewritten, exists)| {
-                                    let color = if exists {
-                                        rgb(theme::GREEN_TEXT)
-                                    } else {
-                                        rgb(theme::RED_TEXT)
-                                    };
-                                    col.child(
-                                        div()
-                                            .id(("media-link-rewritten", media_idx))
-                                            .w_full()
-                                            .min_w_0()
-                                            .truncate()
-                                            .font_family(mono.clone())
-                                            .text_xs()
-                                            .text_color(color)
-                                            .tooltip(move |window, cx| {
-                                                Tooltip::new(full_rewritten.clone())
-                                                    .build(window, cx)
-                                            })
-                                            .child(display_line),
-                                    )
-                                },
-                            ),
-                    )
-                    .when(row.can_locate, |el| {
-                        let locate_name = row.locate_name.clone();
-                        let locate_old_path = row.locate_old_path.clone();
-                        let default_target = row.default_target;
-                        el.child(
-                            Button::new(("media-locate", media_idx))
-                                .small()
-                                .label("Locate...")
-                                .tooltip(row.locate_tip)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.on_locate_media_file(
-                                        locate_name.clone(),
-                                        locate_old_path.clone(),
-                                        default_target,
-                                        window,
-                                        cx,
-                                    );
-                                })),
-                        )
-                    }),
-            )
-            .into_any_element()
     }
 
     fn render_media_link_overlay(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -7212,8 +7952,6 @@ impl ConverterApp {
             .loaded
             .as_ref()
             .expect("media link overlay requires a loaded project");
-        let insp = &loaded.inspection;
-        let mono = cx.theme().mono_font_family.clone();
         let tab = self.media_link_tab;
         let is_proxy = tab.is_proxy();
         let default_target = tab.default_target();
@@ -7229,9 +7967,6 @@ impl ConverterApp {
         let scoped_total = cache.scoped_total;
         let scoped_linked = cache.scoped_linked;
         let scoped_missing = cache.scoped_missing;
-        let cached_rows = Rc::clone(&cache.rows);
-        let item_sizes = Rc::clone(&cache.item_sizes);
-        let media_query_empty = cache.key.search_query.is_empty();
         let has_tab_active_rules = cache
             .key
             .rules
@@ -7291,7 +8026,7 @@ impl ConverterApp {
                         .flex_shrink_0()
                         .text_center()
                         .text_xs()
-                        .text_color(rgb(theme::MUTED))
+                        .text_color(theme::muted())
                         .child(if from_nonempty || to_nonempty {
                             "Incomplete"
                         } else {
@@ -7318,9 +8053,7 @@ impl ConverterApp {
                         (
                             "No match".to_string(),
                             PillTone::Red,
-                            format!(
-                                "No {tab_kind_label} paths match this From prefix"
-                            ),
+                            format!("No {tab_kind_label} paths match this From prefix"),
                         )
                     } else if tab_verified == tab_matched {
                         (
@@ -7383,6 +8116,7 @@ impl ConverterApp {
                     .child(
                         Button::new(("relink-browse", idx))
                             .small()
+                            .ghost()
                             .icon(IconName::FolderOpen)
                             .tooltip("Choose destination folder for To prefix")
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -7394,7 +8128,8 @@ impl ConverterApp {
                         row_el.child(
                             Button::new(("relink-remove", idx))
                                 .small()
-                                .label("×")
+                                .ghost()
+                                .icon(IconName::Close)
                                 .tooltip("Remove relink rule")
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.remove_relink_row(idx, window, cx);
@@ -7405,743 +8140,426 @@ impl ConverterApp {
             })
             .collect();
 
-        let list_body: AnyElement = if cached_rows.is_empty() {
-            let empty_msg = if is_proxy && insp.proxy_count == 0 {
-                "No proxy media paths are recorded in this project."
-            } else if is_proxy {
-                "No proxy media files match the current filters."
-            } else {
-                "No HiRes media files match the current filters."
-            };
-            v_flex()
-                .w_full()
-                .flex_1()
-                .items_center()
-                .justify_center()
-                .gap(px(8.))
-                .p(px(28.))
-                .rounded(px(10.))
-                .bg(rgb(theme::BG))
-                .border_1()
-                .border_color(rgb(theme::BORDER))
-                .child(div().text_sm().text_color(rgb(theme::MUTED)).child(empty_msg))
-                .when(
-                    (!is_proxy || insp.proxy_count > 0)
-                        && (status_filter != MediaStatusFilter::All
-                            || !media_query_empty
-                            || self.media_timeline_filter != MediaTimelineFilter::All),
-                    |col| {
-                        col.child(
-                            Button::new("media-link-reset-filters")
-                                .small()
-                                .label("Reset Filters")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.media_status_filter = MediaStatusFilter::All;
-                                    this.media_timeline_filter = MediaTimelineFilter::All;
-                                    this.media_list_scroll_handle
-                                        .scroll_to_item(0, ScrollStrategy::Top);
-                                    this.media_timeline_select.update(cx, |s, cx| {
-                                        s.set_selected_value(&MediaTimelineFilter::All, window, cx);
-                                    });
-                                    this.media_search_input.update(cx, |i, cx| {
-                                        i.set_value("", window, cx);
-                                    });
-                                    cx.notify();
-                                })),
-                        )
-                    },
-                )
-                .into_any_element()
-        } else {
-            let mono_for_list = mono.clone();
-            div()
-                .relative()
-                .w_full()
-                .flex_1()
-                .min_h_0()
-                .overflow_hidden()
-                .rounded(px(10.))
-                .bg(rgb(theme::BG))
-                .border_1()
-                .border_color(rgb(theme::BORDER))
-                .child(
-                    v_virtual_list(
-                        cx.entity().clone(),
-                        "media-link-list-scroll",
-                        item_sizes,
-                        move |this, visible_range, _window, cx| {
-                            visible_range
-                                .filter_map(|row_ix| {
-                                    let row = cached_rows.get(row_ix)?;
-                                    Some(this.render_media_link_row(row, &mono_for_list, cx))
-                                })
-                                .collect()
-                        },
-                    )
-                    .size_full()
-                    .pt(px(10.))
-                    .pb(px(4.))
-                    .pl(px(10.))
-                    .pr(px(16.))
-                    .track_scroll(&self.media_list_scroll_handle),
-                )
-                .child(
-                    div().absolute().inset_0().child(
-                        Scrollbar::vertical(&self.media_list_scroll_handle)
-                            .id("media-link-list-scrollbar")
-                            .mode(ScrollbarMode::Always)
-                            .viewport_from_layout(),
-                    ),
-                )
-                .into_any_element()
+        let mut list_style = StyleRefinement {
+            flex_grow: Some(1.),
+            flex_shrink: Some(1.),
+            flex_basis: Some(relative(0.).into()),
+            ..Default::default()
         };
+        list_style.min_size.height = Some(px(0.).into());
+        list_style.size.width = Some(relative(1.).into());
+        let list_body = self.media_list_view.clone().cached(list_style);
 
-        div()
+        v_flex()
             .id("media-link-view")
             .flex_1()
             .min_h_0()
             .w_full()
-            .bg(rgb(theme::BG))
-            .flex()
-            .justify_center()
-            .p(px(18.))
+            .max_w(px(1020.))
+            .mx_auto()
+            .px(px(26.))
+            .py(px(18.))
+            .gap(px(14.))
             .child(
-                v_flex()
-                    .id("media-link-modal")
+                h_flex()
                     .w_full()
-                    .max_w(px(1060.))
-                    .h_full()
-                    .bg(rgb(theme::SURFACE))
-                    .border_1()
-                    .border_color(rgb(theme::BORDER_STRONG))
-                    .rounded(px(14.))
-                    .overflow_hidden()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(theme::pill(
+                        format!("{total_linked} Linked"),
+                        PillTone::Green,
+                    ))
+                    .when(relinked_verified > 0, |row| {
+                        row.child(theme::pill(
+                            format!("{relinked_verified} Relinked"),
+                            PillTone::Cyan,
+                        ))
+                    })
+                    .when(total_missing > 0, |row| {
+                        row.child(theme::pill(
+                            format!("{total_missing} Missing"),
+                            PillTone::Amber,
+                        ))
+                    }),
+            )
+            .child(
+                theme::card()
+                    .px(px(16.))
+                    .py(px(14.))
+                    .gap(px(10.))
                     .child(
                         h_flex()
                             .w_full()
                             .items_center()
                             .justify_between()
-                            .gap(px(12.))
-                            .px(px(20.))
-                            .py(px(14.))
-                            .bg(rgb(theme::SURFACE_2))
-                            .border_b_1()
-                            .border_color(rgb(theme::BORDER))
+                            .flex_wrap()
+                            .gap(px(8.))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::text())
+                                            .child(if is_proxy {
+                                                "Proxy Path Prefix Rules"
+                                            } else {
+                                                "HiRes Path Prefix Rules"
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("info-relink")
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(IconName::Info)
+                                            .selected(rules_info_open)
+                                            .tooltip("How HiRes & Proxy path relinking works")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_info("media_link_rules_help", cx);
+                                            })),
+                                    ),
+                            )
                             .child(
                                 h_flex()
                                     .items_center()
                                     .flex_wrap()
-                                    .gap(px(8.))
+                                    .gap(px(6.))
                                     .child(
-                                        div()
-                                            .text_size(px(16.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(theme::TEXT))
-                                            .child("Media Link"),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .items_center()
-                                            .p(px(2.))
-                                            .rounded(px(8.))
-                                            .bg(rgb(theme::BG))
-                                            .border_1()
-                                            .border_color(rgb(theme::BORDER))
-                                            .gap(px(2.))
-                                            .child(
-                                                div()
-                                                    .id("media-tab-hires")
-                                                    .cursor_pointer()
-                                                    .px(px(10.))
-                                                    .py(px(4.))
-                                                    .rounded(px(6.))
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .bg(if !is_proxy {
-                                                        theme::color_alpha(theme::ACCENT, 0.24)
-                                                    } else {
-                                                        theme::color_alpha(0x000000, 0.0)
-                                                    })
-                                                    .text_color(if !is_proxy {
-                                                        rgb(theme::TEXT)
-                                                    } else {
-                                                        rgb(theme::MUTED)
-                                                    })
-                                                    .tooltip(|window, cx| {
-                                                        Tooltip::new(
-                                                            "Relink full-resolution / camera original media paths",
-                                                        )
-                                                        .build(window, cx)
-                                                    })
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        if this.media_link_tab != MediaLinkTab::HiRes {
-                                                            this.media_link_tab = MediaLinkTab::HiRes;
-                                                            this.media_list_scroll_handle
-                                                                .scroll_to_item(0, ScrollStrategy::Top);
-                                                            cx.notify();
-                                                        }
-                                                    }))
-                                                    .child(format!("HiRes ({})", insp.media_count)),
+                                        Button::new("relink-search-folder")
+                                            .primary()
+                                            .small()
+                                            .icon(IconName::FolderOpen)
+                                            .disabled(
+                                                self.media_folder_scanning || total_missing == 0,
                                             )
-                                            .child(
-                                                div()
-                                                    .id("media-tab-proxies")
-                                                    .cursor_pointer()
-                                                    .px(px(10.))
-                                                    .py(px(4.))
-                                                    .rounded(px(6.))
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .bg(if is_proxy {
-                                                        theme::color_alpha(theme::ACCENT, 0.24)
-                                                    } else {
-                                                        theme::color_alpha(0x000000, 0.0)
-                                                    })
-                                                    .text_color(if is_proxy {
-                                                        rgb(theme::TEXT)
-                                                    } else {
-                                                        rgb(theme::MUTED)
-                                                    })
-                                                    .tooltip(|window, cx| {
-                                                        Tooltip::new(
-                                                            "Relink attached proxy media paths (kept as proxies on export)",
-                                                        )
-                                                        .build(window, cx)
-                                                    })
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        if this.media_link_tab != MediaLinkTab::Proxies {
-                                                            this.media_link_tab = MediaLinkTab::Proxies;
-                                                            this.media_list_scroll_handle
-                                                                .scroll_to_item(0, ScrollStrategy::Top);
-                                                            cx.notify();
-                                                        }
-                                                    }))
-                                                    .child(format!("Proxies ({})", insp.proxy_count)),
-                                            ),
-                                    )
-                                    .child(theme::pill(
-                                        format!("{total_linked} Linked"),
-                                        PillTone::Green,
-                                    ))
-                                    .when(relinked_verified > 0, |row| {
-                                        row.child(theme::pill(
-                                            format!("{relinked_verified} Relinked"),
-                                            PillTone::Cyan,
-                                        ))
-                                    })
-                                    .when(total_missing > 0, |row| {
-                                        row.child(theme::pill(
-                                            format!("{total_missing} Missing"),
-                                            PillTone::Amber,
-                                        ))
-                                    })
-                                    .when(self.media_folder_scanning || self.media_verifying, |row| {
-                                        row.child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(rgb(theme::CYAN_TEXT))
-                                                .child(if self.media_folder_scanning {
-                                                    "Searching folder..."
+                                            .label(if self.media_folder_scanning {
+                                                "Searching..."
+                                            } else {
+                                                "Search Folder..."
+                                            })
+                                            .tooltip(if total_missing == 0 {
+                                                if is_proxy {
+                                                    "All proxy media is already linked (or no proxies in project)"
                                                 } else {
-                                                    "Verifying paths..."
-                                                }),
+                                                    "All HiRes project media is already linked on disk"
+                                                }
+                                            } else if is_proxy {
+                                                "Recursively search a folder for missing proxy files (leaves HiRes paths untouched)"
+                                            } else {
+                                                "Recursively search a folder for missing HiRes media files (leaves proxy paths untouched)"
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.on_search_folder_for_media(window, cx);
+                                            })),
+                                    )
+                                    .when_some(detected_prefix, |row, prefix| {
+                                        let prefix_click = prefix.clone();
+                                        row.child(
+                                            Button::new("relink-use-detected")
+                                                .small()
+                                                .ghost()
+                                                .label("Use Detected Prefix")
+                                                .tooltip(format!(
+                                                    "Fill From prefix with: {prefix}"
+                                                ))
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.apply_detected_relink_prefix(
+                                                            prefix_click.clone(),
+                                                            default_target,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new("relink-add")
+                                            .small()
+                                            .ghost()
+                                            .label("+ Rule")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.add_relink_row(
+                                                    String::new(),
+                                                    String::new(),
+                                                    default_target,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .when(relink_has_input, |row| {
+                                        row.child(
+                                            Button::new("relink-clear")
+                                                .small()
+                                                .ghost()
+                                                .label("Clear")
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.clear_relink_rows_for_tab(
+                                                            tab, window, cx,
+                                                        );
+                                                    },
+                                                )),
                                         )
                                     }),
-                            )
-                            .child(
-                                Button::new("media-link-close")
-                                    .primary()
-                                    .small()
-                                    .label("Done")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.show_media_link_overlay = false;
-                                        window.focus(&this.focus_handle, cx);
-                                        cx.notify();
-                                    })),
                             ),
                     )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .px(px(20.))
-                            .py(px(16.))
-                            .gap(px(14.))
-                            .child(
-                                v_flex()
-                                    .w_full()
-                                    .bg(rgb(theme::BG))
-                                    .border_1()
-                                    .border_color(rgb(theme::BORDER))
-                                    .rounded(px(10.))
-                                    .px(px(14.))
-                                    .py(px(12.))
-                                    .gap(px(8.))
-                                    .child(
-                                        h_flex()
-                                            .w_full()
-                                            .items_center()
-                                            .justify_between()
-                                            .flex_wrap()
-                                            .gap(px(8.))
-                                            .child(
-                                                h_flex()
-                                                    .items_center()
-                                                    .gap(px(4.))
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(rgb(theme::TEXT))
-                                                            .child(if is_proxy {
-                                                                "Proxy Path Prefix Rules"
-                                                            } else {
-                                                                "HiRes Path Prefix Rules"
-                                                            }),
-                                                    )
-                                                    .child(
-                                                        Button::new("info-relink")
-                                                            .xsmall()
-                                                            .ghost()
-                                                            .icon(IconName::Info)
-                                                            .selected(rules_info_open)
-                                                            .tooltip("How HiRes & Proxy path relinking works")
-                                                            .on_click(cx.listener(
-                                                                |this, _, _, cx| {
-                                                                    this.toggle_info(
-                                                                        "media_link_rules_help",
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            )),
-                                                    ),
-                                            )
-                                            .child(
-                                                h_flex()
-                                                    .items_center()
-                                                    .flex_wrap()
-                                                    .gap(px(6.))
-                                                    .child(
-                                                        Button::new("relink-search-folder")
-                                                            .primary()
-                                                            .small()
-                                                            .icon(IconName::FolderOpen)
-                                                            .disabled(
-                                                                self.media_folder_scanning
-                                                                    || total_missing == 0,
-                                                            )
-                                                            .label(if self.media_folder_scanning {
-                                                                "Searching..."
-                                                            } else {
-                                                                "Search Folder..."
-                                                            })
-                                                            .tooltip(if total_missing == 0 {
-                                                                if is_proxy {
-                                                                    "All proxy media is already linked (or no proxies in project)"
-                                                                } else {
-                                                                    "All HiRes project media is already linked on disk"
-                                                                }
-                                                            } else if is_proxy {
-                                                                "Recursively search a folder for missing proxy files (leaves HiRes paths untouched)"
-                                                            } else {
-                                                                "Recursively search a folder for missing HiRes media files (leaves proxy paths untouched)"
-                                                            })
-                                                            .on_click(cx.listener(
-                                                                |this, _, window, cx| {
-                                                                    this.on_search_folder_for_media(
-                                                                        window, cx,
-                                                                    );
-                                                                },
-                                                            )),
-                                                    )
-                                                    .when_some(
-                                                        detected_prefix,
-                                                        |row, prefix| {
-                                                            let prefix_click = prefix.clone();
-                                                            row.child(
-                                                                Button::new("relink-use-detected")
-                                                                    .small()
-                                                                    .label("Use Detected Prefix")
-                                                                    .tooltip(format!(
-                                                                        "Fill From prefix with: {prefix}"
-                                                                    ))
-                                                                    .on_click(cx.listener(
-                                                                        move |this, _, window, cx| {
-                                                                            this.apply_detected_relink_prefix(
-                                                                                prefix_click.clone(),
-                                                                                default_target,
-                                                                                window,
-                                                                                cx,
-                                                                            );
-                                                                        },
-                                                                    )),
-                                                            )
-                                                        },
-                                                    )
-                                                    .child(
-                                                        Button::new("relink-add")
-                                                            .small()
-                                                            .label("+ Rule")
-                                                            .on_click(cx.listener(
-                                                                move |this, _, window, cx| {
-                                                                    this.add_relink_row(
-                                                                        String::new(),
-                                                                        String::new(),
-                                                                        default_target,
-                                                                        window,
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            )),
-                                                    )
-                                                    .when(relink_has_input, |row| {
-                                                        row.child(
-                                                            Button::new("relink-clear")
-                                                                .small()
-                                                                .label("Clear")
-                                                                .on_click(cx.listener(
-                                                                    move |this, _, window, cx| {
-                                                                        this.clear_relink_rows_for_tab(
-                                                                            tab, window, cx,
-                                                                        );
-                                                                    },
-                                                                )),
-                                                        )
-                                                    }),
-                                            ),
-                                    )
-                                    .when(rules_info_open, |panel| {
-                                        panel.child(self.render_info_callout(
-                                            "HiRes and Proxy relinking are kept separate so relinking local proxy files never overwrites HiRes paths (and proxies remain attached as proxies in exported projects). Click a rule's Scope badge to switch between HiRes, Proxy, or Both.",
-                                        ))
-                                    })
-                                    .when_some(
-                                        self.media_relink_feedback.clone(),
-                                        |panel, (tone, msg)| {
-                                            let (bg, border, text) = match tone {
-                                                PillTone::Green => (
-                                                    theme::color_alpha(theme::GREEN, 0.14),
-                                                    theme::color_alpha(theme::GREEN, 0.42),
-                                                    rgb(theme::GREEN_TEXT),
-                                                ),
-                                                PillTone::Cyan => (
-                                                    theme::color_alpha(theme::CYAN, 0.14),
-                                                    theme::color_alpha(theme::CYAN, 0.42),
-                                                    rgb(theme::CYAN_TEXT),
-                                                ),
-                                                PillTone::Amber => (
-                                                    theme::color_alpha(theme::AMBER, 0.14),
-                                                    theme::color_alpha(theme::AMBER, 0.42),
-                                                    rgb(theme::AMBER_TEXT),
-                                                ),
-                                                PillTone::Red => (
-                                                    theme::color_alpha(theme::RED, 0.14),
-                                                    theme::color_alpha(theme::RED, 0.42),
-                                                    rgb(theme::RED_TEXT),
-                                                ),
-                                                PillTone::Purple => (
-                                                    theme::color_alpha(theme::ACCENT, 0.14),
-                                                    theme::color_alpha(theme::ACCENT, 0.42),
-                                                    rgb(theme::ACCENT_TEXT),
-                                                ),
-                                                PillTone::Neutral => (
-                                                    rgb(theme::SURFACE_2).into(),
-                                                    rgb(theme::BORDER).into(),
-                                                    rgb(theme::MUTED),
-                                                ),
-                                            };
-                                            panel.child(
-                                                h_flex()
-                                                    .w_full()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .gap(px(8.))
-                                                    .px(px(10.))
-                                                    .py(px(7.))
-                                                    .rounded(px(7.))
-                                                    .bg(bg)
-                                                    .border_1()
-                                                    .border_color(border)
-                                                    .child(
-                                                        div()
-                                                            .flex_1()
-                                                            .min_w_0()
-                                                            .text_xs()
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .text_color(text)
-                                                            .child(msg),
-                                                    )
-                                                    .when(!self.media_folder_scanning, |row| {
-                                                        row.child(
-                                                            Button::new("relink-feedback-dismiss")
-                                                                .xsmall()
-                                                                .ghost()
-                                                                .label("×")
-                                                                .on_click(cx.listener(
-                                                                    |this, _, _, cx| {
-                                                                        this.media_relink_feedback =
-                                                                            None;
-                                                                        cx.notify();
-                                                                    },
-                                                                )),
-                                                        )
-                                                    }),
-                                            )
-                                        },
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .w_full()
-                                            .gap(px(6.))
-                                            .child(
-                                                div()
-                                                    .w(px(58.))
-                                                    .flex_shrink_0()
-                                                    .text_center()
-                                                    .text_size(px(11.))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(rgb(theme::MUTED))
-                                                    .child("Scope"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .text_size(px(11.))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(rgb(theme::MUTED))
-                                                    .child("From prefix"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .text_size(px(11.))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(rgb(theme::MUTED))
-                                                    .child("To prefix"),
-                                            )
-                                            .child(div().w(px(28.)))
-                                            .child(
-                                                div()
-                                                    .w(px(92.))
-                                                    .flex_shrink_0()
-                                                    .text_center()
-                                                    .text_size(px(11.))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(rgb(theme::MUTED))
-                                                    .child("Match"),
-                                            )
-                                            .when(show_remove, |row| row.child(div().w(px(28.)))),
-                                    )
-                                    .child(if relink_input_rows.is_empty() {
-                                        div()
-                                            .w_full()
-                                            .py(px(6.))
-                                            .text_xs()
-                                            .text_color(rgb(theme::MUTED))
-                                            .child(if is_proxy {
-                                                "No proxy relink rules yet — click Search Folder... or + Rule to relink proxy media."
-                                            } else {
-                                                "No HiRes relink rules yet — click Search Folder... or + Rule to relink HiRes media."
-                                            })
-                                            .into_any_element()
-                                    } else {
-                                        v_flex()
-                                            .id("relink-rules-scroll")
-                                            .w_full()
-                                            .max_h(px(156.))
-                                            .gap(px(6.))
-                                            .overflow_y_scrollbar()
-                                            .children(relink_input_rows)
-                                            .into_any_element()
-                                    })
-                                    .when(has_tab_active_rules, |panel| {
-                                        let total_rule_matched: usize = visible_rule_indices
-                                            .iter()
-                                            .filter_map(|&idx| self.media_rule_stats.get(idx))
-                                            .map(|s| s.for_tab(is_proxy).0)
-                                            .sum();
-                                        let total_rule_verified: usize = visible_rule_indices
-                                            .iter()
-                                            .filter_map(|&idx| self.media_rule_stats.get(idx))
-                                            .map(|s| s.for_tab(is_proxy).1)
-                                            .sum();
-                                        let path_kind = if is_proxy { "proxy" } else { "HiRes media" };
-                                        let (color, label) = if self.media_verifying {
-                                            (
-                                                rgb(theme::MUTED),
-                                                format!(
-                                                    "Checking {relink_matched} of {relink_total} {path_kind} path(s) on disk..."
-                                                ),
-                                            )
-                                        } else if relink_matched == 0 {
-                                            (
-                                                rgb(theme::RED_TEXT),
-                                                format!(
-                                                    "No match — 0 of {relink_total} {path_kind} paths match active rules"
-                                                ),
-                                            )
-                                        } else if total_rule_verified == total_rule_matched
-                                            && total_rule_matched > 0
-                                        {
-                                            (
-                                                rgb(theme::GREEN_TEXT),
-                                                format!(
-                                                    "Match found — all {total_rule_verified} of {total_rule_matched} rewritten path(s) verified on disk"
-                                                ),
-                                            )
-                                        } else if total_rule_verified > 0 {
-                                            let missing_n = total_rule_matched
-                                                .saturating_sub(total_rule_verified);
-                                            (
-                                                rgb(theme::CYAN_TEXT),
-                                                format!(
-                                                    "Partial match — {total_rule_verified} of {total_rule_matched} rewritten path(s) found on disk ({missing_n} not found)"
-                                                ),
-                                            )
-                                        } else {
-                                            (
-                                                rgb(theme::RED_TEXT),
-                                                format!(
-                                                    "No files found at target — {total_rule_matched} path(s) matched rules, but 0 exist on disk"
-                                                ),
-                                            )
-                                        };
-                                        panel.child(div().text_xs().text_color(color).child(label))
-                                    }),
-                            )
-                            .child(
+                    .when(rules_info_open, |panel| {
+                        panel.child(self.render_info_callout(
+                            "HiRes and Proxy relinking are kept separate so relinking local proxy files never overwrites HiRes paths (and proxies remain attached as proxies in exported projects). Click a rule's Scope badge to switch between HiRes, Proxy, or Both.",
+                        ))
+                    })
+                    .when_some(
+                        self.media_relink_feedback.clone(),
+                        |panel, (tone, msg)| {
+                            let (bg, fg) = match tone {
+                                PillTone::Green => (theme::green_soft(), theme::green_text()),
+                                PillTone::Cyan => (theme::cyan_soft(), theme::cyan_text()),
+                                PillTone::Amber => (theme::amber_soft(), theme::amber_text()),
+                                PillTone::Red => (theme::red_soft(), theme::red_text()),
+                                PillTone::Purple => (theme::purple_soft(), theme::purple_text()),
+                                PillTone::Neutral => (theme::surface_subtle(), theme::muted()),
+                            };
+                            panel.child(
                                 h_flex()
                                     .w_full()
                                     .items_center()
                                     .justify_between()
-                                    .flex_wrap()
-                                    .gap(px(10.))
+                                    .gap(px(8.))
+                                    .px(px(10.))
+                                    .py(px(7.))
+                                    .rounded(px(theme::RADIUS_SM))
+                                    .bg(bg)
                                     .child(
-                                        h_flex()
-                                            .items_center()
-                                            .flex_wrap()
-                                            .gap(px(6.))
-                                            .child(
-                                                div()
-                                                    .id("media-filter-all")
-                                                    .cursor_pointer()
-                                                    .rounded(px(999.))
-                                                    .border_1()
-                                                    .border_color(
-                                                        if status_filter == MediaStatusFilter::All {
-                                                            theme::color_alpha(theme::ACCENT, 1.0)
-                                                        } else {
-                                                            theme::color_alpha(0xffffff, 0.0)
-                                                        },
-                                                    )
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.media_status_filter =
-                                                            MediaStatusFilter::All;
-                                                        cx.notify();
-                                                    }))
-                                                    .child(theme::pill(
-                                                        format!("All ({scoped_total})"),
-                                                        PillTone::Neutral,
-                                                    )),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("media-filter-linked")
-                                                    .cursor_pointer()
-                                                    .rounded(px(999.))
-                                                    .border_1()
-                                                    .border_color(
-                                                        if status_filter
-                                                            == MediaStatusFilter::Linked
-                                                        {
-                                                            theme::color_alpha(theme::GREEN, 1.0)
-                                                        } else {
-                                                            theme::color_alpha(0xffffff, 0.0)
-                                                        },
-                                                    )
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.media_status_filter =
-                                                            if this.media_status_filter
-                                                                == MediaStatusFilter::Linked
-                                                            {
-                                                                MediaStatusFilter::All
-                                                            } else {
-                                                                MediaStatusFilter::Linked
-                                                            };
-                                                        cx.notify();
-                                                    }))
-                                                    .child(theme::pill(
-                                                        format!("Linked ({scoped_linked})"),
-                                                        PillTone::Green,
-                                                    )),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("media-filter-missing")
-                                                    .cursor_pointer()
-                                                    .rounded(px(999.))
-                                                    .border_1()
-                                                    .border_color(
-                                                        if status_filter
-                                                            == MediaStatusFilter::Missing
-                                                        {
-                                                            theme::color_alpha(theme::AMBER, 1.0)
-                                                        } else {
-                                                            theme::color_alpha(0xffffff, 0.0)
-                                                        },
-                                                    )
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.media_status_filter =
-                                                            if this.media_status_filter
-                                                                == MediaStatusFilter::Missing
-                                                            {
-                                                                MediaStatusFilter::All
-                                                            } else {
-                                                                MediaStatusFilter::Missing
-                                                            };
-                                                        cx.notify();
-                                                    }))
-                                                    .child(theme::pill(
-                                                        format!("Missing ({scoped_missing})"),
-                                                        PillTone::Amber,
-                                                    )),
-                                            ),
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(fg)
+                                            .child(msg),
+                                    )
+                                    .when(!self.media_folder_scanning, |row| {
+                                        row.child(
+                                            Button::new("relink-feedback-dismiss")
+                                                .xsmall()
+                                                .ghost()
+                                                .icon(IconName::Close)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.media_relink_feedback = None;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    }),
+                            )
+                        },
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .w(px(58.))
+                                    .flex_shrink_0()
+                                    .text_center()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::muted())
+                                    .child("Scope"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::muted())
+                                    .child("From prefix"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::muted())
+                                    .child("To prefix"),
+                            )
+                            .child(div().w(px(28.)))
+                            .child(
+                                div()
+                                    .w(px(92.))
+                                    .flex_shrink_0()
+                                    .text_center()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::muted())
+                                    .child("Match"),
+                            )
+                            .when(show_remove, |row| row.child(div().w(px(28.)))),
+                    )
+                    .child(if relink_input_rows.is_empty() {
+                        div()
+                            .w_full()
+                            .py(px(6.))
+                            .text_xs()
+                            .text_color(theme::muted())
+                            .child(if is_proxy {
+                                "No proxy relink rules yet — click Search Folder... or + Rule to relink proxy media."
+                            } else {
+                                "No HiRes relink rules yet — click Search Folder... or + Rule to relink HiRes media."
+                            })
+                            .into_any_element()
+                    } else {
+                        v_flex()
+                            .id("relink-rules-scroll")
+                            .w_full()
+                            .max_h(px(156.))
+                            .gap(px(6.))
+                            .overflow_y_scrollbar()
+                            .children(relink_input_rows)
+                            .into_any_element()
+                    })
+                    .when(has_tab_active_rules, |panel| {
+                        let total_rule_matched: usize = visible_rule_indices
+                            .iter()
+                            .filter_map(|&idx| self.media_rule_stats.get(idx))
+                            .map(|s| s.for_tab(is_proxy).0)
+                            .sum();
+                        let total_rule_verified: usize = visible_rule_indices
+                            .iter()
+                            .filter_map(|&idx| self.media_rule_stats.get(idx))
+                            .map(|s| s.for_tab(is_proxy).1)
+                            .sum();
+                        let path_kind = if is_proxy { "proxy" } else { "HiRes media" };
+                        let (color, label) = if self.media_verifying {
+                            (
+                                theme::muted(),
+                                format!(
+                                    "Checking {relink_matched} of {relink_total} {path_kind} path(s) on disk..."
+                                ),
+                            )
+                        } else if relink_matched == 0 {
+                            (
+                                theme::red_text(),
+                                format!(
+                                    "No match — 0 of {relink_total} {path_kind} paths match active rules"
+                                ),
+                            )
+                        } else if total_rule_verified == total_rule_matched
+                            && total_rule_matched > 0
+                        {
+                            (
+                                theme::green_text(),
+                                format!(
+                                    "Match found — all {total_rule_verified} of {total_rule_matched} rewritten path(s) verified on disk"
+                                ),
+                            )
+                        } else if total_rule_verified > 0 {
+                            let missing_n =
+                                total_rule_matched.saturating_sub(total_rule_verified);
+                            (
+                                theme::cyan_text(),
+                                format!(
+                                    "Partial match — {total_rule_verified} of {total_rule_matched} rewritten path(s) found on disk ({missing_n} not found)"
+                                ),
+                            )
+                        } else {
+                            (
+                                theme::red_text(),
+                                format!(
+                                    "No files found at target — {total_rule_matched} path(s) matched rules, but 0 exist on disk"
+                                ),
+                            )
+                        };
+                        panel.child(div().text_xs().text_color(color).child(label))
+                    }),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap(px(10.))
+                    .child(
+                        theme::segmented_track()
+                            .child(
+                                theme::segment_item(
+                                    "media-filter-all",
+                                    format!("All ({scoped_total})"),
+                                    status_filter == MediaStatusFilter::All,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.media_status_filter = MediaStatusFilter::All;
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                theme::segment_item(
+                                    "media-filter-linked",
+                                    format!("Linked ({scoped_linked})"),
+                                    status_filter == MediaStatusFilter::Linked,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.media_status_filter =
+                                        if this.media_status_filter == MediaStatusFilter::Linked {
+                                            MediaStatusFilter::All
+                                        } else {
+                                            MediaStatusFilter::Linked
+                                        };
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                theme::segment_item(
+                                    "media-filter-missing",
+                                    format!("Missing ({scoped_missing})"),
+                                    status_filter == MediaStatusFilter::Missing,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.media_status_filter =
+                                        if this.media_status_filter == MediaStatusFilter::Missing {
+                                            MediaStatusFilter::All
+                                        } else {
+                                            MediaStatusFilter::Missing
+                                        };
+                                    cx.notify();
+                                })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(8.))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::muted())
+                                            .child("Timeline:"),
                                     )
                                     .child(
-                                        h_flex()
-                                            .items_center()
-                                            .flex_wrap()
-                                            .gap(px(8.))
-                                            .child(
-                                                h_flex()
-                                                    .items_center()
-                                                    .gap(px(6.))
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(rgb(theme::MUTED))
-                                                            .child("Timeline:"),
-                                                    )
-                                                    .child(
-                                                        div().w(px(230.)).child(
-                                                            Select::new(
-                                                                &self.media_timeline_select,
-                                                            )
-                                                            .small(),
-                                                        ),
-                                                    ),
-                                            )
-                                            .child(
-                                                div().w(px(200.)).child(
-                                                    Input::new(&self.media_search_input).small(),
-                                                ),
-                                            ),
+                                        div().w(px(210.)).child(
+                                            Select::new(&self.media_timeline_select).small(),
+                                        ),
                                     ),
                             )
-                            .child(list_body),
+                            .child(
+                                div()
+                                    .w(px(195.))
+                                    .child(Input::new(&self.media_search_input).small()),
+                            ),
                     ),
             )
+            .child(list_body)
     }
 
     fn render_capcut_overlay(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -8171,21 +8589,6 @@ impl ConverterApp {
             .collect();
         let has_custom_root = self.capcut_custom_root.is_some();
 
-        let status_pill: AnyElement = if self.capcut_scanning {
-            theme::pill("Scanning...", PillTone::Cyan).into_any_element()
-        } else if total_count == 0 {
-            theme::pill("None Found", PillTone::Amber).into_any_element()
-        } else {
-            theme::pill(
-                format!(
-                    "{total_count} Local Project{}",
-                    if total_count == 1 { "" } else { "s" }
-                ),
-                PillTone::Green,
-            )
-            .into_any_element()
-        };
-
         let root_summary: String = if let Some(custom) = &self.capcut_custom_root {
             format!("Custom folder: {}", custom.display())
         } else if let Some(first_existing) = &self.capcut_first_existing_root {
@@ -8208,14 +8611,14 @@ impl ConverterApp {
                     div()
                         .text_sm()
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(theme::TEXT))
+                        .text_color(theme::text())
                         .child("Scanning local CapCut projects..."),
                 )
                 .child(
                     div()
                         .font_family(mono.clone())
                         .text_xs()
-                        .text_color(rgb(theme::MUTED))
+                        .text_color(theme::muted())
                         .child(root_summary.clone()),
                 )
                 .into_any_element()
@@ -8224,7 +8627,7 @@ impl ConverterApp {
                 div()
                     .font_family(mono.clone())
                     .text_xs()
-                    .text_color(rgb(theme::MUTED))
+                    .text_color(theme::muted())
                     .child(p.to_string_lossy().into_owned())
             });
             v_flex()
@@ -8240,27 +8643,25 @@ impl ConverterApp {
                         .w(px(44.))
                         .h(px(44.))
                         .rounded(px(12.))
-                        .bg(rgb(theme::SURFACE_2))
-                        .border_1()
-                        .border_color(rgb(theme::BORDER))
+                        .bg(theme::surface_subtle())
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_color(rgb(theme::MUTED))
+                        .text_color(theme::muted())
                         .child(Icon::new(IconName::FolderOpen)),
                 )
                 .child(
                     div()
                         .text_size(px(15.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme::TEXT))
+                        .text_color(theme::text())
                         .child("No local CapCut projects found"),
                 )
                 .child(
                     div()
                         .max_w(px(520.))
                         .text_xs()
-                        .text_color(rgb(theme::MUTED))
+                        .text_color(theme::muted())
                         .text_center()
                         .child(
                             "CapCut desktop automatically saves local drafts even on the Free plan. \
@@ -8272,18 +8673,16 @@ impl ConverterApp {
                         v_flex()
                             .w_full()
                             .max_w(px(580.))
-                            .bg(rgb(theme::BG))
-                            .border_1()
-                            .border_color(rgb(theme::BORDER))
-                            .rounded(px(8.))
+                            .bg(theme::surface_subtle())
+                            .rounded(px(theme::RADIUS_SM))
                             .px(px(12.))
                             .py(px(10.))
                             .gap(px(4.))
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(px(11.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(theme::MUTED))
+                                    .text_color(theme::muted())
                                     .child("CHECKED LOCATIONS"),
                             )
                             .children(searched_list),
@@ -8324,7 +8723,7 @@ impl ConverterApp {
                 .child(
                     div()
                         .text_sm()
-                        .text_color(rgb(theme::MUTED))
+                        .text_color(theme::muted())
                         .child("No CapCut projects match your filter."),
                 )
                 .into_any_element()
@@ -8340,29 +8739,25 @@ impl ConverterApp {
                 let path_display = entry.draft_dir.to_string_lossy().into_owned();
                 let cover_el: AnyElement = if let Some(cover) = &entry.cover_path {
                     div()
-                        .w(px(88.))
-                        .h(px(50.))
+                        .w(px(84.))
+                        .h(px(48.))
                         .flex_shrink_0()
                         .rounded(px(6.))
                         .overflow_hidden()
-                        .bg(rgb(theme::BG))
-                        .border_1()
-                        .border_color(rgb(theme::BORDER))
+                        .bg(theme::surface_subtle())
                         .child(img(cover.clone()).w_full().h_full().object_fit(ObjectFit::Cover))
                         .into_any_element()
                 } else {
                     div()
-                        .w(px(88.))
-                        .h(px(50.))
+                        .w(px(84.))
+                        .h(px(48.))
                         .flex_shrink_0()
                         .rounded(px(6.))
-                        .bg(rgb(theme::BG))
-                        .border_1()
-                        .border_color(rgb(theme::BORDER))
+                        .bg(theme::surface_subtle())
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_color(rgb(theme::MUTED))
+                        .text_color(theme::muted())
                         .child(Icon::new(IconName::LayoutDashboard))
                         .into_any_element()
                 };
@@ -8376,18 +8771,14 @@ impl ConverterApp {
                     .items_center()
                     .justify_between()
                     .gap(px(14.))
-                    .px(px(14.))
-                    .py(px(11.))
-                    .rounded(px(10.))
-                    .bg(rgb(theme::SURFACE_2))
-                    .border_1()
-                    .border_color(rgb(theme::BORDER))
+                    .px(px(16.))
+                    .py(px(12.))
+                    .when(idx > 0, |row| {
+                        row.border_t_1().border_color(theme::row_divider())
+                    })
                     .when(!is_encrypted, |row| {
                         row.cursor_pointer()
-                            .hover(|s| {
-                                s.bg(rgb(theme::SURFACE_HOVER))
-                                    .border_color(rgb(theme::BORDER_STRONG))
-                            })
+                            .hover(|s| s.bg(theme::surface_hover()))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.on_select_capcut_project(entry_for_row.clone(), window, cx);
                             }))
@@ -8413,14 +8804,14 @@ impl ConverterApp {
                                                 div()
                                                     .text_sm()
                                                     .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(rgb(theme::TEXT))
+                                                    .text_color(theme::text())
                                                     .child(entry.name.clone()),
                                             )
                                             .when_some(res_str, |r, res| {
                                                 r.child(theme::pill(res, PillTone::Neutral))
                                             })
                                             .when(!duration_str.is_empty(), |r| {
-                                                r.child(theme::pill(duration_str, PillTone::Cyan))
+                                                r.child(theme::pill(duration_str, PillTone::Neutral))
                                             })
                                             .child(if is_encrypted {
                                                 theme::pill("Encrypted", PillTone::Amber)
@@ -8436,7 +8827,7 @@ impl ConverterApp {
                                                 r.child(
                                                     div()
                                                         .text_xs()
-                                                        .text_color(rgb(theme::MUTED))
+                                                        .text_color(theme::muted())
                                                         .child(format!("Modified {modified_str}")),
                                                 )
                                             })
@@ -8447,7 +8838,7 @@ impl ConverterApp {
                                                     .truncate()
                                                     .font_family(mono.clone())
                                                     .text_xs()
-                                                    .text_color(rgb(theme::MUTED))
+                                                    .text_color(theme::muted())
                                                     .child(path_display),
                                             ),
                                     ),
@@ -8479,148 +8870,76 @@ impl ConverterApp {
                 .child(
                     v_flex()
                         .w_full()
-                        .p(px(14.))
-                        .gap(px(8.))
-                        .children(rows),
+                        .pb(px(16.))
+                        .child(theme::card().overflow_hidden().children(rows)),
                 )
                 .into_any_element()
         };
 
-        div()
+        v_flex()
             .id("capcut-overlay-view")
             .flex_1()
             .min_h_0()
             .w_full()
-            .bg(rgb(theme::BG))
-            .flex()
-            .justify_center()
-            .p(px(18.))
+            .max_w(px(920.))
+            .mx_auto()
+            .px(px(26.))
+            .py(px(18.))
+            .gap(px(14.))
             .child(
-                v_flex()
-                    .id("capcut-overlay-modal")
+                h_flex()
                     .w_full()
-                    .max_w(px(920.))
-                    .h_full()
-                    .bg(rgb(theme::SURFACE))
-                    .border_1()
-                    .border_color(rgb(theme::BORDER_STRONG))
-                    .rounded(px(14.))
-                    .overflow_hidden()
+                    .items_center()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap(px(10.))
                     .child(
                         h_flex()
-                            .w_full()
+                            .flex_1()
+                            .min_w_0()
                             .items_center()
-                            .justify_between()
-                            .gap(px(12.))
-                            .px(px(20.))
-                            .py(px(14.))
-                            .bg(rgb(theme::SURFACE_2))
-                            .border_b_1()
-                            .border_color(rgb(theme::BORDER))
+                            .gap(px(8.))
                             .child(
-                                h_flex()
-                                    .items_center()
-                                    .flex_wrap()
-                                    .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .text_size(px(16.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(theme::TEXT))
-                                            .child("Open CapCut Project"),
-                                    )
-                                    .child(status_pill),
-                            )
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .child(
-                                        Button::new("capcut-refresh")
-                                            .small()
-                                            .icon(IconName::RotateCw)
-                                            .label("Refresh")
-                                            .disabled(self.capcut_scanning)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.scan_capcut_projects(window, cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("capcut-browse")
-                                            .small()
-                                            .icon(IconName::FolderOpen)
-                                            .label("Browse Folder...")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.on_browse_capcut_folder(window, cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("capcut-close")
-                                            .small()
-                                            .label("Close")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.show_capcut_overlay = false;
-                                                window.focus(&this.focus_handle, cx);
-                                                cx.notify();
-                                            })),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .flex_wrap()
-                            .gap(px(10.))
-                            .px(px(20.))
-                            .py(px(10.))
-                            .border_b_1()
-                            .border_color(rgb(theme::BORDER))
-                            .bg(rgb(theme::BG))
-                            .child(
-                                h_flex()
+                                div()
                                     .flex_1()
                                     .min_w_0()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .font_family(mono)
-                                            .text_xs()
-                                            .text_color(rgb(theme::MUTED))
-                                            .child(root_summary),
-                                    )
-                                    .when(has_custom_root, |row| {
-                                        row.child(
-                                            Button::new("capcut-reset-root")
-                                                .small()
-                                                .label("Default Folder")
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.capcut_custom_root = None;
-                                                    this.scan_capcut_projects(window, cx);
-                                                })),
-                                        )
-                                    }),
+                                    .truncate()
+                                    .font_family(mono)
+                                    .text_xs()
+                                    .text_color(theme::muted())
+                                    .child(root_summary),
                             )
-                            .when(total_count > 0, |row| {
+                            .when(has_custom_root, |row| {
                                 row.child(
-                                    div()
-                                        .w(px(220.))
-                                        .child(Input::new(&self.capcut_search_input).small()),
+                                    Button::new("capcut-reset-root")
+                                        .small()
+                                        .ghost()
+                                        .label("Default Folder")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.capcut_custom_root = None;
+                                            this.scan_capcut_projects(window, cx);
+                                        })),
                                 )
                             }),
                     )
-                    .child(body),
+                    .when(total_count > 0, |row| {
+                        row.child(
+                            div()
+                                .w(px(220.))
+                                .child(Input::new(&self.capcut_search_input).small()),
+                        )
+                    }),
             )
+            .child(body)
     }
 }
 
 impl Render for ConverterApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Keep sunken sidebar material synced with fullscreen state (opaque in fullscreen, glass when windowed).
+        if theme::set_fullscreen(window.is_fullscreen()) {
+            cx.notify();
+        }
         if self.needs_reanalyze_on_render {
             self.needs_reanalyze_on_render = false;
             if self.loaded.is_some() {
@@ -8638,21 +8957,12 @@ impl Render for ConverterApp {
         let capcut_overlay_active =
             self.show_capcut_overlay && self.active_page == ActivePage::Converter;
 
-        let body_content: AnyElement = if capcut_overlay_active {
+        let plane_body: AnyElement = if capcut_overlay_active {
             self.render_capcut_overlay(cx).into_any_element()
         } else if media_link_active {
             self.render_media_link_overlay(cx).into_any_element()
         } else {
             let banners = self.render_banners(cx);
-            let sticky_bar: Option<AnyElement> =
-                if self.active_page == ActivePage::Converter {
-                    self.loaded
-                        .as_ref()
-                        .map(|loaded| self.render_sticky_convert_bar(loaded, cx).into_any_element())
-                } else {
-                    None
-                };
-
             let main_body: AnyElement = match self.active_page {
                 ActivePage::Settings => self.settings_view.clone().into_any_element(),
                 ActivePage::Converter => match (&self.loaded, &self.loaded_production) {
@@ -8664,48 +8974,52 @@ impl Render for ConverterApp {
                 },
             };
 
-            v_flex()
+            div()
+                .id("main-scroll")
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .border_2()
-                .border_color(theme::color_alpha(0xffffff, 0.0))
-                .drag_over::<ExternalPaths>(|style, _, _, _| {
-                    style
-                        .border_color(rgb(theme::ACCENT_HOVER))
-                        .bg(theme::color_alpha(theme::ACCENT, 0.06))
-                })
-                .when_some(sticky_bar, |shell, bar| shell.child(bar))
+                .overflow_y_scrollbar()
                 .child(
-                    div()
-                        .id("main-scroll")
-                        .flex_1()
-                        .min_h_0()
+                    v_flex()
                         .w_full()
-                        .overflow_y_scrollbar()
-                        .child(
-                            v_flex()
-                                .w_full()
-                                .max_w(px(1320.))
-                                .mx_auto()
-                                .px(px(22.))
-                                .pt(px(20.))
-                                .pb(px(32.))
-                                .gap(px(16.))
-                                .children(banners)
-                                .child(main_body),
-                        ),
+                        .px(px(28.))
+                        .pt(px(22.))
+                        .pb(px(36.))
+                        .gap(px(16.))
+                        .children(banners)
+                        .child(main_body),
                 )
                 .into_any_element()
         };
 
-        v_flex()
+        let mut header_style = StyleRefinement {
+            flex_shrink: Some(0.),
+            ..Default::default()
+        };
+        header_style.size.width = Some(relative(1.).into());
+        header_style.size.height = Some(px(theme::HEADER_HEIGHT).into());
+
+        let main_plane = v_flex()
+            .id("quiet-main-plane")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .bg(theme::canvas())
+            .when(self.sidebar_open, |el| {
+                el.border_l_1().border_color(theme::border())
+            })
+            .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(theme::accent_soft()))
+            .child(self.header_view.clone().cached(header_style))
+            .child(plane_body);
+
+        h_flex()
             .id("app-shell")
             .relative()
             .track_focus(&self.focus_handle)
             .size_full()
-            .bg(rgb(theme::BG))
-            .text_color(rgb(theme::TEXT))
+            .bg(theme::sidebar_bg())
+            .text_color(theme::text())
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
                 this.toggle_settings_in_window(window, cx);
             }))
@@ -8843,8 +9157,16 @@ impl Render for ConverterApp {
                     this.open_project_path_with_toast(first.clone(), post_toast, window, cx);
                 }
             }))
-            .child(self.render_topbar(window, cx))
-            .child(body_content)
+            .when(self.sidebar_open, |shell| {
+                let mut sidebar_style = StyleRefinement {
+                    flex_shrink: Some(0.),
+                    ..Default::default()
+                };
+                sidebar_style.size.width = Some(px(theme::SIDEBAR_WIDTH).into());
+                sidebar_style.size.height = Some(relative(1.).into());
+                shell.child(self.sidebar_view.clone().cached(sidebar_style))
+            })
+            .child(main_plane)
     }
 }
 

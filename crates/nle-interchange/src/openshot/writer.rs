@@ -401,6 +401,7 @@ fn encode_openshot_project(
                     linked_audio,
                     layer_num,
                     seq_fps_f,
+                    options.include_lumetri_grades,
                     &mut fx_id_gen,
                 );
                 if had_grade {
@@ -431,14 +432,20 @@ fn encode_openshot_project(
 
         // 3. Subtitle tracks -> OpenShot top-level `Caption` effect on top layer
         for sub_track in &seq.subtitle_tracks {
-            if !sub_track.enabled || sub_track.cues.is_empty() {
+            if !sub_track.enabled
+                || !sub_track
+                    .cues
+                    .iter()
+                    .any(|c| c.enabled && !c.text.trim().is_empty())
+            {
                 continue;
             }
             let cap_layer = next_layer(&sub_track.name, sub_track.locked);
             let cap_end_frames = sub_track
                 .cues
                 .iter()
-                .map(|c| c.end_frame)
+                .filter(|c| c.enabled && !c.text.trim().is_empty())
+                .map(|c| c.end_frame.max(c.start_frame.max(0).saturating_add(1)))
                 .max()
                 .unwrap_or(seq.computed_duration_frames())
                 .max(1);
@@ -576,21 +583,28 @@ fn ensure_file_for_clip(
     seq_fps: Rational,
     sample_rate: u32,
 ) -> (String, Value) {
-    if !clip.media_path.is_empty()
-        && let Some(fid) = path_to_file_id.get(&clip.media_path)
+    let asset_opt = asset_by_id
+        .get(clip.media_id.as_str())
+        .or_else(|| asset_by_path.get(clip.media_path.as_str()))
+        .copied();
+    let effective_path = if !clip.media_path.is_empty() {
+        clip.media_path.as_str()
+    } else {
+        asset_opt.map(|a| a.path.as_str()).unwrap_or("")
+    };
+
+    if !effective_path.is_empty()
+        && let Some(fid) = path_to_file_id.get(effective_path)
     {
         let reader = file_id_to_reader
             .get(fid)
             .cloned()
-            .unwrap_or_else(|| json!({ "type": "FFmpegReader", "path": clip.media_path }));
+            .unwrap_or_else(|| json!({ "type": "FFmpegReader", "path": effective_path }));
         return (fid.clone(), reader);
     }
 
     let fid = file_id_gen.next();
-    let fobj = if let Some(asset) = asset_by_id
-        .get(clip.media_id.as_str())
-        .or_else(|| asset_by_path.get(clip.media_path.as_str()))
-    {
+    let fobj = if let Some(asset) = asset_opt {
         build_openshot_file_json(&fid, asset, seq_fps, sample_rate)
     } else {
         let synthetic = MediaAsset {
@@ -631,8 +645,8 @@ fn ensure_file_for_clip(
         build_openshot_file_json(&fid, &synthetic, seq_fps, sample_rate)
     };
 
-    if !clip.media_path.is_empty() {
-        path_to_file_id.insert(clip.media_path.clone(), fid.clone());
+    if !effective_path.is_empty() {
+        path_to_file_id.insert(effective_path.to_string(), fid.clone());
     }
     file_id_to_reader.insert(fid.clone(), fobj.clone());
     files_json.push(fobj.clone());
@@ -672,7 +686,11 @@ fn build_openshot_file_json(
     };
     let dur_sec = dur_frames as f64 / fps_f;
     let channels = if has_audio {
-        asset.audio_channels.max(2)
+        if asset.audio_channels > 0 {
+            asset.audio_channels
+        } else {
+            2
+        }
     } else {
         0
     };
@@ -923,12 +941,21 @@ fn build_openshot_video_clip_json(
     linked_audio: Option<&Clip>,
     layer_num: i64,
     seq_fps_f: f64,
+    include_lumetri_grades: bool,
     fx_id_gen: &mut IdGen,
 ) -> (Value, bool) {
     let pos_sec = vclip.start_frame as f64 / seq_fps_f;
     let clip_dur_sec = (vclip.duration_frames().max(1) as f64) / seq_fps_f;
-    let src_fps_f = vclip.source_fps.as_f64().max(1.0);
-    let src_in_sec = (vclip.source_in_frame.max(0) as f64) / src_fps_f;
+    let src_fps_f = if vclip.source_fps.num > 0 && vclip.source_fps.den > 0 {
+        vclip.source_fps.as_f64()
+    } else {
+        seq_fps_f
+    };
+    let src_in_sec = if vclip.source_kind.is_synthetic() {
+        0.0
+    } else {
+        (vclip.source_in_frame.max(0) as f64) / src_fps_f
+    };
 
     let (start_sec, end_sec, time_kf) = build_clip_timing_and_retime(
         vclip,
@@ -950,10 +977,12 @@ fn build_openshot_video_clip_json(
         |v| (v / 100.0) * sign_x,
     );
     let sy_static = m.scale_y.unwrap_or(m.scale);
-    let sy_curve = if !m.scale_y_keyframes.is_empty() {
+    let sy_curve: &[ScalarKeyframe] = if !m.scale_y_keyframes.is_empty() {
         &m.scale_y_keyframes
-    } else {
+    } else if m.scale_y.is_none() {
         &m.scale_keyframes
+    } else {
+        &[]
     };
     let scale_y_kf = build_scalar_kf(
         (sy_static / 100.0) * sign_y,
@@ -994,11 +1023,11 @@ fn build_openshot_video_clip_json(
     // Audio properties from linked audio clip (if merged)
     let (has_audio_val, volume_kf, channel_filter_val) = if let Some(aclip) = linked_audio {
         let vkf = build_volume_kf(aclip, start_sec, clip_dur_sec, seq_fps_f);
-        let ch_f = aclip
-            .audio_source_channels
-            .first()
-            .map(|&(_, ch)| (ch as i32 - 1).max(0))
-            .unwrap_or(-1);
+        let ch_f = if aclip.audio_source_channels.len() == 1 {
+            (aclip.audio_source_channels[0].1 as i32 - 1).max(0)
+        } else {
+            -1
+        };
         (1.0, vkf, f64::from(ch_f))
     } else {
         (0.0, OsKeyframe::constant(1.0), -1.0)
@@ -1027,10 +1056,12 @@ fn build_openshot_video_clip_json(
 
     // Color grades -> OpenShot ColorGrade
     let mut had_grade = false;
-    for grade in &vclip.lumetri_effects {
-        if grade.has_primary_adjustments() {
-            effects_arr.push(build_openshot_color_grade_effect(&fx_id_gen.next(), grade));
-            had_grade = true;
+    if include_lumetri_grades {
+        for grade in &vclip.lumetri_effects {
+            if grade.has_primary_adjustments() {
+                effects_arr.push(build_openshot_color_grade_effect(&fx_id_gen.next(), grade));
+                had_grade = true;
+            }
         }
     }
 
@@ -1059,6 +1090,18 @@ fn build_openshot_video_clip_json(
     // Perspective 4-corner pin
     let (c1x, c1y, c2x, c2y, c3x, c3y, c4x, c4y) = if let Some(pin) = m.corner_pin
         && !pin.is_identity()
+        && [
+            pin.top_left.0,
+            pin.top_left.1,
+            pin.top_right.0,
+            pin.top_right.1,
+            pin.bot_right.0,
+            pin.bot_right.1,
+            pin.bot_left.0,
+            pin.bot_left.1,
+        ]
+        .iter()
+        .all(|v| v.is_finite())
     {
         (
             pin.top_left.0,
@@ -1144,7 +1187,11 @@ fn build_openshot_audio_clip_json(
 ) -> Value {
     let pos_sec = aclip.start_frame as f64 / seq_fps_f;
     let clip_dur_sec = (aclip.duration_frames().max(1) as f64) / seq_fps_f;
-    let src_fps_f = aclip.source_fps.as_f64().max(1.0);
+    let src_fps_f = if aclip.source_fps.num > 0 && aclip.source_fps.den > 0 {
+        aclip.source_fps.as_f64()
+    } else {
+        seq_fps_f
+    };
     let src_in_sec = (aclip.source_in_frame.max(0) as f64) / src_fps_f;
 
     let (start_sec, end_sec, time_kf) = build_clip_timing_and_retime(
@@ -1156,11 +1203,11 @@ fn build_openshot_audio_clip_json(
     );
 
     let volume_kf = build_volume_kf(aclip, start_sec, clip_dur_sec, seq_fps_f);
-    let ch_f = aclip
-        .audio_source_channels
-        .first()
-        .map(|&(_, ch)| (ch as i32 - 1).max(0))
-        .unwrap_or(-1);
+    let ch_f = if aclip.audio_source_channels.len() == 1 {
+        (aclip.audio_source_channels[0].1 as i32 - 1).max(0)
+    } else {
+        -1
+    };
 
     let mut effects_arr = Vec::new();
     if aclip.pitch_semitones.abs() > 1e-4 {
@@ -1362,28 +1409,14 @@ fn build_opacity_kf(
     }
     let base_alpha = (clip.opacity / 100.0).clamp(0.0, 1.0);
     if clip.fade_in_frames > 0 || clip.fade_out_frames > 0 {
-        let mut pts = Vec::new();
-        let x0 = (clip_start_sec * seq_fps_f).round() + 1.0;
-        let x1 = ((clip_start_sec + clip_dur_sec) * seq_fps_f).round() + 1.0;
-        if clip.fade_in_frames > 0 {
-            pts.push(OsPoint::new(x0, 0.0, INTERP_BEZIER));
-            pts.push(OsPoint::new(
-                (x0 + clip.fade_in_frames as f64).min(x1),
-                base_alpha,
-                INTERP_BEZIER,
-            ));
-        } else {
-            pts.push(OsPoint::new(x0, base_alpha, INTERP_LINEAR));
-        }
-        if clip.fade_out_frames > 0 {
-            pts.push(OsPoint::new(
-                (x1 - clip.fade_out_frames as f64).max(x0),
-                base_alpha,
-                INTERP_BEZIER,
-            ));
-            pts.push(OsPoint::new(x1, 0.0, INTERP_BEZIER));
-        }
-        return OsKeyframe::from_points(pts);
+        return build_fade_curve_kf(
+            base_alpha,
+            clip.fade_in_frames,
+            clip.fade_out_frames,
+            clip_start_sec,
+            clip_dur_sec,
+            seq_fps_f,
+        );
     }
     OsKeyframe::constant(base_alpha)
 }
@@ -1405,30 +1438,64 @@ fn build_volume_kf(
     }
     let base_amp = db_to_linear(clip.volume_db);
     if clip.fade_in_frames > 0 || clip.fade_out_frames > 0 {
-        let mut pts = Vec::new();
-        let x0 = (clip_start_sec * seq_fps_f).round() + 1.0;
-        let x1 = ((clip_start_sec + clip_dur_sec) * seq_fps_f).round() + 1.0;
-        if clip.fade_in_frames > 0 {
-            pts.push(OsPoint::new(x0, 0.0, INTERP_BEZIER));
-            pts.push(OsPoint::new(
-                (x0 + clip.fade_in_frames as f64).min(x1),
-                base_amp,
-                INTERP_BEZIER,
-            ));
-        } else {
-            pts.push(OsPoint::new(x0, base_amp, INTERP_LINEAR));
-        }
-        if clip.fade_out_frames > 0 {
-            pts.push(OsPoint::new(
-                (x1 - clip.fade_out_frames as f64).max(x0),
-                base_amp,
-                INTERP_BEZIER,
-            ));
-            pts.push(OsPoint::new(x1, 0.0, INTERP_BEZIER));
-        }
-        return OsKeyframe::from_points(pts);
+        return build_fade_curve_kf(
+            base_amp,
+            clip.fade_in_frames,
+            clip.fade_out_frames,
+            clip_start_sec,
+            clip_dur_sec,
+            seq_fps_f,
+        );
     }
     OsKeyframe::constant(base_amp)
+}
+
+fn build_fade_curve_kf(
+    base_val: f64,
+    fade_in_frames: i64,
+    fade_out_frames: i64,
+    clip_start_sec: f64,
+    clip_dur_sec: f64,
+    seq_fps_f: f64,
+) -> OsKeyframe {
+    let mut pts = Vec::new();
+    let x0 = (clip_start_sec * seq_fps_f).round() + 1.0;
+    let x1 = ((clip_start_sec + clip_dur_sec) * seq_fps_f).round() + 1.0;
+    if x1 <= x0 + 1e-4 {
+        return OsKeyframe::constant(base_val);
+    }
+    let fi = fade_in_frames.max(0) as f64;
+    let fo = fade_out_frames.max(0) as f64;
+    let fade_in_end = (x0 + fi).min(x1);
+    let fade_out_start = (x1 - fo).max(x0);
+
+    if fi > 0.0 && fo > 0.0 {
+        pts.push(OsPoint::new(x0, 0.0, INTERP_BEZIER));
+        if fade_in_end < fade_out_start - 1e-4 {
+            pts.push(OsPoint::new(fade_in_end, base_val, INTERP_BEZIER));
+            pts.push(OsPoint::new(fade_out_start, base_val, INTERP_BEZIER));
+        } else {
+            let mid = (x0 + (x1 - x0) * (fi / (fi + fo))).clamp(x0, x1);
+            if mid > x0 + 1e-4 && mid < x1 - 1e-4 {
+                pts.push(OsPoint::new(mid, base_val, INTERP_BEZIER));
+            }
+        }
+        pts.push(OsPoint::new(x1, 0.0, INTERP_BEZIER));
+    } else if fi > 0.0 {
+        pts.push(OsPoint::new(x0, 0.0, INTERP_BEZIER));
+        if fade_in_end > x0 + 1e-4 {
+            pts.push(OsPoint::new(fade_in_end, base_val, INTERP_BEZIER));
+        }
+    } else if fo > 0.0 {
+        if fade_out_start > x0 + 1e-4 {
+            pts.push(OsPoint::new(x0, base_val, INTERP_LINEAR));
+        }
+        pts.push(OsPoint::new(fade_out_start, base_val, INTERP_BEZIER));
+        if x1 > fade_out_start + 1e-4 {
+            pts.push(OsPoint::new(x1, 0.0, INTERP_BEZIER));
+        }
+    }
+    OsKeyframe::from_points(pts)
 }
 
 fn build_openshot_crop_effect(
@@ -1544,15 +1611,25 @@ fn build_global_wheel_json(offset: Option<[f64; 3]>) -> Value {
         return build_wheel_json(None);
     };
     let luma = ((dr + dg + db) / 3.0).clamp(-1.0, 1.0);
-    let r = (0.5 + (dr - luma)).clamp(0.0, 1.0);
-    let g = (0.5 + (dg - luma)).clamp(0.0, 1.0);
-    let b = (0.5 + (db - luma)).clamp(0.0, 1.0);
+    let cr = dr - luma;
+    let cg = dg - luma;
+    let cb = db - luma;
+    let max_d = cr.abs().max(cg.abs()).max(cb.abs());
+    let amount = (2.0 * max_d).clamp(0.0, 1.0);
+    let (r, g, b) = if amount > 1e-6 {
+        (
+            (0.5 + cr / amount).clamp(0.0, 1.0),
+            (0.5 + cg / amount).clamp(0.0, 1.0),
+            (0.5 + cb / amount).clamp(0.0, 1.0),
+        )
+    } else {
+        (0.5, 0.5, 0.5)
+    };
     let rgb = [
         (r * 255.0).round() as u8,
         (g * 255.0).round() as u8,
         (b * 255.0).round() as u8,
     ];
-    let amount = ((dr - luma).abs().max((dg - luma).abs()).max((db - luma).abs())).clamp(0.0, 1.0);
     json!({
         "color": format_hex_rgb(rgb),
         "color_keyframes": OsColor::rgba(rgb[0], rgb[1], rgb[2], 255),
@@ -1665,17 +1742,22 @@ fn build_openshot_effect_from_ir(fx_id: &str, fx: &EffectInstance) -> Option<Val
         match mn {
             "AE.ADBE Gaussian Blur 2"
             | "AE.ADBE Gaussian Blur"
+            | "AE.Impact_Blur_FX"
+            | "com.blackmagicdesign.resolvefx.gaussianblur"
             | "com.blackmagicdesign.resolvefx.blur.gaussian"
             | "fc.gaussian_blur"
             | "filmcraft.gaussian_blur"
             | "kdenlive.avfilter.gblur" => "Blur",
             "AE.ADBE Mosaic"
+            | "AE.Impact_Mosaic_FX"
+            | "com.blackmagicdesign.resolvefx.mosaicblur"
             | "com.blackmagicdesign.resolvefx.stylize.mosaicblur"
             | "fc.mosaic"
             | "filmcraft.mosaic"
             | "kdenlive.frei0r.pixeliz0r" => "Pixelate",
             "AE.ADBE Sharpen"
             | "AE.ADBE Unsharp Mask"
+            | "com.blackmagicdesign.resolvefx.sharpen"
             | "com.blackmagicdesign.resolvefx.blur.sharpen"
             | "fc.sharpen"
             | "filmcraft.sharpen" => "Sharpen",
@@ -1712,10 +1794,10 @@ fn build_openshot_effect_from_ir(fx_id: &str, fx: &EffectInstance) -> Option<Val
         def
     };
 
-    // Extract optional quad mask bounds for Blur/Pixelate
-    let (ml, mt, mr, mb) = fx
-        .masks
-        .first()
+    // Extract optional quad mask bounds for Blur/Pixelate (first enabled mask)
+    let active_mask = fx.masks.iter().find(|mask| mask.enabled);
+    let mask_inverted = active_mask.is_some_and(|mask| mask.inverted);
+    let (ml, mt, mr, mb) = active_mask
         .map(|mask| match &mask.geometry {
             nle_core::MaskGeometry::Quad { corners } => {
                 let min_x = corners.iter().map(|c| c.0).fold(1.0_f64, f64::min).clamp(0.0, 1.0);
@@ -1763,6 +1845,9 @@ fn build_openshot_effect_from_ir(fx_id: &str, fx: &EffectInstance) -> Option<Val
             m.insert("top".into(), serde_json::to_value(OsKeyframe::constant(mt)).unwrap());
             m.insert("right".into(), serde_json::to_value(OsKeyframe::constant(mr)).unwrap());
             m.insert("bottom".into(), serde_json::to_value(OsKeyframe::constant(mb)).unwrap());
+            if mask_inverted {
+                m.insert("mask_invert".into(), Value::Bool(true));
+            }
         }
         "Pixelate" => {
             let px = param_f64(&["pixelization", "amount", "size"], 0.5).clamp(0.0, 0.9999);
@@ -1771,6 +1856,9 @@ fn build_openshot_effect_from_ir(fx_id: &str, fx: &EffectInstance) -> Option<Val
             m.insert("top".into(), serde_json::to_value(OsKeyframe::constant(mt)).unwrap());
             m.insert("right".into(), serde_json::to_value(OsKeyframe::constant(mr)).unwrap());
             m.insert("bottom".into(), serde_json::to_value(OsKeyframe::constant(mb)).unwrap());
+            if mask_inverted {
+                m.insert("mask_invert".into(), Value::Bool(true));
+            }
         }
         "Sharpen" => {
             let amt = param_f64(&["amount", "sharpen"], 0.5);
@@ -1782,7 +1870,13 @@ fn build_openshot_effect_from_ir(fx_id: &str, fx: &EffectInstance) -> Option<Val
         }
         "ChromaKey" => {
             let fuzz = param_f64(&["fuzz", "tolerance", "similarity"], 5.0);
-            m.insert("color".into(), serde_json::to_value(OsColor::rgba(0, 255, 0, 255)).unwrap());
+            let [r, g, b, a] = fx
+                .parameters
+                .iter()
+                .find(|p| p.id.eq_ignore_ascii_case("color") || p.name.eq_ignore_ascii_case("color"))
+                .and_then(|p| parse_hex_color(&p.value))
+                .unwrap_or([0, 255, 0, 255]);
+            m.insert("color".into(), serde_json::to_value(OsColor::rgba(r, g, b, a)).unwrap());
             m.insert("fuzz".into(), serde_json::to_value(OsKeyframe::constant(fuzz)).unwrap());
         }
         "Compressor" => {
@@ -1794,7 +1888,13 @@ fn build_openshot_effect_from_ir(fx_id: &str, fx: &EffectInstance) -> Option<Val
             m.insert("bypass".into(), serde_json::to_value(OsKeyframe::constant(0.0)).unwrap());
         }
         "ParametricEQ" => {
-            m.insert("filter_type".into(), Value::from(6)); // PEAKING_NOTCH
+            let filter_type = fx
+                .parameters
+                .iter()
+                .find(|p| p.id.eq_ignore_ascii_case("filter_type"))
+                .and_then(|p| p.value.trim().parse::<i64>().ok())
+                .unwrap_or(6); // PEAKING_NOTCH
+            m.insert("filter_type".into(), Value::from(filter_type));
             m.insert("frequency".into(), serde_json::to_value(OsKeyframe::constant(param_f64(&["frequency"], 1000.0))).unwrap());
             m.insert("q_factor".into(), serde_json::to_value(OsKeyframe::constant(param_f64(&["q_factor", "q"], 1.0))).unwrap());
             m.insert("gain".into(), serde_json::to_value(OsKeyframe::constant(param_f64(&["gain"], 0.0))).unwrap());
@@ -1802,7 +1902,9 @@ fn build_openshot_effect_from_ir(fx_id: &str, fx: &EffectInstance) -> Option<Val
         _ => {
             // Forward existing numeric/string parameters verbatim for native OpenShot round-trip
             for p in &fx.parameters {
-                if let Ok(v) = p.value.trim().parse::<f64>() {
+                if let Ok(v) = p.value.trim().parse::<f64>()
+                    && v.is_finite()
+                {
                     m.insert(p.id.clone(), serde_json::to_value(OsKeyframe::constant(v)).unwrap());
                 } else if p.value == "true" || p.value == "false" {
                     m.insert(p.id.clone(), Value::Bool(p.value == "true"));
@@ -1855,6 +1957,7 @@ fn build_openshot_transition_json(
         .parameters
         .get("softness")
         .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite())
         .unwrap_or(3.0);
 
     let brightness = OsKeyframe::from_points(vec![
@@ -1902,8 +2005,10 @@ fn build_openshot_caption_effect_json(
         if !cue.enabled || cue.text.trim().is_empty() {
             continue;
         }
-        let s = (cue.start_frame.max(0) as f64) / seq_fps_f;
-        let e = (cue.end_frame.max(cue.start_frame + 1) as f64) / seq_fps_f;
+        let sf = cue.start_frame.max(0);
+        let ef = cue.end_frame.max(sf.saturating_add(1));
+        let s = (sf as f64) / seq_fps_f;
+        let e = (ef as f64) / seq_fps_f;
         vtt.push_str(&format!(
             "{} --> {}\n{}\n\n",
             format_vtt_ts(s),
@@ -1997,7 +2102,7 @@ fn build_openshot_marker_json(mid: &str, m: &Marker, seq_fps_f: f64) -> Value {
 }
 
 fn float_to_par(par: f64) -> (i64, i64) {
-    if !par.is_finite() || (par - 1.0).abs() < 1e-3 {
+    if !par.is_finite() || par <= 0.0 || (par - 1.0).abs() < 1e-3 {
         return (1, 1);
     }
     if (par - 4.0 / 3.0).abs() < 1e-2 {

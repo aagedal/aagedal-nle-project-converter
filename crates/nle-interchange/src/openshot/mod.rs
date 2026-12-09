@@ -1035,4 +1035,443 @@ mod tests {
         let rt = parse_openshot_str(&osp_json, "NestedShow").unwrap();
         assert_eq!(rt.sequences[0].video_tracks[0].clips[0].media_path, "/media/ShotA.mov");
     }
+
+    #[test]
+    fn openshot_reader_hardening_and_edge_cases() {
+        // 1. Non-ASCII hex color must not panic
+        assert_eq!(schema::parse_hex_color("#日本語"), None);
+        assert_eq!(schema::parse_hex_color("#🔥ab"), None);
+
+        // 2. Relative `../../` normalization and `@assets` traversal blocking
+        let resolved_rel = schema::resolve_openshot_path(
+            "../../media/clip.mp4",
+            Some(std::path::Path::new("sub")),
+            "Show",
+        );
+        assert_eq!(resolved_rel.replace('\\', "/"), "../media/clip.mp4");
+
+        let blocked_traversal = schema::resolve_openshot_path(
+            "@assets/../../etc/passwd",
+            Some(std::path::Path::new("/tmp/proj")),
+            "Show",
+        );
+        assert_eq!(blocked_traversal, "@assets/../../etc/passwd");
+
+        let literal_prefix = schema::resolve_openshot_path(
+            "@assets_clip.mp4",
+            Some(std::path::Path::new("/tmp/proj")),
+            "Show",
+        );
+        assert_eq!(literal_prefix.replace('\\', "/"), "/tmp/proj/@assets_clip.mp4");
+
+        // 3. OsKeyframe::value_at with INTERP_CONSTANT at interior boundary
+        let kf = schema::OsKeyframe::from_points(vec![
+            schema::OsPoint::new(1.0, 10.0, schema::INTERP_CONSTANT),
+            schema::OsPoint::new(25.0, 50.0, schema::INTERP_CONSTANT),
+            schema::OsPoint::new(50.0, 90.0, schema::INTERP_CONSTANT),
+        ]);
+        assert!((kf.value_at(24.0, 0.0) - 10.0).abs() < 1e-6);
+        assert!((kf.value_at(25.0, 0.0) - 50.0).abs() < 1e-6);
+        assert!((kf.value_at(49.0, 0.0) - 50.0).abs() < 1e-6);
+        assert!((kf.value_at(50.0, 0.0) - 90.0).abs() < 1e-6);
+
+        // 4. Layer number 0, legacy 2.5.x `-1.0` crop sentinel, trimmed curve slicing,
+        //    Windows backslash transition/marker/media paths, and trimmed Caption cue clipping
+        let raw = r#"{
+          "id": "EDGE",
+          "fps": { "num": 24, "den": 1 },
+          "width": 1920,
+          "height": 1080,
+          "layers": [{ "id": "L0", "label": "Zero Layer", "number": 0, "lock": true }],
+          "files": [],
+          "clips": [{
+            "id": "C1",
+            "layer": 0,
+            "position": 0.0,
+            "start": 2.0,
+            "end": 6.0,
+            "crop_x": { "Points": [{ "co": { "X": 1, "Y": 0.0 } }] },
+            "crop_y": { "Points": [{ "co": { "X": 1, "Y": 0.0 } }] },
+            "crop_width": { "Points": [{ "co": { "X": 1, "Y": -1.0 } }] },
+            "crop_height": { "Points": [{ "co": { "X": 1, "Y": -1.0 } }] },
+            "alpha": {
+              "Points": [
+                { "co": { "X": 1, "Y": 0.0 }, "interpolation": 1 },
+                { "co": { "X": 241, "Y": 1.0 }, "interpolation": 1 }
+              ]
+            },
+            "reader": {
+              "type": "FFmpegReader",
+              "path": "C:\\Users\\editor\\Footage\\CamA.mp4",
+              "has_video": true,
+              "has_audio": false
+            }
+          }],
+          "effects": [
+            {
+              "id": "TR1",
+              "type": "Mask",
+              "title": "Transition",
+              "layer": 0,
+              "position": 0.0,
+              "start": 0.0,
+              "end": 1.0,
+              "mask_reader": { "type": "QtImageReader", "path": "@transitions\\common\\fade.svg" }
+            },
+            {
+              "id": "CAP1",
+              "type": "Caption",
+              "layer": 0,
+              "position": 0.0,
+              "start": 2.0,
+              "end": 5.0,
+              "caption_text": "00:00:00.500 --> 00:00:01.500\nBefore trim\n\n00:00:02.500 --> 00:00:04.000\nInside trim\n\n00:00:06.000 --> 00:00:07.000\nAfter trim"
+            }
+          ],
+          "markers": [
+            { "id": "M1", "position": 1.0, "icon": "icons\\green.png", "vector": "" }
+          ]
+        }"#;
+
+        let proj = parse_openshot_str(raw, "EdgeProj").expect("edge project should parse");
+        let seq = &proj.sequences[0];
+        assert_eq!(seq.video_tracks[0].name, "Zero Layer");
+        assert!(seq.video_tracks[0].locked);
+        let clip = &seq.video_tracks[0].clips[0];
+        assert_eq!(clip.name, "CamA.mp4");
+        assert!(clip.motion.crop_right.abs() < 1e-4);
+        assert!(clip.motion.crop_bottom.abs() < 1e-4);
+        // Trimmed [2s..6s] slice of 0->100% over [0s..10s] should be 20%..60%
+        assert!((clip.opacity - 20.0).abs() < 1.0, "opacity={}", clip.opacity);
+        assert_eq!(clip.opacity_keyframes.len(), 2);
+        assert!((clip.opacity_keyframes[0].value - 20.0).abs() < 1.0);
+        assert!((clip.opacity_keyframes[1].value - 60.0).abs() < 1.0);
+        assert_eq!(seq.video_tracks[0].transitions[0].name, "Cross Dissolve");
+        assert_eq!(seq.markers[0].color, "Green");
+        assert_eq!(seq.subtitle_tracks.len(), 1);
+        assert_eq!(seq.subtitle_tracks[0].cues.len(), 1);
+        assert_eq!(seq.subtitle_tracks[0].cues[0].text, "Inside trim");
+        assert_eq!(seq.subtitle_tracks[0].cues[0].start_frame, 12);
+        assert_eq!(seq.subtitle_tracks[0].cues[0].end_frame, 48);
+    }
+
+    #[test]
+    fn openshot_writer_review_regressions_roundtrip() {
+        let proj = Project {
+            name: "WriterRegressions".into(),
+            source_format: NleFormat::PremierePro,
+            media_assets: vec![
+                MediaAsset {
+                    id: "m_mono".into(),
+                    name: "MonoMic.wav".into(),
+                    path: "/media/MonoMic.wav".into(),
+                    proxy_path: None,
+                    media_kind: MediaKind::Audio,
+                    width: 0,
+                    height: 0,
+                    frame_rate: Rational::FPS_25,
+                    duration_frames: 250,
+                    source_tc_frame: 0,
+                    source_tc_string: "00:00:00:00".into(),
+                    audio_channels: 1,
+                    audio_sample_rate: 48_000,
+                    audio_stream_channels: vec![1],
+                    audio_track_mappings: vec![],
+                    color_space: None,
+                    video_codec: None,
+                    audio_codec: Some("pcm".into()),
+                    alpha_mode: Default::default(),
+                    data_levels: Default::default(),
+                    pixel_aspect_ratio: None,
+                    rotation_deg: None,
+                    label_name: None,
+                    label_preset_index: None,
+                    mark_in: None,
+                    mark_out: None,
+                    markers: vec![],
+                    metadata: BTreeMap::new(),
+                    custom_metadata: BTreeMap::new(),
+                },
+                MediaAsset {
+                    id: "m_stereo".into(),
+                    name: "StereoClip.mov".into(),
+                    path: "/media/StereoClip.mov".into(),
+                    proxy_path: None,
+                    media_kind: MediaKind::Video,
+                    width: 1920,
+                    height: 1080,
+                    frame_rate: Rational::FPS_25,
+                    duration_frames: 250,
+                    source_tc_frame: 0,
+                    source_tc_string: "00:00:00:00".into(),
+                    audio_channels: 2,
+                    audio_sample_rate: 48_000,
+                    audio_stream_channels: vec![2],
+                    audio_track_mappings: vec![],
+                    color_space: None,
+                    video_codec: Some("apcn".into()),
+                    audio_codec: Some("pcm".into()),
+                    alpha_mode: Default::default(),
+                    data_levels: Default::default(),
+                    pixel_aspect_ratio: None,
+                    rotation_deg: None,
+                    label_name: None,
+                    label_preset_index: None,
+                    mark_in: None,
+                    mark_out: None,
+                    markers: vec![],
+                    metadata: BTreeMap::new(),
+                    custom_metadata: BTreeMap::new(),
+                },
+            ],
+            sequences: vec![Sequence {
+                id: "seq1".into(),
+                name: "Main".into(),
+                kind: SequenceKind::Timeline,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 150,
+                start_tc_frame: 0,
+                mark_in: None,
+                mark_out: None,
+                video_tracks: vec![Track {
+                    index: 1,
+                    kind: TrackKind::Video,
+                    name: "V1".into(),
+                    clips: vec![
+                        Clip {
+                            id: "v1".into(),
+                            name: "StereoClip.mov".into(),
+                            media_id: "m_stereo".into(),
+                            media_path: "/media/StereoClip.mov".into(),
+                            media_kind: MediaKind::Video,
+                            source_kind: ClipSourceKind::Media,
+                            start_frame: 0,
+                            end_frame: 50,
+                            source_in_frame: 0,
+                            source_out_frame: 50,
+                            source_fps: Rational::FPS_25,
+                            enabled: true,
+                            link_group_id: Some("grp_st".into()),
+                            fade_in_frames: 40,
+                            fade_out_frames: 40,
+                            motion: MotionTransform {
+                                scale: 100.0,
+                                scale_y: Some(80.0),
+                                scale_keyframes: vec![
+                                    ScalarKeyframe::linear(0.0, 100.0),
+                                    ScalarKeyframe::linear(2.0, 140.0),
+                                ],
+                                ..Default::default()
+                            },
+                            lumetri_effects: vec![LumetriData {
+                                order: 0,
+                                display_name: "Grade".into(),
+                                offset_rgb: Some([0.2, -0.1, -0.1]),
+                                ..Default::default()
+                            }],
+                            effects: vec![
+                                EffectInstance {
+                                    id: "fx_key".into(),
+                                    match_name: "openshot.ChromaKey".into(),
+                                    display_name: "Chroma Key".into(),
+                                    category: EffectCategory::Keying,
+                                    media_kind: TrackKind::Video,
+                                    enabled: true,
+                                    is_intrinsic: false,
+                                    is_animated: false,
+                                    parameters: vec![EffectParameter {
+                                        id: "color".into(),
+                                        name: "color".into(),
+                                        value: "#0000ff".into(),
+                                        is_animated: false,
+                                    }],
+                                    masks: vec![],
+                                },
+                                EffectInstance {
+                                    id: "fx_blur".into(),
+                                    match_name: "AE.Impact_Blur_FX".into(),
+                                    display_name: "Gaussian Blur".into(),
+                                    category: EffectCategory::Blur,
+                                    media_kind: TrackKind::Video,
+                                    enabled: true,
+                                    is_intrinsic: false,
+                                    is_animated: false,
+                                    parameters: vec![],
+                                    masks: vec![
+                                        MaskLayer {
+                                            name: "Disabled".into(),
+                                            enabled: false,
+                                            inverted: false,
+                                            blend_mode: MaskBlendMode::Add,
+                                            feather: 0.0,
+                                            opacity: 100.0,
+                                            expansion: 0.0,
+                                            geometry: MaskGeometry::Quad {
+                                                corners: [(0.0, 0.0), (0.1, 0.0), (0.1, 0.1), (0.0, 0.1)],
+                                            },
+                                            keyframes: vec![],
+                                        },
+                                        MaskLayer {
+                                            name: "ActiveInverted".into(),
+                                            enabled: true,
+                                            inverted: true,
+                                            blend_mode: MaskBlendMode::Add,
+                                            feather: 0.0,
+                                            opacity: 100.0,
+                                            expansion: 0.0,
+                                            geometry: MaskGeometry::Quad {
+                                                corners: [(0.2, 0.2), (0.8, 0.2), (0.8, 0.8), (0.2, 0.8)],
+                                            },
+                                            keyframes: vec![],
+                                        },
+                                    ],
+                                },
+                            ],
+                            ..Default::default()
+                        },
+                        Clip {
+                            id: "v_rev".into(),
+                            name: "RevClip".into(),
+                            media_id: "m_stereo".into(),
+                            media_path: "/media/StereoClip.mov".into(),
+                            media_kind: MediaKind::Video,
+                            source_kind: ClipSourceKind::Media,
+                            start_frame: 50,
+                            end_frame: 100,
+                            source_in_frame: 25,
+                            source_out_frame: 75,
+                            source_fps: Rational::FPS_25,
+                            speed_percent: 100.0,
+                            reversed: true,
+                            enabled: true,
+                            ..Default::default()
+                        },
+                        Clip {
+                            id: "v_title".into(),
+                            name: "HighSrcInTitle".into(),
+                            media_kind: MediaKind::Image,
+                            source_kind: ClipSourceKind::Title,
+                            start_frame: 100,
+                            end_frame: 150,
+                            source_in_frame: 90_000, // 01:00:00:00 at 25fps
+                            source_out_frame: 90_050,
+                            source_fps: Rational::FPS_25,
+                            enabled: true,
+                            title_data: Some(TitleData {
+                                text: "Synthetic".into(),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }],
+                audio_tracks: vec![Track {
+                    index: 1,
+                    kind: TrackKind::Audio,
+                    name: "A1".into(),
+                    audio_channels: 2,
+                    clips: vec![
+                        Clip {
+                            id: "a1".into(),
+                            name: "StereoClip.mov".into(),
+                            media_id: "m_stereo".into(),
+                            media_path: "/media/StereoClip.mov".into(),
+                            media_kind: MediaKind::Video,
+                            source_kind: ClipSourceKind::Media,
+                            start_frame: 0,
+                            end_frame: 50,
+                            source_in_frame: 0,
+                            source_out_frame: 50,
+                            source_fps: Rational::FPS_25,
+                            enabled: true,
+                            link_group_id: Some("grp_st".into()),
+                            audio_source_channels: vec![(1, 1), (1, 2)],
+                            ..Default::default()
+                        },
+                        Clip {
+                            id: "a_mono".into(),
+                            name: "MonoMic.wav".into(),
+                            media_id: "m_mono".into(),
+                            media_path: "/media/MonoMic.wav".into(),
+                            media_kind: MediaKind::Audio,
+                            source_kind: ClipSourceKind::Media,
+                            start_frame: 50,
+                            end_frame: 100,
+                            source_in_frame: 0,
+                            source_out_frame: 50,
+                            source_fps: Rational::FPS_25,
+                            enabled: true,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }],
+                subtitle_tracks: vec![],
+                audio_buses: vec![],
+                markers: vec![],
+                metadata: BTreeMap::new(),
+            }],
+            ..Default::default()
+        };
+
+        // 1. include_lumetri_grades: false must suppress ColorGrade emission
+        let (no_grade_json, no_grade_rep) = encode_openshot_str(
+            &proj,
+            &ConversionOptions {
+                include_lumetri_grades: false,
+                ..Default::default()
+            },
+        )
+        .expect("encode without grades");
+        assert_eq!(no_grade_rep.grades_attached, 0);
+        let rt_no_grade = parse_openshot_str(&no_grade_json, "NoGrade").unwrap();
+        assert!(rt_no_grade.sequences[0].video_tracks[0].clips[0].lumetri_effects.is_empty());
+
+        // 2. Full encode & JSON structural + round-trip checks
+        let (json_str, _rep) = encode_openshot_str(&proj, &ConversionOptions::default()).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+
+        // Overlapping fade points must be strictly ascending
+        let alpha_pts = val["clips"][0]["alpha"]["Points"].as_array().unwrap();
+        for w in alpha_pts.windows(2) {
+            assert!(w[1]["co"]["X"].as_f64().unwrap() > w[0]["co"]["X"].as_f64().unwrap());
+        }
+        // Synthetic title clip must start at 0.0 (not 3600s)
+        assert!((val["clips"][2]["start"].as_f64().unwrap()).abs() < 1e-6);
+
+        let rt = parse_openshot_str(&json_str, "WriterRegressions").unwrap();
+        // Mono asset stays 1 channel
+        let mono_asset = rt.media_assets.iter().find(|a| a.name == "MonoMic.wav").unwrap();
+        assert_eq!(mono_asset.audio_channels, 1);
+        // Stereo clip does NOT get truncated to channel_filter = 0
+        let a1 = &rt.sequences[0].audio_tracks[0].clips[0];
+        assert!(a1.audio_source_channels.is_empty());
+        assert_eq!(a1.audio_channel, 0);
+
+        // Animated scale_x + static scale_y preserves static scale_y = 80.0
+        let v1 = &rt.sequences[0].video_tracks[0].clips[0];
+        assert!((v1.motion.scale_y.unwrap() - 80.0).abs() < 1e-2);
+        assert!(v1.motion.scale_y_keyframes.is_empty());
+
+        // Global wheel offset_rgb round-trips without squaring chroma magnitude
+        let off = v1.lumetri_effects[0].offset_rgb.expect("offset_rgb");
+        assert!((off[0] - 0.2).abs() < 0.02, "offset_rgb={off:?}");
+        assert!((off[1] - (-0.1)).abs() < 0.02, "offset_rgb={off:?}");
+        assert!((off[2] - (-0.1)).abs() < 0.02, "offset_rgb={off:?}");
+
+        // ChromaKey preserves blue key color (#0000ff), Blur skips disabled mask and preserves mask_invert
+        let key = v1.effects.iter().find(|e| e.match_name == "openshot.ChromaKey").unwrap();
+        assert!(key.parameters.iter().any(|p| p.id == "color" && p.value == "#0000ff"));
+        let blur = v1.effects.iter().find(|e| e.match_name == "openshot.Blur").unwrap();
+        assert_eq!(blur.masks.len(), 1);
+        assert!(blur.masks[0].inverted);
+
+        // Reversed clip keeps source_in_frame <= source_out_frame
+        let v_rev = &rt.sequences[0].video_tracks[0].clips[1];
+        assert!(v_rev.reversed);
+        assert!(v_rev.source_in_frame <= v_rev.source_out_frame);
+    }
 }

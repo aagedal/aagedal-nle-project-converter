@@ -1238,6 +1238,21 @@ mod tests {
         );
         assert_eq!(reloaded_kdenlive.inspection.sequences.len(), 1);
 
+        let osp_path = dir.join("gui_demo.osp");
+        let osp_opts = ConversionOptions {
+            target_format: NleFormat::OpenShot,
+            ..Default::default()
+        };
+        run_conversion(&loaded.project, &osp_path, osp_opts, &decisions)
+            .expect("convert to openshot");
+        let reloaded_osp = load_and_inspect_project(&osp_path, NleFormat::OpenShot)
+            .expect("reload written openshot");
+        assert_eq!(
+            reloaded_osp.inspection.source_format,
+            NleFormat::OpenShot
+        );
+        assert_eq!(reloaded_osp.inspection.sequences.len(), 1);
+
         // Verify direct Premiere Pro .prproj & Production downgrade helpers
         let demo_pr = dir.join("gui_demo_2026.prproj");
         nle_pipeline::write_demo_project(&demo_pr).expect("write demo prproj");

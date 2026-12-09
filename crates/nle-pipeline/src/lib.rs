@@ -683,6 +683,7 @@ mod tests {
         assert_eq!(writable_format_from_ext("fcpxml"), Some(NleFormat::FinalCutPro));
         assert_eq!(writable_format_from_ext("kdenlive"), Some(NleFormat::Kdenlive));
         assert_eq!(writable_format_from_ext("fcproj"), Some(NleFormat::FilmCraft));
+        assert_eq!(writable_format_from_ext("osp"), Some(NleFormat::OpenShot));
         assert_eq!(writable_format_from_ext("otio"), Some(NleFormat::OpenTimelineIo));
         assert_eq!(writable_format_from_ext("xml"), Some(NleFormat::Fcp7Xml));
         assert_eq!(writable_format_from_ext("edl"), Some(NleFormat::Edl));

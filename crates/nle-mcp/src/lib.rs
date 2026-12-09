@@ -1711,7 +1711,7 @@ fn tool_patch_project(args: &Value, config: &McpServerConfig) -> Result<Value, S
         let out_ext = out.extension().and_then(|s| s.to_str()).unwrap_or("");
         Some(writable_format_from_ext(out_ext).ok_or_else(|| {
             format!(
-                "Unsupported output extension '.{out_ext}'. Supported: .nleproject, .nleprojz, .drp, .prproj, .fcpxml, .kdenlive, .otio, .xml, .edl, .aaf"
+                "Unsupported output extension '.{out_ext}'. Supported: .nleproject, .nleprojz, .drp, .prproj, .fcpxml, .kdenlive, .fcproj, .osp, .otio, .xml, .edl, .aaf"
             )
         })?)
     } else {

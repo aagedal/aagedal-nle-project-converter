@@ -5318,3 +5318,240 @@ fn openshot_e2e_pipeline_to_resolve_and_premiere() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn tier1_parity_review_regressions_unused_still_working_cs_transparent_video_and_openshot_mapping() {
+    use nle_core::{
+        Clip, ClipSourceKind, ColorConfig, EffectCategory, EffectInstance, EffectParameter,
+        MediaAsset, MediaKind, Project, Rational, Sequence, SequenceKind, SolidColorData, Track,
+        TrackKind,
+    };
+
+    let dir = std::env::temp_dir().join("aagedal_nle_tier1_review_regressions");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let fps = Rational::FPS_25;
+    let proj = Project {
+        name: "Tier1ReviewRegressions".into(),
+        source_format: NleFormat::DaVinciResolve,
+        color_config: ColorConfig {
+            working_space: Some("ACEScct".into()),
+            ..Default::default()
+        },
+        media_assets: vec![
+            MediaAsset {
+                id: "m_unused_still".into(),
+                name: "UnusedLogo.png".into(),
+                path: "/media/UnusedLogo.png".into(),
+                proxy_path: None,
+                media_kind: MediaKind::Image,
+                width: 1920,
+                height: 1080,
+                frame_rate: fps,
+                duration_frames: 125,
+                source_tc_frame: 0,
+                source_tc_string: "00:00:00:00".into(),
+                audio_channels: 0,
+                audio_sample_rate: 0,
+                audio_stream_channels: vec![],
+                audio_track_mappings: vec![],
+                color_space: None,
+                video_codec: None,
+                audio_codec: None,
+                alpha_mode: Default::default(),
+                data_levels: Default::default(),
+                pixel_aspect_ratio: None,
+                rotation_deg: None,
+                label_name: None,
+                label_preset_index: None,
+                mark_in: None,
+                mark_out: None,
+                markers: vec![],
+                metadata: Default::default(),
+                custom_metadata: Default::default(),
+            },
+            MediaAsset {
+                id: "m_vid".into(),
+                name: "Shot.mov".into(),
+                path: "/media/Shot.mov".into(),
+                proxy_path: None,
+                media_kind: MediaKind::Video,
+                width: 1920,
+                height: 1080,
+                frame_rate: fps,
+                duration_frames: 250,
+                source_tc_frame: 0,
+                source_tc_string: "00:00:00:00".into(),
+                audio_channels: 2,
+                audio_sample_rate: 48_000,
+                audio_stream_channels: vec![2],
+                audio_track_mappings: vec![],
+                color_space: None,
+                video_codec: Some("apcn".into()),
+                audio_codec: Some("pcm".into()),
+                alpha_mode: Default::default(),
+                data_levels: Default::default(),
+                pixel_aspect_ratio: None,
+                rotation_deg: None,
+                label_name: None,
+                label_preset_index: None,
+                mark_in: None,
+                mark_out: None,
+                markers: vec![],
+                metadata: Default::default(),
+                custom_metadata: Default::default(),
+            },
+        ],
+        sequences: vec![Sequence {
+            id: "seq_main".into(),
+            name: "Main".into(),
+            kind: SequenceKind::Timeline,
+            width: 1920,
+            height: 1080,
+            frame_rate: fps,
+            duration_frames: 100,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![Track {
+                index: 1,
+                kind: TrackKind::Video,
+                name: "V1".into(),
+                clips: vec![
+                    Clip {
+                        id: "c_vid".into(),
+                        name: "Shot.mov".into(),
+                        media_id: "m_vid".into(),
+                        media_path: "/media/Shot.mov".into(),
+                        media_kind: MediaKind::Video,
+                        source_kind: ClipSourceKind::Media,
+                        start_frame: 0,
+                        end_frame: 50,
+                        source_in_frame: 0,
+                        source_out_frame: 50,
+                        source_fps: fps,
+                        source_width: 1920,
+                        source_height: 1080,
+                        enabled: true,
+                        effects: vec![EffectInstance {
+                            id: "fx_rblur".into(),
+                            match_name: "com.blackmagicdesign.resolvefx.gaussianblur".into(),
+                            display_name: "Gaussian Blur".into(),
+                            category: EffectCategory::Blur,
+                            media_kind: TrackKind::Video,
+                            enabled: true,
+                            is_intrinsic: false,
+                            is_animated: false,
+                            parameters: vec![EffectParameter {
+                                id: "radius".into(),
+                                name: "Radius".into(),
+                                value: "7.5".into(),
+                                is_animated: false,
+                            }],
+                            masks: vec![],
+                        }],
+                        ..Default::default()
+                    },
+                    Clip {
+                        id: "c_trnv".into(),
+                        name: "Transparent Overlay".into(),
+                        media_kind: MediaKind::Image,
+                        source_kind: ClipSourceKind::SolidColor,
+                        start_frame: 50,
+                        end_frame: 100,
+                        source_fps: fps,
+                        enabled: true,
+                        solid_color: Some(SolidColorData {
+                            color_rgb: [0, 0, 0],
+                            alpha: 0.0,
+                        }),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+            audio_tracks: vec![],
+            subtitle_tracks: vec![],
+            audio_buses: vec![],
+            markers: vec![],
+            metadata: Default::default(),
+        }],
+        ..Default::default()
+    };
+
+    // 1. Unused still image in .drp must stay MediaKind::Image on round-trip
+    let drp_path = dir.join("unused_still.drp");
+    nle_resolve::write_drp_file(
+        &proj,
+        &drp_path,
+        &ConversionOptions {
+            target_format: NleFormat::DaVinciResolve,
+            include_unused_media: true,
+            ..Default::default()
+        },
+    )
+    .expect("write drp");
+    let drp_rt = nle_resolve::read_drp_file(&drp_path).expect("read drp");
+    let unused_still = drp_rt
+        .media_assets
+        .iter()
+        .find(|a| a.name == "UnusedLogo.png")
+        .expect("unused still preserved");
+    assert_eq!(unused_still.media_kind, MediaKind::Image);
+
+    // 2. Resolve color_config.working_space -> Premiere <WorkingColorSpace>, and Transparent Video alpha == 0.0
+    let pr_path = dir.join("from_resolve.prproj");
+    nle_premiere::write_prproj_file(
+        &proj,
+        &pr_path,
+        &ConversionOptions {
+            target_format: NleFormat::PremierePro,
+            ..Default::default()
+        },
+    )
+    .expect("write prproj");
+    let pr_rt = nle_premiere::read_prproj_file(&pr_path).expect("read prproj");
+    assert_eq!(
+        pr_rt.sequences[0]
+            .metadata
+            .get(nle_core::META_SEQ_COLOR_SPACE)
+            .map(String::as_str),
+        Some("ACEScct")
+    );
+    let trnv_rt = &pr_rt.sequences[0].video_tracks[0].clips[1];
+    assert_eq!(trnv_rt.source_kind, ClipSourceKind::SolidColor);
+    assert!(
+        trnv_rt
+            .solid_color
+            .is_some_and(|s| s.alpha.abs() < 1e-4),
+        "Transparent Video should round-trip with alpha == 0.0, got {:?}",
+        trnv_rt.solid_color
+    );
+
+    // 3. Resolve OFX Gaussian Blur mapped to OpenShot through effect mapper -> OpenShot Blur effect
+    let mut for_osp = proj.clone();
+    let plan = analyze_project_effects(&for_osp, &[], NleFormat::OpenShot);
+    apply_effect_decisions(&mut for_osp, &plan, &UserEffectDecisions::default(), true);
+    let osp_path = dir.join("from_resolve.osp");
+    nle_pipeline::write_project(
+        &for_osp,
+        NleFormat::OpenShot,
+        &osp_path,
+        &ConversionOptions {
+            target_format: NleFormat::OpenShot,
+            ..Default::default()
+        },
+    )
+    .expect("write osp");
+    let osp_rt = nle_pipeline::load_project(&osp_path).expect("read osp");
+    assert!(
+        osp_rt.sequences[0].video_tracks[0].clips[0]
+            .effects
+            .iter()
+            .any(|e| e.match_name == "openshot.Blur"),
+        "Resolve OFX Gaussian Blur should map and write as openshot.Blur"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

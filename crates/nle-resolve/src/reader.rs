@@ -1161,9 +1161,10 @@ fn parse_resolve_tracks(
                 } else {
                     ADOBE_TICKS_PER_SECOND as f64 / 25.0
                 };
-                let has_subframe_timeline = (start_f64 - start as f64).abs() > 1e-4
-                    || (end_f64 - end as f64).abs() > 1e-4
-                    || (dur_f64 - dur as f64).abs() > 1e-4;
+                let has_subframe_timeline = kind == TrackKind::Audio
+                    && ((start_f64 - start as f64).abs() > 1e-4
+                        || (end_f64 - end as f64).abs() > 1e-4
+                        || (dur_f64 - dur as f64).abs() > 1e-4);
                 let clip_start_ticks = has_subframe_timeline
                     .then(|| (start_f64 * ticks_per_seq_frame).round() as i64);
                 let clip_end_ticks = has_subframe_timeline.then(|| {
@@ -1477,7 +1478,7 @@ fn parse_resolve_tracks(
                                 .map(|kf| ScalarKeyframe {
                                     time_sec: kf.time_sec,
                                     value: (kf.value / fit_x) * fit_y,
-                                    interpolation: Default::default(),
+                                    interpolation: kf.interpolation,
                                 })
                                 .collect();
                         }

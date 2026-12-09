@@ -183,6 +183,7 @@ struct SeqHandle {
 
 struct PrprojBuilder<'a> {
     options: &'a ConversionOptions,
+    project_color_space: Option<String>,
     next_id: u64,
     xml_out: String,
     /// Media lookup by asset ID, and fallback lookup by normalized path.
@@ -196,13 +197,26 @@ struct PrprojBuilder<'a> {
 }
 
 impl<'a> PrprojBuilder<'a> {
-    fn new(_project: &Project, options: &'a ConversionOptions) -> Self {
+    fn new(project: &Project, options: &'a ConversionOptions) -> Self {
         let mut xml_out = String::with_capacity(64 * 1024);
         xml_out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n");
         xml_out.push_str("<PremiereData Version=\"3\">\n");
         xml_out.push_str("\t<Project ObjectRef=\"1\" />\n");
+        let project_color_space = project
+            .color_config
+            .working_space
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                project
+                    .color_config
+                    .output_space
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+            });
         Self {
             options,
+            project_color_space,
             next_id: 2, // ObjectID 1 is reserved for <Project ObjectID="1">
             xml_out,
             media_by_id: HashMap::new(),
@@ -1640,7 +1654,9 @@ impl<'a> PrprojBuilder<'a> {
         let working_cs_xml = seq
             .metadata
             .get(nle_core::META_SEQ_COLOR_SPACE)
-            .and_then(|cs| premiere_working_color_space_json(cs))
+            .map(String::as_str)
+            .or(self.project_color_space.as_deref())
+            .and_then(premiere_working_color_space_json)
             .map(|json| format!("\t\t<WorkingColorSpace>{json}</WorkingColorSpace>\n"))
             .unwrap_or_default();
         self.push(format!(
@@ -2785,25 +2801,44 @@ impl<'a> PrprojBuilder<'a> {
                 (sid, muid, mid, dur, None)
             } else if clip.source_kind == ClipSourceKind::SolidColor {
                 let solid = clip.solid_color.unwrap_or_default();
-                let [r, g, b] = solid.color_rgb;
-                let prefs_bytes = [r, g, b, 0x00, 0x01, 0x00, 0x00, 0x00];
-                let prefs_b64 = base64::engine::general_purpose::STANDARD.encode(prefs_bytes);
-                let prefs_hash = premiere_binary_hash(&prefs_bytes);
-                let (sid, muid, mid, dur) = self.emit_synthetic_video_source(
-                    "1129270354",
-                    "Color Matte",
-                    if clip.name.is_empty() {
-                        "Color Matte"
-                    } else {
-                        &clip.name
-                    },
-                    false,
-                    true,
-                    Some((prefs_b64, prefs_hash)),
-                    fps,
-                    seq_w,
-                    seq_h,
-                );
+                let is_transparent = solid.alpha.is_finite() && solid.alpha <= 1e-4;
+                let (sid, muid, mid, dur) = if is_transparent {
+                    self.emit_synthetic_video_source(
+                        "1414680150",
+                        "Transparent Video",
+                        if clip.name.is_empty() {
+                            "Transparent Video"
+                        } else {
+                            &clip.name
+                        },
+                        false,
+                        true,
+                        None,
+                        fps,
+                        seq_w,
+                        seq_h,
+                    )
+                } else {
+                    let [r, g, b] = solid.color_rgb;
+                    let prefs_bytes = [r, g, b, 0x00, 0x01, 0x00, 0x00, 0x00];
+                    let prefs_b64 = base64::engine::general_purpose::STANDARD.encode(prefs_bytes);
+                    let prefs_hash = premiere_binary_hash(&prefs_bytes);
+                    self.emit_synthetic_video_source(
+                        "1129270354",
+                        "Color Matte",
+                        if clip.name.is_empty() {
+                            "Color Matte"
+                        } else {
+                            &clip.name
+                        },
+                        false,
+                        true,
+                        Some((prefs_b64, prefs_hash)),
+                        fps,
+                        seq_w,
+                        seq_h,
+                    )
+                };
                 (sid, muid, mid, dur, None)
             } else if clip.source_kind == ClipSourceKind::Title {
                 let (sid, muid, mid, dur) = self.emit_synthetic_video_source(
@@ -2824,14 +2859,10 @@ impl<'a> PrprojBuilder<'a> {
 
         let start_f = clip.start_frame.max(0);
         let end_f = clip.end_frame.max(start_f.saturating_add(1));
-        let start_ticks = clip
-            .start_ticks
-            .filter(|&t| t >= 0)
-            .unwrap_or_else(|| fps.frames_to_adobe_ticks(start_f));
-        let end_ticks = clip
-            .end_ticks
-            .filter(|&t| t > start_ticks)
-            .unwrap_or_else(|| fps.frames_to_adobe_ticks(end_f));
+        let start_ticks = fps.frames_to_adobe_ticks(start_f);
+        let end_ticks = fps
+            .frames_to_adobe_ticks(end_f)
+            .max(start_ticks.saturating_add(1));
         let clip_dur_sec = (end_f.saturating_sub(start_f).max(1) as f64) / fps.as_f64().max(1.0);
         let is_synthetic = clip.source_kind.is_synthetic();
         let native_tr = if is_synthetic {
@@ -3066,7 +3097,10 @@ impl<'a> PrprojBuilder<'a> {
         let end_ticks = clip
             .end_ticks
             .filter(|&t| t > start_ticks)
-            .unwrap_or_else(|| fps.frames_to_adobe_ticks(end_f));
+            .unwrap_or_else(|| {
+                fps.frames_to_adobe_ticks(end_f)
+                    .max(start_ticks.saturating_add(1))
+            });
         let (in_ticks, out_ticks, speed_xml, reverse_xml) = self.compute_clip_source_timing(
             clip,
             fps,

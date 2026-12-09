@@ -102,12 +102,12 @@ fn convert_os_project(
 
     let seq_fps = osp
         .fps
-        .and_then(OsFraction::to_rational)
+        .and_then(OsFraction::to_fps_rational)
         .or_else(|| {
             profile_obj
                 .and_then(|p| p.get("fps"))
                 .and_then(|v| serde_json::from_value::<OsFraction>(v.clone()).ok())
-                .and_then(OsFraction::to_rational)
+                .and_then(OsFraction::to_fps_rational)
         })
         .unwrap_or(Rational::FPS_30);
     let seq_fps_f = seq_fps.as_f64();
@@ -119,7 +119,8 @@ fn convert_os_project(
             profile_obj
                 .and_then(|p| p.get("width"))
                 .and_then(Value::as_u64)
-                .map(|w| w as u32)
+                .and_then(|w| u32::try_from(w).ok())
+                .filter(|&w| w > 0)
         })
         .unwrap_or(1280);
     let seq_height = osp
@@ -129,7 +130,8 @@ fn convert_os_project(
             profile_obj
                 .and_then(|p| p.get("height"))
                 .and_then(Value::as_u64)
-                .map(|h| h as u32)
+                .and_then(|h| u32::try_from(h).ok())
+                .filter(|&h| h > 0)
         })
         .unwrap_or(720);
     let sample_rate = osp.sample_rate.filter(|&sr| sr >= 8_000).unwrap_or(48_000);
@@ -207,11 +209,9 @@ fn convert_os_project(
     // 2. Collect all layers (explicit `layers[]` + any layer referenced by clips/effects)
     let mut layer_meta: BTreeMap<i64, OsLayer> = BTreeMap::new();
     for (idx, layer) in osp.layers.iter().enumerate() {
-        let num = if layer.number != 0 {
-            layer.number
-        } else {
-            ((idx as i64) + 1) * 1_000_000
-        };
+        let num = layer
+            .number
+            .unwrap_or_else(|| ((idx as i64) + 1) * 1_000_000);
         layer_meta.insert(
             num,
             OsLayer {
@@ -221,7 +221,7 @@ fn convert_os_project(
                     layer.id.clone()
                 },
                 label: layer.label.clone(),
-                number: num,
+                number: Some(num),
                 y: layer.y,
                 lock: layer.lock,
             },
@@ -232,7 +232,7 @@ fn convert_os_project(
             layer_meta.entry(layer_num).or_insert_with(|| OsLayer {
                 id: format!("L_{layer_num}"),
                 label: String::new(),
-                number: layer_num,
+                number: Some(layer_num),
                 y: 0,
                 lock: false,
             });
@@ -264,15 +264,31 @@ fn convert_os_project(
             .max(0.0);
         let raw_end = obj.get("end").and_then(json_as_f64);
         let raw_dur = obj.get("duration").and_then(json_as_f64);
+        let min_frame_sec = 1.0 / seq_fps_f.max(1e-3);
         let end_sec = match raw_end {
-            Some(e) if e > start_sec => e,
-            _ => start_sec + raw_dur.unwrap_or(1.0).max(1.0 / seq_fps_f.max(1.0)),
+            Some(e) if e.is_finite() && e > start_sec => e,
+            _ => {
+                let d = raw_dur.unwrap_or(1.0).max(min_frame_sec);
+                let candidate = start_sec + d;
+                if candidate.is_finite() {
+                    candidate
+                } else {
+                    start_sec + min_frame_sec
+                }
+            }
         };
-        let clip_dur_sec = (end_sec - start_sec).max(1.0 / seq_fps_f.max(1.0));
+        let clip_dur_sec = {
+            let d = end_sec - start_sec;
+            if d.is_finite() {
+                d.max(min_frame_sec)
+            } else {
+                min_frame_sec
+            }
+        };
 
         let start_frame = (position_sec * seq_fps_f).round() as i64;
         let dur_frames = (clip_dur_sec * seq_fps_f).round().max(1.0) as i64;
-        let end_frame = start_frame + dur_frames;
+        let end_frame = start_frame.saturating_add(dur_frames);
 
         // Look up associated file entry and clip reader
         let file_id_opt = json_str(obj, "file_id").filter(|s| !s.is_empty());
@@ -301,24 +317,19 @@ fn convert_os_project(
         let clip_title = json_str(obj, "title")
             .filter(|s| !s.is_empty())
             .or_else(|| file_obj.and_then(|f| json_str(f, "name")).filter(|s| !s.is_empty()))
-            .or_else(|| {
-                Path::new(&resolved_path)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .map(String::from)
-            })
+            .or_else(|| cross_platform_file_name(&resolved_path).map(String::from))
             .unwrap_or_else(|| format!("Clip {}", clip_idx + 1));
 
         // Determine source FPS and dimensions
         let source_fps = reader_obj
             .and_then(|r| r.get("fps"))
             .and_then(|v| serde_json::from_value::<OsFraction>(v.clone()).ok())
-            .and_then(OsFraction::to_rational)
+            .and_then(OsFraction::to_fps_rational)
             .or_else(|| {
                 file_obj
                     .and_then(|f| f.get("fps"))
                     .and_then(|v| serde_json::from_value::<OsFraction>(v.clone()).ok())
-                    .and_then(OsFraction::to_rational)
+                    .and_then(OsFraction::to_fps_rational)
             })
             .unwrap_or(seq_fps);
         let source_width = reader_obj
@@ -340,7 +351,7 @@ fn convert_os_project(
 
         let (source_kind, title_data, solid_color) = if is_qt_text {
             parse_qt_text_clip(reader_obj, direct_text_val, seq_width, seq_height)
-        } else if let Some(svg_title) = try_parse_svg_title(&resolved_path, seq_height) {
+        } else if let Some(svg_title) = try_parse_svg_title(&resolved_path, project_dir, seq_height) {
             (ClipSourceKind::Title, Some(svg_title), None)
         } else {
             (ClipSourceKind::Media, None, None)
@@ -444,8 +455,13 @@ fn convert_os_project(
             speed_percent = sliced.speed_percent;
             reversed = sliced.reversed;
             speed_keyframes = sliced.speed_keyframes;
-            source_in_frame = (sliced.source_start_sec * source_fps_f).round() as i64;
-            source_out_frame = (sliced.source_end_sec * source_fps_f).round() as i64;
+            source_in_frame = (sliced.source_min_sec.max(0.0) * source_fps_f).round() as i64;
+            source_out_frame = (sliced
+                .source_max_sec
+                .max(sliced.source_min_sec)
+                .max(0.0)
+                * source_fps_f)
+                .round() as i64;
         }
 
         // Parse clip-level transforms, opacity, blend mode, volume, channel filter
@@ -499,9 +515,15 @@ fn convert_os_project(
         // Channel filter (`-1` = all channels, `0` = L, `1` = R, ...)
         let channel_filter = parse_keyframe_value(obj.get("channel_filter"))
             .value_at(clip_start_x, -1.0)
-            .round() as i32;
-        let audio_source_channels = if channel_filter >= 0 {
-            vec![(1, (channel_filter + 1) as u32)]
+            .round();
+        let channel_filter = if channel_filter.is_finite() && (0.0..=64.0).contains(&channel_filter)
+        {
+            Some(channel_filter as u32)
+        } else {
+            None
+        };
+        let audio_source_channels = if let Some(cf) = channel_filter {
+            vec![(1, cf + 1)]
         } else {
             Vec::new()
         };
@@ -582,7 +604,9 @@ fn convert_os_project(
                     "Caption" => {
                         if let Some(track) = parse_caption_effect(
                             fx_obj,
-                            position_sec - start_sec,
+                            position_sec,
+                            start_sec,
+                            end_sec,
                             seq_fps_f,
                             subtitle_tracks.len() + 1,
                         ) {
@@ -676,11 +700,7 @@ fn convert_os_project(
                 reversed,
                 speed_keyframes,
                 enabled: true,
-                audio_channel: if channel_filter >= 0 {
-                    (channel_filter + 1) as u32
-                } else {
-                    0
-                },
+                audio_channel: channel_filter.map_or(0, |cf| cf + 1),
                 audio_source_channels,
                 link_group_id,
                 volume_db,
@@ -728,7 +748,9 @@ fn convert_os_project(
         if fx_type == "Caption" {
             if let Some(track) = parse_caption_effect(
                 fx_obj,
-                pos_sec - start_sec,
+                pos_sec,
+                start_sec,
+                end_sec,
                 seq_fps_f,
                 subtitle_tracks.len() + 1,
             ) {
@@ -738,9 +760,18 @@ fn convert_os_project(
         }
 
         if fx_type == "Mask" || fx_type.is_empty() {
-            let dur_sec = (end_sec - start_sec).max(1.0 / seq_fps_f.max(1.0));
+            let min_frame_sec = 1.0 / seq_fps_f.max(1e-3);
+            let dur_sec = {
+                let d = end_sec - start_sec;
+                if d.is_finite() {
+                    d.max(min_frame_sec)
+                } else {
+                    min_frame_sec
+                }
+            };
             let t_start = (pos_sec * seq_fps_f).round() as i64;
-            let t_end = ((pos_sec + dur_sec) * seq_fps_f).round().max((t_start + 1) as f64) as i64;
+            let t_dur = (dur_sec * seq_fps_f).round().max(1.0) as i64;
+            let t_end = t_start.saturating_add(t_dur);
 
             let mask_path = fx_obj
                 .get("mask_reader")
@@ -972,7 +1003,7 @@ fn build_media_asset_from_reader(
     let fps = obj
         .get("fps")
         .and_then(|v| serde_json::from_value::<OsFraction>(v.clone()).ok())
-        .and_then(OsFraction::to_rational)
+        .and_then(OsFraction::to_fps_rational)
         .unwrap_or(fallback_fps);
     let fps_f = fps.as_f64();
 
@@ -1056,12 +1087,7 @@ fn build_media_asset_from_reader(
 
     let name = json_str(obj, "name")
         .filter(|s| !s.is_empty())
-        .or_else(|| {
-            Path::new(resolved_path)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .map(String::from)
-        })
+        .or_else(|| cross_platform_file_name(resolved_path).map(String::from))
         .unwrap_or_else(|| id.to_string());
 
     let mut metadata = BTreeMap::new();
@@ -1194,32 +1220,71 @@ fn extract_scalar_curve<F>(
 where
     F: Fn(f64) -> f64,
 {
+    let dur = clip_dur_sec.max(0.0);
     let start_x = (clip_start_sec * seq_fps_f).round() + 1.0;
+    let end_x = ((clip_start_sec + dur) * seq_fps_f).round() + 1.0;
     let initial = map_val(kf.value_at(start_x, default_raw));
     if kf.points.len() <= 1 {
         return (initial, Vec::new());
     }
 
-    let mut sorted = kf.points.clone();
-    sorted.sort_by(|a, b| {
-        a.co.x
-            .partial_cmp(&b.co.x)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    let mut sorted: Vec<&OsPoint> = kf
+        .points
+        .iter()
+        .filter(|p| p.co.x.is_finite() && p.co.y.is_finite())
+        .collect();
+    if sorted.len() <= 1 {
+        return (initial, Vec::new());
+    }
+    sorted.sort_by(|a, b| a.co.x.total_cmp(&b.co.x));
 
-    let mut out: Vec<ScalarKeyframe> = Vec::with_capacity(sorted.len());
+    let has_before = sorted.first().is_some_and(|p| p.co.x < start_x - 1e-4);
+    let has_after = sorted.last().is_some_and(|p| p.co.x > end_x + 1e-4);
+    let has_at_start = sorted.iter().any(|p| (p.co.x - start_x).abs() <= 1e-4);
+    let has_at_end = sorted.iter().any(|p| (p.co.x - end_x).abs() <= 1e-4);
+
+    let mut out: Vec<ScalarKeyframe> = Vec::with_capacity(sorted.len() + 2);
+    if has_before && !has_at_start {
+        let start_interp = sorted
+            .iter()
+            .rev()
+            .find(|p| p.co.x < start_x - 1e-4)
+            .map_or(KeyframeInterpolation::Linear, |p| {
+                openshot_interp_to_ir(p.interpolation)
+            });
+        out.push(ScalarKeyframe::with_interpolation(
+            0.0,
+            initial,
+            start_interp,
+        ));
+    }
     for pt in &sorted {
-        let local_sec = (((pt.co.x - 1.0) / seq_fps_f) - clip_start_sec)
-            .clamp(0.0, clip_dur_sec.max(0.0));
-        let val = map_val(pt.co.y);
-        let interp = openshot_interp_to_ir(pt.interpolation);
+        if pt.co.x >= start_x - 1e-4 && pt.co.x <= end_x + 1e-4 {
+            let local_sec = (((pt.co.x - 1.0) / seq_fps_f) - clip_start_sec).clamp(0.0, dur);
+            let val = map_val(pt.co.y);
+            let interp = openshot_interp_to_ir(pt.interpolation);
+            if let Some(last) = out.last_mut()
+                && (local_sec - last.time_sec).abs() < 1e-5
+            {
+                last.value = val;
+                last.interpolation = interp;
+            } else {
+                out.push(ScalarKeyframe::with_interpolation(local_sec, val, interp));
+            }
+        }
+    }
+    if has_after && !has_at_end && dur > 1e-5 {
+        let end_val = map_val(kf.value_at(end_x, default_raw));
         if let Some(last) = out.last_mut()
-            && (local_sec - last.time_sec).abs() < 1e-5
+            && (dur - last.time_sec).abs() < 1e-5
         {
-            last.value = val;
-            last.interpolation = interp;
+            last.value = end_val;
         } else {
-            out.push(ScalarKeyframe::with_interpolation(local_sec, val, interp));
+            out.push(ScalarKeyframe::with_interpolation(
+                dur,
+                end_val,
+                KeyframeInterpolation::Linear,
+            ));
         }
     }
 
@@ -1229,7 +1294,7 @@ where
             .iter()
             .all(|k| (k.value - out[0].value).abs() < 1e-5)
     {
-        return (out.first().map_or(initial, |k| k.value), Vec::new());
+        return (initial, Vec::new());
     }
 
     let first_val = out[0].value;
@@ -1251,7 +1316,9 @@ fn merge_point_curves<F>(
 where
     F: Fn(f64, f64) -> (f64, f64),
 {
+    let dur = clip_dur_sec.max(0.0);
     let start_x = (clip_start_sec * seq_fps_f).round() + 1.0;
+    let end_x = ((clip_start_sec + dur) * seq_fps_f).round() + 1.0;
     let init = map_xy(
         kf_x.value_at(start_x, default_x),
         kf_y.value_at(start_x, default_y),
@@ -1262,25 +1329,71 @@ where
 
     let mut frame_xs: Vec<(f64, KeyframeInterpolation)> = Vec::new();
     for pt in &kf_x.points {
-        frame_xs.push((pt.co.x, openshot_interp_to_ir(pt.interpolation)));
+        if pt.co.x.is_finite() && pt.co.y.is_finite() {
+            frame_xs.push((pt.co.x, openshot_interp_to_ir(pt.interpolation)));
+        }
     }
     for pt in &kf_y.points {
-        frame_xs.push((pt.co.x, openshot_interp_to_ir(pt.interpolation)));
+        if pt.co.x.is_finite() && pt.co.y.is_finite() {
+            frame_xs.push((pt.co.x, openshot_interp_to_ir(pt.interpolation)));
+        }
     }
-    frame_xs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    if frame_xs.len() <= 1 {
+        return (init, Vec::new());
+    }
+    frame_xs.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-    let mut out: Vec<PointKeyframe> = Vec::new();
+    let has_before = frame_xs.first().is_some_and(|&(fx, _)| fx < start_x - 1e-4);
+    let has_after = frame_xs.last().is_some_and(|&(fx, _)| fx > end_x + 1e-4);
+    let has_at_start = frame_xs.iter().any(|&(fx, _)| (fx - start_x).abs() <= 1e-4);
+    let has_at_end = frame_xs.iter().any(|&(fx, _)| (fx - end_x).abs() <= 1e-4);
+
+    let mut out: Vec<PointKeyframe> = Vec::with_capacity(frame_xs.len() + 2);
+    if has_before && !has_at_start {
+        let start_interp = frame_xs
+            .iter()
+            .rev()
+            .find(|&&(fx, _)| fx < start_x - 1e-4)
+            .map_or(KeyframeInterpolation::Linear, |&(_, interp)| interp);
+        out.push(PointKeyframe::with_interpolation(
+            0.0,
+            init.0,
+            init.1,
+            start_interp,
+        ));
+    }
     for (fx, interp) in frame_xs {
-        let local_sec =
-            (((fx - 1.0) / seq_fps_f) - clip_start_sec).clamp(0.0, clip_dur_sec.max(0.0));
-        let (x, y) = map_xy(kf_x.value_at(fx, default_x), kf_y.value_at(fx, default_y));
+        if fx >= start_x - 1e-4 && fx <= end_x + 1e-4 {
+            let local_sec = (((fx - 1.0) / seq_fps_f) - clip_start_sec).clamp(0.0, dur);
+            let (x, y) = map_xy(kf_x.value_at(fx, default_x), kf_y.value_at(fx, default_y));
+            if let Some(last) = out.last_mut()
+                && (local_sec - last.time_sec).abs() < 1e-5
+            {
+                last.x = x;
+                last.y = y;
+                last.interpolation = interp;
+            } else {
+                out.push(PointKeyframe::with_interpolation(local_sec, x, y, interp));
+            }
+        }
+    }
+    if has_after && !has_at_end && dur > 1e-5 {
+        let (x, y) = map_xy(
+            kf_x.value_at(end_x, default_x),
+            kf_y.value_at(end_x, default_y),
+        );
         if let Some(last) = out.last_mut()
-            && (local_sec - last.time_sec).abs() < 1e-5
+            && (dur - last.time_sec).abs() < 1e-5
         {
             last.x = x;
             last.y = y;
         } else {
-            out.push(PointKeyframe::with_interpolation(local_sec, x, y, interp));
+            out.push(PointKeyframe::with_interpolation(
+                dur,
+                x,
+                y,
+                KeyframeInterpolation::Linear,
+            ));
         }
     }
 
@@ -1289,7 +1402,7 @@ where
             .iter()
             .all(|k| (k.x - out[0].x).abs() < 1e-5 && (k.y - out[0].y).abs() < 1e-5)
     {
-        return (out.first().map_or(init, |k| (k.x, k.y)), Vec::new());
+        return (init, Vec::new());
     }
     let first = (out[0].x, out[0].y);
     (first, out)
@@ -1520,16 +1633,17 @@ fn apply_legacy_25_crop(
     let cy = parse_keyframe_value(obj.get("crop_y")).value_at(start_x, 0.0);
     let cw = parse_keyframe_value(obj.get("crop_width")).value_at(start_x, 1.0);
     let ch = parse_keyframe_value(obj.get("crop_height")).value_at(start_x, 1.0);
-    if cx.abs() > 1e-4 {
+    // OpenShot <= 2.5.x uses `-1.0` as the disabled/uncropped sentinel for `crop_width` / `crop_height`.
+    if cx > 1e-4 {
         motion.crop_left = (cx * 100.0).clamp(0.0, 100.0);
     }
-    if cy.abs() > 1e-4 {
+    if cy > 1e-4 {
         motion.crop_top = (cy * 100.0).clamp(0.0, 100.0);
     }
-    if (cw - 1.0).abs() > 1e-4 {
+    if cw >= 0.0 && (cw - 1.0).abs() > 1e-4 {
         motion.crop_right = ((1.0 - cw) * 100.0).clamp(0.0, 100.0);
     }
-    if (ch - 1.0).abs() > 1e-4 {
+    if ch >= 0.0 && (ch - 1.0).abs() > 1e-4 {
         motion.crop_bottom = ((1.0 - ch) * 100.0).clamp(0.0, 100.0);
     }
 }
@@ -1687,12 +1801,16 @@ fn parse_os_wheel(val: &Value, frame_x: f64) -> Option<ColorWheel> {
     let obj = val.as_object()?;
     let amount = obj
         .get("amount_keyframes")
-        .map(|v| parse_keyframe_value(Some(v)).value_at(frame_x, 0.0))
+        .map(|v| parse_keyframe_value(Some(v)))
+        .filter(|kf| !kf.is_empty())
+        .map(|kf| kf.value_at(frame_x, 0.0))
         .or_else(|| obj.get("amount").and_then(json_as_f64))
         .unwrap_or(0.0);
     let luma_delta = obj
         .get("luma_keyframes")
-        .map(|v| parse_keyframe_value(Some(v)).value_at(frame_x, 0.0))
+        .map(|v| parse_keyframe_value(Some(v)))
+        .filter(|kf| !kf.is_empty())
+        .map(|kf| kf.value_at(frame_x, 0.0))
         .or_else(|| obj.get("luma").and_then(json_as_f64))
         .unwrap_or(0.0);
     let rgb = extract_wheel_rgb(obj, frame_x);
@@ -1715,12 +1833,16 @@ fn parse_os_global_wheel_offset(val: &Value, frame_x: f64) -> Option<[f64; 3]> {
     let obj = val.as_object()?;
     let amount = obj
         .get("amount_keyframes")
-        .map(|v| parse_keyframe_value(Some(v)).value_at(frame_x, 0.0))
+        .map(|v| parse_keyframe_value(Some(v)))
+        .filter(|kf| !kf.is_empty())
+        .map(|kf| kf.value_at(frame_x, 0.0))
         .or_else(|| obj.get("amount").and_then(json_as_f64))
         .unwrap_or(0.0);
     let luma = obj
         .get("luma_keyframes")
-        .map(|v| parse_keyframe_value(Some(v)).value_at(frame_x, 0.0))
+        .map(|v| parse_keyframe_value(Some(v)))
+        .filter(|kf| !kf.is_empty())
+        .map(|kf| kf.value_at(frame_x, 0.0))
         .or_else(|| obj.get("luma").and_then(json_as_f64))
         .unwrap_or(0.0);
     let [r, g, b] = extract_wheel_rgb(obj, frame_x);
@@ -1741,6 +1863,7 @@ fn parse_os_global_wheel_offset(val: &Value, frame_x: f64) -> Option<[f64; 3]> {
 fn extract_wheel_rgb(obj: &serde_json::Map<String, Value>, frame_x: f64) -> [u8; 3] {
     if let Some(ckf) = obj.get("color_keyframes")
         && let Ok(c) = serde_json::from_value::<OsColor>(ckf.clone())
+        && (!c.red.is_empty() || !c.green.is_empty() || !c.blue.is_empty())
     {
         return [
             c.red.value_at(frame_x, 255.0).round().clamp(0.0, 255.0) as u8,
@@ -1945,14 +2068,21 @@ fn parse_generic_effect(
             && m.contains_key("blue")
         {
             if let Ok(c) = serde_json::from_value::<OsColor>(v.clone()) {
-                let rgb = c.rgb_u8();
+                let rgb = [
+                    c.red.value_at(frame_x, 255.0).round().clamp(0.0, 255.0) as u8,
+                    c.green.value_at(frame_x, 255.0).round().clamp(0.0, 255.0) as u8,
+                    c.blue.value_at(frame_x, 255.0).round().clamp(0.0, 255.0) as u8,
+                ];
+                let color_anim =
+                    c.red.points.len() > 1 || c.green.points.len() > 1 || c.blue.points.len() > 1;
+                if color_anim {
+                    is_animated = true;
+                }
                 parameters.push(EffectParameter {
                     id: k.clone(),
                     name: k.clone(),
                     value: format_hex_rgb(rgb),
-                    is_animated: c.red.points.len() > 1
-                        || c.green.points.len() > 1
-                        || c.blue.points.len() > 1,
+                    is_animated: color_anim,
                 });
             }
         } else if let Some(s) = v.as_str() {
@@ -2141,7 +2271,7 @@ fn parse_qt_text_clip(
     // Scale font size to canonical 1080p reference height
     let scale_to_1080 = 1080.0 / f64::from(seq_h.max(1));
     let font_size = raw_font_size
-        .filter(|&s| s > 0.0)
+        .filter(|&s| s.is_finite() && s > 0.0)
         .map(|s| s * scale_to_1080);
 
     let color_hex = dt
@@ -2200,9 +2330,19 @@ fn parse_qt_text_clip(
 }
 
 /// Opportunistically recover `TitleData` from an OpenShot title `.svg` file on disk
-/// when the file resides in an OpenShot `title/` folder and is readable within sandbox boundaries.
-fn try_parse_svg_title(resolved_path: &str, seq_height: u32) -> Option<TitleData> {
-    if resolved_path.is_empty() || !resolved_path.to_ascii_lowercase().ends_with(".svg") {
+/// when reading a file-backed project and the file resides in an OpenShot `title/` folder
+/// within sandbox boundaries.
+fn try_parse_svg_title(
+    resolved_path: &str,
+    project_dir: Option<&Path>,
+    seq_height: u32,
+) -> Option<TitleData> {
+    project_dir?;
+    if resolved_path.is_empty()
+        || resolved_path.starts_with("\\\\")
+        || resolved_path.starts_with("//")
+        || !resolved_path.to_ascii_lowercase().ends_with(".svg")
+    {
         return None;
     }
     let lower = resolved_path.to_ascii_lowercase();
@@ -2210,7 +2350,7 @@ fn try_parse_svg_title(resolved_path: &str, seq_height: u32) -> Option<TitleData
         return None;
     }
     let path = Path::new(resolved_path);
-    if !path.is_file() || !nle_core::local_media_probe_allowed(path) {
+    if !nle_core::local_media_probe_allowed(path) || !path.is_file() {
         return None;
     }
     let raw = crate::read_file_string_bounded(path, "OpenShot SVG title").ok()?;
@@ -2249,6 +2389,7 @@ fn try_parse_svg_title(resolved_path: &str, seq_height: u32) -> Option<TitleData
                         } else if key == "font-size" && font_size.is_none() {
                             let num = val.trim_end_matches(|c: char| !c.is_ascii_digit() && c != '.');
                             if let Ok(px) = num.parse::<f64>()
+                                && px.is_finite()
                                 && px > 0.0
                             {
                                 font_size = Some(px * (1080.0 / f64::from(seq_height.max(1))));
@@ -2287,12 +2428,21 @@ fn try_parse_svg_title(resolved_path: &str, seq_height: u32) -> Option<TitleData
 /// Parse an OpenShot `Caption` effect (`libopenshot/src/effects/Caption.cpp`) into a [`SubtitleTrack`].
 fn parse_caption_effect(
     fx_obj: &serde_json::Map<String, Value>,
-    time_offset_sec: f64,
+    pos_sec: f64,
+    start_sec: f64,
+    end_sec: f64,
     seq_fps_f: f64,
     track_index: usize,
 ) -> Option<SubtitleTrack> {
     let caption_text = json_str(fx_obj, "caption_text")?;
-    let cues = parse_vtt_caption_cues(&caption_text, time_offset_sec, seq_fps_f, track_index);
+    let cues = parse_vtt_caption_cues(
+        &caption_text,
+        pos_sec,
+        start_sec,
+        end_sec,
+        seq_fps_f,
+        track_index,
+    );
     if cues.is_empty() {
         return None;
     }
@@ -2335,11 +2485,14 @@ fn parse_caption_effect(
 
 fn parse_vtt_caption_cues(
     text: &str,
-    time_offset_sec: f64,
+    pos_sec: f64,
+    start_sec: f64,
+    end_sec: f64,
     seq_fps_f: f64,
     track_index: usize,
 ) -> Vec<SubtitleCue> {
     let mut cues = Vec::new();
+    let has_window = end_sec.is_finite() && start_sec.is_finite() && end_sec > start_sec;
     let lines: Vec<&str> = text.lines().collect();
     let mut i = 0;
     while i < lines.len() {
@@ -2358,11 +2511,22 @@ fn parse_vtt_caption_cues(
                 i += 1;
             }
             let cue_text = body.join("\n").trim().to_string();
-            if !cue_text.is_empty() {
-                let sf = ((start_s + time_offset_sec) * seq_fps_f).round().max(0.0) as i64;
-                let ef = ((end_s + time_offset_sec) * seq_fps_f)
-                    .round()
-                    .max((sf + 1) as f64) as i64;
+            if !cue_text.is_empty() && end_s > start_s {
+                let (vis_start, vis_end) = if has_window {
+                    if end_s <= start_sec || start_s >= end_sec {
+                        continue;
+                    }
+                    (start_s.max(start_sec), end_s.min(end_sec))
+                } else {
+                    (start_s, end_s)
+                };
+                let tl_start = pos_sec + (vis_start - start_sec);
+                let tl_end = pos_sec + (vis_end - start_sec);
+                if !tl_start.is_finite() || !tl_end.is_finite() || tl_end <= 0.0 {
+                    continue;
+                }
+                let sf = (tl_start.max(0.0) * seq_fps_f).round() as i64;
+                let ef = ((tl_end.max(0.0) * seq_fps_f).round() as i64).max(sf.saturating_add(1));
                 cues.push(SubtitleCue {
                     id: format!("os_cap_{track_index}_{}", cues.len() + 1),
                     start_frame: sf,
@@ -2388,6 +2552,13 @@ fn parse_caption_timestamp_line(line: &str) -> Option<(f64, f64)> {
 
 /// Parse OpenShot / WebVTT / SRT timestamp: `HH:MM:SS.mmm`, `HH:MM:SS,mmm`, `HH:MM:SS:mmm`, or `MM:SS.mmm`.
 fn parse_caption_ts(raw: &str) -> Option<f64> {
+    let parse_nonneg = |s: &str| -> Option<f64> {
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let v = s.parse::<f64>().ok()?;
+        (v.is_finite() && v >= 0.0).then_some(v)
+    };
     let normalized = raw.replace(',', ".");
     let (hms_part, frac_part) = if let Some((a, b)) = normalized.rsplit_once('.') {
         (a, Some(b))
@@ -2395,37 +2566,38 @@ fn parse_caption_ts(raw: &str) -> Option<f64> {
         // OpenShot default placeholder uses `00:00:00:000` (4 colon-separated parts)
         let parts: Vec<&str> = normalized.split(':').collect();
         if parts.len() == 4 {
-            let h: f64 = parts[0].parse().ok()?;
-            let m: f64 = parts[1].parse().ok()?;
-            let s: f64 = parts[2].parse().ok()?;
-            let ms: f64 = parts[3].parse().ok()?;
-            return Some(h * 3600.0 + m * 60.0 + s + ms / 1000.0);
+            let h = parse_nonneg(parts[0])?;
+            let m = parse_nonneg(parts[1])?;
+            let s = parse_nonneg(parts[2])?;
+            let ms = parse_nonneg(parts[3])?;
+            let total = h * 3600.0 + m * 60.0 + s + ms / 1000.0;
+            return total.is_finite().then_some(total);
         }
         (normalized.as_str(), None)
     };
     let parts: Vec<&str> = hms_part.split(':').collect();
     let (h, m, s) = match parts.len() {
         3 => (
-            parts[0].parse::<f64>().ok()?,
-            parts[1].parse::<f64>().ok()?,
-            parts[2].parse::<f64>().ok()?,
+            parse_nonneg(parts[0])?,
+            parse_nonneg(parts[1])?,
+            parse_nonneg(parts[2])?,
         ),
-        2 => (
-            0.0,
-            parts[0].parse::<f64>().ok()?,
-            parts[1].parse::<f64>().ok()?,
-        ),
+        2 => (0.0, parse_nonneg(parts[0])?, parse_nonneg(parts[1])?),
         _ => return None,
     };
     let frac = match frac_part {
         Some(f) if !f.is_empty() => {
+            if !f.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
             let digits: String = f.chars().take(3).collect();
             let padded = format!("{digits:0<3}");
             padded.parse::<f64>().ok()? / 1000.0
         }
         _ => 0.0,
     };
-    Some(h * 3600.0 + m * 60.0 + s + frac)
+    let total = h * 3600.0 + m * 60.0 + s + frac;
+    total.is_finite().then_some(total)
 }
 
 fn classify_openshot_transition(
@@ -2435,10 +2607,7 @@ fn classify_openshot_transition(
     let mut params = BTreeMap::new();
     let lower_path = mask_path.to_ascii_lowercase();
     let lower_title = title.to_ascii_lowercase();
-    let stem = Path::new(&lower_path)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
+    let stem = cross_platform_file_stem(&lower_path).unwrap_or("");
 
     if stem.is_empty() || stem == "fade" || lower_title == "fade" {
         return (
@@ -2483,15 +2652,15 @@ fn classify_openshot_transition(
 }
 
 fn infer_transition_alignment(t_start: i64, t_end: i64, clips: &[Clip]) -> String {
-    let mid = (t_start + t_end) / 2;
+    let mid = t_start.saturating_add(t_end.saturating_sub(t_start) / 2);
     for c in clips {
-        if (c.start_frame - t_start).abs() <= 2 && t_end < c.end_frame {
+        if c.start_frame.abs_diff(t_start) <= 2 && t_end < c.end_frame {
             return "start".into();
         }
-        if (c.end_frame - t_end).abs() <= 2 && t_start > c.start_frame {
+        if c.end_frame.abs_diff(t_end) <= 2 && t_start > c.start_frame {
             return "end".into();
         }
-        if (c.end_frame - mid).abs() <= 2 || (c.start_frame - mid).abs() <= 2 {
+        if c.end_frame.abs_diff(mid) <= 2 || c.start_frame.abs_diff(mid) <= 2 {
             return "center".into();
         }
     }
@@ -2502,10 +2671,7 @@ fn normalize_openshot_marker_color(vector: &str, icon: &str) -> String {
     let raw = if !vector.trim().is_empty() {
         vector.trim()
     } else {
-        Path::new(icon.trim())
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("blue")
+        cross_platform_file_stem(icon.trim()).unwrap_or("blue")
     };
     match raw.to_ascii_lowercase().as_str() {
         "blue" => "Blue".into(),

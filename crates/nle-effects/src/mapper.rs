@@ -122,6 +122,7 @@ fn is_namespace_prefix(tok: &str) -> bool {
             | "capcut"
             | "kdenlive"
             | "filmcraft"
+            | "openshot"
             | "fc"
             | "avfilter"
             | "frei0r"
@@ -876,6 +877,7 @@ fn is_likely_third_party_effect(match_name: &str) -> bool {
         || lower.starts_with("avid.")
         || lower.starts_with("capcut.")
         || lower.starts_with("kdenlive.")
+        || lower.starts_with("openshot.")
         || lower.starts_with("fc.")
         || lower.starts_with("mlt.")
         || lower.starts_with("frei0r.")
@@ -1703,6 +1705,12 @@ fn builtin_native_target_match_name(target_effect_id: &str) -> Option<&'static s
         "fcp.pixellate" => {
             Some(".../Effects.localized/Stylize.localized/Pixellate.localized/Pixellate.moef")
         }
+        "openshot.Blur" => Some("openshot.Blur"),
+        "openshot.Pixelate" => Some("openshot.Pixelate"),
+        "openshot.Sharpen" => Some("openshot.Sharpen"),
+        "openshot.ChromaKey" => Some("openshot.ChromaKey"),
+        "openshot.ParametricEQ" => Some("openshot.ParametricEQ"),
+        "openshot.Compressor" => Some("openshot.Compressor"),
         _ => None,
     }
 }

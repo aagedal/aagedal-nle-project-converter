@@ -131,6 +131,17 @@ impl OsFraction {
         }
     }
 
+    /// Convert to an FPS `Rational`, rejecting implausible values outside `(0.001..=1000.0)`.
+    pub fn to_fps_rational(self) -> Option<Rational> {
+        if self.num > 0 && self.den > 0 {
+            let fps = self.num as f64 / self.den as f64;
+            if fps.is_finite() && (0.001..=1000.0).contains(&fps) {
+                return Some(Rational::new(self.num, self.den));
+            }
+        }
+        None
+    }
+
     pub fn to_f64(self) -> Option<f64> {
         if self.num > 0 && self.den > 0 {
             Some(self.num as f64 / self.den as f64)
@@ -164,6 +175,8 @@ pub struct OsPoint {
 
 impl OsPoint {
     pub fn new(x: f64, y: f64, interpolation: i32) -> Self {
+        let x = if x.is_finite() { x } else { 1.0 };
+        let y = if y.is_finite() { y } else { 0.0 };
         let (handle_left, handle_right, handle_type) = if interpolation == INTERP_BEZIER {
             (
                 Some(OsCoordinate { x: 0.5, y: 1.0 }),
@@ -210,39 +223,43 @@ impl OsKeyframe {
 
     /// Evaluate the keyframe's static/initial value (at `frame_x` if animated, or first point).
     pub fn value_at(&self, frame_x: f64, default: f64) -> f64 {
-        if self.points.is_empty() {
+        if !frame_x.is_finite() || self.points.is_empty() {
             return default;
         }
-        if self.points.len() == 1 {
-            let v = self.points[0].co.y;
-            return if v.is_finite() { v } else { default };
+        let mut pts: Vec<&OsPoint> = self
+            .points
+            .iter()
+            .filter(|p| p.co.x.is_finite() && p.co.y.is_finite())
+            .collect();
+        if pts.is_empty() {
+            return default;
         }
-        let mut pts: Vec<&OsPoint> = self.points.iter().collect();
-        pts.sort_by(|a, b| {
-            a.co.x
-                .partial_cmp(&b.co.x)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        if pts.len() == 1 {
+            return pts[0].co.y;
+        }
+        pts.sort_by(|a, b| a.co.x.total_cmp(&b.co.x));
         if frame_x <= pts[0].co.x {
-            let v = pts[0].co.y;
-            return if v.is_finite() { v } else { default };
+            return pts[0].co.y;
         }
         let last = pts[pts.len() - 1];
         if frame_x >= last.co.x {
-            let v = last.co.y;
-            return if v.is_finite() { v } else { default };
+            return last.co.y;
         }
         for w in pts.windows(2) {
             if frame_x >= w[0].co.x && frame_x <= w[1].co.x {
+                if (frame_x - w[1].co.x).abs() < 1e-9 {
+                    return w[1].co.y;
+                }
                 if w[0].interpolation == INTERP_CONSTANT {
                     return w[0].co.y;
                 }
                 let dx = w[1].co.x - w[0].co.x;
-                if dx.abs() < 1e-9 {
+                if !dx.is_finite() || dx.abs() < 1e-9 {
                     return w[1].co.y;
                 }
                 let t = ((frame_x - w[0].co.x) / dx).clamp(0.0, 1.0);
-                return w[0].co.y + (w[1].co.y - w[0].co.y) * t;
+                let val = w[0].co.y * (1.0 - t) + w[1].co.y * t;
+                return if val.is_finite() { val } else { default };
             }
         }
         default
@@ -341,7 +358,7 @@ pub struct OsLayer {
     #[serde(default)]
     pub label: String,
     #[serde(default)]
-    pub number: i64,
+    pub number: Option<i64>,
     #[serde(default)]
     pub y: i64,
     #[serde(default)]
@@ -381,6 +398,9 @@ pub fn parse_keyframe_value(val: Option<&Value>) -> OsKeyframe {
 /// Parse an `#RRGGBB`, `#AARRGGBB`, or `rgb(...)` hex color string into `[R, G, B, A]`.
 pub fn parse_hex_color(raw: &str) -> Option<[u8; 4]> {
     let s = raw.trim().trim_start_matches('#');
+    if !s.is_ascii() {
+        return None;
+    }
     match s.len() {
         6 => {
             let r = u8::from_str_radix(&s[0..2], 16).ok()?;
@@ -416,26 +436,44 @@ pub fn resolve_openshot_path(raw: &str, project_dir: Option<&Path>, project_stem
         return String::new();
     }
     // Preserve OpenShot virtual asset namespaces that resolve to OpenShot's install directory.
-    if trimmed.starts_with("@transitions")
-        || trimmed.starts_with("@colors")
-        || trimmed.starts_with("@emojis")
+    if has_virtual_prefix(trimmed, "@transitions")
+        || has_virtual_prefix(trimmed, "@colors")
+        || has_virtual_prefix(trimmed, "@emojis")
     {
         return trimmed.to_string();
     }
-    if let Some(rest) = trimmed.strip_prefix("@assets") {
-        let suffix = rest.trim_start_matches(['/', '\\']);
+    if has_virtual_prefix(trimmed, "@assets") {
+        let rest = &trimmed["@assets".len()..];
+        let normalized_suffix = rest.replace('\\', "/");
+        let suffix = normalized_suffix.trim_start_matches('/');
+        // Prevent path traversal or drive-letter override escaping `{stem}_assets`.
+        if suffix.is_empty()
+            || is_absolute_any_os(suffix)
+            || suffix
+                .split('/')
+                .any(|seg| seg == ".." || (seg.len() >= 2 && seg.as_bytes()[1] == b':'))
+        {
+            return trimmed.to_string();
+        }
         if let Some(dir) = project_dir {
+            let safe_exists = |p: &Path| -> bool {
+                let s = p.to_string_lossy();
+                !s.starts_with("\\\\")
+                    && !s.starts_with("//")
+                    && nle_core::local_media_probe_allowed(p)
+                    && p.exists()
+            };
             let stem_248: String = project_stem.chars().take(248).collect();
             let assets_dir = dir.join(format!("{stem_248}_assets"));
             let candidate = assets_dir.join(suffix);
-            if candidate.exists() {
+            if safe_exists(&candidate) {
                 return normalize_path_buf(&candidate).to_string_lossy().into_owned();
             }
             // Legacy OpenShot (< 2022) 30-char truncated assets folder fallback.
             let stem_30: String = project_stem.chars().take(30).collect();
             if stem_30 != stem_248 {
                 let legacy_candidate = dir.join(format!("{stem_30}_assets")).join(suffix);
-                if legacy_candidate.exists() {
+                if safe_exists(&legacy_candidate) {
                     return normalize_path_buf(&legacy_candidate)
                         .to_string_lossy()
                         .into_owned();
@@ -451,12 +489,47 @@ pub fn resolve_openshot_path(raw: &str, project_dir: Option<&Path>, project_stem
         return trimmed.to_string();
     }
 
-    // Relative path against project directory.
+    // Relative path against project directory (normalize Windows `\` on POSIX).
     if let Some(dir) = project_dir {
-        let joined = dir.join(trimmed);
+        #[cfg(not(windows))]
+        let rel = trimmed.replace('\\', "/");
+        #[cfg(windows)]
+        let rel = trimmed;
+        let joined = dir.join(rel);
         return normalize_path_buf(&joined).to_string_lossy().into_owned();
     }
     trimmed.to_string()
+}
+
+fn has_virtual_prefix(s: &str, prefix: &str) -> bool {
+    match s.strip_prefix(prefix) {
+        Some("") => true,
+        Some(rest) => rest.starts_with('/') || rest.starts_with('\\'),
+        None => false,
+    }
+}
+
+/// Extract the final path component across both POSIX `/` and Windows `\` separators.
+pub fn cross_platform_file_name(path: &str) -> Option<&str> {
+    let trimmed = path.trim().trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let name = trimmed.rsplit(['/', '\\']).next()?;
+    if name.is_empty() || name == "." || name == ".." {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+/// Extract the file stem across both POSIX `/` and Windows `\` separators.
+pub fn cross_platform_file_stem(path: &str) -> Option<&str> {
+    let name = cross_platform_file_name(path)?;
+    match name.rsplit_once('.') {
+        Some((stem, _)) if !stem.is_empty() => Some(stem),
+        _ => Some(name),
+    }
 }
 
 fn is_absolute_any_os(p: &str) -> bool {
@@ -472,11 +545,15 @@ fn normalize_path_buf(path: &Path) -> PathBuf {
     for comp in path.components() {
         match comp {
             Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                None | Some(Component::ParentDir | Component::CurDir) => {
                     out.push(comp);
                 }
-            }
+            },
             other => out.push(other),
         }
     }

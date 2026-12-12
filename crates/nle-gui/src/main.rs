@@ -192,7 +192,7 @@ fn main() {
             gpui_kit::init(cx);
             assets::install_platform_app_icon();
             let loaded_settings = AppSettings::load();
-            theme::apply_appearance(loaded_settings.appearance, cx.window_appearance(), cx);
+            theme::apply_appearance(loaded_settings.appearance, None, cx);
             cx.set_global(AppSettingsGlobal(loaded_settings));
 
             // Global application actions

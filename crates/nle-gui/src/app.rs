@@ -349,12 +349,19 @@ impl MediaLinkListView {
         item_sizes: Rc<Vec<Size<Pixels>>>,
         empty_msg: SharedString,
         can_reset_filters: bool,
-        cx: &mut Context<Self>,
     ) {
         self.rows = rows;
         self.item_sizes = item_sizes;
         self.empty_msg = empty_msg;
         self.can_reset_filters = can_reset_filters;
+    }
+
+    fn clear(&mut self, cx: &mut Context<Self>) {
+        self.rows = Rc::new(Vec::new());
+        self.item_sizes = Rc::new(Vec::new());
+        self.empty_msg = SharedString::default();
+        self.can_reset_filters = false;
+        self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
         cx.notify();
     }
 
@@ -1072,11 +1079,18 @@ impl ConverterApp {
             .unwrap_or_default();
 
         // Sync appearance with actual window appearance on open, and track live OS changes.
-        theme::apply_appearance(initial_settings.appearance, window.appearance(), cx);
+        theme::apply_appearance(initial_settings.appearance, None, cx);
         let appearance_sub = cx.observe_window_appearance(window, |this, window, cx| {
             let pref = this.current_settings(cx).appearance;
             if pref == AppAppearance::System {
-                theme::apply_appearance(pref, window.appearance(), cx);
+                theme::apply_appearance(pref, Some(window.appearance()), cx);
+            }
+        });
+        // Keep sunken sidebar material synced with fullscreen state (opaque in fullscreen, glass when windowed).
+        theme::set_fullscreen(window.is_fullscreen());
+        let bounds_sub = cx.observe_window_bounds(window, |_, window, cx| {
+            if theme::set_fullscreen(window.is_fullscreen()) {
+                cx.notify();
             }
         });
 
@@ -1192,7 +1206,9 @@ impl ConverterApp {
         let effect_search_obs = cx.observe(&effect_search_input, |_, _, cx| {
             cx.notify();
         });
-        let media_search_obs = cx.observe(&media_search_input, |_, _, cx| {
+        let media_search_obs = cx.observe(&media_search_input, |this, _, cx| {
+            this.media_list_view
+                .update(cx, |list, cx| list.scroll_to_top(cx));
             cx.notify();
         });
         let capcut_search_obs = cx.observe(&capcut_search_input, |_, _, cx| {
@@ -1204,6 +1220,8 @@ impl ConverterApp {
             |this, _select, event: &SelectEvent<Vec<MediaTimelineItem>>, _window, cx| {
                 if let SelectEvent::Confirm(Some(new_filter)) = event {
                     this.media_timeline_filter = new_filter.clone();
+                    this.media_list_view
+                        .update(cx, |list, cx| list.scroll_to_top(cx));
                     cx.notify();
                 }
             },
@@ -1409,6 +1427,7 @@ impl ConverterApp {
             expanded_info: HashSet::new(),
             _base_subscriptions: vec![
                 self_obs,
+                bounds_sub,
                 target_sub,
                 settings_sub,
                 seq_search_obs,
@@ -1438,7 +1457,7 @@ impl ConverterApp {
         }
     }
 
-    fn cycle_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn cycle_appearance(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let next = self.current_settings(cx).appearance.next();
         if cx.has_global::<AppSettingsGlobal>() {
             let updated = {
@@ -1448,7 +1467,7 @@ impl ConverterApp {
             };
             Self::persist_settings_coalesced(updated, cx);
         }
-        theme::apply_appearance(next, window.appearance(), cx);
+        theme::apply_appearance(next, None, cx);
         cx.notify();
     }
 
@@ -1883,6 +1902,8 @@ impl ConverterApp {
             |this, _select, event: &SelectEvent<Vec<MediaTimelineItem>>, _window, cx| {
                 if let SelectEvent::Confirm(Some(new_filter)) = event {
                     this.media_timeline_filter = new_filter.clone();
+                    this.media_list_view
+                        .update(cx, |list, cx| list.scroll_to_top(cx));
                     cx.notify();
                 }
             },
@@ -2719,6 +2740,7 @@ impl ConverterApp {
         self.show_capcut_overlay = false;
         self.media_link_tab = MediaLinkTab::HiRes;
         self.media_link_cache = None;
+        self.media_list_view.update(cx, |list, cx| list.clear(cx));
         self.media_status_filter = MediaStatusFilter::All;
         self.media_timeline_filter = MediaTimelineFilter::All;
         self.media_relink_status.clear();
@@ -2902,6 +2924,7 @@ impl ConverterApp {
         self.show_capcut_overlay = false;
         self.media_link_tab = MediaLinkTab::HiRes;
         self.media_link_cache = None;
+        self.media_list_view.update(cx, |list, cx| list.clear(cx));
         self.media_status_filter = MediaStatusFilter::All;
         self.media_timeline_filter = MediaTimelineFilter::All;
         self.media_relink_status.clear();
@@ -2986,6 +3009,7 @@ impl ConverterApp {
         self.show_capcut_overlay = false;
         self.media_link_tab = MediaLinkTab::HiRes;
         self.media_link_cache = None;
+        self.media_list_view.update(cx, |list, cx| list.clear(cx));
         self.media_status_filter = MediaStatusFilter::All;
         self.media_timeline_filter = MediaTimelineFilter::All;
         self.media_relink_status.clear();
@@ -4932,7 +4956,7 @@ impl ConverterApp {
                 } else {
                     format!("{linked_count} linked")
                 };
-                let is_active = self.show_media_link_overlay;
+                let is_active = self.show_media_link_overlay && !self.show_capcut_overlay;
 
                 col.child(
                     h_flex()
@@ -4950,7 +4974,12 @@ impl ConverterApp {
                         })
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.media_link_cache = None;
-                            this.show_media_link_overlay = !this.show_media_link_overlay;
+                            if this.show_capcut_overlay {
+                                this.show_capcut_overlay = false;
+                                this.show_media_link_overlay = true;
+                            } else {
+                                this.show_media_link_overlay = !this.show_media_link_overlay;
+                            }
                             window.focus(&this.focus_handle, cx);
                             cx.notify();
                         }))
@@ -5902,6 +5931,10 @@ impl ConverterApp {
                     )
                     .child(
                         theme::segmented_track()
+                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                            })
                             .child(
                                 theme::segment_item(
                                     "media-tab-hires",
@@ -6011,6 +6044,10 @@ impl ConverterApp {
                         div()
                             .w(px(190.))
                             .flex_shrink_0()
+                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                            })
                             .child(Input::new(&self.output_name_input).small()),
                     )
                     .child(theme::pill(source_badge, PillTone::Neutral))
@@ -6110,6 +6147,12 @@ impl ConverterApp {
                             .small()
                             .label(btn_label)
                             .disabled(self.busy || !can_downgrade)
+                            .when(show_hints, |btn| {
+                                btn.when_some(
+                                    shortcut_hint_badge(CONVERT_KEYSTROKE, true),
+                                    |btn, kbd| btn.child(kbd),
+                                )
+                            })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.on_downgrade_production(window, cx);
                             })),
@@ -7507,15 +7550,6 @@ impl ConverterApp {
         let mono = cx.theme().mono_font_family.clone();
         let can_downgrade = self.production_target_version < prod.version_info.project_version
             && self.production_target_version >= nle_pipeline::PREMIERE_FIRST_PRODUCTION_VERSION;
-        let btn_label: SharedString = if self.busy {
-            self.busy_label
-                .clone()
-                .unwrap_or_else(|| "Downgrading...".into())
-        } else if prod.is_folder {
-            "Downgrade Production...".into()
-        } else {
-            "Downgrade .prodset...".into()
-        };
 
         v_flex()
             .w_full()
@@ -7618,57 +7652,13 @@ impl ConverterApp {
                                 )),
                         )
                     })
-                    .child(theme::separator())
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .flex_wrap()
-                            .gap(px(12.))
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme::text())
-                                            .child("Target Premiere Pro Version"),
-                                    )
-                                    .child(
-                                        div().w(px(210.)).child(
-                                            Select::new(&self.production_version_select)
-                                                .small()
-                                                .disabled(self.busy),
-                                        ),
-                                    ),
-                            )
-                            .child(
-                                Button::new("downgrade-production-btn")
-                                    .primary()
-                                    .small()
-                                    .label(btn_label)
-                                    .disabled(self.busy || !can_downgrade)
-                                    .when(self.current_settings(cx).show_shortcut_hints, |btn| {
-                                        btn.when_some(
-                                            shortcut_hint_badge(CONVERT_KEYSTROKE, true),
-                                            |btn, kbd| btn.child(kbd),
-                                        )
-                                    })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.on_downgrade_production(window, cx);
-                                    })),
-                            ),
-                    )
                     .when(!can_downgrade, |card| {
-                        card.child(
+                        card.child(theme::separator()).child(
                             div()
                                 .text_xs()
                                 .text_color(theme::amber_text())
                                 .child(format!(
-                                    "Choose a target release older than {} (Premiere Pro 2020.1 / v38 is the oldest release that supports Productions).",
+                                    "Choose a target release older than {} in the header above (Premiere Pro 2020.1 / v38 is the oldest release that supports Productions).",
                                     prod.version_info.release_label
                                 )),
                         )
@@ -7927,8 +7917,8 @@ impl ConverterApp {
 
         let rows_rc = Rc::new(rows);
         let item_sizes_rc = Rc::new(item_sizes);
-        self.media_list_view.update(cx, |list, cx| {
-            list.set_data(rows_rc, item_sizes_rc, empty_msg, can_reset_filters, cx);
+        self.media_list_view.update(cx, |list, _| {
+            list.set_data(rows_rc, item_sizes_rc, empty_msg, can_reset_filters);
         });
 
         let scoped_missing = scoped_total.saturating_sub(scoped_linked);
@@ -8140,15 +8130,14 @@ impl ConverterApp {
             })
             .collect();
 
-        let mut list_style = StyleRefinement {
-            flex_grow: Some(1.),
-            flex_shrink: Some(1.),
-            flex_basis: Some(relative(0.).into()),
-            ..Default::default()
-        };
-        list_style.min_size.height = Some(px(0.).into());
-        list_style.size.width = Some(relative(1.).into());
-        let list_body = self.media_list_view.clone().cached(list_style);
+        // Render without `.cached(...)` because `ensure_media_link_cache` pushes updated rows
+        // into `media_list_view` during `ConverterApp::render` (`DrawPhase::Prepaint`); scrolling
+        // still skips cached `SidebarPane` and `MainHeaderPane` siblings.
+        let list_body = div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(self.media_list_view.clone());
 
         v_flex()
             .id("media-link-view")
@@ -8495,6 +8484,8 @@ impl ConverterApp {
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.media_status_filter = MediaStatusFilter::All;
+                                    this.media_list_view
+                                        .update(cx, |list, cx| list.scroll_to_top(cx));
                                     cx.notify();
                                 })),
                             )
@@ -8511,6 +8502,8 @@ impl ConverterApp {
                                         } else {
                                             MediaStatusFilter::Linked
                                         };
+                                    this.media_list_view
+                                        .update(cx, |list, cx| list.scroll_to_top(cx));
                                     cx.notify();
                                 })),
                             )
@@ -8527,6 +8520,8 @@ impl ConverterApp {
                                         } else {
                                             MediaStatusFilter::Missing
                                         };
+                                    this.media_list_view
+                                        .update(cx, |list, cx| list.scroll_to_top(cx));
                                     cx.notify();
                                 })),
                             ),
@@ -8936,10 +8931,6 @@ impl ConverterApp {
 
 impl Render for ConverterApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Keep sunken sidebar material synced with fullscreen state (opaque in fullscreen, glass when windowed).
-        if theme::set_fullscreen(window.is_fullscreen()) {
-            cx.notify();
-        }
         if self.needs_reanalyze_on_render {
             self.needs_reanalyze_on_render = false;
             if self.loaded.is_some() {

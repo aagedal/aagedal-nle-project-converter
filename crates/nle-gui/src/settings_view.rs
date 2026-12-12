@@ -817,7 +817,7 @@ impl SettingsView {
             s.recent_projects = recent_projects;
             s.last_directory = last_directory;
         });
-        theme::apply_appearance(default_appearance, window.appearance(), cx);
+        theme::apply_appearance(default_appearance, None, cx);
         self.save_feedback = Some("Restored all settings to their defaults.".to_string());
         cx.notify();
     }
@@ -891,9 +891,16 @@ impl SettingsView {
             AppAppearance::ALL.iter().enumerate().map(|(idx, &(mode, label))| {
                 let active = settings.appearance == mode;
                 theme::segment_item(("set-appearance", idx), label, active).on_click(
-                    cx.listener(move |this, _, window, cx| {
+                    cx.listener(move |this, _, _window, cx| {
+                        let current = cx
+                            .try_global::<AppSettingsGlobal>()
+                            .map(|g| g.0.appearance)
+                            .unwrap_or_default();
+                        if current == mode {
+                            return;
+                        }
                         this.mutate_settings(cx, |s| s.appearance = mode);
-                        theme::apply_appearance(mode, window.appearance(), cx);
+                        theme::apply_appearance(mode, None, cx);
                     }),
                 )
             }),

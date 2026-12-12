@@ -1,5 +1,6 @@
 use crate::actions::{CloseWindow, DismissOverlay, MinimizeWindow, ZoomWindow};
 use crate::assets;
+use crate::settings::{AppAppearance, AppSettingsGlobal};
 use crate::theme::{self, PillTone};
 use gpui_kit::{
     component::{
@@ -25,12 +26,22 @@ pub struct AboutWindow {
     focus_handle: FocusHandle,
     copied_info: bool,
     cross_plugin_count: Option<usize>,
+    _appearance_subscription: Subscription,
 }
 
 impl AboutWindow {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
+        let appearance_sub = cx.observe_window_appearance(window, |_, window, cx| {
+            let pref = cx
+                .try_global::<AppSettingsGlobal>()
+                .map(|g| g.0.appearance)
+                .unwrap_or_default();
+            if pref == AppAppearance::System {
+                theme::apply_appearance(pref, Some(window.appearance()), cx);
+            }
+        });
         cx.spawn_in(window, async move |this, cx| {
             let count = cx
                 .background_executor()
@@ -46,6 +57,7 @@ impl AboutWindow {
             focus_handle,
             copied_info: false,
             cross_plugin_count: None,
+            _appearance_subscription: appearance_sub,
         }
     }
 

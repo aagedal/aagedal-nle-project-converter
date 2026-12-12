@@ -2102,7 +2102,7 @@ fn build_openshot_marker_json(mid: &str, m: &Marker, seq_fps_f: f64) -> Value {
 }
 
 fn float_to_par(par: f64) -> (i64, i64) {
-    if !par.is_finite() || par <= 0.0 || (par - 1.0).abs() < 1e-3 {
+    if !par.is_finite() || !(0.01..=100.0).contains(&par) || (par - 1.0).abs() < 1e-3 {
         return (1, 1);
     }
     if (par - 4.0 / 3.0).abs() < 1e-2 {

@@ -1,4 +1,5 @@
 use crate::actions::{CloseWindow, DismissOverlay, MinimizeWindow, ZoomWindow};
+use crate::settings::{AppAppearance, AppSettingsGlobal};
 use crate::theme::{self, PillTone};
 use gpui_kit::{
     component::{
@@ -206,13 +207,26 @@ pub fn sequence_pair_callout(source: NleFormat, target: NleFormat) -> String {
 
 pub struct TerminologyWindow {
     focus_handle: FocusHandle,
+    _appearance_subscription: Subscription,
 }
 
 impl TerminologyWindow {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
-        Self { focus_handle }
+        let appearance_sub = cx.observe_window_appearance(window, |_, window, cx| {
+            let pref = cx
+                .try_global::<AppSettingsGlobal>()
+                .map(|g| g.0.appearance)
+                .unwrap_or_default();
+            if pref == AppAppearance::System {
+                theme::apply_appearance(pref, Some(window.appearance()), cx);
+            }
+        });
+        Self {
+            focus_handle,
+            _appearance_subscription: appearance_sub,
+        }
     }
 }
 

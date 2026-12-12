@@ -1323,25 +1323,60 @@ where
         kf_x.value_at(start_x, default_x),
         kf_y.value_at(start_x, default_y),
     );
-    if kf_x.points.len() <= 1 && kf_y.points.len() <= 1 {
+    let pts_x: Vec<(f64, KeyframeInterpolation)> = kf_x
+        .points
+        .iter()
+        .filter(|pt| pt.co.x.is_finite() && pt.co.y.is_finite())
+        .map(|pt| (pt.co.x, openshot_interp_to_ir(pt.interpolation)))
+        .collect();
+    let pts_y: Vec<(f64, KeyframeInterpolation)> = kf_y
+        .points
+        .iter()
+        .filter(|pt| pt.co.x.is_finite() && pt.co.y.is_finite())
+        .map(|pt| (pt.co.x, openshot_interp_to_ir(pt.interpolation)))
+        .collect();
+    if pts_x.len() <= 1 && pts_y.len() <= 1 {
         return (init, Vec::new());
     }
 
-    let mut frame_xs: Vec<(f64, KeyframeInterpolation)> = Vec::new();
-    for pt in &kf_x.points {
-        if pt.co.x.is_finite() && pt.co.y.is_finite() {
-            frame_xs.push((pt.co.x, openshot_interp_to_ir(pt.interpolation)));
-        }
+    // Only collect keyframe timestamps/interpolation from channels that are actually
+    // animated (> 1 finite point); static 1-point properties use INTERP_CONSTANT (Hold)
+    // and would otherwise overwrite an animated sibling axis's Linear/Bezier interpolation.
+    let mut raw_xs: Vec<(f64, KeyframeInterpolation)> = Vec::new();
+    if pts_x.len() > 1 {
+        raw_xs.extend(pts_x);
     }
-    for pt in &kf_y.points {
-        if pt.co.x.is_finite() && pt.co.y.is_finite() {
-            frame_xs.push((pt.co.x, openshot_interp_to_ir(pt.interpolation)));
+    if pts_y.len() > 1 {
+        raw_xs.extend(pts_y);
+    }
+    if raw_xs.len() <= 1 {
+        return (init, Vec::new());
+    }
+    raw_xs.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    // Deduplicate points at the same frame across both animated axes, preferring
+    // smooth interpolation (Bezier > Linear > Hold) when one axis interpolates.
+    let mut frame_xs: Vec<(f64, KeyframeInterpolation)> = Vec::with_capacity(raw_xs.len());
+    for (fx, interp) in raw_xs {
+        if let Some(last) = frame_xs.last_mut()
+            && (fx - last.0).abs() <= 1e-4
+        {
+            last.1 = match (last.1, interp) {
+                (KeyframeInterpolation::Bezier, _) | (_, KeyframeInterpolation::Bezier) => {
+                    KeyframeInterpolation::Bezier
+                }
+                (KeyframeInterpolation::Linear, _) | (_, KeyframeInterpolation::Linear) => {
+                    KeyframeInterpolation::Linear
+                }
+                _ => KeyframeInterpolation::Hold,
+            };
+        } else {
+            frame_xs.push((fx, interp));
         }
     }
     if frame_xs.len() <= 1 {
         return (init, Vec::new());
     }
-    frame_xs.sort_by(|a, b| a.0.total_cmp(&b.0));
 
     let has_before = frame_xs.first().is_some_and(|&(fx, _)| fx < start_x - 1e-4);
     let has_after = frame_xs.last().is_some_and(|&(fx, _)| fx > end_x + 1e-4);

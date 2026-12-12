@@ -501,9 +501,27 @@ pub fn segment_item(
     el.child(label.into())
 }
 
+pub fn native_window_appearance(pref: AppAppearance) -> Option<WindowAppearance> {
+    match pref {
+        AppAppearance::Light => Some(WindowAppearance::Light),
+        AppAppearance::Dark => Some(WindowAppearance::Dark),
+        AppAppearance::System => None,
+    }
+}
+
 /// Apply the resolved Light or Dark restrained-neutral palette onto `gpui-component` + `gpui-base`.
-pub fn apply_appearance(pref: AppAppearance, window_appearance: WindowAppearance, cx: &mut App) {
-    let dark = resolve_is_dark(pref, window_appearance);
+///
+/// Syncs the native window appearance override (`NSApplication.appearance` on macOS) before
+/// resolving `AppAppearance::System`, so switching back from a forced Light/Dark override
+/// reads the live OS appearance rather than the previously forced window appearance.
+pub fn apply_appearance(
+    pref: AppAppearance,
+    window_appearance: Option<WindowAppearance>,
+    cx: &mut App,
+) {
+    cx.set_window_appearance(native_window_appearance(pref));
+    let effective_window_appearance = window_appearance.unwrap_or_else(|| cx.window_appearance());
+    let dark = resolve_is_dark(pref, effective_window_appearance);
     IS_DARK.store(dark, Ordering::Relaxed);
 
     let mode = if dark {
@@ -589,8 +607,8 @@ pub fn apply_appearance(pref: AppAppearance, window_appearance: WindowAppearance
         c.accent = surface_selected();
         c.accent_foreground = text();
 
-        c.switch = border_strong();
-        c.switch_thumb = hex(neutral::N0);
+        c.switch = pick(neutral::N300, neutral::N600);
+        c.switch_thumb = pick(neutral::N0, neutral::N950);
 
         c.success = green();
         c.warning = amber();
@@ -640,5 +658,18 @@ mod tests {
         let c = b.next();
         let d = c.next();
         assert_eq!((a, b, c, d), (AppAppearance::System, AppAppearance::Light, AppAppearance::Dark, AppAppearance::System));
+    }
+
+    #[::core::prelude::v1::test]
+    fn native_window_appearance_maps_overrides_and_system_reset() {
+        assert_eq!(
+            native_window_appearance(AppAppearance::Light),
+            Some(WindowAppearance::Light)
+        );
+        assert_eq!(
+            native_window_appearance(AppAppearance::Dark),
+            Some(WindowAppearance::Dark)
+        );
+        assert_eq!(native_window_appearance(AppAppearance::System), None);
     }
 }

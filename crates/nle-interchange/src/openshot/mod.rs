@@ -1474,4 +1474,149 @@ mod tests {
         assert!(v_rev.reversed);
         assert!(v_rev.source_in_frame <= v_rev.source_out_frame);
     }
+
+    #[test]
+    fn openshot_animated_single_axis_position_preserves_interpolation_over_static_hold() {
+        // OpenShot stores unanimated properties as a 1-point INTERP_CONSTANT (2 / Hold) curve at X=1.
+        // An animated location_x (Linear) paired with a static location_y (Hold) must stay Linear
+        // for both untrimmed (start=0) and trimmed (start>0) clips.
+        let osp = r#"{
+            "width": 1920,
+            "height": 1080,
+            "fps": {"num": 25, "den": 1},
+            "layers": [{"id": "L1", "number": 1000000, "label": "Track 1", "lock": false}],
+            "files": [{
+                "id": "F1",
+                "path": "/media/clip.mp4",
+                "media_type": "video",
+                "width": 1920,
+                "height": 1080,
+                "fps": {"num": 25, "den": 1},
+                "duration": 10.0,
+                "video_length": "250",
+                "has_video": true,
+                "has_audio": false
+            }],
+            "clips": [
+                {
+                    "id": "C_UNTRIMMED",
+                    "file_id": "F1",
+                    "layer": 1000000,
+                    "position": 0.0,
+                    "start": 0.0,
+                    "end": 2.0,
+                    "location_x": {"Points": [
+                        {"co": {"X": 1, "Y": 0.0}, "interpolation": 1},
+                        {"co": {"X": 51, "Y": 0.25}, "interpolation": 1}
+                    ]},
+                    "location_y": {"Points": [
+                        {"co": {"X": 1, "Y": 0.0}, "interpolation": 2}
+                    ]}
+                },
+                {
+                    "id": "C_TRIMMED",
+                    "file_id": "F1",
+                    "layer": 1000000,
+                    "position": 2.0,
+                    "start": 1.0,
+                    "end": 3.0,
+                    "location_x": {"Points": [
+                        {"co": {"X": 1, "Y": 0.0}, "interpolation": 1},
+                        {"co": {"X": 101, "Y": 0.5}, "interpolation": 1}
+                    ]},
+                    "location_y": {"Points": [
+                        {"co": {"X": 1, "Y": 0.0}, "interpolation": 2}
+                    ]}
+                }
+            ]
+        }"#;
+
+        let proj = parse_openshot_str(osp, "SingleAxisAnim").unwrap();
+        let clips = &proj.sequences[0].video_tracks[0].clips;
+        assert_eq!(clips.len(), 2);
+
+        let untrimmed_kfs = &clips[0].motion.position_keyframes;
+        assert_eq!(untrimmed_kfs.len(), 2);
+        assert_eq!(untrimmed_kfs[0].interpolation, KeyframeInterpolation::Linear);
+        assert_eq!(untrimmed_kfs[1].interpolation, KeyframeInterpolation::Linear);
+
+        let trimmed_kfs = &clips[1].motion.position_keyframes;
+        assert_eq!(trimmed_kfs.len(), 2);
+        assert_eq!(trimmed_kfs[0].interpolation, KeyframeInterpolation::Linear);
+    }
+
+    #[test]
+    fn openshot_writer_bounds_extreme_pixel_aspect_ratios() {
+        let mut proj = Project {
+            name: "ExtremePar".into(),
+            source_format: NleFormat::OpenShot,
+            ..Default::default()
+        };
+        for (idx, par) in [1e-4_f64, 1e18_f64, -1.0_f64, f64::NAN, 4.0 / 3.0]
+            .into_iter()
+            .enumerate()
+        {
+            proj.media_assets.push(MediaAsset {
+                id: format!("m{idx}"),
+                name: format!("clip_{idx}.mov"),
+                path: format!("/media/clip_{idx}.mov"),
+                proxy_path: None,
+                media_kind: MediaKind::Video,
+                width: 1920,
+                height: 1080,
+                frame_rate: Rational::FPS_25,
+                duration_frames: 50,
+                source_tc_frame: 0,
+                source_tc_string: "00:00:00:00".into(),
+                audio_channels: 0,
+                audio_sample_rate: 48_000,
+                audio_stream_channels: vec![],
+                audio_track_mappings: vec![],
+                color_space: None,
+                video_codec: None,
+                audio_codec: None,
+                alpha_mode: Default::default(),
+                data_levels: Default::default(),
+                pixel_aspect_ratio: Some(par),
+                rotation_deg: None,
+                label_name: None,
+                label_preset_index: None,
+                mark_in: None,
+                mark_out: None,
+                markers: vec![],
+                metadata: BTreeMap::new(),
+                custom_metadata: BTreeMap::new(),
+            });
+        }
+        proj.sequences.push(Sequence {
+            id: "seq1".into(),
+            name: "Main".into(),
+            kind: SequenceKind::Timeline,
+            width: 1920,
+            height: 1080,
+            frame_rate: Rational::FPS_25,
+            duration_frames: 50,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![],
+            audio_tracks: vec![],
+            subtitle_tracks: vec![],
+            audio_buses: vec![],
+            markers: vec![],
+            metadata: Default::default(),
+        });
+
+        let (json_str, _) = encode_openshot_str(&proj, &ConversionOptions::default()).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        let files = val["files"].as_array().unwrap();
+        assert_eq!(files.len(), 5);
+        // Tiny positive, huge, negative, and NaN PARs all clamp to 1:1 instead of 16:9 or overflow
+        for f in &files[..4] {
+            assert_eq!(f["pixel_ratio"]["num"].as_i64(), Some(1));
+            assert_eq!(f["pixel_ratio"]["den"].as_i64(), Some(1));
+        }
+        assert_eq!(files[4]["pixel_ratio"]["num"].as_i64(), Some(4));
+        assert_eq!(files[4]["pixel_ratio"]["den"].as_i64(), Some(3));
+    }
 }

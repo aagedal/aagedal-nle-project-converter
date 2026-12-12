@@ -3437,4 +3437,85 @@ mod tests {
         assert_eq!(proj.sequences[0].markers.len(), 1);
         assert_eq!(proj.sequences[0].markers[0].duration_frames, i64::MAX);
     }
+
+    #[test]
+    fn premiere_and_filmcraft_sharpen_map_to_openshot_sharpen() {
+        for (source_nle, match_name) in [
+            (NleFormat::PremierePro, "AE.ADBE Sharpen"),
+            (NleFormat::PremierePro, "AE.ADBE Unsharp Mask"),
+            (NleFormat::FilmCraft, "fc.sharpen"),
+        ] {
+            let proj = Project {
+                name: "SharpenTest".into(),
+                source_format: source_nle,
+                sequences: vec![Sequence {
+                    id: "s1".into(),
+                    name: "Main".into(),
+                    kind: SequenceKind::Timeline,
+                    width: 1920,
+                    height: 1080,
+                    frame_rate: Rational::FPS_25,
+                    duration_frames: 50,
+                    start_tc_frame: 0,
+                    mark_in: None,
+                    mark_out: None,
+                    video_tracks: vec![Track {
+                        index: 1,
+                        kind: TrackKind::Video,
+                        name: "V1".into(),
+                        enabled: true,
+                        locked: false,
+                        muted: false,
+                        solo: false,
+                        audio_channels: 0,
+                        output_bus_id: None,
+                        extra_output_bus_ids: Vec::new(),
+                        send_bus_ids: Vec::new(),
+                        volume_db: 0.0,
+                        pan: 0.0,
+                        clips: vec![Clip {
+                            id: "c1".into(),
+                            name: "Clip".into(),
+                            start_frame: 0,
+                            end_frame: 50,
+                            source_in_frame: 0,
+                            source_out_frame: 50,
+                            source_fps: Rational::FPS_25,
+                            enabled: true,
+                            effects: vec![EffectInstance {
+                                id: "fx1".into(),
+                                display_name: "Sharpen".into(),
+                                match_name: match_name.into(),
+                                category: EffectCategory::Stylize,
+                                media_kind: TrackKind::Video,
+                                enabled: true,
+                                is_intrinsic: false,
+                                is_animated: false,
+                                parameters: Vec::new(),
+                                masks: Vec::new(),
+                            }],
+                            ..Default::default()
+                        }],
+                        transitions: Vec::new(),
+                        markers: Vec::new(),
+                    }],
+                    audio_tracks: Vec::new(),
+                    subtitle_tracks: Vec::new(),
+                    audio_buses: Vec::new(),
+                    markers: Vec::new(),
+                    metadata: Default::default(),
+                }],
+                ..Default::default()
+            };
+            let plan = analyze_project_effects(&proj, &[], NleFormat::OpenShot);
+            assert_eq!(plan.effects.len(), 1, "source={source_nle:?} match={match_name}");
+            assert!(
+                plan.effects[0]
+                    .available_targets
+                    .iter()
+                    .any(|t| t.id == "openshot.Sharpen"),
+                "expected openshot.Sharpen target for {source_nle:?} / {match_name}"
+            );
+        }
+    }
 }

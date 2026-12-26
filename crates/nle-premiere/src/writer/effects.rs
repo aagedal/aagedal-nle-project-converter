@@ -464,12 +464,15 @@ impl<'a> PrprojBuilder<'a> {
             }
         }
         let has_stabilization = clip.effects.iter().any(|e| {
-            e.enabled
-                && (e.category == nle_core::EffectCategory::Stabilization
-                    || e.match_name
-                        .to_ascii_lowercase()
-                        .contains("subspacestabilizer")
-                    || e.match_name.to_ascii_lowercase().contains("stabiliz"))
+            if !e.enabled {
+                return false;
+            }
+            let lower = e.match_name.to_ascii_lowercase();
+            lower.contains("subspacestabilizer")
+                || lower == "premiere.warp_stabilizer"
+                || (!lower.starts_with("ae.")
+                    && (e.category == nle_core::EffectCategory::Stabilization
+                        || lower.contains("stabiliz")))
         });
         if has_stabilization {
             comp_ids.push(self.emit_warp_stabilizer_component(next_comp_id));
@@ -602,7 +605,10 @@ impl<'a> PrprojBuilder<'a> {
         let ay = 0.5 + m.anchor_y;
         let uniform = m.scale_y_keyframes.len() <= 1
             && m.scale_y
-                .map(|sy| (sy - m.scale).abs() < 1e-4)
+                .map(|sy| {
+                    (sy - m.scale).abs() < 1e-4
+                        && m.scale_keyframes.iter().all(|k| (k.value - sy).abs() < 1e-4)
+                })
                 .unwrap_or(true);
         let scale_h = m.scale_y.unwrap_or(m.scale);
         let scale_w = m.scale;
@@ -862,7 +868,10 @@ impl<'a> PrprojBuilder<'a> {
         let ay = 0.5 + m.anchor_y;
         let uniform = m.scale_y_keyframes.len() <= 1
             && m.scale_y
-                .map(|sy| (sy - m.scale).abs() < 1e-4)
+                .map(|sy| {
+                    (sy - m.scale).abs() < 1e-4
+                        && m.scale_keyframes.iter().all(|k| (k.value - sy).abs() < 1e-4)
+                })
                 .unwrap_or(true);
         let scale_h = m.scale_y.unwrap_or(m.scale);
         let scale_w = m.scale;
@@ -1053,10 +1062,11 @@ impl<'a> PrprojBuilder<'a> {
         frame_w: f64,
         frame_h: f64,
     ) -> u64 {
-        let clamped = opacity.clamp(0.0, 100.0);
+        let clamped = if opacity.is_finite() { opacity } else { 100.0 }.clamp(0.0, 100.0);
         let (bm_param2, bm_param3) = blend_mode.to_premiere_params();
         let clamped_kfs: Vec<ScalarKeyframe> = opacity_keyframes
             .iter()
+            .filter(|kf| kf.time_sec.is_finite() && kf.value.is_finite())
             .map(|kf| ScalarKeyframe {
                 time_sec: kf.time_sec,
                 value: kf.value.clamp(0.0, 100.0),

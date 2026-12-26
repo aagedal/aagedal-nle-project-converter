@@ -597,7 +597,9 @@ pub(super) fn extract_bins(
                         if !sequence_ids.contains(&seq_uid) {
                             sequence_ids.push(seq_uid);
                         }
-                    } else if let Some((path, _, _)) = find_media_for_clip(clip_el, by_id, by_uid)
+                    } else if let Some((path, _, media_node)) =
+                        find_media_for_clip(clip_el, by_id, by_uid)
+                        && !is_synthetic_media_node(media_node)
                         && !path.is_empty()
                         && !media_paths.contains(&path)
                     {

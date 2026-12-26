@@ -56,17 +56,18 @@ pub(super) fn parse_clip(
         .unwrap_or(raw_start_ticks);
     let start_frame = seq_fps.adobe_ticks_to_frames(raw_start_ticks);
     let end_frame = seq_fps.adobe_ticks_to_frames(raw_end_ticks);
-    let (start_ticks, end_ticks) = if kind == TrackKind::Audio {
-        let q_start = seq_fps.frames_to_adobe_ticks(start_frame);
-        let q_end = seq_fps.frames_to_adobe_ticks(end_frame);
-        if (raw_start_ticks - q_start).abs() > 1_000 || (raw_end_ticks - q_end).abs() > 1_000 {
-            (Some(raw_start_ticks), Some(raw_end_ticks))
+    let (start_ticks, end_ticks) =
+        if kind == TrackKind::Audio && raw_start_ticks >= 0 && raw_end_ticks >= 0 {
+            let q_start = seq_fps.frames_to_adobe_ticks(start_frame);
+            let q_end = seq_fps.frames_to_adobe_ticks(end_frame);
+            if raw_start_ticks.abs_diff(q_start) > 1_000 || raw_end_ticks.abs_diff(q_end) > 1_000 {
+                (Some(raw_start_ticks), Some(raw_end_ticks))
+            } else {
+                (None, None)
+            }
         } else {
             (None, None)
-        }
-    } else {
-        (None, None)
-    };
+        };
     let enabled = !ti_inner
         .and_then(|n| child_text(n, "Deactivated"))
         .map(|v| v.eq_ignore_ascii_case("true"))
@@ -919,13 +920,23 @@ pub(super) fn parse_clip(
                                 }
                             }
                             "2" => {
-                                p2_code = p.value.parse::<f64>().ok().map(|v| v.round() as i64);
+                                p2_code = p
+                                    .value
+                                    .parse::<f64>()
+                                    .ok()
+                                    .filter(|v| v.is_finite())
+                                    .map(|v| v.round() as i64);
                                 if p.is_animated {
                                     has_unhandled_animation = true;
                                 }
                             }
                             "3" => {
-                                p3_code = p.value.parse::<f64>().ok().map(|v| v.round() as i64);
+                                p3_code = p
+                                    .value
+                                    .parse::<f64>()
+                                    .ok()
+                                    .filter(|v| v.is_finite())
+                                    .map(|v| v.round() as i64);
                                 if p.is_animated {
                                     has_unhandled_animation = true;
                                 }

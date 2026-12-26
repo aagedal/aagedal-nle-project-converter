@@ -121,12 +121,45 @@ impl<'a> PrprojBuilder<'a> {
             atrack_uids.push(uid);
         }
 
+        // Precompute cycle-free submix parent routing so circular parent_bus_id graphs
+        // safely fall back to Master rather than disconnecting buses from Master.
+        let submix_parent_by_id: HashMap<&str, Option<&str>> = {
+            let raw_parent: HashMap<&str, Option<&str>> = submix_buses
+                .iter()
+                .map(|b| (b.id.as_str(), b.parent_bus_id.as_deref()))
+                .collect();
+            let mut resolved = HashMap::with_capacity(submix_buses.len());
+            for bus in &submix_buses {
+                let mut cur = bus.parent_bus_id.as_deref();
+                let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+                seen.insert(bus.id.as_str());
+                let mut has_cycle = false;
+                while let Some(pid) = cur {
+                    if !submix_track_num_by_bus_id.contains_key(pid) {
+                        break;
+                    }
+                    if !seen.insert(pid) {
+                        has_cycle = true;
+                        break;
+                    }
+                    cur = raw_parent.get(pid).copied().flatten();
+                }
+                let valid_parent = if has_cycle {
+                    None
+                } else {
+                    bus.parent_bus_id
+                        .as_deref()
+                        .filter(|pid| submix_track_num_by_bus_id.contains_key(*pid))
+                };
+                resolved.insert(bus.id.as_str(), valid_parent);
+            }
+            resolved
+        };
+
         // Wire submix-to-submix or submix-to-master routing into their parent Inlet Sources
         for bus in &submix_buses {
             let child_obj = submix_obj_id_by_bus_id[bus.id.as_str()].to_string();
-            if let Some(pid) = bus.parent_bus_id.as_deref().filter(|pid| {
-                *pid != bus.id.as_str() && submix_track_num_by_bus_id.contains_key(*pid)
-            }) {
+            if let Some(pid) = submix_parent_by_id.get(bus.id.as_str()).copied().flatten() {
                 submix_sources
                     .entry(pid)
                     .or_default()
@@ -210,10 +243,10 @@ impl<'a> PrprojBuilder<'a> {
             for (s_idx, bus) in submix_buses.iter().enumerate() {
                 let obj_id = submix_obj_id_by_bus_id[bus.id.as_str()];
                 let track_num = submix_track_num_by_bus_id[bus.id.as_str()];
-                let assign_parent = bus
-                    .parent_bus_id
-                    .as_deref()
-                    .filter(|pid| *pid != bus.id.as_str())
+                let assign_parent = submix_parent_by_id
+                    .get(bus.id.as_str())
+                    .copied()
+                    .flatten()
                     .and_then(|pid| submix_track_num_by_bus_id.get(pid).copied());
                 let sources = submix_sources
                     .get(bus.id.as_str())

@@ -204,11 +204,36 @@ pub(super) fn build_video_effects_payload(
     let retime_interpolation = clip.retime_interpolation;
     let fps = seq_fps.max(1.0);
 
-    let has_pos_kfs = motion.position_keyframes.len() > 1;
-    let has_scale_kfs = motion.scale_keyframes.len() > 1;
-    let has_scale_y_kfs = motion.scale_y_keyframes.len() > 1;
-    let has_rot_kfs = motion.rotation_keyframes.len() > 1;
-    let has_anchor_kfs = motion.anchor_keyframes.len() > 1;
+    let has_pos_kfs = motion
+        .position_keyframes
+        .iter()
+        .filter(|kf| kf.time_sec.is_finite() && kf.x.is_finite() && kf.y.is_finite())
+        .count()
+        > 1;
+    let has_scale_kfs = motion
+        .scale_keyframes
+        .iter()
+        .filter(|kf| kf.time_sec.is_finite() && kf.value.is_finite())
+        .count()
+        > 1;
+    let has_scale_y_kfs = motion
+        .scale_y_keyframes
+        .iter()
+        .filter(|kf| kf.time_sec.is_finite() && kf.value.is_finite())
+        .count()
+        > 1;
+    let has_rot_kfs = motion
+        .rotation_keyframes
+        .iter()
+        .filter(|kf| kf.time_sec.is_finite() && kf.value.is_finite())
+        .count()
+        > 1;
+    let has_anchor_kfs = motion
+        .anchor_keyframes
+        .iter()
+        .filter(|kf| kf.time_sec.is_finite() && kf.x.is_finite() && kf.y.is_finite())
+        .count()
+        > 1;
     let any_transform_kf =
         has_pos_kfs || has_scale_kfs || has_scale_y_kfs || has_rot_kfs || has_anchor_kfs;
 
@@ -253,17 +278,23 @@ pub(super) fn build_video_effects_payload(
         || anc_y.abs() > 1e-6
         || motion.flip_h
         || motion.flip_v;
-    let has_crop_kfs = motion.crop_left_keyframes.len() > 1
-        || motion.crop_right_keyframes.len() > 1
-        || motion.crop_top_keyframes.len() > 1
-        || motion.crop_bottom_keyframes.len() > 1;
+    let finite_scalar_kfs_gt1 = |kfs: &[nle_core::ScalarKeyframe]| {
+        kfs.iter()
+            .filter(|k| k.time_sec.is_finite() && k.value.is_finite())
+            .count()
+            > 1
+    };
+    let has_crop_kfs = finite_scalar_kfs_gt1(&motion.crop_left_keyframes)
+        || finite_scalar_kfs_gt1(&motion.crop_right_keyframes)
+        || finite_scalar_kfs_gt1(&motion.crop_top_keyframes)
+        || finite_scalar_kfs_gt1(&motion.crop_bottom_keyframes);
     let has_crop = has_crop_kfs
         || crop_l.abs() > 1e-6
         || crop_r.abs() > 1e-6
         || crop_t.abs() > 1e-6
         || crop_b.abs() > 1e-6
         || (motion.crop_softness.is_finite() && motion.crop_softness.abs() > 1e-6);
-    let has_opacity_kfs = clip.opacity_keyframes.len() > 1;
+    let has_opacity_kfs = finite_scalar_kfs_gt1(&clip.opacity_keyframes);
     let has_opacity = has_opacity_kfs || (opacity.is_finite() && (opacity - 100.0).abs() > 1e-3);
     let has_blend = !blend_mode.is_normal();
     let has_video_fades = clip.fade_in_frames > 0 || clip.fade_out_frames > 0;
@@ -419,18 +450,18 @@ pub(super) fn build_video_effects_payload(
             crop_fields.push(ProtoField::varint(7, 0));
         }
         for (pid, val, kfs) in crop_specs {
-            if kfs.len() > 1 {
-                let pts: Vec<(i64, f64, KeyframeInterpolation)> = kfs
-                    .iter()
-                    .filter(|k| k.time_sec.is_finite() && k.value.is_finite())
-                    .map(|k| {
-                        (
-                            to_frame(k.time_sec),
-                            (k.value / 100.0).clamp(0.0, 1.0),
-                            k.interpolation,
-                        )
-                    })
-                    .collect();
+            let pts: Vec<(i64, f64, KeyframeInterpolation)> = kfs
+                .iter()
+                .filter(|k| k.time_sec.is_finite() && k.value.is_finite())
+                .map(|k| {
+                    (
+                        to_frame(k.time_sec),
+                        (k.value / 100.0).clamp(0.0, 1.0),
+                        k.interpolation,
+                    )
+                })
+                .collect();
+            if pts.len() > 1 {
                 crop_fields.push(ProtoField::bytes(
                     9,
                     encode_keyframed_scalar_param(pid, &pts),
@@ -533,11 +564,21 @@ pub(super) fn build_video_effects_payload(
 /// - Filter 144: Audio Pan (param 96 static/f10 `-100..=100`)
 /// - Filter 134: Audio Pitch (param 140 static semitones)
 pub(super) fn build_audio_effects_payload(clip: &Clip, in_frame: i64, seq_fps: f64) -> Option<String> {
-    let has_vol_kfs = clip.volume_keyframes.len() > 1;
+    let has_vol_kfs = clip
+        .volume_keyframes
+        .iter()
+        .filter(|kf| kf.time_sec.is_finite() && kf.value.is_finite())
+        .count()
+        > 1;
     let has_vol = has_vol_kfs || (clip.volume_db.is_finite() && clip.volume_db.abs() > 1e-3);
     let has_fade_in = clip.fade_in_frames > 0;
     let has_fade_out = clip.fade_out_frames > 0;
-    let has_pan_kfs = clip.pan_keyframes.len() > 1;
+    let has_pan_kfs = clip
+        .pan_keyframes
+        .iter()
+        .filter(|kf| kf.time_sec.is_finite() && kf.value.is_finite())
+        .count()
+        > 1;
     let has_pan = has_pan_kfs || (clip.pan.is_finite() && clip.pan.abs() > 1e-3);
     let has_pitch = clip.pitch_semitones.is_finite() && clip.pitch_semitones.abs() > 1e-4;
     if !has_vol && !has_fade_in && !has_fade_out && !has_pan && !has_pitch {

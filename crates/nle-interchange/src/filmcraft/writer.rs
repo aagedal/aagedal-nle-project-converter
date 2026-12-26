@@ -1331,32 +1331,10 @@ fn resolve_or_create_target_item(
 }
 
 fn resolve_multicam_angle_index(active_angle: Option<&str>, target_seq: Option<&Sequence>) -> u32 {
-    let Some(raw) = active_angle.map(str::trim).filter(|s| !s.is_empty()) else {
-        return 0;
-    };
-    if let Some(seq) = target_seq
-        && let Some(pos) = seq
-            .video_tracks
-            .iter()
-            .position(|t| t.name.eq_ignore_ascii_case(raw))
-    {
-        return pos as u32;
-    }
-    // Parse trailing number ("Camera 2", "Angle 3", "V2", "2").
-    let digits: String = raw
-        .chars()
-        .rev()
-        .take_while(|c| c.is_ascii_digit())
-        .collect::<String>()
-        .chars()
-        .rev()
-        .collect();
-    if let Ok(n) = digits.parse::<u32>()
-        && n >= 1
-    {
-        return n - 1;
-    }
-    0
+    let names: Vec<&str> = target_seq
+        .map(|seq| seq.video_tracks.iter().map(|t| t.name.as_str()).collect())
+        .unwrap_or_default();
+    nle_core::resolve_multicam_angle_index(active_angle, &names, false) as u32
 }
 
 fn sec_to_ticks(sec: f64) -> i64 {

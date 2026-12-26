@@ -1,11 +1,11 @@
 use super::cfb::{CfbFile, CfbObjType};
 use super::codec::*;
-use crate::fcpxml::time::file_url_to_path;
 use nle_core::{
     AlphaMode, BlendMode, Clip, ClipSourceKind, ColorConfig, DataLevels, EffectCategory,
     EffectInstance, EffectParameter, Marker, MarkerScope, MediaAsset, MediaKind, MotionTransform,
     NleError, NleFormat, NleResult, Project, ProjectReader, Rational, RetimeInterpolation,
-    Sequence, SequenceKind, Track, TrackKind, Transition, frames_to_timecode, linear_to_db,
+    Sequence, SequenceKind, Track, TrackKind, Transition, convert_frames, file_url_to_path,
+    frames_to_timecode, linear_to_db,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -1909,8 +1909,4 @@ fn resolve_transition_name(
     } else {
         ("Cross Dissolve".into(), "AE.ADBE Cross Dissolve".into())
     }
-}
-
-fn convert_frames(frames: i64, from_fps: Rational, to_fps: Rational) -> i64 {
-    nle_core::convert_frames(frames, from_fps, to_fps)
 }

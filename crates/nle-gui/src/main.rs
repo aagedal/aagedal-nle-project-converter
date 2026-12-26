@@ -54,7 +54,7 @@ fn open_url_to_path(url: &str) -> Option<PathBuf> {
             return None;
         }
         let normalized = format!("file://{path_part}");
-        let decoded = nle_interchange::fcpxml::time::file_url_to_path(&normalized);
+        let decoded = nle_core::file_url_to_path(&normalized);
         if decoded.is_empty() {
             None
         } else {

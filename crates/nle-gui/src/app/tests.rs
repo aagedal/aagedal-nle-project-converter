@@ -207,6 +207,7 @@ fn reanalyzed_decisions_adopt_added_and_removed_custom_rules_but_keep_manual_ove
         &prev_decisions,
         &prev_defaults,
         &HashSet::new(),
+        true,
     );
     assert_eq!(next_actions.get("blur"), Some(&custom_action));
     assert_eq!(next_defaults.get("blur"), Some(&custom_action));
@@ -220,6 +221,7 @@ fn reanalyzed_decisions_adopt_added_and_removed_custom_rules_but_keep_manual_ove
         &skip_prev,
         &skip_prev,
         &HashSet::new(),
+        true,
     );
     assert_eq!(next_skip_actions.get("blur"), Some(&custom_action));
 
@@ -242,6 +244,7 @@ fn reanalyzed_decisions_adopt_added_and_removed_custom_rules_but_keep_manual_ove
         &prev_decisions,
         &prev_defaults,
         &custom_matched,
+        true,
     );
     assert_eq!(after_delete.get("blur"), Some(&builtin_action));
 
@@ -254,6 +257,7 @@ fn reanalyzed_decisions_adopt_added_and_removed_custom_rules_but_keep_manual_ove
         &manual_decisions,
         &prev_defaults,
         &custom_matched,
+        true,
     );
     assert_eq!(after_manual.get("blur"), Some(&MappingAction::Skip));
     custom_matched.clear();
@@ -264,11 +268,44 @@ fn reanalyzed_decisions_adopt_added_and_removed_custom_rules_but_keep_manual_ove
         &manual_decisions,
         &prev_defaults,
         &HashSet::from(["blur".to_string()]),
+        true,
     );
     assert_eq!(after_manual_delete.get("blur"), Some(&MappingAction::Skip));
 
+    // 4b. Temporarily deselecting all sequences (empty plan, same target) preserves manual decisions
+    let empty_plan = EffectMappingPlan {
+        source_format: NleFormat::PremierePro,
+        target_format: NleFormat::DaVinciResolve,
+        selected_sequence_ids: Vec::new(),
+        effects: Vec::new(),
+        native_auto_count: 0,
+        needs_user_review_count: 0,
+        unmapped_count: 0,
+    };
+    let (after_deselect_all, after_deselect_defaults) = resolve_reanalyzed_effect_decisions(
+        &empty_plan,
+        &HashSet::new(),
+        DefaultEffectPolicy::Recommended,
+        &manual_decisions,
+        &prev_defaults,
+        &HashSet::new(),
+        true,
+    );
+    assert_eq!(after_deselect_all.get("blur"), Some(&MappingAction::Skip));
+    let (after_reselect, _) = resolve_reanalyzed_effect_decisions(
+        &plan_without_custom,
+        &HashSet::new(),
+        DefaultEffectPolicy::Recommended,
+        &after_deselect_all,
+        &after_deselect_defaults,
+        &HashSet::new(),
+        true,
+    );
+    assert_eq!(after_reselect.get("blur"), Some(&MappingAction::Skip));
+
     // 5. Switching target format from EDL (PlaceMarkerOnly default) back to Resolve
-    //    must adopt NativeConvert for untouched Motion/Lumetri effects instead of sticking on PlaceMarkerOnly.
+    //    must adopt NativeConvert for untouched Motion/Lumetri effects instead of sticking on PlaceMarkerOnly,
+    //    and drop stale off-plan keys from the previous target format.
     let mut motion_native = sample_effect_group(
         "ae.adbe motion",
         MappingAction::NativeConvert,
@@ -284,10 +321,13 @@ fn reanalyzed_decisions_adopt_added_and_removed_custom_rules_but_keep_manual_ove
         needs_user_review_count: 0,
         unmapped_count: 0,
     };
-    let edl_defaults = BTreeMap::from([(
-        "ae.adbe motion".to_string(),
-        MappingAction::PlaceMarkerOnly,
-    )]);
+    let edl_defaults = BTreeMap::from([
+        (
+            "ae.adbe motion".to_string(),
+            MappingAction::PlaceMarkerOnly,
+        ),
+        ("stale.edl.fx".to_string(), MappingAction::Skip),
+    ]);
     let (back_to_resolve, _) = resolve_reanalyzed_effect_decisions(
         &resolve_plan,
         &HashSet::new(),
@@ -295,11 +335,13 @@ fn reanalyzed_decisions_adopt_added_and_removed_custom_rules_but_keep_manual_ove
         &edl_defaults,
         &edl_defaults,
         &HashSet::new(),
+        false,
     );
     assert_eq!(
         back_to_resolve.get("ae.adbe motion"),
         Some(&MappingAction::NativeConvert)
     );
+    assert!(!back_to_resolve.contains_key("stale.edl.fx"));
 }
 
 fn sample_sequence_summary(

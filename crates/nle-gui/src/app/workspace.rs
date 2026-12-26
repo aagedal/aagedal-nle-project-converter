@@ -60,6 +60,11 @@ impl ConverterApp {
                 )
                 .into_any_element()
         } else if filtered_effects.is_empty() {
+            let empty_msg = if !effect_query.is_empty() {
+                "No effects match the selected filter or search query."
+            } else {
+                "No effects match the selected filter — click \"All\" above to show every detected effect."
+            };
             div()
                 .w_full()
                 .px(px(24.))
@@ -67,7 +72,7 @@ impl ConverterApp {
                 .text_center()
                 .text_sm()
                 .text_color(theme::muted())
-                .child("No effects match the selected filter — click \"All\" above to show every detected effect.")
+                .child(empty_msg)
                 .into_any_element()
         } else {
             let rows = filtered_effects.iter().enumerate().map(|(idx, fx)| {
@@ -523,7 +528,7 @@ impl ConverterApp {
                         )
                     }),
             )
-            .when(plan.effects.len() > 5, |col| {
+            .when(plan.effects.len() > 5 || !effect_query.is_empty(), |col| {
                 col.child(Input::new(&self.effect_search_input).small())
             })
             .child(theme::card().overflow_hidden().child(fx_body));

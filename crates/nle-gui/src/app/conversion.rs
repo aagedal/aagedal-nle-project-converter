@@ -687,11 +687,25 @@ impl ConverterApp {
                         let Some(loaded) = this.loaded.as_ref() else {
                             return;
                         };
+                        let normalized_preset_actions: std::collections::HashMap<
+                            String,
+                            &MappingAction,
+                        > = preset
+                            .decisions
+                            .actions
+                            .iter()
+                            .map(|(k, v)| (k.trim().to_ascii_lowercase(), v))
+                            .collect();
                         let total_detected = loaded.effect_plan.effects.len();
                         let mut matched = 0usize;
                         let mut incompatible = 0usize;
                         for fx in &loaded.effect_plan.effects {
-                            let Some(raw_action) = preset.decisions.actions.get(&fx.key) else {
+                            let Some(raw_action) = preset
+                                .decisions
+                                .actions
+                                .get(&fx.key)
+                                .or_else(|| normalized_preset_actions.get(&fx.key).copied())
+                            else {
                                 continue;
                             };
                             let valid_items = effect_action_items(fx);
@@ -709,7 +723,7 @@ impl ConverterApp {
                                                 MappingAction::MapToEquivalent {
                                                     target_effect_id: tid,
                                                     ..
-                                                } if tid == target_effect_id
+                                                } if tid.eq_ignore_ascii_case(target_effect_id)
                                             )
                                         })
                                     } else {

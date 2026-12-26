@@ -215,11 +215,20 @@ pub fn parse_whisper_json(input: &str) -> Result<Transcript, String> {
             if let Some((start_sec, end_sec)) = times
                 && end_sec > start_sec
             {
-                let mut words = Vec::new();
+                let mut words: Vec<TranscriptWord> = Vec::new();
                 if let Some(tokens) = item.get("tokens").and_then(|v| v.as_array()) {
+                    // whisper.cpp full JSON (`-ojf`) emits BPE subword pieces where word
+                    // boundaries are encoded by a leading ASCII space (e.g. `" trans"`, `"cript"`,
+                    // `"ion"`, `"."`). Rejoin continuation pieces onto the preceding word.
+                    let uses_bpe_spaces = tokens.iter().any(|tok| {
+                        tok.get("text")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| s.starts_with(' ') && !s.trim().is_empty())
+                    });
                     for tok in tokens {
                         let tok_text = tok.get("text").and_then(|v| v.as_str()).unwrap_or("");
-                        if tok_text.trim().is_empty() || tok_text.starts_with('[') {
+                        let trimmed = tok_text.trim();
+                        if trimmed.is_empty() || trimmed.starts_with('[') {
                             continue;
                         }
                         if let Some(off) = tok.get("offsets")
@@ -229,11 +238,21 @@ pub fn parse_whisper_json(input: &str) -> Result<Transcript, String> {
                             )
                             && t >= f
                         {
-                            words.push(TranscriptWord {
-                                start_sec: f / 1000.0,
-                                end_sec: t / 1000.0,
-                                word: tok_text.trim().to_string(),
-                            });
+                            let start_s = f / 1000.0;
+                            let end_s = t / 1000.0;
+                            if uses_bpe_spaces
+                                && !tok_text.starts_with(' ')
+                                && let Some(prev) = words.last_mut()
+                            {
+                                prev.word.push_str(trimmed);
+                                prev.end_sec = prev.end_sec.max(end_s);
+                            } else {
+                                words.push(TranscriptWord {
+                                    start_sec: start_s,
+                                    end_sec: end_s,
+                                    word: trimmed.to_string(),
+                                });
+                            }
                         }
                     }
                 }
@@ -697,6 +716,33 @@ for the rough cut.
         assert_eq!(tr.segments.len(), 1);
         assert!((tr.segments[0].start_sec - 1.5).abs() < 1e-6);
         assert_eq!(tr.segments[0].text, "Hei verden");
+
+        // whisper.cpp -ojf BPE subword pieces rejoin on leading-space word boundaries
+        let ojf_json = r#"{
+            "transcription": [
+                {
+                    "offsets": { "from": 0, "to": 2000 },
+                    "text": " transcription works.",
+                    "tokens": [
+                        { "text": " trans", "offsets": { "from": 0, "to": 300 } },
+                        { "text": "cript", "offsets": { "from": 300, "to": 600 } },
+                        { "text": "ion", "offsets": { "from": 600, "to": 900 } },
+                        { "text": " works", "offsets": { "from": 1000, "to": 1600 } },
+                        { "text": ".", "offsets": { "from": 1600, "to": 1800 } }
+                    ]
+                }
+            ]
+        }"#;
+        let ojf_tr = parse_whisper_json(ojf_json).unwrap();
+        assert_eq!(ojf_tr.segments.len(), 1);
+        let words: Vec<&str> = ojf_tr.segments[0]
+            .words
+            .iter()
+            .map(|w| w.word.as_str())
+            .collect();
+        assert_eq!(words, vec!["transcription", "works."]);
+        assert!((ojf_tr.segments[0].words[0].end_sec - 0.9).abs() < 1e-6);
+        assert!((ojf_tr.segments[0].words[1].end_sec - 1.8).abs() < 1e-6);
     }
 
     #[test]

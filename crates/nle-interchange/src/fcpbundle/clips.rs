@@ -463,7 +463,11 @@ pub(super) fn parse_bundle_collection_or_clip(
             if has_inner_audio {
                 let acid = format!("fcpb-clip-{}", *next_id);
                 *next_id += 1;
-                let pref_a = if lane < 0 { ((-lane) - 1) as usize } else { 0 };
+                let pref_a = if lane < 0 {
+                    (lane.unsigned_abs().saturating_sub(1)).min(256) as usize
+                } else {
+                    0
+                };
                 tb.place_audio_clip(
                     pref_a,
                     Clip {
@@ -681,7 +685,11 @@ pub(super) fn parse_bundle_collection_or_clip(
             );
             let cid = format!("fcpb-clip-{}", *next_id);
             *next_id += 1;
-            let pref_a = if lane < 0 { ((-lane) - 1) as usize } else { 0 };
+            let pref_a = if lane < 0 {
+                    (lane.unsigned_abs().saturating_sub(1)).min(256) as usize
+                } else {
+                    0
+                };
             tb.place_audio_clip(
                 pref_a,
                 Clip {
@@ -928,7 +936,11 @@ pub(super) fn parse_bundle_collection_or_clip(
     }
 
     if emit_audio {
-        let pref_a = if lane < 0 { ((-lane) - 1) as usize } else { 0 };
+        let pref_a = if lane < 0 {
+                    (lane.unsigned_abs().saturating_sub(1)).min(256) as usize
+                } else {
+                    0
+                };
         let (env_start, env_dur) = pl
             .get("clippedRangeAudio")
             .and_then(PlistValue::as_str)

@@ -268,3 +268,94 @@ fn compile_fixes_clamped_negative_in_auto_track_collision_and_bwf_non25fps_tc() 
     assert_eq!(wav_asset.source_tc_frame, 108_024);
     assert_eq!(wav_asset.source_tc_string, "01:00:00:24");
 }
+
+#[test]
+fn clip_symbolic_marker_is_clip_local_and_invalid_fade_emits_diagnostic() {
+    let manifest = MediaManifest {
+        schema_version: 1,
+        media_root: "/media".into(),
+        assets: vec![AssetEntry {
+            path: "A.mov".into(),
+            absolute_path: Some("/media/A.mov".into()),
+            kind: MediaKind::Video,
+            duration_sec: 30.0,
+            duration_frames: 750,
+            fps: Some("25/1".into()),
+            width: 1920,
+            height: 1080,
+            pixel_aspect_ratio: None,
+            rotation_deg: None,
+            start_tc: None,
+            start_tc_frame: 0,
+            has_embedded_tc: false,
+            audio_channels: 2,
+            audio_sample_rate: 48_000,
+            video_codec: None,
+            audio_codec: None,
+            color_space: None,
+            is_vfr: false,
+            transcript: None,
+            metadata: BTreeMap::new(),
+        }],
+        ..Default::default()
+    };
+    let spec: DraftSpec = serde_json::from_value(serde_json::json!({
+        "schema_version": 1,
+        "sequences": [
+            {
+                "name": "Edit",
+                "fps": 25,
+                "spine": [
+                    { "id": "clip_a", "media": "A.mov", "in": 0.0, "out": 10.0 },
+                    {
+                        "id": "clip_b",
+                        "media": "A.mov",
+                        "in": 0.0,
+                        "out": 10.0,
+                        "fade_in": "1.5x",
+                        "markers": [
+                            { "at": "@clip_b+2.0", "name": "SymbolicBeat", "duration": "bad-dur" },
+                            { "at": 1.0, "name": "LocalBeat" }
+                        ]
+                    }
+                ]
+            }
+        ]
+    }))
+    .unwrap();
+    let compiled = compile_draft(
+        &spec,
+        &manifest,
+        Path::new("/media"),
+        CompileOptions::default(),
+        None,
+    )
+    .expect("compile");
+    let clip_b = &compiled.project.sequences[0].video_tracks[0].clips[1];
+    assert_eq!(clip_b.start_frame, 250);
+    assert_eq!(clip_b.markers.len(), 2);
+    // @clip_b+2.0 resolves to sequence frame 300 -> clip-local frame 50 (not 300!)
+    assert_eq!(clip_b.markers[0].name, "SymbolicBeat");
+    assert_eq!(clip_b.markers[0].frame, 50);
+    assert_eq!(clip_b.markers[1].name, "LocalBeat");
+    assert_eq!(clip_b.markers[1].frame, 25);
+
+    assert!(
+        compiled
+            .report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "INVALID_TIME" && d.path.as_deref().unwrap_or("").ends_with(".fade_in")),
+        "expected INVALID_TIME for fade_in, got: {:?}",
+        compiled.report.diagnostics
+    );
+    assert!(
+        compiled
+            .report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "INVALID_TIME" && d.path.as_deref().unwrap_or("").ends_with(".duration")),
+        "expected INVALID_TIME for marker duration, got: {:?}",
+        compiled.report.diagnostics
+    );
+}

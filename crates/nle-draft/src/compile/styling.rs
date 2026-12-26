@@ -48,15 +48,25 @@ pub(super) fn apply_video_styling(
             ));
         }
     }
-    if let Some(fi) = fade_in
-        && let Ok(f) = fi.to_relative_frames(seq_fps)
-    {
-        clip.fade_in_frames = f.max(0);
+    if let Some(fi) = fade_in {
+        match fi.to_relative_frames(seq_fps) {
+            Ok(f) => clip.fade_in_frames = f.max(0),
+            Err(e) => diags.push(Diagnostic::error(
+                "INVALID_TIME",
+                Some(format!("{diag_path}.fade_in")),
+                e,
+            )),
+        }
     }
-    if let Some(fo) = fade_out
-        && let Ok(f) = fo.to_relative_frames(seq_fps)
-    {
-        clip.fade_out_frames = f.max(0);
+    if let Some(fo) = fade_out {
+        match fo.to_relative_frames(seq_fps) {
+            Ok(f) => clip.fade_out_frames = f.max(0),
+            Err(e) => diags.push(Diagnostic::error(
+                "INVALID_TIME",
+                Some(format!("{diag_path}.fade_out")),
+                e,
+            )),
+        }
     }
     if let Some(col) = color {
         apply_clip_color(clip, col, diag_path, diags);
@@ -96,15 +106,25 @@ pub(super) fn apply_audio_styling(
     if let Some(ps) = pitch_semitones {
         clip.pitch_semitones = ps.clamp(-24.0, 24.0);
     }
-    if let Some(fi) = fade_in
-        && let Ok(f) = fi.to_relative_frames(seq_fps)
-    {
-        clip.fade_in_frames = f.max(0);
+    if let Some(fi) = fade_in {
+        match fi.to_relative_frames(seq_fps) {
+            Ok(f) => clip.fade_in_frames = f.max(0),
+            Err(e) => diags.push(Diagnostic::error(
+                "INVALID_TIME",
+                Some(format!("{diag_path}.fade_in")),
+                e,
+            )),
+        }
     }
-    if let Some(fo) = fade_out
-        && let Ok(f) = fo.to_relative_frames(seq_fps)
-    {
-        clip.fade_out_frames = f.max(0);
+    if let Some(fo) = fade_out {
+        match fo.to_relative_frames(seq_fps) {
+            Ok(f) => clip.fade_out_frames = f.max(0),
+            Err(e) => diags.push(Diagnostic::error(
+                "INVALID_TIME",
+                Some(format!("{diag_path}.fade_out")),
+                e,
+            )),
+        }
     }
     if let Some(col) = color {
         apply_clip_color(clip, col, diag_path, diags);
@@ -191,24 +211,44 @@ pub(super) fn attach_transition_if_present(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn resolve_marker(
     m: &MarkerSpec,
     scope: MarkerScope,
     seq_fps: Rational,
     seq_start_tc_frame: i64,
+    clip_start_frame: Option<i64>,
     anchors: &BTreeMap<String, ResolvedSpan>,
     diag_path: &str,
     diags: &mut Vec<Diagnostic>,
 ) -> Option<Marker> {
     let frame = match m.at.resolve(seq_fps, seq_start_tc_frame, anchors) {
-        Ok(f) => f.max(0),
+        Ok(f) => {
+            if let Some(clip_start) = clip_start_frame
+                && m.at.is_symbolic()
+            {
+                f.saturating_sub(clip_start).max(0)
+            } else {
+                f.max(0)
+            }
+        }
         Err(e) => {
             diags.push(Diagnostic::error("INVALID_ANCHOR", Some(format!("{diag_path}.at")), e));
             return None;
         }
     };
     let duration_frames = match &m.duration {
-        Some(tv) => tv.to_relative_frames(seq_fps).unwrap_or(0).max(0),
+        Some(tv) => match tv.to_relative_frames(seq_fps) {
+            Ok(f) => f.max(0),
+            Err(e) => {
+                diags.push(Diagnostic::error(
+                    "INVALID_TIME",
+                    Some(format!("{diag_path}.duration")),
+                    e,
+                ));
+                0
+            }
+        },
         None => 0,
     };
     Some(Marker {

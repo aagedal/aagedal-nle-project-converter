@@ -184,9 +184,18 @@ pub(super) fn resolve_reanalyzed_effect_decisions(
     prev_decisions: &BTreeMap<String, MappingAction>,
     prev_defaults: &BTreeMap<String, MappingAction>,
     _prev_custom_matched: &HashSet<String>,
+    preserve_off_plan: bool,
 ) -> (BTreeMap<String, MappingAction>, BTreeMap<String, MappingAction>) {
     let mut next_actions = BTreeMap::new();
     let mut next_defaults = BTreeMap::new();
+    if preserve_off_plan {
+        for (k, v) in prev_decisions {
+            next_actions.insert(k.clone(), v.clone());
+        }
+        for (k, v) in prev_defaults {
+            next_defaults.insert(k.clone(), v.clone());
+        }
+    }
     for fx in &new_plan.effects {
         let valid_items = effect_action_items(fx);
         let is_custom = custom_matched.contains(&fx.key);

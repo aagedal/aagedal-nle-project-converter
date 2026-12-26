@@ -1458,3 +1458,137 @@ fn fcpxml_writer_resolves_camera_n_angles_split_audio_and_4k_fit_scale() {
     );
 }
 
+#[test]
+fn fcpxml_guards_i32_min_lane_extreme_audio_channels_and_include_lumetri_false() {
+    // 1. i32::MIN lane on <ref-clip> must not panic on negation overflow
+    let hostile_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<fcpxml version="1.11">
+  <resources>
+    <format id="r1" frameDuration="100/2500s" width="1920" height="1080"/>
+    <asset id="r2" name="clip.mov" start="0s" duration="100/25s" hasVideo="1" hasAudio="1" audioChannels="2" audioRate="48000">
+      <media-rep kind="original-media" src="file:///tmp/clip.mov"/>
+    </asset>
+    <media id="r3" name="Comp">
+      <sequence format="r1" duration="100/25s">
+        <spine>
+          <asset-clip ref="r2" offset="0s" name="clip" duration="100/25s"/>
+        </spine>
+      </sequence>
+    </media>
+  </resources>
+  <library>
+    <event name="E">
+      <project name="P">
+        <sequence format="r1" duration="100/25s">
+          <spine>
+            <asset-clip ref="r2" offset="0s" name="Base" duration="100/25s">
+              <ref-clip ref="r3" lane="-2147483648" offset="0s" name="HostileRef" duration="100/25s"/>
+            </asset-clip>
+          </spine>
+        </sequence>
+      </project>
+    </event>
+  </library>
+</fcpxml>"#;
+    let parsed = parse_fcpxml_str(hostile_xml, "Hostile").expect("parse hostile lane");
+    assert_eq!(parsed.sequences.len(), 2);
+
+    // 2. Extreme audio_channels (u32::MAX) must be bounded, and include_lumetri_grades=false must suppress grades
+    let proj = Project {
+        name: "BoundAndGrades".into(),
+        media_assets: vec![MediaAsset {
+            id: "a1".into(),
+            name: "huge.mov".into(),
+            path: "/tmp/huge.mov".into(),
+            proxy_path: None,
+            media_kind: MediaKind::Video,
+            width: 1920,
+            height: 1080,
+            frame_rate: Rational::FPS_25,
+            duration_frames: 50,
+            source_tc_frame: 0,
+            source_tc_string: "00:00:00:00".into(),
+            audio_channels: u32::MAX,
+            audio_stream_channels: Vec::new(),
+            audio_track_mappings: Vec::new(),
+            audio_sample_rate: 48_000,
+            color_space: None,
+            video_codec: None,
+            audio_codec: None,
+            alpha_mode: AlphaMode::Default,
+            data_levels: DataLevels::Auto,
+            pixel_aspect_ratio: None,
+            rotation_deg: None,
+            label_name: None,
+            label_preset_index: None,
+            mark_in: None,
+            mark_out: None,
+            markers: Vec::new(),
+            metadata: BTreeMap::new(),
+            custom_metadata: BTreeMap::new(),
+        }],
+        sequences: vec![Sequence {
+            id: "s1".into(),
+            name: "Main".into(),
+            kind: SequenceKind::Timeline,
+            width: 1920,
+            height: 1080,
+            frame_rate: Rational::FPS_25,
+            duration_frames: 50,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![Track {
+                index: 1,
+                name: "V1".into(),
+                kind: TrackKind::Video,
+                clips: vec![Clip {
+                    id: "c1".into(),
+                    name: "Huge".into(),
+                    media_id: "a1".into(),
+                    media_path: "/tmp/huge.mov".into(),
+                    start_frame: 0,
+                    end_frame: 50,
+                    source_in_frame: 0,
+                    source_out_frame: 50,
+                    source_fps: Rational::FPS_25,
+                    enabled: true,
+                    lumetri_effects: vec![LumetriData {
+                        exposure: Some(1.5),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            audio_tracks: Vec::new(),
+            subtitle_tracks: Vec::new(),
+            audio_buses: Vec::new(),
+            markers: Vec::new(),
+            metadata: BTreeMap::new(),
+        }],
+        ..Default::default()
+    };
+
+    let out_path = std::env::temp_dir().join(format!(
+        "aagedal_nle_fcpxml_bounds_{}.fcpxml",
+        std::process::id()
+    ));
+    let opts = ConversionOptions {
+        include_lumetri_grades: false,
+        ..Default::default()
+    };
+    let report = write_fcpxml_file(&proj, &out_path, &opts).expect("write fcpxml");
+    let xml = std::fs::read_to_string(&out_path).expect("read fcpxml");
+    let _ = std::fs::remove_file(&out_path);
+    assert_eq!(report.grades_attached, 0);
+    assert!(
+        !xml.contains("Color Adjustments"),
+        "include_lumetri_grades=false must not emit Color Adjustments:\n{xml}"
+    );
+    assert!(
+        xml.contains("audioChannels=\"64\""),
+        "extreme audio_channels must be capped to 64:\n{xml}"
+    );
+}
+

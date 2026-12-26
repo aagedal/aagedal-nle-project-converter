@@ -813,7 +813,11 @@ impl ParseContext {
                 title_data: None,
             };
             let role = node.attribute("audioRole").or_else(|| node.attribute("role"));
-            let pref_a = if lane < 0 { ((-lane) - 1) as usize } else { 0 };
+            let pref_a = if lane < 0 {
+                (lane.unsigned_abs().saturating_sub(1)).min(256) as usize
+            } else {
+                0
+            };
             tb.place_audio_clip(pref_a, a_clip, 2, role);
         }
 
@@ -1080,7 +1084,11 @@ impl ParseContext {
                 title_data: None,
             };
             let role = node.attribute("audioRole").or_else(|| node.attribute("role"));
-            let pref_a = if lane < 0 { ((-lane) - 1) as usize } else { 0 };
+            let pref_a = if lane < 0 {
+                (lane.unsigned_abs().saturating_sub(1)).min(256) as usize
+            } else {
+                0
+            };
             tb.place_audio_clip(pref_a, a_clip, 2, role);
         }
 

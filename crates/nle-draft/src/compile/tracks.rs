@@ -92,21 +92,22 @@ pub(super) fn compile_video_track_clip(
             c_path,
             diags,
         );
+        if let Some(id) = &vc.id {
+            register_anchor(anchors, id, start_frame, end_frame, c_path, diags);
+        }
         for (m_pos, m) in vc.markers.iter().enumerate() {
             if let Some(mk) = resolve_marker(
                 m,
                 MarkerScope::Clip,
                 seq_fps,
                 0,
+                Some(start_frame),
                 anchors,
                 &format!("{c_path}.markers[{m_pos}]"),
                 diags,
             ) {
                 clip.markers.push(mk);
             }
-        }
-        if let Some(id) = &vc.id {
-            register_anchor(anchors, id, start_frame, end_frame, c_path, diags);
         }
         video_tracks_map.get_mut(&track_idx).unwrap().clips.push(clip);
         attach_transition_if_present(
@@ -166,21 +167,22 @@ pub(super) fn compile_video_track_clip(
             c_path,
             diags,
         );
+        if let Some(id) = &vc.id {
+            register_anchor(anchors, id, start_frame, end_frame, c_path, diags);
+        }
         for (m_pos, m) in vc.markers.iter().enumerate() {
             if let Some(mk) = resolve_marker(
                 m,
                 MarkerScope::Clip,
                 seq_fps,
                 0,
+                Some(start_frame),
                 anchors,
                 &format!("{c_path}.markers[{m_pos}]"),
                 diags,
             ) {
                 clip.markers.push(mk);
             }
-        }
-        if let Some(id) = &vc.id {
-            register_anchor(anchors, id, start_frame, end_frame, c_path, diags);
         }
         video_tracks_map.get_mut(&track_idx).unwrap().clips.push(clip);
         attach_transition_if_present(
@@ -341,6 +343,7 @@ pub(super) fn compile_video_track_clip(
             MarkerScope::Clip,
             seq_fps,
             0,
+            Some(start_frame),
             anchors,
             &format!("{c_path}.markers[{m_pos}]"),
             diags,
@@ -534,6 +537,7 @@ pub(super) fn compile_audio_track_clip(
             MarkerScope::Clip,
             seq_fps,
             0,
+            Some(start_frame),
             anchors,
             &format!("{c_path}.markers[{m_pos}]"),
             diags,

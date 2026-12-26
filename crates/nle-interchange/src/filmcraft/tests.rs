@@ -1121,3 +1121,142 @@ fn round_trips_keyframes_speed_ramps_freeze_reverse_and_tracked_masks() {
     // Synthesized single-sided fade-in and fade-out transitions
     assert_eq!(seq.audio_tracks[0].transitions.len(), 2);
 }
+
+#[test]
+fn filmcraft_audio_channel_one_based_and_conversion_options_honored() {
+    let orig = Project {
+        name: "OriginalName".into(),
+        bins: vec![ProjectBin {
+            id: "b1".into(),
+            name: "Footage".into(),
+            media_paths: vec!["/media/shot.mov".into()],
+            ..Default::default()
+        }],
+        media_assets: vec![MediaAsset {
+            id: "m1".into(),
+            name: "shot.mov".into(),
+            path: "/media/shot.mov".into(),
+            proxy_path: None,
+            media_kind: MediaKind::Video,
+            width: 1920,
+            height: 1080,
+            frame_rate: Rational::FPS_25,
+            duration_frames: 100,
+            source_tc_frame: 0,
+            source_tc_string: "00:00:00:00".into(),
+            audio_channels: 2,
+            audio_stream_channels: Vec::new(),
+            audio_track_mappings: Vec::new(),
+            audio_sample_rate: 48_000,
+            color_space: None,
+            video_codec: None,
+            audio_codec: None,
+            alpha_mode: AlphaMode::Default,
+            data_levels: DataLevels::Auto,
+            pixel_aspect_ratio: None,
+            rotation_deg: None,
+            label_name: None,
+            label_preset_index: None,
+            mark_in: None,
+            mark_out: None,
+            markers: Vec::new(),
+            metadata: BTreeMap::new(),
+            custom_metadata: BTreeMap::new(),
+        }],
+        sequences: vec![Sequence {
+            id: "s1".into(),
+            name: "Main".into(),
+            kind: SequenceKind::Timeline,
+            width: 1920,
+            height: 1080,
+            frame_rate: Rational::FPS_25,
+            duration_frames: 50,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![Track {
+                index: 1,
+                name: "V1".into(),
+                kind: TrackKind::Video,
+                clips: vec![Clip {
+                    id: "v1".into(),
+                    name: "Shot".into(),
+                    media_id: "m1".into(),
+                    media_path: "/media/shot.mov".into(),
+                    start_frame: 0,
+                    end_frame: 50,
+                    source_in_frame: 0,
+                    source_out_frame: 50,
+                    source_fps: Rational::FPS_25,
+                    enabled: true,
+                    lumetri_effects: vec![LumetriData {
+                        exposure: Some(1.0),
+                        ..Default::default()
+                    }],
+                    markers: vec![Marker {
+                        frame: 10,
+                        name: "ClipMk".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            audio_tracks: vec![Track {
+                index: 1,
+                name: "A1".into(),
+                kind: TrackKind::Audio,
+                clips: vec![Clip {
+                    id: "a1".into(),
+                    name: "Shot".into(),
+                    media_id: "m1".into(),
+                    media_path: "/media/shot.mov".into(),
+                    media_kind: MediaKind::Audio,
+                    start_frame: 0,
+                    end_frame: 50,
+                    source_in_frame: 0,
+                    source_out_frame: 50,
+                    source_fps: Rational::FPS_25,
+                    enabled: true,
+                    audio_channel: 1,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            subtitle_tracks: Vec::new(),
+            audio_buses: Vec::new(),
+            markers: vec![Marker {
+                frame: 5,
+                name: "SeqMk".into(),
+                ..Default::default()
+            }],
+            metadata: BTreeMap::new(),
+        }],
+        ..Default::default()
+    };
+
+    let opts = ConversionOptions {
+        project_name: Some("OverrideName".into()),
+        include_bins: false,
+        include_markers: false,
+        include_lumetri_grades: false,
+        include_clip_colors: false,
+        ..Default::default()
+    };
+    let (json, report) = encode_filmcraft_str(&orig, &opts).expect("encode");
+    assert_eq!(report.bins_created, 0);
+    assert_eq!(report.markers_written, 0);
+    assert_eq!(report.grades_attached, 0);
+
+    let rt = parse_filmcraft_str(&json, "Fallback").expect("decode");
+    assert_eq!(rt.name, "OverrideName");
+    assert!(rt.bins.is_empty());
+    assert!(rt.sequences[0].markers.is_empty());
+    assert!(rt.sequences[0].video_tracks[0].clips[0].markers.is_empty());
+    assert!(rt.sequences[0].video_tracks[0].clips[0].lumetri_effects.is_empty());
+
+    // 1-based audio_channel: 1 -> FilmCraft source_channels [0] -> audio_channel: 1 & [(1, 1)]
+    let a1 = &rt.sequences[0].audio_tracks[0].clips[0];
+    assert_eq!(a1.audio_channel, 1);
+    assert_eq!(a1.audio_source_channels, vec![(1, 1)]);
+}

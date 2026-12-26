@@ -285,14 +285,21 @@ fn resolve_media_path(
     if p.is_absolute() {
         return raw.to_string();
     }
+    let safe_exists = |cand: &Path| -> bool {
+        let s = cand.to_string_lossy();
+        !s.starts_with("\\\\")
+            && !s.starts_with("//")
+            && nle_core::local_media_probe_allowed(cand)
+            && cand.exists()
+    };
     if let Some(dir) = project_dir {
         let joined = normalize_lexical_path(&dir.join(p));
-        if joined.exists() {
+        if safe_exists(&joined) {
             return joined.to_string_lossy().to_string();
         }
         if let Some(saved) = saved_abs
             && !saved.is_empty()
-            && Path::new(saved).exists()
+            && safe_exists(Path::new(saved))
         {
             return saved.to_string();
         }
@@ -312,11 +319,15 @@ fn normalize_lexical_path(path: &Path) -> PathBuf {
     for comp in path.components() {
         match comp {
             Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                None | Some(Component::ParentDir | Component::CurDir) => {
                     out.push(comp);
                 }
-            }
+            },
             other => out.push(other),
         }
     }
@@ -954,7 +965,7 @@ fn convert_track_item(
     if track_kind == TrackKind::Audio {
         let stream_1based = (ti.audio_stream as u32).saturating_add(1);
         if !ti.source_channels.is_empty() {
-            audio_channel = u32::from(ti.source_channels[0]);
+            audio_channel = u32::from(ti.source_channels[0]).saturating_add(1);
             for &ch in &ti.source_channels {
                 audio_source_channels.push((stream_1based, u32::from(ch) + 1));
             }

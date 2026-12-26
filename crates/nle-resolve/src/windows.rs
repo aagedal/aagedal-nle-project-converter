@@ -1222,7 +1222,9 @@ fn parse_node_ofx(f10_bytes: &[u8]) -> Option<(String, Vec<EffectParameter>)> {
                                                     }
                                                     (2, ProtoValue::Fixed64(bits)) => {
                                                         let d = f64::from_le_bytes(bits);
-                                                        return Some(format!("{d:.6}"));
+                                                        return d
+                                                            .is_finite()
+                                                            .then(|| format!("{d:.6}"));
                                                     }
                                                     (3, ProtoValue::Varint(b)) => {
                                                         return Some(

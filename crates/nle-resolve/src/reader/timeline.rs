@@ -82,10 +82,12 @@ pub(super) fn parse_resolve_tracks(
                     .find(|n| n.has_tag_name("Sm2TiTransition"))
                 {
                     let raw_start = child_text(tnode, "Start")
-                        .and_then(|s| s.trim().parse::<i64>().ok())
+                        .and_then(|s| parse_resolve_in_frames_f64(&s))
+                        .map(|v| v.round() as i64)
                         .unwrap_or(0);
                     let dur = child_text(tnode, "Duration")
-                        .and_then(|s| s.trim().parse::<i64>().ok())
+                        .and_then(|s| parse_resolve_in_frames_f64(&s))
+                        .map(|v| v.round() as i64)
                         .unwrap_or(0);
                     if dur > 0 {
                         let start = raw_start.saturating_sub(start_tc_frame).max(0);
@@ -928,10 +930,12 @@ pub(super) fn parse_resolve_subtitle_tracks(root: Node<'_, '_>, start_tc_frame: 
                     continue;
                 };
                 let raw_start = child_text(gnode, "Start")
-                    .and_then(|s| s.trim().parse::<i64>().ok())
+                    .and_then(|s| parse_resolve_in_frames_f64(&s))
+                    .map(|v| v.round() as i64)
                     .unwrap_or(0);
                 let dur = child_text(gnode, "Duration")
-                    .and_then(|s| s.trim().parse::<i64>().ok())
+                    .and_then(|s| parse_resolve_in_frames_f64(&s))
+                    .map(|v| v.round() as i64)
                     .unwrap_or(0);
                 if dur <= 0 {
                     continue;

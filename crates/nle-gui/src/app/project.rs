@@ -275,6 +275,10 @@ impl ConverterApp {
         self.report = None;
         self.error_msg = None;
         self.status_toast = None;
+        if self.active_page == ActivePage::Settings {
+            self.settings_view
+                .update(cx, |view, cx| view.flush_pending_settings(cx));
+        }
         self.active_page = ActivePage::Converter;
         let project_name = payload.inspection.name.clone();
         self.loaded = Some(payload);
@@ -367,6 +371,10 @@ impl ConverterApp {
         self.clear_relink_rows(window, cx);
         self.error_msg = None;
         self.status_toast = None;
+        if self.active_page == ActivePage::Settings {
+            self.settings_view
+                .update(cx, |view, cx| view.flush_pending_settings(cx));
+        }
         self.active_page = ActivePage::Converter;
 
         let target_ver = production
@@ -656,13 +664,15 @@ impl ConverterApp {
         let settings = self.current_settings(cx);
         let custom_matched =
             apply_custom_mapping_rules(&mut new_plan, &settings.custom_mapping_rules);
-        if self.loaded.is_none() {
+        let Some(loaded) = self.loaded.as_ref() else {
             return;
-        }
+        };
+        let same_target = loaded.effect_plan.target_format == new_plan.target_format;
 
         // Preserve existing user decisions whenever the saved action is still valid for the new plan
-        // (e.g. toggling a sequence checkbox no longer wipes customized mappings), while adopting
-        // newly added, edited, or removed custom rules for effects still at their previous default.
+        // (e.g. toggling a sequence checkbox or temporarily deselecting all sequences no longer
+        // wipes customized mappings), while adopting newly added, edited, or removed custom rules
+        // for effects still at their previous default.
         let (next_actions, next_defaults) = resolve_reanalyzed_effect_decisions(
             &new_plan,
             &custom_matched,
@@ -670,6 +680,7 @@ impl ConverterApp {
             &self.decisions,
             &self.effect_plan_defaults,
             &self.last_custom_matched,
+            same_target,
         );
 
         self.decisions = next_actions;

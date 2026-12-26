@@ -75,7 +75,7 @@ pub(super) fn build_sequence_entry(
         let mut ids = Vec::with_capacity(track.clips.len());
         for clip in &track.clips {
             let db_id = Uuid::new_v4().to_string();
-            if clip.source_kind != ClipSourceKind::SolidColor
+            if !clip.source_kind.is_synthetic()
                 && let Some(lg) = &clip.link_group_id
             {
                 link_groups

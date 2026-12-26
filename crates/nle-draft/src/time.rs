@@ -82,6 +82,14 @@ impl TimeValue {
 
     /// Resolve this time value to seconds (used for durations like fades / ramps / stills).
     pub fn to_seconds(&self, fps: Rational) -> Result<f64, String> {
+        let fps_rate = || -> Result<f64, String> {
+            let rate = fps.as_f64();
+            if rate.is_finite() && rate > 0.0 {
+                Ok(rate)
+            } else {
+                Err("FPS must be positive and finite".into())
+            }
+        };
         match self {
             Self::Seconds(s) => {
                 if s.is_finite() {
@@ -97,30 +105,38 @@ impl TimeValue {
                     Err("Time value must be finite".into())
                 }
             }
-            Self::Explicit(ExplicitTime::Frames(f)) => Ok(*f as f64 / fps.as_f64()),
+            Self::Explicit(ExplicitTime::Frames(f)) => Ok(*f as f64 / fps_rate()?),
             Self::Explicit(ExplicitTime::Tc(tc)) => {
+                let rate = fps_rate()?;
                 let f = timecode_to_frames(tc, fps)
                     .ok_or_else(|| format!("Invalid SMPTE timecode '{tc}'"))?;
-                Ok(f as f64 / fps.as_f64())
+                Ok(f as f64 / rate)
             }
             Self::String(raw) => {
                 let trimmed = raw.trim();
                 if let Some(f_str) = trimmed.strip_suffix('f')
                     && let Ok(f) = f_str.trim().parse::<i64>()
                 {
-                    return Ok(f as f64 / fps.as_f64());
+                    return Ok(f as f64 / fps_rate()?);
                 }
                 if let Some(sec) = parse_hms_seconds(trimmed) {
                     return Ok(sec);
                 }
-                if let Ok(sec) = trimmed.trim_end_matches('s').parse::<f64>()
+                if let Some(s_str) = trimmed.strip_suffix('s')
+                    && let Ok(sec) = s_str.trim().parse::<f64>()
                     && sec.is_finite()
                 {
                     return Ok(sec);
                 }
+                if let Ok(sec) = trimmed.parse::<f64>()
+                    && sec.is_finite()
+                {
+                    return Ok(sec);
+                }
+                let rate = fps_rate()?;
                 let frames = timecode_to_frames(trimmed, fps)
                     .ok_or_else(|| format!("Invalid time string '{raw}'"))?;
-                Ok(frames as f64 / fps.as_f64())
+                Ok(frames as f64 / rate)
             }
         }
     }
@@ -261,6 +277,13 @@ pub struct ResolvedSpan {
 }
 
 impl Anchor {
+    /// Returns `true` when this anchor references a symbolic sequence-timeline anchor
+    /// (`{ "ref": ... }` or `"@id..."`), as opposed to a plain time/frame value.
+    pub fn is_symbolic(&self) -> bool {
+        matches!(self, Self::Ref(_))
+            || matches!(self, Self::Time(TimeValue::String(s)) if s.trim().starts_with('@'))
+    }
+
     pub fn resolve(
         &self,
         fps: Rational,
@@ -596,6 +619,26 @@ mod tests {
             .resolve(Rational::FPS_25, 0, &map)
             .unwrap(),
             350
+        );
+
+        // to_seconds rejects zero/invalid FPS and repeated 's' suffixes
+        assert!(
+            TimeValue::Explicit(ExplicitTime::Frames(10))
+                .to_seconds(Rational::ZERO)
+                .is_err()
+        );
+        assert!(
+            TimeValue::String("10sss".into())
+                .to_seconds(Rational::FPS_25)
+                .is_err()
+        );
+        assert!(
+            (TimeValue::String("10.5s".into())
+                .to_seconds(Rational::FPS_25)
+                .unwrap()
+                - 10.5)
+                .abs()
+                < 1e-9
         );
     }
 

@@ -789,6 +789,13 @@ impl Render for ConverterApp {
         let capcut_overlay_active =
             self.show_capcut_overlay && self.active_page == ActivePage::Converter;
 
+        let overlay_active = capcut_overlay_active || media_link_active;
+        let overlay_banners = if overlay_active {
+            self.render_banners(cx)
+        } else {
+            Vec::new()
+        };
+
         let plane_body: AnyElement = if capcut_overlay_active {
             self.render_capcut_overlay(cx).into_any_element()
         } else if media_link_active {
@@ -843,6 +850,17 @@ impl Render for ConverterApp {
             })
             .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(theme::accent_soft()))
             .child(self.header_view.clone().cached(header_style))
+            .when(!overlay_banners.is_empty(), |el| {
+                el.child(
+                    v_flex()
+                        .flex_shrink_0()
+                        .w_full()
+                        .px(px(28.))
+                        .pt(px(12.))
+                        .gap(px(8.))
+                        .children(overlay_banners),
+                )
+            })
             .child(plane_body);
 
         h_flex()

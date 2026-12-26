@@ -1181,7 +1181,9 @@ pub fn patch_project_setup_defaults(
     }
     let wrapped_len =
         u32::from_be_bytes(fields[prefix_len..prefix_len + 4].try_into().unwrap()) as usize;
-    let value_end = prefix_len + 4 + wrapped_len;
+    let Some(value_end) = prefix_len.checked_add(4).and_then(|s| s.checked_add(wrapped_len)) else {
+        return Ok(project_xml.to_string());
+    };
     if wrapped_len < 9 || value_end > fields.len() {
         return Ok(project_xml.to_string());
     }
@@ -1334,18 +1336,20 @@ fn patch_proto_fields(
         }
         if let Some(&new_val) = varint_updates.get(&number)
             && wire == 0
-            && seen_varint.insert(number)
         {
-            out.extend_from_slice(&data[start..val_start]);
-            write_varint(new_val, &mut out);
+            if seen_varint.insert(number) {
+                out.extend_from_slice(&data[start..val_start]);
+                write_varint(new_val, &mut out);
+            }
             continue;
         }
         if let Some(&new_val) = f32_updates.get(&number)
             && wire == 5
-            && seen_f32.insert(number)
         {
-            out.extend_from_slice(&data[start..val_start]);
-            out.extend_from_slice(&new_val.to_le_bytes());
+            if seen_f32.insert(number) {
+                out.extend_from_slice(&data[start..val_start]);
+                out.extend_from_slice(&new_val.to_le_bytes());
+            }
             continue;
         }
         out.extend_from_slice(&data[start..pos]);

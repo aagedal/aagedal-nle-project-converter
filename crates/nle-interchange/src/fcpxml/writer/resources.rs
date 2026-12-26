@@ -215,7 +215,7 @@ impl<'a> ResourceRegistry<'a> {
             .map(|s| s.len() > 1)
             .unwrap_or(false);
         let audio_channels = if is_audio {
-            observed_max_ch.max(2)
+            observed_max_ch.clamp(2, 64)
         } else {
             0
         };
@@ -282,7 +282,7 @@ impl<'a> ResourceRegistry<'a> {
             .map(|s| s.len() > 1)
             .unwrap_or(false);
         let audio_channels = if has_audio {
-            ma.audio_channels.max(observed_max_ch).max(1)
+            ma.audio_channels.max(observed_max_ch).clamp(1, 64)
         } else {
             0
         };

@@ -21,6 +21,10 @@ impl ConverterApp {
         if self.busy {
             return;
         }
+        if self.active_page == ActivePage::Settings {
+            self.settings_view
+                .update(cx, |view, cx| view.flush_pending_settings(cx));
+        }
         self.active_page = ActivePage::Converter;
         self.show_media_link_overlay = false;
         self.show_capcut_overlay = true;

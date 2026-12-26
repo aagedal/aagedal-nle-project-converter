@@ -295,6 +295,7 @@ fn apply_patch_to_project_inner(
             Some(&project.name),
             &project.sequences,
             &[],
+            &BTreeMap::new(),
         )?;
         // Filter out benign NO_SEQUENCES warning when only adding multicams/compounds
         for d in compiled.report.diagnostics {
@@ -377,7 +378,17 @@ fn apply_patch_to_project_inner(
             {
                 Ok(frame) => {
                     let dur = match &m_spec.duration {
-                        Some(tv) => tv.to_relative_frames(seq_fps).unwrap_or(0).max(0),
+                        Some(tv) => match tv.to_relative_frames(seq_fps) {
+                            Ok(f) => f.max(0),
+                            Err(e) => {
+                                diags.push(Diagnostic::error(
+                                    "INVALID_TIME",
+                                    Some(format!("{m_path}.duration")),
+                                    e,
+                                ));
+                                0
+                            }
+                        },
                         None => 0,
                     };
                     project.sequences[target_idx].markers.push(Marker {
@@ -595,6 +606,7 @@ fn apply_patch_to_project_inner(
                 Some(&project.name),
                 &project.sequences,
                 &project.sequences[target_idx].audio_tracks,
+                &existing_anchors,
             )?;
             diags.extend(compiled.report.diagnostics);
 

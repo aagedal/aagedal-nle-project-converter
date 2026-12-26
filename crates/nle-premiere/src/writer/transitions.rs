@@ -23,7 +23,8 @@ impl<'a> PrprojBuilder<'a> {
             }
             if clip.fade_in_frames > 0 {
                 let has_head = all_transitions.iter().any(|t| {
-                    t.start_frame <= clip.start_frame + 1 && t.end_frame > clip.start_frame
+                    t.start_frame <= clip.start_frame.saturating_add(1)
+                        && t.end_frame > clip.start_frame
                 });
                 if !has_head {
                     let dur = clip.fade_in_frames.min(clip_dur);
@@ -36,16 +37,16 @@ impl<'a> PrprojBuilder<'a> {
                         name: name.into(),
                         effect_id: eff_id.into(),
                         start_frame: clip.start_frame,
-                        end_frame: clip.start_frame + dur,
+                        end_frame: clip.start_frame.saturating_add(dur),
                         alignment: "start".into(),
                         ..Default::default()
                     });
                 }
             }
             if clip.fade_out_frames > 0 {
-                let has_tail = all_transitions
-                    .iter()
-                    .any(|t| t.end_frame >= clip.end_frame - 1 && t.start_frame < clip.end_frame);
+                let has_tail = all_transitions.iter().any(|t| {
+                    t.end_frame >= clip.end_frame.saturating_sub(1) && t.start_frame < clip.end_frame
+                });
                 if !has_tail {
                     let dur = clip.fade_out_frames.min(clip_dur);
                     let (name, eff_id) = if kind == TrackKind::Audio {
@@ -56,7 +57,7 @@ impl<'a> PrprojBuilder<'a> {
                     all_transitions.push(Transition {
                         name: name.into(),
                         effect_id: eff_id.into(),
-                        start_frame: clip.end_frame - dur,
+                        start_frame: clip.end_frame.saturating_sub(dur),
                         end_frame: clip.end_frame,
                         alignment: "end".into(),
                         ..Default::default()
@@ -79,12 +80,12 @@ impl<'a> PrprojBuilder<'a> {
             let cut_frame = match tr.alignment.as_str() {
                 "start" => tr.start_frame,
                 "end" => tr.end_frame,
-                _ => (tr.start_frame + tr.end_frame) / 2,
+                _ => tr.start_frame.midpoint(tr.end_frame),
             };
             let mut out_idx: Option<usize> = None;
             let mut in_idx: Option<usize> = None;
             for (ci, clip) in track.clips.iter().enumerate() {
-                if (clip.end_frame - cut_frame).abs() <= 1
+                if clip.end_frame.abs_diff(cut_frame) <= 1
                     || (tr.alignment == "center"
                         && clip.end_frame >= tr.start_frame
                         && clip.end_frame <= tr.end_frame
@@ -92,7 +93,7 @@ impl<'a> PrprojBuilder<'a> {
                 {
                     out_idx = Some(ci);
                 }
-                if (clip.start_frame - cut_frame).abs() <= 1
+                if clip.start_frame.abs_diff(cut_frame) <= 1
                     || (tr.alignment == "center"
                         && clip.start_frame >= tr.start_frame
                         && clip.start_frame <= tr.end_frame
@@ -273,12 +274,23 @@ pub(super) fn map_video_transition<'a>(
         ("Morph Cut", "AE.ADBE MorphCut")
     } else if lower.contains("film dissolve") {
         ("Film Dissolve", "AE.ADBE Film Dissolve")
+    } else if lower.contains("zoom blur") || lower.contains("impact_zoom_blur") {
+        ("Zoom Blur", "AE.AE_Impact_Zoom_Blur")
+    } else if lower.contains("lens blur") || lower.contains("impact_lens_blur") {
+        ("Lens Blur", "AE.AE_Impact_Lens_Blur")
     } else if lower.contains("wipe") {
         ("Wipe", "AE.ADBE Wipe")
     } else if lower.contains("push") {
         ("Push", "AE.ADBE Push")
     } else if lower.contains("slide") {
         ("Slide", "AE.ADBE Slide")
+    } else if effect_id.starts_with("AE.") {
+        let display = if name.trim().is_empty() {
+            effect_id
+        } else {
+            name
+        };
+        (display, effect_id)
     } else {
         ("Cross Dissolve", "AE.ADBE Cross Dissolve")
     }

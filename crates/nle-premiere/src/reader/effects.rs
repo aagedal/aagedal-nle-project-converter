@@ -373,7 +373,7 @@ pub(super) fn parse_motion_component(
         let sx = scale_w.or(scale_h).unwrap_or(motion.scale);
         let sy = scale_h.unwrap_or(sx);
         motion.scale = sx;
-        if (sx - sy).abs() > 1e-4 {
+        if (sx - sy).abs() > 1e-4 || !scale_w_kfs.is_empty() || !scale_h_kfs.is_empty() {
             motion.scale_y = Some(sy);
         } else {
             motion.scale_y = None;
@@ -721,7 +721,9 @@ pub(super) fn parse_geometry2_component(
         let sx = scale_w.or(scale_h).unwrap_or(motion.scale);
         let sy = scale_h.unwrap_or(sx);
         motion.scale = sx;
-        motion.scale_y = ((sx - sy).abs() > 1e-4).then_some(sy);
+        motion.scale_y =
+            ((sx - sy).abs() > 1e-4 || !scale_w_kfs.is_empty() || !scale_h_kfs.is_empty())
+                .then_some(sy);
         if !scale_w_kfs.is_empty() {
             motion.scale_keyframes = scale_w_kfs;
         }

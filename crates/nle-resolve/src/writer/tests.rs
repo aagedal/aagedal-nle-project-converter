@@ -249,3 +249,86 @@ fn video_effects_payload_guards_nonfinite_pitch_yaw_crop_softness_and_clamps_sof
         .expect("Param 58");
     assert!((param58_val - (-100.0)).abs() < 1e-6);
 }
+
+#[test]
+fn drp_non_finite_keyframes_fallback_and_escaped_bin_color_tag() {
+    let clip = Clip {
+        id: "c1".into(),
+        name: "Shot".into(),
+        media_path: "/tmp/shot.mov".into(),
+        start_frame: 0,
+        end_frame: 50,
+        source_in_frame: 0,
+        source_out_frame: 50,
+        source_fps: nle_core::Rational::FPS_25,
+        enabled: true,
+        opacity: 65.0,
+        opacity_keyframes: vec![
+            nle_core::ScalarKeyframe {
+                time_sec: 0.0,
+                value: f64::NAN,
+                interpolation: nle_core::KeyframeInterpolation::Linear,
+            },
+            nle_core::ScalarKeyframe {
+                time_sec: 1.0,
+                value: f64::INFINITY,
+                interpolation: nle_core::KeyframeInterpolation::Linear,
+            },
+        ],
+        ..Default::default()
+    };
+    let proj = nle_core::Project {
+        name: "ColorTagAndNanKf".into(),
+        bins: vec![nle_core::ProjectBin {
+            id: "b1".into(),
+            name: "Bin A&B".into(),
+            label_name: Some("FOLDER_COLOR_A&B".into()),
+            ..Default::default()
+        }],
+        sequences: vec![nle_core::Sequence {
+            id: "s1".into(),
+            name: "Timeline 1".into(),
+            kind: nle_core::SequenceKind::Timeline,
+            width: 1920,
+            height: 1080,
+            frame_rate: nle_core::Rational::FPS_25,
+            duration_frames: 50,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![nle_core::Track {
+                index: 1,
+                name: "V1".into(),
+                kind: nle_core::TrackKind::Video,
+                clips: vec![clip],
+                ..Default::default()
+            }],
+            audio_tracks: Vec::new(),
+            subtitle_tracks: Vec::new(),
+            audio_buses: Vec::new(),
+            markers: Vec::new(),
+            metadata: Default::default(),
+        }],
+        ..Default::default()
+    };
+    let out = std::env::temp_dir().join(format!(
+        "nle_resolve_colortag_nan_{}.drp",
+        std::process::id()
+    ));
+    crate::write_drp_file(&proj, &out, &nle_core::ConversionOptions::default())
+        .expect("write drp");
+    let rt = crate::read_drp_file(&out).expect("read drp");
+    let _ = std::fs::remove_file(&out);
+
+    assert_eq!(rt.bins.len(), 1);
+    assert_eq!(rt.bins[0].name, "Bin A&B");
+    assert_eq!(rt.bins[0].label_name.as_deref(), Some("FOLDER_COLOR_A&B"));
+
+    let rt_clip = &rt.sequences[0].video_tracks[0].clips[0];
+    assert!(
+        (rt_clip.opacity - 65.0).abs() < 1e-3,
+        "expected static opacity 65.0 fallback when keyframes are non-finite, got {}",
+        rt_clip.opacity
+    );
+    assert!(rt_clip.opacity_keyframes.is_empty());
+}

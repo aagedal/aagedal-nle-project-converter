@@ -404,6 +404,15 @@ mod tests {
             file_url_to_path("file://localhost/C:/Media/clip.mov"),
             "C:/Media/clip.mov"
         );
+        // Hostnames starting with "localhost" must not be corrupted by prefix stripping
+        assert_eq!(
+            file_url_to_path("file://localhost-nas/media/clip.mov"),
+            "localhost-nas/media/clip.mov"
+        );
+        assert_eq!(
+            file_url_to_path("file://localhost.localdomain/media/clip.mov"),
+            "localhost.localdomain/media/clip.mov"
+        );
 
         let names = ["Cam A", "Cam B", "Wide"];
         assert_eq!(resolve_multicam_angle_index(Some("cam b"), &names, true), 1);

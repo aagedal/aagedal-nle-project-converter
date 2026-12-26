@@ -1210,3 +1210,148 @@ fn premiere_lumetri_extra_controls_and_transition_params_parsed() {
     let atr = &seq.audio_tracks[0].transitions[0];
     assert_eq!(atr.parameters.get("fade_shape").map(String::as_str), Some("-31"));
 }
+
+#[test]
+fn premiere_preserves_native_transitions_non_uniform_width_animation_and_third_party_stabilizer() {
+    use nle_core::{
+        Clip, ConversionOptions, EffectCategory, EffectInstance, KeyframeInterpolation,
+        MotionTransform, Project, Rational, ScalarKeyframe, Sequence, SequenceKind, Track,
+        TrackKind, Transition,
+    };
+
+    let proj = Project {
+        name: "PremiereEdgeFixes".into(),
+        sequences: vec![Sequence {
+            id: "s1".into(),
+            name: "Main".into(),
+            kind: SequenceKind::Timeline,
+            width: 1920,
+            height: 1080,
+            frame_rate: Rational::FPS_25,
+            duration_frames: 200,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![Track {
+                index: 1,
+                name: "V1".into(),
+                kind: TrackKind::Video,
+                clips: vec![
+                    Clip {
+                        id: "c1".into(),
+                        name: "Clip1".into(),
+                        media_path: "/tmp/a.mov".into(),
+                        start_frame: 0,
+                        end_frame: 100,
+                        source_in_frame: 0,
+                        source_out_frame: 100,
+                        source_fps: Rational::FPS_25,
+                        enabled: true,
+                        motion: MotionTransform {
+                            scale: 100.0,
+                            scale_y: Some(100.0),
+                            scale_keyframes: vec![
+                                ScalarKeyframe {
+                                    time_sec: 0.0,
+                                    value: 100.0,
+                                    interpolation: KeyframeInterpolation::Linear,
+                                },
+                                ScalarKeyframe {
+                                    time_sec: 2.0,
+                                    value: 200.0,
+                                    interpolation: KeyframeInterpolation::Linear,
+                                },
+                            ],
+                            ..Default::default()
+                        },
+                        effects: vec![EffectInstance {
+                            id: "fx1".into(),
+                            display_name: "Mercalli Stabilizer".into(),
+                            match_name: "AE.proDAD.MercalliStabilizer".into(),
+                            category: EffectCategory::Stabilization,
+                            media_kind: TrackKind::Video,
+                            enabled: true,
+                            is_intrinsic: false,
+                            is_animated: false,
+                            parameters: Vec::new(),
+                            masks: Vec::new(),
+                        }],
+                        ..Default::default()
+                    },
+                    Clip {
+                        id: "c2".into(),
+                        name: "Clip2".into(),
+                        media_path: "/tmp/b.mov".into(),
+                        start_frame: 100,
+                        end_frame: 200,
+                        source_in_frame: 0,
+                        source_out_frame: 100,
+                        source_fps: Rational::FPS_25,
+                        enabled: true,
+                        ..Default::default()
+                    },
+                ],
+                transitions: vec![
+                    Transition {
+                        name: "Zoom Blur".into(),
+                        effect_id: "AE.AE_Impact_Zoom_Blur".into(),
+                        start_frame: 90,
+                        end_frame: 110,
+                        alignment: "center".into(),
+                        ..Default::default()
+                    },
+                    Transition {
+                        name: "Custom Whip".into(),
+                        effect_id: "AE.Impact_Whip".into(),
+                        start_frame: 185,
+                        end_frame: 200,
+                        alignment: "end".into(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+            audio_tracks: Vec::new(),
+            subtitle_tracks: Vec::new(),
+            audio_buses: Vec::new(),
+            markers: Vec::new(),
+            metadata: Default::default(),
+        }],
+        ..Default::default()
+    };
+
+    let out = std::env::temp_dir().join(format!(
+        "nle_pr_edge_fixes_{}.prproj",
+        std::process::id()
+    ));
+    crate::write_prproj_file(&proj, &out, &ConversionOptions::default()).expect("write prproj");
+    let rt = read_prproj_file(&out).expect("read prproj");
+    let _ = std::fs::remove_file(&out);
+
+    let seq = &rt.sequences[0];
+    let c1 = &seq.video_tracks[0].clips[0];
+    // Non-uniform width-only animation must survive round-trip with scale_y preserved
+    assert_eq!(c1.motion.scale_y, Some(100.0));
+    assert_eq!(c1.motion.scale_keyframes.len(), 2);
+    assert!((c1.motion.scale_keyframes[1].value - 200.0).abs() < 1e-3);
+
+    // Third-party AE.* stabilizer must NOT spawn an unrequested AE.ADBE SubspaceStabilizer
+    assert!(
+        !c1.effects
+            .iter()
+            .any(|e| e.match_name.to_ascii_lowercase().contains("subspacestabilizer")),
+        "unexpected duplicate Warp Stabilizer: {:?}",
+        c1.effects
+    );
+    assert!(
+        c1.effects
+            .iter()
+            .any(|e| e.match_name == "AE.proDAD.MercalliStabilizer")
+    );
+
+    // Native Zoom Blur and custom AE.* transitions must NOT collapse into Cross Dissolve
+    let trs = &seq.video_tracks[0].transitions;
+    assert_eq!(trs.len(), 2);
+    assert_eq!(trs[0].effect_id, "AE.AE_Impact_Zoom_Blur");
+    assert_eq!(trs[1].effect_id, "AE.Impact_Whip");
+}

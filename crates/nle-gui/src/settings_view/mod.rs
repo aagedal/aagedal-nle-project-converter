@@ -344,6 +344,7 @@ impl SettingsView {
         self.flush_pending_settings(cx);
         self.active_section = section;
         self.save_feedback = None;
+        self.save_error = None;
         if section == SettingsSection::Plugins && self.all_plugins.is_none() && !self.plugins_scanning
         {
             self.load_plugins_snapshot(false, cx);
@@ -653,13 +654,25 @@ impl Render for SettingsView {
                 col.child(
                     h_flex()
                         .w_full()
+                        .items_center()
+                        .justify_between()
                         .px(px(14.))
                         .py(px(10.))
                         .rounded(px(theme::RADIUS_MD))
                         .bg(theme::red_soft())
                         .text_xs()
                         .text_color(theme::red_banner_text())
-                        .child(err.clone()),
+                        .child(err.clone())
+                        .child(
+                            Button::new("settings-dismiss-error")
+                                .small()
+                                .ghost()
+                                .label("Dismiss")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.save_error = None;
+                                    cx.notify();
+                                })),
+                        ),
                 )
             })
             .when_some(self.save_feedback.as_ref(), |col, msg| {

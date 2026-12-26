@@ -938,14 +938,20 @@ fn rebuild_model_payload(
                     } else if *field == 0xDB {
                         val = if spec.locked { 1 } else { 0 };
                     } else if *field == 0x3FF {
-                        val = spec.send_bus_indices.len().min(10) as u32;
+                        val = spec
+                            .send_bus_indices
+                            .iter()
+                            .filter(|&&b| b < buses.len())
+                            .count()
+                            .min(10) as u32;
                     } else if (0x401..=0x40A).contains(field) {
                         let slot = (*field - 0x401) as usize;
                         val = spec
                             .send_bus_indices
-                            .get(slot)
+                            .iter()
                             .copied()
                             .filter(|&b| b < buses.len())
+                            .nth(slot)
                             .map(|b| b as u32)
                             .unwrap_or(0xFFFF_FFFF);
                     } else if *field == 0x400 {
@@ -962,9 +968,10 @@ fn rebuild_model_payload(
                         let slot = (*field - 0x40C) as usize;
                         val = spec
                             .extra_bus_indices
-                            .get(slot)
+                            .iter()
                             .copied()
                             .filter(|&b| b < buses.len())
+                            .nth(slot)
                             .map(|b| b as u32)
                             .unwrap_or(0xFFFF_FFFF);
                     }

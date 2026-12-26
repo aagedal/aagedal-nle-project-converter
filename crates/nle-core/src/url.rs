@@ -59,8 +59,10 @@ pub fn file_url_to_path(url: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    let rest = if let Some(s) = trimmed.strip_prefix("file://localhost") {
-        s
+    let rest = if trimmed.starts_with("file://localhost/") {
+        &trimmed["file://localhost".len()..]
+    } else if trimmed == "file://localhost" {
+        ""
     } else if let Some(s) = trimmed.strip_prefix("file://") {
         s
     } else {

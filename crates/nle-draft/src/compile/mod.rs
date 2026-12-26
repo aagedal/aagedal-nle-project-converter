@@ -15,6 +15,7 @@ mod tests;
 use crate::error::{Diagnostic, DiagnosticSeverity, DraftError, DraftResult};
 use crate::manifest::{AssetEntry, MediaManifest};
 use crate::spec::DraftSpec;
+use crate::time::ResolvedSpan;
 use crate::transcript::Transcript;
 use nle_core::{MediaAsset, MediaKind, NleFormat, Project, Rational, Sequence, SequenceKind, Track};
 use serde::{Deserialize, Serialize};
@@ -130,11 +131,13 @@ pub fn compile_draft(
         project_name_override,
         &[],
         &[],
+        &BTreeMap::new(),
     )
 }
 
 /// Internal variant used by `patch.rs` so appended sequences and patched tracks can reference
 /// pre-existing multicams/compounds in the target project and auto-duck under existing audio tracks.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn compile_draft_with_context(
     spec: &DraftSpec,
     manifest: &MediaManifest,
@@ -143,6 +146,7 @@ pub(crate) fn compile_draft_with_context(
     project_name_override: Option<&str>,
     existing_sequences: &[Sequence],
     extra_duck_tracks: &[Track],
+    base_anchors: &BTreeMap<String, ResolvedSpan>,
 ) -> DraftResult<CompiledDraft> {
     let mut diags: Vec<Diagnostic> = Vec::new();
     let project_name = project_name_override
@@ -297,6 +301,7 @@ pub(crate) fn compile_draft_with_context(
             manifest_default_fps,
             options,
             &[],
+            &BTreeMap::new(),
             &mut used_asset_indices,
             &mut transcript_cache,
             &mut diags,
@@ -376,6 +381,7 @@ pub(crate) fn compile_draft_with_context(
             manifest_default_fps,
             options,
             extra_duck_tracks,
+            base_anchors,
             &mut used_asset_indices,
             &mut transcript_cache,
             &mut diags,

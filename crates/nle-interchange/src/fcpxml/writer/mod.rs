@@ -129,19 +129,21 @@ pub fn write_fcpxml_file(
                 for eff in &clip.effects {
                     res.ensure_clip_filter_effect(eff);
                 }
-                for lum in &clip.lumetri_effects {
-                    let has_curves = super::color::lumetri_has_rgb_curves(lum);
-                    let has_hsl = super::color::lumetri_has_hue_sat_curves(lum);
-                    if super::color::lumetri_has_basic_adjustments(lum)
-                        || (!has_curves && !has_hsl && !lum.masks.is_empty())
-                    {
-                        res.ensure_color_adjustments_effect();
-                    }
-                    if has_curves {
-                        res.ensure_color_curves_effect();
-                    }
-                    if has_hsl {
-                        res.ensure_hue_sat_curves_effect();
+                if options.include_lumetri_grades {
+                    for lum in &clip.lumetri_effects {
+                        let has_curves = super::color::lumetri_has_rgb_curves(lum);
+                        let has_hsl = super::color::lumetri_has_hue_sat_curves(lum);
+                        if super::color::lumetri_has_basic_adjustments(lum)
+                            || (!has_curves && !has_hsl && !lum.masks.is_empty())
+                        {
+                            res.ensure_color_adjustments_effect();
+                        }
+                        if has_curves {
+                            res.ensure_color_curves_effect();
+                        }
+                        if has_hsl {
+                            res.ensure_hue_sat_curves_effect();
+                        }
                     }
                 }
             }

@@ -100,7 +100,7 @@ pub(super) fn write_clip_element(
     };
 
     let asset_reg = res.lookup_asset_for_clip(clip);
-    let total_asset_ch = asset_reg.map(|a| a.audio_channels).unwrap_or(2).max(1);
+    let total_asset_ch = asset_reg.map(|a| a.audio_channels).unwrap_or(2).clamp(1, 64);
     let asset_start = asset_reg
         .map(|a| FcpTime::from_frames(a.start_tc_frame, a.fps))
         .unwrap_or(FcpTime::ZERO);
@@ -215,7 +215,10 @@ pub(super) fn write_clip_element(
             format!(" srcCh=\"{ch}\"")
         } else if audio_track_channels > 1 && audio_track_channels < max_ch {
             let start = ch;
-            let end = (start + audio_track_channels - 1).min(max_ch);
+            let end = start
+                .saturating_add(audio_track_channels)
+                .saturating_sub(1)
+                .min(max_ch);
             let list: Vec<String> = (start..=end).map(|c| c.to_string()).collect();
             format!(" srcCh=\"{}\"", list.join(", "))
         } else {
@@ -667,17 +670,19 @@ pub(super) fn write_clip_element(
                     );
                 }
             }
-            stats.grades_attached += write_clip_lumetri_filters(
-                clip,
-                res,
-                local_start,
-                seq.frame_rate,
-                clip_w,
-                clip_h,
-                allow_mask_anim,
-                &v_indent_pad,
-                &mut mc_video_inner,
-            );
+            if options.include_lumetri_grades {
+                stats.grades_attached += write_clip_lumetri_filters(
+                    clip,
+                    res,
+                    local_start,
+                    seq.frame_rate,
+                    clip_w,
+                    clip_h,
+                    allow_mask_anim,
+                    &v_indent_pad,
+                    &mut mc_video_inner,
+                );
+            }
         }
         if let Some(audio_aid) = split_audio_aid {
             xml.push_str(&format!(
@@ -766,14 +771,19 @@ pub(super) fn write_clip_element(
                 // Only span multiple channels (e.g. "1, 2") when no subsequent channel inside that
                 // span has its own discrete audio clip (Premiere Standard tracks report width=2
                 // even when holding discrete mono MXF channels on A1..A4).
+                let span_end = ch.saturating_add(emb.track_channels);
                 let span_clear = emb.track_channels > 1
-                    && ch + emb.track_channels - 1 <= total_asset_ch
-                    && ((ch + 1)..(ch + emb.track_channels)).all(|c| !by_ch.contains_key(&c));
-                let width = if span_clear { emb.track_channels } else { 1 };
+                    && span_end.saturating_sub(1) <= total_asset_ch
+                    && ((ch.saturating_add(1))..span_end).all(|c| !by_ch.contains_key(&c));
+                let width = if span_clear {
+                    emb.track_channels.min(total_asset_ch)
+                } else {
+                    1
+                };
                 let src_ch = if width == 1 {
                     ch.to_string()
                 } else {
-                    (ch..ch + width)
+                    (ch..ch.saturating_add(width))
                         .map(|c| c.to_string())
                         .collect::<Vec<_>>()
                         .join(", ")
@@ -859,17 +869,19 @@ pub(super) fn write_clip_element(
                 );
             }
         }
-        stats.grades_attached += write_clip_lumetri_filters(
-            clip,
-            res,
-            local_start,
-            seq.frame_rate,
-            clip_w,
-            clip_h,
-            allow_mask_anim,
-            &cpad,
-            xml,
-        );
+        if options.include_lumetri_grades {
+            stats.grades_attached += write_clip_lumetri_filters(
+                clip,
+                res,
+                local_start,
+                seq.frame_rate,
+                clip_w,
+                clip_h,
+                allow_mask_anim,
+                &cpad,
+                xml,
+            );
+        }
     }
 
     xml.push_str(&format!("{pad}</{tag}>\n"));

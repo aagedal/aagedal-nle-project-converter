@@ -245,7 +245,11 @@ pub(super) fn emit_bundle_multicam_clip(
             fade_in_frames,
             fade_out_frames,
         );
-        let pref_a = if lane < 0 { ((-lane) - 1) as usize } else { 0 };
+        let pref_a = if lane < 0 {
+            (lane.unsigned_abs().saturating_sub(1)).min(256) as usize
+        } else {
+            0
+        };
         let mut a_fx_opt = if emit_video { None } else { Some(effects) };
         let mut a_markers_opt = if emit_video { None } else { Some(clip_markers) };
         for (a_idx, a_angle) in resolved_audio_angles.into_iter().enumerate() {

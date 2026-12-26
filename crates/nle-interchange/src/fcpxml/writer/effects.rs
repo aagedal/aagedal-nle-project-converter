@@ -194,6 +194,9 @@ pub(super) fn write_filter_video_element(
             eff.parameters.iter().find_map(|p| {
                 let n = p.name.trim().to_ascii_lowercase();
                 let v: f64 = p.value.trim().parse().ok()?;
+                if !v.is_finite() {
+                    return None;
+                }
                 if n == "hstrength" {
                     Some(v.clamp(0.0, 1.0))
                 } else if n == "amount" || n == "blurriness" {

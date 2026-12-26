@@ -37,12 +37,7 @@ pub fn write_filmcraft_file(
     options: &ConversionOptions,
 ) -> NleResult<ConversionReport> {
     let (json, report) = encode_filmcraft_project(project, output_path, options)?;
-    if let Some(parent) = output_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(output_path, json.as_bytes())?;
+    nle_core::atomic_write_bytes(output_path, json.as_bytes())?;
     Ok(report)
 }
 
@@ -165,6 +160,7 @@ fn encode_filmcraft_project(
             asset,
             &asset.path,
             asset.proxy_path.as_deref().filter(|p| !p.is_empty()),
+            options,
             &mut alloc,
         );
         fc_items.insert(item_id, fc_item);
@@ -193,6 +189,7 @@ fn encode_filmcraft_project(
         let seq_item_id = seq_item_ids[&seq.id];
         let mut ctx = SeqWriteCtx {
             alloc: &mut alloc,
+            options,
             fc_items: &mut fc_items,
             seq_item_ids: &seq_item_ids,
             media_item_by_id: &mut media_item_by_id,
@@ -228,12 +225,29 @@ fn encode_filmcraft_project(
         sequences_converted += 1;
     }
 
+    let effective_project_name = options
+        .project_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let trimmed = project.name.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        })
+        .unwrap_or("Untitled")
+        .to_string();
+
     // Build root bin hierarchy.
     let graphic_item_set: HashSet<u64> = graphic_items.into_iter().collect();
     let mut bins_created = 0usize;
+    let bins_slice: &[ProjectBin] = if options.include_bins {
+        &project.bins
+    } else {
+        &[]
+    };
     let root = build_root_bin(
-        &project.name,
-        &project.bins,
+        &effective_project_name,
+        bins_slice,
         &fc_items,
         &media_item_by_path,
         &seq_item_ids,
@@ -270,11 +284,7 @@ fn encode_filmcraft_project(
     };
 
     let fc_project = FcProject {
-        name: if project.name.trim().is_empty() {
-            "Untitled".to_string()
-        } else {
-            project.name.clone()
-        },
+        name: effective_project_name,
         custom_colors: Vec::new(),
         custom_color_names: BTreeMap::new(),
         settings: FcProjectSettings::default(),
@@ -318,6 +328,7 @@ fn encode_filmcraft_project(
 
 struct SeqWriteCtx<'a> {
     alloc: &'a mut IdAlloc,
+    options: &'a ConversionOptions,
     fc_items: &'a mut BTreeMap<u64, FcProjectItem>,
     seq_item_ids: &'a HashMap<String, u64>,
     media_item_by_id: &'a mut HashMap<String, u64>,
@@ -338,6 +349,7 @@ fn build_fc_media_item(
     asset: &MediaAsset,
     path: &str,
     proxy_path: Option<&str>,
+    options: &ConversionOptions,
     alloc: &mut IdAlloc,
 ) -> FcProjectItem {
     let fps = sanitize_fps(asset.frame_rate);
@@ -468,11 +480,15 @@ fn build_fc_media_item(
         },
     };
 
-    let markers: Vec<FcMarker> = asset
-        .markers
-        .iter()
-        .map(|m| build_fc_marker(m, fps, alloc))
-        .collect();
+    let markers: Vec<FcMarker> = if options.include_markers {
+        asset
+            .markers
+            .iter()
+            .map(|m| build_fc_marker(m, fps, alloc))
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let name = if !asset.name.is_empty() {
         asset.name.clone()
@@ -525,11 +541,15 @@ fn build_fc_media_item(
     FcProjectItem {
         id: item_id,
         name,
-        label: index_to_fc_label(
-            asset.label_preset_index,
-            asset.label_name.as_deref(),
-            default_label,
-        ),
+        label: if options.include_clip_colors {
+            index_to_fc_label(
+                asset.label_preset_index,
+                asset.label_name.as_deref(),
+                default_label,
+            )
+        } else {
+            default_label.to_string()
+        },
         custom_label_color: None,
         kind: FcItemKind::Media(Box::new(media_clip)),
         metadata: asset.metadata.clone(),
@@ -644,14 +664,17 @@ fn build_fc_sequence(seq: &Sequence, ctx: &mut SeqWriteCtx<'_>) -> FcSequence {
         .map(|st| build_fc_caption_track(st, seq_fps, ctx.alloc))
         .collect();
 
-    let markers: Vec<FcMarker> = seq
-        .markers
-        .iter()
-        .map(|m| {
-            *ctx.markers_written += 1;
-            build_fc_marker(m, seq_fps, ctx.alloc)
-        })
-        .collect();
+    let markers: Vec<FcMarker> = if ctx.options.include_markers {
+        seq.markers
+            .iter()
+            .map(|m| {
+                *ctx.markers_written += 1;
+                build_fc_marker(m, seq_fps, ctx.alloc)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     // Multicam source metadata when SequenceKind::MulticamClip.
     let multicam = if seq.kind == SequenceKind::MulticamClip {
@@ -972,7 +995,7 @@ fn build_fc_track_item(
                 .map(|&(_, ch)| ch.saturating_sub(1) as u16)
                 .collect();
         } else if clip.audio_channel > 0 {
-            source_channels = vec![clip.audio_channel as u16];
+            source_channels = vec![clip.audio_channel.saturating_sub(1) as u16];
         }
     }
 
@@ -1032,10 +1055,12 @@ fn build_fc_track_item(
             });
         }
 
-        for lum in &clip.lumetri_effects {
-            if let Some(lum_fx) = build_lumetri_effect(lum, src_w as f64, src_h as f64) {
-                effects.push(lum_fx);
-                *ctx.grades_attached += 1;
+        if ctx.options.include_lumetri_grades {
+            for lum in &clip.lumetri_effects {
+                if let Some(lum_fx) = build_lumetri_effect(lum, src_w as f64, src_h as f64) {
+                    effects.push(lum_fx);
+                    *ctx.grades_attached += 1;
+                }
             }
         }
     }
@@ -1049,14 +1074,17 @@ fn build_fc_track_item(
         }
     }
 
-    let markers: Vec<FcMarker> = clip
-        .markers
-        .iter()
-        .map(|m| {
-            *ctx.markers_written += 1;
-            build_fc_marker(m, src_fps, ctx.alloc)
-        })
-        .collect();
+    let markers: Vec<FcMarker> = if ctx.options.include_markers {
+        clip.markers
+            .iter()
+            .map(|m| {
+                *ctx.markers_written += 1;
+                build_fc_marker(m, src_fps, ctx.alloc)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let default_label = match clip.source_kind {
         ClipSourceKind::Title => "Rose",
@@ -1075,11 +1103,15 @@ fn build_fc_track_item(
         } else {
             "Clip".to_string()
         },
-        label: index_to_fc_label(
-            clip.label_preset_index,
-            clip.label_name.as_deref(),
-            default_label,
-        ),
+        label: if ctx.options.include_clip_colors {
+            index_to_fc_label(
+                clip.label_preset_index,
+                clip.label_name.as_deref(),
+                default_label,
+            )
+        } else {
+            default_label.to_string()
+        },
         custom_label_color: None,
         start: start_ticks,
         duration: duration_ticks,
@@ -1318,7 +1350,14 @@ fn resolve_or_create_target_item(
         metadata: BTreeMap::new(),
         custom_metadata: BTreeMap::new(),
     };
-    let fc_item = build_fc_media_item(id, &synth_asset, &clip.media_path, None, ctx.alloc);
+    let fc_item = build_fc_media_item(
+        id,
+        &synth_asset,
+        &clip.media_path,
+        None,
+        ctx.options,
+        ctx.alloc,
+    );
     ctx.fc_items.insert(id, fc_item);
     *ctx.media_assets_linked += 1;
     if !clip.media_id.is_empty() {

@@ -1,10 +1,9 @@
-use crate::fcpxml::time::file_url_to_path;
 use nle_core::{
     AlphaMode, BlendMode, Clip, ClipSourceKind, ColorConfig, DataLevels, EffectCategory,
     EffectInstance, EffectParameter, Marker, MarkerScope, MediaAsset, MediaKind, MotionTransform,
     NleError, NleFormat, NleResult, Project, ProjectReader, Rational, RetimeInterpolation,
     Sequence, SequenceKind, SolidColorData, TextAlignment, TextStyle, TitleData, TitleKind, Track,
-    TrackKind, Transition, frames_to_timecode,
+    TrackKind, Transition, convert_frames, file_url_to_path, frames_to_timecode,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -2627,10 +2626,6 @@ fn map_otio_transition(raw_name: &str, tr_type: &str, track_kind: TrackKind) -> 
         };
         (name, tr_type.to_string())
     }
-}
-
-fn convert_frames(frames: i64, from_fps: Rational, to_fps: Rational) -> i64 {
-    nle_core::convert_frames(frames, from_fps, to_fps)
 }
 
 fn guess_effect_category(match_name: &str, display_name: &str, kind: TrackKind) -> EffectCategory {

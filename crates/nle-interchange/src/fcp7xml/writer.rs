@@ -1,9 +1,9 @@
-use crate::fcpxml::time::{path_to_file_url, xml_escape};
+use crate::fcpxml::time::xml_escape;
 use nle_core::{
     BlendMode, Clip, ConversionMessage, ConversionOptions, ConversionReport,
     MediaAsset, NleError, NleFormat, NleResult, Project, ProjectBin, ProjectWriter, Rational,
     RetimeInterpolation, Sequence, SequenceKind, Transition, db_to_linear,
-    flatten_nested_and_multicam_clips,
+    flatten_nested_and_multicam_clips, path_to_file_url,
 };
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};

@@ -1,10 +1,9 @@
 use super::cfb::{CfbStorageNode, write_cfb_v3};
 use super::codec::*;
-use crate::fcpxml::time::path_to_file_url;
 use nle_core::{
     Clip, ConversionMessage, ConversionOptions, ConversionReport, MediaKind,
     NleError, NleFormat, NleResult, Project, ProjectWriter, Rational, Sequence, SequenceKind,
-    Track, TrackKind, Transition, flatten_nested_and_multicam_clips,
+    Track, TrackKind, Transition, flatten_nested_and_multicam_clips, path_to_file_url,
 };
 use std::borrow::Cow;
 use std::collections::HashMap;

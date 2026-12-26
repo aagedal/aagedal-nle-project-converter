@@ -1,8 +1,7 @@
-use crate::fcpxml::time::path_to_file_url;
 use nle_core::{
     BlendMode, Clip, ClipSourceKind, ConversionMessage, ConversionOptions, ConversionReport,
     MediaAsset, NleError, NleFormat, NleResult, Project, ProjectWriter, Sequence, SequenceKind,
-    Severity, Track, TrackKind, flatten_nested_and_multicam_clips,
+    Severity, Track, TrackKind, flatten_nested_and_multicam_clips, path_to_file_url,
 };
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;

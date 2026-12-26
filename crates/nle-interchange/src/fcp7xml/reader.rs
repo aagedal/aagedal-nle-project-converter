@@ -1,11 +1,10 @@
-use crate::fcpxml::time::file_url_to_path;
 use nle_core::{
     AlphaMode, BlendMode, Clip, ClipSourceKind, ColorConfig, DataLevels, EffectCategory,
     EffectInstance, EffectParameter, Marker, MarkerScope, MediaAsset, MediaKind, MotionTransform,
     NleError, NleFormat, NleResult, PointKeyframe, Project, ProjectBin, ProjectReader, Rational,
     RetimeInterpolation, ScalarKeyframe, Sequence, SequenceKind, SpeedKeyframe, TextStyle,
-    TitleData, TitleKind, Track, TrackKind, Transition, frames_to_timecode, linear_to_db,
-    timecode_to_frames,
+    TitleData, TitleKind, Track, TrackKind, Transition, convert_frames, file_url_to_path,
+    frames_to_timecode, linear_to_db, timecode_to_frames,
 };
 use roxmltree::{Document, Node};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -2295,10 +2294,6 @@ fn child_bool(node: Node<'_, '_>, tag: &str) -> Option<bool> {
     } else {
         None
     }
-}
-
-fn convert_frames(frames: i64, from_fps: Rational, to_fps: Rational) -> i64 {
-    nle_core::convert_frames(frames, from_fps, to_fps)
 }
 
 fn guess_fcp7_effect_category(

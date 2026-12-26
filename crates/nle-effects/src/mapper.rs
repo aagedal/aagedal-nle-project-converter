@@ -1699,12 +1699,20 @@ fn builtin_native_target_match_name(target_effect_id: &str) -> Option<&'static s
         "resolve.ofx.mosaic_blur" => Some("com.blackmagicdesign.resolvefx.mosaicblur"),
         "premiere.gaussian_blur" => Some("AE.Impact_Blur_FX"),
         "premiere.mosaic" => Some("AE.Impact_Mosaic_FX"),
+        "premiere.ultra_key" => Some("AE.ADBE Ultra Key"),
+        "premiere.warp_stabilizer" => Some("AE.ADBE SubspaceStabilizer"),
         "fcp.gaussian_blur" => {
             Some(".../Effects.localized/Blur.localized/Gaussian.localized/Gaussian.moef")
         }
         "fcp.pixellate" => {
             Some(".../Effects.localized/Stylize.localized/Pixellate.localized/Pixellate.moef")
         }
+        "fc.gaussian_blur" => Some("fc.gaussian_blur"),
+        "fc.mosaic" => Some("fc.mosaic"),
+        "fc.ultra_key" => Some("fc.ultra_key"),
+        "fc.denoise" => Some("fc.denoise"),
+        "fc.parametric_eq" => Some("fc.parametric_eq"),
+        "fc.dynamics" => Some("fc.dynamics"),
         "openshot.Blur" => Some("openshot.Blur"),
         "openshot.Pixelate" => Some("openshot.Pixelate"),
         "openshot.Sharpen" => Some("openshot.Sharpen"),

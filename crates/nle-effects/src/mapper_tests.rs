@@ -1663,3 +1663,94 @@ fn premiere_and_filmcraft_sharpen_map_to_openshot_sharpen() {
         );
     }
 }
+
+#[test]
+fn apply_effect_decisions_rewrites_ultra_key_and_filmcraft_native_match_names() {
+    let make_proj = |source_nle: NleFormat, match_name: &str, display_name: &str| Project {
+        name: "NativeTargets".into(),
+        source_format: source_nle,
+        sequences: vec![Sequence {
+            id: "s1".into(),
+            name: "Seq".into(),
+            kind: SequenceKind::Timeline,
+            width: 1920,
+            height: 1080,
+            frame_rate: Rational::FPS_25,
+            duration_frames: 50,
+            start_tc_frame: 0,
+            mark_in: None,
+            mark_out: None,
+            video_tracks: vec![Track {
+                index: 1,
+                name: "V1".into(),
+                kind: TrackKind::Video,
+                clips: vec![Clip {
+                    id: "c1".into(),
+                    name: "Clip".into(),
+                    start_frame: 0,
+                    end_frame: 50,
+                    source_in_frame: 0,
+                    source_out_frame: 50,
+                    source_fps: Rational::FPS_25,
+                    enabled: true,
+                    effects: vec![EffectInstance {
+                        id: "fx1".into(),
+                        display_name: display_name.into(),
+                        match_name: match_name.into(),
+                        category: EffectCategory::Keying,
+                        media_kind: TrackKind::Video,
+                        enabled: true,
+                        is_intrinsic: false,
+                        is_animated: false,
+                        parameters: Vec::new(),
+                        masks: Vec::new(),
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            audio_tracks: Vec::new(),
+            subtitle_tracks: Vec::new(),
+            audio_buses: Vec::new(),
+            markers: Vec::new(),
+            metadata: Default::default(),
+        }],
+        ..Default::default()
+    };
+
+    // Resolve 3D Keyer -> Premiere Ultra Key must rewrite match_name to AE.ADBE Ultra Key
+    let mut to_pr = make_proj(
+        NleFormat::DaVinciResolve,
+        "com.blackmagicdesign.resolvefx.3dkeyer",
+        "3D Keyer",
+    );
+    let plan_pr = analyze_project_effects(&to_pr, &[], NleFormat::PremierePro);
+    apply_effect_decisions(&mut to_pr, &plan_pr, &UserEffectDecisions::default(), true);
+    assert_eq!(
+        to_pr.sequences[0].video_tracks[0].clips[0].effects[0].match_name,
+        "AE.ADBE Ultra Key"
+    );
+
+    // Resolve 3D Keyer -> FilmCraft Ultra Key must rewrite match_name to fc.ultra_key
+    let mut to_fc = make_proj(
+        NleFormat::DaVinciResolve,
+        "com.blackmagicdesign.resolvefx.3dkeyer",
+        "3D Keyer",
+    );
+    let plan_fc = analyze_project_effects(&to_fc, &[], NleFormat::FilmCraft);
+    let decisions_fc = UserEffectDecisions {
+        actions: std::collections::BTreeMap::from([(
+            plan_fc.effects[0].key.clone(),
+            MappingAction::MapToEquivalent {
+                target_effect_id: "fc.ultra_key".into(),
+                target_display_name: "FilmCraft Ultra Key".into(),
+                add_review_marker: false,
+            },
+        )]),
+    };
+    apply_effect_decisions(&mut to_fc, &plan_fc, &decisions_fc, false);
+    assert_eq!(
+        to_fc.sequences[0].video_tracks[0].clips[0].effects[0].match_name,
+        "fc.ultra_key"
+    );
+}

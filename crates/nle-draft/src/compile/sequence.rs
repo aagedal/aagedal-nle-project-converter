@@ -30,6 +30,7 @@ pub(super) fn compile_sequence(
     default_fps: Rational,
     options: CompileOptions,
     extra_duck_tracks: &[Track],
+    base_anchors: &BTreeMap<String, ResolvedSpan>,
     used_assets: &mut BTreeSet<usize>,
     transcript_cache: &mut HashMap<PathBuf, Transcript>,
     diags: &mut Vec<Diagnostic>,
@@ -92,7 +93,7 @@ pub(super) fn compile_sequence(
 
     let mut video_tracks_map: BTreeMap<usize, Track> = BTreeMap::new();
     let mut audio_tracks_map: BTreeMap<usize, Track> = BTreeMap::new();
-    let mut anchors: BTreeMap<String, ResolvedSpan> = BTreeMap::new();
+    let mut anchors: BTreeMap<String, ResolvedSpan> = base_anchors.clone();
     let mut transcript_spans: Vec<CutTranscriptSpan> = Vec::new();
     let mut clip_uid = 1usize;
 
@@ -253,6 +254,7 @@ pub(super) fn compile_sequence(
                 MarkerScope::Track,
                 seq_fps,
                 start_tc_frame,
+                None,
                 &anchors,
                 &format!("{vt_path}.markers[{m_pos}]"),
                 diags,
@@ -378,6 +380,7 @@ pub(super) fn compile_sequence(
                 MarkerScope::Track,
                 seq_fps,
                 start_tc_frame,
+                None,
                 &anchors,
                 &format!("{at_path}.markers[{m_pos}]"),
                 diags,
@@ -479,6 +482,7 @@ pub(super) fn compile_sequence(
             MarkerScope::Sequence,
             seq_fps,
             start_tc_frame,
+            None,
             &anchors,
             &format!("{diag_prefix}.markers[{m_pos}]"),
             diags,

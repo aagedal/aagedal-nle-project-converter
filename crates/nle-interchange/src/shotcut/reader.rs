@@ -20,7 +20,8 @@ use crate::kdenlive::reader::producers::{
     ProducerInfo, RawMltFilter, parse_producer_node, register_media_asset,
 };
 use crate::kdenlive::reader::profile::{
-    MltProfile, collect_props, get_prop, parse_f64_locale, parse_mlt_time_to_frames, parse_profile,
+    MAX_MLT_FRAMES, MltProfile, collect_props, get_prop, parse_f64_locale,
+    parse_mlt_time_to_frames, parse_profile,
 };
 use crate::kdenlive::reader::timeline::build_entry_clip;
 use nle_core::{
@@ -739,6 +740,11 @@ fn build(
     Some(clip)
 }
 
+/// Upper bound for the playlist cursor. Individual MLT times are clamped to `±MAX_MLT_FRAMES`,
+/// so keeping the cursor below this leaves ample headroom for the unchecked `start + half`
+/// style arithmetic in the transition-merge logic.
+const MAX_PLAYLIST_CURSOR: i64 = MAX_MLT_FRAMES << 10;
+
 /// Walk one Shotcut playlist, producing clips for a single pass (video or audio).
 fn parse_shotcut_playlist<'a, 'input>(
     pl_node: Node<'a, 'input>,
@@ -761,7 +767,7 @@ fn parse_shotcut_playlist<'a, 'input>(
                     .attribute("length")
                     .and_then(|s| parse_mlt_time_to_frames(s, fps))
                 {
-                    cursor = cursor.saturating_add(len.max(0));
+                    cursor = cursor.saturating_add(len.max(0)).min(MAX_PLAYLIST_CURSOR);
                 }
                 last = None;
                 pending = None;
@@ -785,7 +791,7 @@ fn parse_shotcut_playlist<'a, 'input>(
                     continue;
                 }
                 let start = cursor;
-                cursor = cursor.saturating_add(dur);
+                cursor = cursor.saturating_add(dur).min(MAX_PLAYLIST_CURSOR);
 
                 // ── Transition tractor ─────────────────────────────────────────
                 if let Some(&tnode) = ctx.tractors.get(prod_id) {

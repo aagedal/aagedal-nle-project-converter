@@ -149,21 +149,27 @@ pub(crate) fn parse_mlt_time_to_secs(raw: &str, fps: Rational) -> Option<f64> {
     parse_f64_locale(s)
 }
 
-/// Parse an MLT time specification into an integer frame index at `fps`.
+/// Largest magnitude (in frames) accepted from an MLT time value: about 1,400 years at 25 fps.
+/// Clamping here keeps the small sums/differences readers do on in/out/length values from
+/// overflowing `i64` on hostile input (e.g. `in="9223372036854775807"`).
+pub(crate) const MAX_MLT_FRAMES: i64 = 1 << 40;
+
+/// Parse an MLT time specification into an integer frame index at `fps`, clamped to
+/// `±MAX_MLT_FRAMES`.
 pub(crate) fn parse_mlt_time_to_frames(raw: &str, fps: Rational) -> Option<i64> {
     let s = raw.trim();
     if s.is_empty() {
         return None;
     }
-    if let Ok(frames) = s.parse::<i64>() {
-        return Some(frames);
-    }
-    let colon_count = s.chars().filter(|&c| c == ':' || c == ';').count();
-    if colon_count == 3 {
-        return timecode_to_frames(s, fps);
-    }
-    let secs = parse_mlt_time_to_secs(s, fps)?;
-    Some((secs * fps.as_f64()).round() as i64)
+    let frames = if let Ok(frames) = s.parse::<i64>() {
+        frames
+    } else if s.chars().filter(|&c| c == ':' || c == ';').count() == 3 {
+        timecode_to_frames(s, fps)?
+    } else {
+        let secs = parse_mlt_time_to_secs(s, fps)?;
+        (secs * fps.as_f64()).round() as i64
+    };
+    Some(frames.clamp(-MAX_MLT_FRAMES, MAX_MLT_FRAMES))
 }
 
 

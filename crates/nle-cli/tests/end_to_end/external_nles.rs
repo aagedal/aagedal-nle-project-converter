@@ -964,3 +964,76 @@ fn openshot_e2e_pipeline_to_resolve_and_premiere() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn shotcut_e2e_pipeline_roundtrip_and_to_resolve_kdenlive() {
+    let dir = crate::common::fresh_temp_dir("aagedal_nle_shotcut_e2e");
+
+    // 1. Export demo Premiere project -> Shotcut .mlt -> reload via pipeline
+    let demo = nle_pipeline::load_demo_project().expect("load demo project");
+    let mlt_path = dir.join("studio_demo.mlt");
+    let mlt_rep = nle_pipeline::write_project(
+        &demo,
+        NleFormat::Shotcut,
+        &mlt_path,
+        &ConversionOptions {
+            target_format: NleFormat::Shotcut,
+            ..Default::default()
+        },
+    )
+    .expect("write studio_demo.mlt");
+    assert_eq!(mlt_rep.target_format, NleFormat::Shotcut);
+    assert!(mlt_rep.video_clips_converted > 0);
+
+    let loaded = nle_pipeline::load_project(&mlt_path).expect("load studio_demo.mlt");
+    assert_eq!(loaded.source_format, NleFormat::Shotcut);
+    assert_eq!(loaded.sequences.len(), 1);
+    assert!(!loaded.sequences[0].video_tracks.is_empty());
+    let clip_count = |p: &nle_core::Project| -> usize {
+        p.sequences[0]
+            .video_tracks
+            .iter()
+            .map(|t| t.clips.len())
+            .sum()
+    };
+    assert_eq!(clip_count(&loaded), mlt_rep.video_clips_converted);
+
+    // 2. Shotcut .mlt -> Resolve .drp
+    let mut for_resolve = loaded.clone();
+    let plan_drp = analyze_project_effects(&for_resolve, &[], NleFormat::DaVinciResolve);
+    apply_effect_decisions(
+        &mut for_resolve,
+        &plan_drp,
+        &UserEffectDecisions::default(),
+        true,
+    );
+    let drp_path = dir.join("from_shotcut.drp");
+    let drp_rep = nle_pipeline::write_project(
+        &for_resolve,
+        NleFormat::DaVinciResolve,
+        &drp_path,
+        &ConversionOptions::default(),
+    )
+    .expect("convert .mlt -> .drp");
+    assert_eq!(drp_rep.sequences_converted, 1);
+    assert!(drp_rep.video_clips_converted > 0);
+
+    // 3. Shotcut .mlt -> Kdenlive, and make sure a Kdenlive document is not mistaken for Shotcut.
+    let kden_path = dir.join("from_shotcut.kdenlive");
+    nle_pipeline::write_project(
+        &loaded,
+        NleFormat::Kdenlive,
+        &kden_path,
+        &ConversionOptions {
+            target_format: NleFormat::Kdenlive,
+            ..Default::default()
+        },
+    )
+    .expect("convert .mlt -> .kdenlive");
+    let kden_as_mlt = dir.join("kdenlive_render.mlt");
+    std::fs::copy(&kden_path, &kden_as_mlt).unwrap();
+    let reread = nle_pipeline::load_project(&kden_as_mlt).expect("load kdenlive .mlt");
+    assert_eq!(reread.source_format, NleFormat::Kdenlive);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

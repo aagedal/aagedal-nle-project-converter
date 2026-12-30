@@ -168,7 +168,7 @@ impl ConverterApp {
                                     .text_color(theme::muted())
                                     .text_center()
                                     .child(
-                                        "Premiere Pro (+ Productions) · DaVinci Resolve · Final Cut Pro · Avid · CapCut · Kdenlive · FilmCraft · OpenShot · OTIO · XML · EDL · AAF",
+                                        "Premiere Pro (+ Productions) · DaVinci Resolve · Final Cut Pro · Avid · CapCut · Kdenlive · FilmCraft · OpenShot · Shotcut · OTIO · XML · EDL · AAF",
                                     ),
                             ),
                     )

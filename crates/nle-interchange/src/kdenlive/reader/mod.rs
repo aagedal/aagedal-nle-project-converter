@@ -1,9 +1,9 @@
-mod filters;
-mod keyframes;
-mod producers;
-mod profile;
+pub(crate) mod filters;
+pub(crate) mod keyframes;
+pub(crate) mod producers;
+pub(crate) mod profile;
 mod subtitles;
-mod timeline;
+pub(crate) mod timeline;
 
 #[cfg(test)]
 #[cfg(test)]

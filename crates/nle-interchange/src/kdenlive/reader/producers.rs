@@ -12,81 +12,81 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 #[derive(Debug, Clone)]
-pub(super) struct TimeremapLink {
-    pub(super) time_map_raw: String,
-    pub(super) pitch: Option<bool>,
-    pub(super) image_mode: RetimeInterpolation,
+pub(crate) struct TimeremapLink {
+    pub(crate) time_map_raw: String,
+    pub(crate) pitch: Option<bool>,
+    pub(crate) image_mode: RetimeInterpolation,
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct ProducerInfo {
-    pub(super) id: String,
-    pub(super) mlt_service: String,
-    pub(super) resolved_path: String,
+pub(crate) struct ProducerInfo {
+    pub(crate) id: String,
+    pub(crate) mlt_service: String,
+    pub(crate) resolved_path: String,
     /// Optional linked proxy media path (`kdenlive:proxy` when not `"-"`).
-    pub(super) proxy_path: Option<String>,
-    pub(super) kdenlive_id: Option<String>,
-    pub(super) clip_name: Option<String>,
-    pub(super) folder_id: Option<String>,
-    pub(super) is_black_track: bool,
+    pub(crate) proxy_path: Option<String>,
+    pub(crate) kdenlive_id: Option<String>,
+    pub(crate) clip_name: Option<String>,
+    pub(crate) folder_id: Option<String>,
+    pub(crate) is_black_track: bool,
     /// Native Kdenlive disabled-clip flags (`meltBuilder.cpp:755-763`).
-    pub(super) set_test_image: bool,
-    pub(super) set_test_audio: bool,
-    pub(super) video_index: Option<i32>,
-    pub(super) audio_index: Option<i32>,
-    pub(super) length_frames: i64,
-    pub(super) out_frames: Option<i64>,
-    pub(super) width: u32,
-    pub(super) height: u32,
-    pub(super) frame_rate: Rational,
-    pub(super) pixel_aspect_ratio: Option<f64>,
-    pub(super) rotation_deg: Option<u16>,
-    pub(super) source_tc_frame: i64,
-    pub(super) source_tc_string: String,
-    pub(super) has_video_stream: bool,
-    pub(super) has_audio_stream: bool,
-    pub(super) total_audio_channels: u32,
-    pub(super) audio_stream_channels: Vec<u32>,
-    pub(super) audio_sample_rate: u32,
-    pub(super) video_codec: Option<String>,
-    pub(super) audio_codec: Option<String>,
-    pub(super) color_space: Option<String>,
-    pub(super) data_levels: DataLevels,
+    pub(crate) set_test_image: bool,
+    pub(crate) set_test_audio: bool,
+    pub(crate) video_index: Option<i32>,
+    pub(crate) audio_index: Option<i32>,
+    pub(crate) length_frames: i64,
+    pub(crate) out_frames: Option<i64>,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) frame_rate: Rational,
+    pub(crate) pixel_aspect_ratio: Option<f64>,
+    pub(crate) rotation_deg: Option<u16>,
+    pub(crate) source_tc_frame: i64,
+    pub(crate) source_tc_string: String,
+    pub(crate) has_video_stream: bool,
+    pub(crate) has_audio_stream: bool,
+    pub(crate) total_audio_channels: u32,
+    pub(crate) audio_stream_channels: Vec<u32>,
+    pub(crate) audio_sample_rate: u32,
+    pub(crate) video_codec: Option<String>,
+    pub(crate) audio_codec: Option<String>,
+    pub(crate) color_space: Option<String>,
+    pub(crate) data_levels: DataLevels,
     /// Selected 1-based audio channel (derived from `astream` / `audio_index` / `kdenlive:audio_index`).
-    pub(super) selected_audio_channel: u32,
+    pub(crate) selected_audio_channel: u32,
     /// Channel count of the specifically selected audio stream (e.g. 1 for mono stream, 2 for stereo).
-    pub(super) selected_stream_channels: u32,
+    pub(crate) selected_stream_channels: u32,
     /// `timewarp` speed multiplier (e.g. 1.27768, -1.0, 0.5).
-    pub(super) warp_speed: Option<f64>,
-    pub(super) warp_pitch: Option<bool>,
+    pub(crate) warp_speed: Option<f64>,
+    pub(crate) warp_pitch: Option<bool>,
     /// `<link>` `timeremap` speed ramp data if attached to this `<chain>`.
-    pub(super) timeremap: Option<TimeremapLink>,
+    pub(crate) timeremap: Option<TimeremapLink>,
     /// Parsed `kdenlivetitle` payload when `mlt_service == "kdenlivetitle"`.
-    pub(super) title_data: Option<TitleData>,
+    pub(crate) title_data: Option<TitleData>,
     /// Parsed color payload when `mlt_service == "color"` (and not `black_track`).
-    pub(super) solid_color: Option<SolidColorData>,
+    pub(crate) solid_color: Option<SolidColorData>,
     /// Raw JSON string of bin-level clip markers (`kdenlive:markers`), parsed with project guide colors.
-    pub(super) bin_markers_raw: String,
+    pub(crate) bin_markers_raw: String,
     /// Optional clip label color name mapped from `kdenlive:tags`.
-    pub(super) tag_color: Option<String>,
+    pub(crate) tag_color: Option<String>,
     /// Standard clip metadata (`kdenlive:description`, `meta.attr.*`).
-    pub(super) metadata: BTreeMap<String, String>,
+    pub(crate) metadata: BTreeMap<String, String>,
     /// Clip-level non-internal filters attached directly to the producer/chain.
-    pub(super) filters: Vec<RawMltFilter>,
+    pub(crate) filters: Vec<RawMltFilter>,
 }
 
 impl ProducerInfo {
-    pub(super) fn is_title(&self) -> bool {
+    pub(crate) fn is_title(&self) -> bool {
         self.mlt_service.eq_ignore_ascii_case("kdenlivetitle")
             || self.mlt_service.eq_ignore_ascii_case("qtext")
     }
 
-    pub(super) fn is_color_clip(&self) -> bool {
+    pub(crate) fn is_color_clip(&self) -> bool {
         self.mlt_service.eq_ignore_ascii_case("color")
             || self.mlt_service.eq_ignore_ascii_case("colour")
     }
 
-    pub(super) fn is_real_media(&self) -> bool {
+    pub(crate) fn is_real_media(&self) -> bool {
         if self.is_black_track || self.is_title() || self.is_color_clip() {
             return false;
         }
@@ -103,7 +103,7 @@ impl ProducerInfo {
         true
     }
 
-    pub(super) fn media_kind(&self) -> MediaKind {
+    pub(crate) fn media_kind(&self) -> MediaKind {
         let lower_svc = self.mlt_service.to_ascii_lowercase();
         if lower_svc == "qimage" || lower_svc == "pixbuf" || lower_svc == "kdenlive:image" {
             return MediaKind::Image;
@@ -117,7 +117,7 @@ impl ProducerInfo {
         infer_media_kind_from_path(&self.resolved_path)
     }
 
-    pub(super) fn display_name(&self) -> String {
+    pub(crate) fn display_name(&self) -> String {
         if let Some(name) = &self.clip_name
             && !name.is_empty()
         {
@@ -147,18 +147,18 @@ impl ProducerInfo {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct RawMltFilter {
-    pub(super) id: String,
-    pub(super) mlt_service: String,
-    pub(super) kdenlive_id: String,
-    pub(super) in_raw: Option<String>,
-    pub(super) out_raw: Option<String>,
-    pub(super) disabled: bool,
-    pub(super) internal_added: bool,
-    pub(super) props: BTreeMap<String, String>,
+pub(crate) struct RawMltFilter {
+    pub(crate) id: String,
+    pub(crate) mlt_service: String,
+    pub(crate) kdenlive_id: String,
+    pub(crate) in_raw: Option<String>,
+    pub(crate) out_raw: Option<String>,
+    pub(crate) disabled: bool,
+    pub(crate) internal_added: bool,
+    pub(crate) props: BTreeMap<String, String>,
 }
 
-pub(super) fn parse_producer_node(
+pub(crate) fn parse_producer_node(
     node: Node<'_, '_>,
     profile_fps: Rational,
     mlt_root_dir: Option<&Path>,
@@ -609,7 +609,7 @@ pub(super) fn parse_producer_node(
     }
 }
 
-pub(super) fn split_timewarp_resource(res: &str) -> Option<(&str, &str)> {
+pub(crate) fn split_timewarp_resource(res: &str) -> Option<(&str, &str)> {
     // MLT timewarp resource syntax: "<speed>:<path>" (e.g. "1.27768:/Users/..." or "-1:C:\Media\a.mov")
     let colon = res.find(':')?;
     let speed_part = res[..colon].trim();
@@ -622,7 +622,7 @@ pub(super) fn split_timewarp_resource(res: &str) -> Option<(&str, &str)> {
     }
 }
 
-pub(super) fn resolve_resource_path(
+pub(crate) fn resolve_resource_path(
     raw: &str,
     mlt_root: Option<&Path>,
     project_dir: Option<&Path>,
@@ -660,7 +660,7 @@ pub(super) fn resolve_resource_path(
     trimmed.to_string()
 }
 
-pub(super) fn normalize_video_codec(raw: &str) -> String {
+pub(crate) fn normalize_video_codec(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "h264" | "avc" => "avc1".to_string(),
         "hevc" | "h265" => "hvc1".to_string(),
@@ -669,7 +669,7 @@ pub(super) fn normalize_video_codec(raw: &str) -> String {
     }
 }
 
-pub(super) fn normalize_audio_codec(raw: &str) -> String {
+pub(crate) fn normalize_audio_codec(raw: &str) -> String {
     let lower = raw.trim().to_ascii_lowercase();
     if lower.starts_with("pcm_") || lower == "pcm" {
         "Linear PCM".to_string()
@@ -684,7 +684,7 @@ pub(super) fn normalize_audio_codec(raw: &str) -> String {
     }
 }
 
-pub(super) fn infer_media_kind_from_path(path: &str) -> MediaKind {
+pub(crate) fn infer_media_kind_from_path(path: &str) -> MediaKind {
     let ext = Path::new(path)
         .extension()
         .and_then(|s| s.to_str())
@@ -701,7 +701,7 @@ pub(super) fn infer_media_kind_from_path(path: &str) -> MediaKind {
     }
 }
 
-pub(super) fn register_media_asset(
+pub(crate) fn register_media_asset(
     pinfo: &ProducerInfo,
     profile_fps: Rational,
     media_assets: &mut Vec<MediaAsset>,

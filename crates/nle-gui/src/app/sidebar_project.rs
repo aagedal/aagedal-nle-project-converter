@@ -286,7 +286,11 @@ impl ConverterApp {
 
         let auto_flat_target = matches!(
             self.target_format,
-            NleFormat::OpenTimelineIo | NleFormat::Fcp7Xml | NleFormat::Edl | NleFormat::OpenShot
+            NleFormat::OpenTimelineIo
+                | NleFormat::Fcp7Xml
+                | NleFormat::Edl
+                | NleFormat::OpenShot
+                | NleFormat::Shotcut
         );
         let limited_edl = self.target_format == NleFormat::Edl;
         let bins_label = if limited_edl {

@@ -386,6 +386,8 @@ impl ConverterApp {
                 self.busy_label
                     .clone()
                     .unwrap_or_else(|| "Converting...".into())
+            } else if self.convert_after_analysis {
+                "Waiting for analysis...".into()
             } else if direct_downgrade {
                 "Downgrade & Save...".into()
             } else {
@@ -408,6 +410,8 @@ impl ConverterApp {
             // Explain why the primary action is greyed out instead of leaving a dead button.
             let convert_disabled_reason = if self.busy || direct_downgrade {
                 None
+            } else if self.convert_after_analysis {
+                Some("Conversion starts as soon as effect analysis finishes")
             } else if self.selected_seq_ids.is_empty() {
                 Some("Select at least one sequence in the sidebar")
             } else if self.analyzing_effects {
@@ -466,11 +470,14 @@ impl ConverterApp {
                             .primary()
                             .small()
                             .label(convert_label)
+                            // `loading` shows a spinner and is as inert as `disabled`.
+                            .loading(self.busy || self.convert_after_analysis)
                             .disabled(
-                                self.busy
-                                    || (!direct_downgrade
-                                        && (self.analyzing_effects
-                                            || self.selected_seq_ids.is_empty())),
+                                !self.busy
+                                    && !self.convert_after_analysis
+                                    && !direct_downgrade
+                                    && (self.analyzing_effects
+                                        || self.selected_seq_ids.is_empty()),
                             )
                             .when_some(convert_disabled_reason, |btn, reason| btn.tooltip(reason))
                             .when(show_hints, |btn| {

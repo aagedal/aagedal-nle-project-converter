@@ -24,6 +24,11 @@ impl ConverterApp {
             return;
         }
         if self.analyzing_effects {
+            // Don't swallow the request: convert as soon as the effect plan is ready.
+            if !self.convert_after_analysis {
+                self.convert_after_analysis = true;
+                cx.notify();
+            }
             return;
         }
         let Some(loaded) = self.loaded.as_ref() else {
@@ -561,7 +566,11 @@ impl ConverterApp {
     }
 
     pub(super) fn on_save_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || self.analyzing_effects {
+        if self.busy {
+            return;
+        }
+        if self.analyzing_effects {
+            self.set_toast("Effect analysis is still running — save the preset when it finishes.", cx);
             return;
         }
         let Some(loaded) = self.loaded.as_ref() else {
@@ -648,7 +657,11 @@ impl ConverterApp {
     }
 
     pub(super) fn on_load_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || self.analyzing_effects || self.loaded.is_none() {
+        if self.busy || self.loaded.is_none() {
+            return;
+        }
+        if self.analyzing_effects {
+            self.set_toast("Effect analysis is still running — load the preset when it finishes.", cx);
             return;
         }
         let epoch = self.project_epoch;

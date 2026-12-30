@@ -197,8 +197,17 @@ fn main() {
 
             // Global application actions
             cx.on_action(|_: &Quit, cx| {
-                if let Some(view) = cx.try_global::<MainWindowRef>().map(|m| m.view.clone()) {
-                    view.update(cx, |app, cx| app.enqueue_pending_settings_for_quit(cx));
+                // Route through the main window so unsaved work can be confirmed first.
+                if let Some((handle, view)) = cx
+                    .try_global::<MainWindowRef>()
+                    .map(|m| (m.handle, m.view.clone()))
+                {
+                    let routed = cx.update_window(handle, |_, window, cx| {
+                        view.update(cx, |app, cx| app.request_quit(window, cx));
+                    });
+                    if routed.is_ok() {
+                        return;
+                    }
                 }
                 let _ = settings::flush_queued_settings_save();
                 cx.quit();

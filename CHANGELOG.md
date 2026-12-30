@@ -17,6 +17,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`convert` no longer silently replaces an existing output**: `nle-convert convert` now refuses when `-o/--output` already exists unless `--overwrite` is passed (matching `downgrade`), and the MCP `convert_project` tool gains the same `overwrite` argument (default `false`). Scripts that re-run conversions into the same path need to add `--overwrite`.
 - **Clearer CLI errors**: errors print as `error: …` instead of a Debug-quoted `Error: "…"`, unreadable or missing inputs name the offending path, and `convert`'s `<INPUT>` / `--output` arguments now have help text.
 - **GUI**: the disabled Convert button explains why via a tooltip (no sequence selected / effects still analyzing), the "Select at least one sequence" error clears once a sequence is ticked, and Locate no longer claims to add a relink rule when an existing rule already covers the file.
+- **GUI workflow safety & feedback**:
+  - Closing the project, opening another one over it, closing the window (red button or Cmd-W) or quitting now asks before discarding customized effect mappings, relink rules, or a running operation.
+  - Effect analysis is visible: a spinner and "Analyzing effects for N sequences…" in the effects header, the stale list is dimmed, and preset/bulk buttons are disabled with an explanation. Pressing Convert during analysis queues the conversion instead of being ignored.
+  - Busy, error and status banners are pinned above the scroll area; the busy banner shows a spinner, the Convert button shows a loading state, and project loading/inspection can be cancelled.
+  - Cmd-S in Media Linking closes the overlay and converts; in Settings/CapCut it explains what to do. Dropping a file while busy explains why it was ignored.
+  - The macOS Open dialog starts in the last-used folder and filters to supported project types (folders remain selectable).
+  - A failed Premiere downgrade compatibility scan is reported instead of silently hiding the card.
 
 ### Fixed
 - **Shotcut/Kdenlive reader overflow on hostile time values**: MLT `in`/`out`/`length` values are clamped to ±2⁴⁰ frames and the Shotcut playlist cursor is bounded, so extreme values no longer panic (debug) or wrap clip positions (release).

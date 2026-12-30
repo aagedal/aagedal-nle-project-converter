@@ -1,5 +1,6 @@
 mod capcut;
 mod conversion;
+mod guard;
 mod header;
 mod helpers;
 mod media_link_overlay;
@@ -135,7 +136,19 @@ pub struct ConverterApp {
     // Status & Report
     busy: bool,
     analyzing_effects: bool,
+    /// Convert was requested while effect analysis was running; start it when analysis ends.
+    convert_after_analysis: bool,
     busy_label: Option<SharedString>,
+    /// The current busy operation can be abandoned safely (project loading/inspection).
+    busy_cancellable: bool,
+    /// Bumped to invalidate the result of an in-flight cancellable operation.
+    busy_op_epoch: u64,
+    /// A "Discard unsaved changes?" prompt is showing.
+    discard_prompt_open: bool,
+    /// Set while running an action the user already confirmed discarding work for.
+    skip_discard_check: bool,
+    /// The user confirmed closing the window; let the next close request through.
+    close_confirmed: bool,
     error_msg: Option<String>,
     status_toast: Option<String>,
     toast_seq: u64,
@@ -145,6 +158,8 @@ pub struct ConverterApp {
     downgrade_preview_epoch: u64,
     downgrade_preview_loading: bool,
     downgrade_preview: Option<nle_pipeline::PremiereDowngradePreview>,
+    /// Why the compatibility scan failed, shown instead of silently hiding the card.
+    downgrade_preview_error: Option<String>,
     report: Option<ConversionReport>,
     cross_plugins: Option<Vec<CrossNlePluginSummary>>,
 }
@@ -420,6 +435,13 @@ impl ConverterApp {
 
         let app_entity = cx.entity().clone();
         let app_weak = app_entity.downgrade();
+        // Ask before the red close button throws away unsaved effect decisions / relink rules.
+        let close_guard = app_weak.clone();
+        window.on_window_should_close(cx, move |window, cx| {
+            close_guard
+                .update(cx, |app, cx| app.should_close_window(window, cx))
+                .unwrap_or(true)
+        });
         let self_obs = cx.observe(&app_entity, |this, _, _| {
             this.app_notify_epoch = this.app_notify_epoch.wrapping_add(1);
         });
@@ -524,7 +546,13 @@ impl ConverterApp {
             effect_subscriptions: Vec::new(),
             busy: false,
             analyzing_effects: false,
+            convert_after_analysis: false,
             busy_label: None,
+            busy_cancellable: false,
+            busy_op_epoch: 0,
+            discard_prompt_open: false,
+            skip_discard_check: false,
+            close_confirmed: false,
             error_msg: None,
             status_toast: None,
             toast_seq: 0,
@@ -534,6 +562,7 @@ impl ConverterApp {
             downgrade_preview_epoch: 0,
             downgrade_preview_loading: false,
             downgrade_preview: None,
+            downgrade_preview_error: None,
             report: None,
             cross_plugins: None,
         }
@@ -789,19 +818,15 @@ impl Render for ConverterApp {
         let capcut_overlay_active =
             self.show_capcut_overlay && self.active_page == ActivePage::Converter;
 
-        let overlay_active = capcut_overlay_active || media_link_active;
-        let overlay_banners = if overlay_active {
-            self.render_banners(cx)
-        } else {
-            Vec::new()
-        };
+        // Banners (busy / error / toast) live above the scroll area so they stay visible no
+        // matter how far the workspace is scrolled.
+        let pinned_banners = self.render_banners(cx);
 
         let plane_body: AnyElement = if capcut_overlay_active {
             self.render_capcut_overlay(cx).into_any_element()
         } else if media_link_active {
             self.render_media_link_overlay(cx).into_any_element()
         } else {
-            let banners = self.render_banners(cx);
             let main_body: AnyElement = match self.active_page {
                 ActivePage::Settings => self.settings_view.clone().into_any_element(),
                 ActivePage::Converter => match (&self.loaded, &self.loaded_production) {
@@ -826,7 +851,6 @@ impl Render for ConverterApp {
                         .pt(px(22.))
                         .pb(px(36.))
                         .gap(px(16.))
-                        .children(banners)
                         .child(main_body),
                 )
                 .into_any_element()
@@ -848,9 +872,11 @@ impl Render for ConverterApp {
             .when(self.sidebar_open, |el| {
                 el.border_l_1().border_color(theme::border())
             })
-            .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(theme::accent_soft()))
+            .when(!self.busy, |el| {
+                el.drag_over::<ExternalPaths>(|style, _, _, _| style.bg(theme::accent_soft()))
+            })
             .child(self.header_view.clone().cached(header_style))
-            .when(!overlay_banners.is_empty(), |el| {
+            .when(!pinned_banners.is_empty(), |el| {
                 el.child(
                     v_flex()
                         .flex_shrink_0()
@@ -858,7 +884,7 @@ impl Render for ConverterApp {
                         .px(px(28.))
                         .pt(px(12.))
                         .gap(px(8.))
-                        .children(overlay_banners),
+                        .children(pinned_banners),
                 )
             })
             .child(plane_body);
@@ -889,10 +915,16 @@ impl Render for ConverterApp {
                 this.on_load_demo(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ConvertProject, window, cx| {
-                if this.active_page == ActivePage::Converter
-                    && !this.show_media_link_overlay
-                    && !this.show_capcut_overlay
-                {
+                if this.active_page != ActivePage::Converter {
+                    this.set_toast("Close Settings to convert.", cx);
+                } else if this.show_capcut_overlay {
+                    this.set_toast("Pick a CapCut draft first, then convert.", cx);
+                } else {
+                    // Relinking is the last step before converting: leave the overlay and go.
+                    if this.show_media_link_overlay {
+                        this.show_media_link_overlay = false;
+                        window.focus(&this.focus_handle, cx);
+                    }
                     this.on_convert(window, cx);
                 }
             }))
@@ -987,11 +1019,19 @@ impl Render for ConverterApp {
                     cx.notify();
                 }
             }))
-            .on_action(|_: &CloseWindow, window, _| window.remove_window())
+            .on_action(cx.listener(|this, _: &CloseWindow, window, cx| {
+                if this.should_close_window(window, cx) {
+                    window.remove_window();
+                }
+            }))
             .on_action(|_: &MinimizeWindow, window, _| window.minimize_window())
             .on_action(|_: &ZoomWindow, window, _| window.zoom_window())
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 if this.busy {
+                    this.set_toast(
+                        "Busy — wait for the current operation to finish, then drop again.",
+                        cx,
+                    );
                     return;
                 }
                 let list = paths.paths();

@@ -1,3 +1,4 @@
+use super::guard::{count_customized_decisions, unsaved_work_message};
 use super::helpers::{
     compact_color_space_label, ensure_file_extension, find_matching_effect_action_index,
     format_capcut_duration_us, format_capcut_modified_us, format_timeline_spec,
@@ -473,5 +474,28 @@ fn sequence_sort_order_cycles_and_sorts_by_true_duration_across_frame_rates() {
     assert_eq!(
         visible_sequence_indices(&summaries, &[], "empty", SequenceSortOrder::DurationAsc),
         vec![0, 3]
+    );
+}
+
+#[test]
+fn unsaved_work_counts_only_customized_decisions_and_phrases_prompt() {
+    let defaults = BTreeMap::from([
+        ("a".to_string(), MappingAction::PlaceMarkerOnly),
+        ("b".to_string(), MappingAction::Skip),
+    ]);
+    assert_eq!(count_customized_decisions(&defaults.clone(), &defaults), 0);
+    let mut decisions = defaults.clone();
+    decisions.insert("a".to_string(), MappingAction::Skip);
+    decisions.insert("new".to_string(), MappingAction::Skip);
+    assert_eq!(count_customized_decisions(&decisions, &defaults), 2);
+
+    assert_eq!(unsaved_work_message(0, 0), None);
+    assert_eq!(
+        unsaved_work_message(1, 0).as_deref(),
+        Some("This discards 1 customized effect mapping not yet used for a conversion or saved as a preset.")
+    );
+    assert_eq!(
+        unsaved_work_message(2, 3).as_deref(),
+        Some("This discards 2 customized effect mappings and 3 media relink rules not yet used for a conversion or saved as a preset.")
     );
 }

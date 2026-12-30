@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-30
+
 ### Added
 - **Shotcut (`.mlt`) Project Format Read & Write Support**:
   - Added a pure-Rust Shotcut MLT XML reader and writer in `crates/nle-interchange/src/shotcut/`, reusing the Kdenlive MLT producer, filter and profile parsers (the per-entry clip builder is now shared as `build_entry_clip`).
@@ -26,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A failed Premiere downgrade compatibility scan is reported instead of silently hiding the card.
 
 ### Fixed
+- **GUI**: removed a Linux/Windows-only `unused_mut` build warning in the default key bindings.
 - **Shotcut/Kdenlive reader overflow on hostile time values**: MLT `in`/`out`/`length` values are clamped to ±2⁴⁰ frames and the Shotcut playlist cursor is bounded, so extreme values no longer panic (debug) or wrap clip positions (release).
 
 ## [0.9.5] - 2026-12-10
@@ -273,7 +276,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Pure-Rust Final Cut Pro `.fcpbundle` & FCPXML reader and FCPXML 1.11 writer.
   - App icon, keyboard shortcuts, About window, Settings page, macOS `.app`/`.dmg`/`.zip` packaging, and GitHub Actions CI & release workflows.
 
-[Unreleased]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.9.5...HEAD
+[Unreleased]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.9.5...v0.10.0
 [0.9.5]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.9.1...v0.9.5
 [0.9.1]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.8.2-beta.1...v0.9.0

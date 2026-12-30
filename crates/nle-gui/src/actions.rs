@@ -195,6 +195,7 @@ pub const CONVERT_KEYSTROKE: &str = primary_key!("s");
 pub const SETTINGS_KEYSTROKE: &str = primary_key!(",");
 
 pub fn bind_default_keys(cx: &mut App) {
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut bindings = vec![
         KeyBinding::new(primary_key!("q"), Quit, None),
         KeyBinding::new(primary_key!(","), OpenSettings, None),

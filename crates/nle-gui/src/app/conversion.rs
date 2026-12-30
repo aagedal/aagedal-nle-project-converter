@@ -7,6 +7,9 @@ use nle_core::{ConversionOptions, NleFormat};
 use nle_effects::{EffectMappingPreset, MappingAction, UserEffectDecisions};
 use std::path::{Path, PathBuf};
 
+/// Shown when Convert is triggered with no sequence ticked; cleared once one is selected.
+pub(super) const NO_SEQUENCE_SELECTED_MSG: &str = "Select at least one sequence to convert.";
+
 impl ConverterApp {
     pub(super) fn on_convert(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
@@ -21,13 +24,18 @@ impl ConverterApp {
             return;
         }
         if self.analyzing_effects {
+            // Don't swallow the request: convert as soon as the effect plan is ready.
+            if !self.convert_after_analysis {
+                self.convert_after_analysis = true;
+                cx.notify();
+            }
             return;
         }
         let Some(loaded) = self.loaded.as_ref() else {
             return;
         };
         if self.selected_seq_ids.is_empty() {
-            self.error_msg = Some("Select at least one sequence to convert.".into());
+            self.error_msg = Some(NO_SEQUENCE_SELECTED_MSG.into());
             cx.notify();
             return;
         }
@@ -558,7 +566,11 @@ impl ConverterApp {
     }
 
     pub(super) fn on_save_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || self.analyzing_effects {
+        if self.busy {
+            return;
+        }
+        if self.analyzing_effects {
+            self.set_toast("Effect analysis is still running — save the preset when it finishes.", cx);
             return;
         }
         let Some(loaded) = self.loaded.as_ref() else {
@@ -645,7 +657,11 @@ impl ConverterApp {
     }
 
     pub(super) fn on_load_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || self.analyzing_effects || self.loaded.is_none() {
+        if self.busy || self.loaded.is_none() {
+            return;
+        }
+        if self.analyzing_effects {
+            self.set_toast("Effect analysis is still running — load the preset when it finishes.", cx);
             return;
         }
         let epoch = self.project_epoch;

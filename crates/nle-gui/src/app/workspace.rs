@@ -6,11 +6,12 @@ use crate::settings_view::SettingsSection;
 use crate::theme::{self, PillTone};
 use gpui_kit::{
     component::{
-        ActiveTheme as _, IconName, Selectable as _, Sizable as _,
+        ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         h_flex,
         input::Input,
         select::Select,
+        spinner::Spinner,
         v_flex,
     },
     prelude::FluentBuilder as _,
@@ -307,6 +308,15 @@ impl ConverterApp {
                 )
             });
         let fx_info_open = self.is_info_open("fx_mapping_help");
+        // While the plan is being recomputed the rows below are stale, and the bulk/preset
+        // actions are ignored, so say so instead of leaving dead buttons.
+        let analyzing = self.analyzing_effects;
+        let fx_locked = analyzing || self.busy;
+        let fx_locked_reason = if analyzing {
+            "Wait for effect analysis to finish"
+        } else {
+            "Wait for the current operation to finish"
+        };
 
         let effects_section = v_flex()
             .w_full()
@@ -332,6 +342,21 @@ impl ConverterApp {
                                     .text_color(theme::text())
                                     .child("Effect Translation & Mapping"),
                             )
+                            .when(analyzing, |row| {
+                                let n = self.selected_seq_ids.len();
+                                row.child(
+                                    h_flex()
+                                        .gap(px(6.))
+                                        .items_center()
+                                        .text_xs()
+                                        .text_color(theme::muted())
+                                        .child(Spinner::new().xsmall().color(theme::muted()))
+                                        .child(format!(
+                                            "Analyzing effects for {n} sequence{}…",
+                                            if n == 1 { "" } else { "s" }
+                                        )),
+                                )
+                            })
                             .child(
                                 Button::new("info-fx-mapping")
                                     .xsmall()
@@ -385,6 +410,8 @@ impl ConverterApp {
                                     .small()
                                     .ghost()
                                     .label("Load Preset")
+                                    .disabled(fx_locked)
+                                    .when(fx_locked, |b| b.tooltip(fx_locked_reason))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.on_load_preset(window, cx);
                                     })),
@@ -394,6 +421,8 @@ impl ConverterApp {
                                     .small()
                                     .ghost()
                                     .label("Save Preset")
+                                    .disabled(fx_locked)
+                                    .when(fx_locked, |b| b.tooltip(fx_locked_reason))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.on_save_preset(window, cx);
                                     })),
@@ -491,6 +520,8 @@ impl ConverterApp {
                                         .small()
                                         .ghost()
                                         .label("Recommended")
+                                        .disabled(fx_locked)
+                                        .when(fx_locked, |b| b.tooltip(fx_locked_reason))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.apply_bulk_effect_action(
                                                 BulkEffectMode::Recommended,
@@ -504,6 +535,8 @@ impl ConverterApp {
                                         .small()
                                         .ghost()
                                         .label("All → Markers")
+                                        .disabled(fx_locked)
+                                        .when(fx_locked, |b| b.tooltip(fx_locked_reason))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.apply_bulk_effect_action(
                                                 BulkEffectMode::MarkerOnly,
@@ -517,6 +550,8 @@ impl ConverterApp {
                                         .small()
                                         .ghost()
                                         .label("Skip All")
+                                        .disabled(fx_locked)
+                                        .when(fx_locked, |b| b.tooltip(fx_locked_reason))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.apply_bulk_effect_action(
                                                 BulkEffectMode::SkipAll,
@@ -531,7 +566,12 @@ impl ConverterApp {
             .when(plan.effects.len() > 5 || !effect_query.is_empty(), |col| {
                 col.child(Input::new(&self.effect_search_input).small())
             })
-            .child(theme::card().overflow_hidden().child(fx_body));
+            .child(
+                theme::card()
+                    .overflow_hidden()
+                    .when(analyzing, |card| card.opacity(0.55))
+                    .child(fx_body),
+            );
 
         v_flex()
             .w_full()
@@ -560,6 +600,19 @@ impl ConverterApp {
                             .text_color(theme::muted())
                             .child("Scanning project for Premiere Pro version compatibility..."),
                     ),
+            );
+        }
+
+        if self.downgrade_preview.is_none()
+            && let Some(err) = &self.downgrade_preview_error
+        {
+            return Some(
+                theme::card()
+                    .px(px(18.))
+                    .py(px(12.))
+                    .child(div().text_xs().text_color(theme::muted()).child(format!(
+                        "Couldn't scan for version-specific features: {err}. The downgrade may still work; check the result in Premiere Pro."
+                    ))),
             );
         }
 

@@ -117,6 +117,7 @@ struct Cli {
 enum Commands {
     /// Inspect a .prproj, .drp/.drt, .fcpxml/.fcpxmld, .fcpbundle, Avid project/.avp/.avb, CapCut draft folder/draft_info.json, .kdenlive, .fcproj, .osp, .mlt, .otio/.otiod/.otioz, .xml, .edl, .aaf, or .nleproject/.nleprojz project
     Inspect {
+        /// Project file or folder to inspect
         input: PathBuf,
         /// Target format for effect mapping analysis (drp, prproj, fcpxml, kdenlive, fcproj, osp, mlt, otio, xml, edl, aaf, nleproject; defaults automatically to the opposite NLE)
         #[arg(long)]
@@ -139,7 +140,9 @@ enum Commands {
     },
     /// Convert a .prproj, .drp/.drt, .fcpxml/.fcpxmld, .fcpbundle, Avid project/.avp/.avb, CapCut draft folder/draft_info.json, .kdenlive, .fcproj, .osp, .mlt, .otio/.otiod/.otioz, .xml, .edl, or .aaf directly to .prproj, .drp, .fcpxml, .kdenlive, .fcproj, .osp, .mlt, .otio, .xml, .edl, or .aaf
     Convert {
+        /// Source project file or folder
         input: PathBuf,
+        /// Output project path; its extension selects the target format (.drp, .prproj, .fcpxml, .kdenlive, .fcproj, .osp, .mlt, .otio, .xml, .edl, .aaf, .nleproject, .nleprojz)
         #[arg(short, long)]
         output: PathBuf,
         /// Optional JSON effect mapping decisions or GUI-saved EffectMappingPreset file
@@ -181,6 +184,9 @@ enum Commands {
         /// Do not inject review markers for mapped/unmapped effects
         #[arg(long)]
         no_fx_markers: bool,
+        /// Allow replacing an existing file at -o/--output (off by default to protect earlier outputs)
+        #[arg(long)]
+        overwrite: bool,
         /// Allow overwriting the input project file in place (off by default to protect source files)
         #[arg(long)]
         in_place: bool,
@@ -221,7 +227,10 @@ enum Commands {
         json: bool,
     },
     /// Generate a sample .prproj file containing bins, Lumetri, Motion, and app-exclusive effects
-    Demo { output: PathBuf },
+    Demo {
+        /// Output .prproj path
+        output: PathBuf,
+    },
     /// Scan locally installed third-party NLE plugins (Premiere MediaCore, Resolve OFX, FCP FxPlug, AU/VST3)
     Plugins {
         /// Show all installed third-party plugins (by default shows plugins installed in 2+ NLEs)
@@ -421,10 +430,24 @@ enum Commands {
 }
 
 fn load_project(path: &Path) -> Result<Project, Box<dyn std::error::Error>> {
-    Ok(nle_pipeline::load_project(path)?)
+    if !path.exists() {
+        return Err(format!("input project not found: {}", path.display()).into());
+    }
+    nle_pipeline::load_project(path)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()).into())
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     match cli.command {
         Commands::Demo { output } => {
@@ -657,15 +680,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             no_clip_colors,
             no_grades,
             no_fx_markers,
+            overwrite,
             in_place,
             premiere_version,
             fcp_note_mapping,
             json,
         } => {
-            if !in_place && paths_refer_to_same_file(&input, &output) {
+            let is_same_as_input = paths_refer_to_same_file(&input, &output);
+            if !in_place && is_same_as_input {
                 return Err(format!(
                     "Refusing to overwrite input project '{}' in place; specify a different -o/--output path (or pass --in-place to overwrite explicitly)",
                     input.display()
+                )
+                .into());
+            }
+            if !overwrite && !is_same_as_input && output.exists() {
+                return Err(format!(
+                    "Refusing to overwrite existing output '{}'; pass --overwrite to replace it or choose a different -o/--output path",
+                    output.display()
                 )
                 .into());
             }

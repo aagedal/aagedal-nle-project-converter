@@ -52,13 +52,21 @@ impl ConverterApp {
         if (self.loaded.is_none() && self.loaded_production.is_none()) || self.busy {
             return;
         }
+        if self.needs_discard_confirmation(cx) {
+            self.confirm_discard_then("Close Project", window, cx, |this, window, cx| {
+                this.trigger_close_project(window, cx)
+            });
+            return;
+        }
         let settings = self.current_settings(cx);
         self.project_epoch = self.project_epoch.wrapping_add(1);
         self.analysis_epoch = self.analysis_epoch.wrapping_add(1);
         self.downgrade_preview_epoch = self.downgrade_preview_epoch.wrapping_add(1);
         self.downgrade_preview_loading = false;
         self.downgrade_preview = None;
+        self.downgrade_preview_error = None;
         self.analyzing_effects = false;
+        self.convert_after_analysis = false;
         self.loaded = None;
         self.loaded_production = None;
         self.selected_seq_ids.clear();
@@ -213,7 +221,9 @@ impl ConverterApp {
         self.downgrade_preview_epoch = self.downgrade_preview_epoch.wrapping_add(1);
         self.downgrade_preview_loading = false;
         self.downgrade_preview = None;
+        self.downgrade_preview_error = None;
         self.analyzing_effects = false;
+        self.convert_after_analysis = false;
         let seq_set: HashSet<String> = payload
             .inspection
             .sequences
@@ -333,7 +343,9 @@ impl ConverterApp {
         self.downgrade_preview_epoch = self.downgrade_preview_epoch.wrapping_add(1);
         self.downgrade_preview_loading = false;
         self.downgrade_preview = None;
+        self.downgrade_preview_error = None;
         self.analyzing_effects = false;
+        self.convert_after_analysis = false;
         self.loaded = None;
         self.selected_seq_ids.clear();
         self.seq_sort_order = SequenceSortOrder::ProjectOrder;
@@ -523,6 +535,7 @@ impl ConverterApp {
             {
                 self.downgrade_preview_loading = false;
                 self.downgrade_preview = None;
+                self.downgrade_preview_error = None;
                 cx.notify();
                 return;
             }
@@ -541,7 +554,16 @@ impl ConverterApp {
                         return;
                     }
                     this.downgrade_preview_loading = false;
-                    this.downgrade_preview = res.ok();
+                    match res {
+                        Ok(preview) => {
+                            this.downgrade_preview = Some(preview);
+                            this.downgrade_preview_error = None;
+                        }
+                        Err(err) => {
+                            this.downgrade_preview = None;
+                            this.downgrade_preview_error = Some(err);
+                        }
+                    }
                     cx.notify();
                 });
             })
@@ -569,7 +591,16 @@ impl ConverterApp {
                         return;
                     }
                     this.downgrade_preview_loading = false;
-                    this.downgrade_preview = res.ok();
+                    match res {
+                        Ok(preview) => {
+                            this.downgrade_preview = Some(preview);
+                            this.downgrade_preview_error = None;
+                        }
+                        Err(err) => {
+                            this.downgrade_preview = None;
+                            this.downgrade_preview_error = Some(err);
+                        }
+                    }
                     cx.notify();
                 });
             })
@@ -599,6 +630,7 @@ impl ConverterApp {
                     }
                     this.downgrade_preview_loading = false;
                     this.downgrade_preview = Some(preview);
+                    this.downgrade_preview_error = None;
                     cx.notify();
                 });
             })
@@ -608,14 +640,22 @@ impl ConverterApp {
 
         self.downgrade_preview_loading = false;
         self.downgrade_preview = None;
+        self.downgrade_preview_error = None;
         cx.notify();
     }
 
     pub(super) fn reanalyze_effects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A selection change fixes the "select a sequence" error; don't leave it on screen.
+        if !self.selected_seq_ids.is_empty()
+            && self.error_msg.as_deref() == Some(super::conversion::NO_SEQUENCE_SELECTED_MSG)
+        {
+            self.error_msg = None;
+        }
         self.analysis_epoch = self.analysis_epoch.wrapping_add(1);
         let epoch = self.analysis_epoch;
         let Some(loaded) = self.loaded.as_ref() else {
             self.analyzing_effects = false;
+            self.convert_after_analysis = false;
             return;
         };
         if self.selected_seq_ids.is_empty() && !loaded.project.sequences.is_empty() {
@@ -629,6 +669,7 @@ impl ConverterApp {
                 unmapped_count: 0,
             };
             self.analyzing_effects = false;
+            self.convert_after_analysis = false;
             self.apply_reanalyzed_effect_plan(empty_plan, window, cx);
             return;
         }
@@ -650,6 +691,9 @@ impl ConverterApp {
                 }
                 this.analyzing_effects = false;
                 this.apply_reanalyzed_effect_plan(new_plan, window, cx);
+                if std::mem::take(&mut this.convert_after_analysis) {
+                    this.on_convert(window, cx);
+                }
             });
         })
         .detach();
@@ -768,6 +812,26 @@ impl ConverterApp {
         }
     }
 
+    /// Mark the current busy operation as safely abandonable (it only reads) and return the
+    /// epoch its result must still match to be applied.
+    pub(super) fn begin_cancellable_op(&mut self) -> u64 {
+        self.busy_cancellable = true;
+        self.busy_op_epoch = self.busy_op_epoch.wrapping_add(1);
+        self.busy_op_epoch
+    }
+
+    /// Abandon a cancellable busy operation; its result will be ignored when it arrives.
+    pub(super) fn cancel_busy_op(&mut self, cx: &mut Context<Self>) {
+        if !self.busy_cancellable {
+            return;
+        }
+        self.busy_op_epoch = self.busy_op_epoch.wrapping_add(1);
+        self.busy_cancellable = false;
+        self.busy = false;
+        self.busy_label = None;
+        cx.notify();
+    }
+
     pub(super) fn open_project_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.open_project_path_with_toast(path, None, window, cx);
     }
@@ -782,6 +846,12 @@ impl ConverterApp {
         if self.busy {
             return;
         }
+        if self.needs_discard_confirmation(cx) {
+            self.confirm_discard_then("Open Project", window, cx, move |this, window, cx| {
+                this.open_project_path_with_toast(path, post_toast, window, cx)
+            });
+            return;
+        }
         self.busy = true;
         self.busy_label = Some("Inspecting project...".into());
         self.error_msg = None;
@@ -789,6 +859,7 @@ impl ConverterApp {
         let remembered_path = path.clone();
         cx.notify();
 
+        let op = self.begin_cancellable_op();
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -796,6 +867,10 @@ impl ConverterApp {
                 .await;
 
             let _ = this.update_in(cx, |this, window, cx| {
+                if this.busy_op_epoch != op {
+                    return; // cancelled by the user
+                }
+                this.busy_cancellable = false;
                 this.busy = false;
                 this.busy_label = None;
                 match result {
@@ -820,6 +895,12 @@ impl ConverterApp {
         if self.busy {
             return;
         }
+        if self.needs_discard_confirmation(cx) {
+            self.confirm_discard_then("Open Project", window, cx, |this, window, cx| {
+                this.on_open_file(window, cx)
+            });
+            return;
+        }
         self.busy = true;
         self.busy_label = Some("Opening project...".into());
         self.error_msg = None;
@@ -828,83 +909,19 @@ impl ConverterApp {
         let last_dir = settings.last_dir_path();
         cx.notify();
 
-        #[cfg(target_os = "macos")]
-        let macos_prompt = {
-            let _ = &last_dir;
-            cx.prompt_for_paths(PathPromptOptions {
-                files: true,
-                directories: true,
-                multiple: false,
-                prompt: Some("Open Project".into()),
-            })
-        };
-
         cx.spawn_in(window, async move |this, cx| {
+            let valid_dir = cx
+                .background_executor()
+                .spawn(async move { last_dir.filter(|p| p.is_dir()) })
+                .await;
+            let dialog = open_project_dialog(valid_dir);
+            // macOS can offer files and folders in one panel (Avid project folders, Premiere
+            // Productions, CapCut drafts, bundles); other platforms need "Open Folder" for those.
             #[cfg(target_os = "macos")]
-            let picked_path: Option<PathBuf> = macos_prompt
-                .await
-                .ok()
-                .and_then(|res| res.ok())
-                .flatten()
-                .and_then(|paths| paths.into_iter().next());
-
+            let picked = dialog.pick_file_or_folder().await;
             #[cfg(not(target_os = "macos"))]
-            let picked_path: Option<PathBuf> = {
-                let mut dialog = rfd::AsyncFileDialog::new()
-                    .set_title("Open NLE Project")
-                    .add_filter(
-                        "NLE Projects",
-                        &[
-                            "prproj",
-                            "prodset",
-                            "drp",
-                            "drt",
-                            "fcpbundle",
-                            "fcpxml",
-                            "fcpxmld",
-                            "avp",
-                            "avb",
-                            "kdenlive",
-                            "fcproj",
-                            "osp",
-                            "mlt",
-                            "otio",
-                            "otiod",
-                            "otioz",
-                            "xml",
-                            "edl",
-                            "aaf",
-                            "nleproject",
-                            "nleprojz",
-                            "json",
-                        ],
-                    )
-                    .add_filter("Premiere Pro Project / Production", &["prproj", "prodset"])
-                    .add_filter("DaVinci Resolve Project", &["drp", "drt"])
-                    .add_filter(
-                        "Final Cut Pro Library / XML",
-                        &["fcpbundle", "fcpxml", "fcpxmld"],
-                    )
-                    .add_filter("Avid Media Composer Project / Bin", &["avp", "avb"])
-                    .add_filter("Kdenlive Project", &["kdenlive"])
-                    .add_filter("FilmCraft Project", &["fcproj"])
-                    .add_filter("OpenShot Project", &["osp"])
-                    .add_filter("Shotcut Project", &["mlt"])
-                    .add_filter("CapCut Draft (draft_info.json)", &["json"])
-                    .add_filter("OpenTimelineIO", &["otio", "otiod", "otioz"])
-                    .add_filter("FCP7 XML (XMEML)", &["xml"])
-                    .add_filter("CMX 3600 EDL", &["edl"])
-                    .add_filter("AAF (Advanced Authoring Format)", &["aaf"])
-                    .add_filter("Universal NLE Project", &["nleproject", "nleprojz"]);
-                let valid_dir = cx
-                    .background_executor()
-                    .spawn(async move { last_dir.filter(|p| p.is_dir()) })
-                    .await;
-                if let Some(dir) = valid_dir {
-                    dialog = dialog.set_directory(dir);
-                }
-                dialog.pick_file().await.map(|h| h.path().to_path_buf())
-            };
+            let picked = dialog.pick_file().await;
+            let picked_path: Option<PathBuf> = picked.map(|h| h.path().to_path_buf());
 
             let Some(path) = picked_path else {
                 let _ = this.update(cx, |this, cx| {
@@ -916,12 +933,24 @@ impl ConverterApp {
             };
 
             let remembered_path = path.clone();
+            let op = this
+                .update(cx, |this, cx| {
+                    let op = this.begin_cancellable_op();
+                    this.busy_label = Some("Inspecting project...".into());
+                    cx.notify();
+                    op
+                })
+                .unwrap_or_default();
             let result = cx
                 .background_executor()
                 .spawn(async move { backend::load_and_inspect_input(&path, requested_target) })
                 .await;
 
             let _ = this.update_in(cx, |this, window, cx| {
+                if this.busy_op_epoch != op {
+                    return; // cancelled by the user
+                }
+                this.busy_cancellable = false;
                 this.busy = false;
                 this.busy_label = None;
                 match result {
@@ -941,6 +970,12 @@ impl ConverterApp {
 
     pub(super) fn on_open_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
+            return;
+        }
+        if self.needs_discard_confirmation(cx) {
+            self.confirm_discard_then("Open Project", window, cx, |this, window, cx| {
+                this.on_open_folder(window, cx)
+            });
             return;
         }
         self.busy = true;
@@ -974,12 +1009,24 @@ impl ConverterApp {
 
             let path = handle.path().to_path_buf();
             let remembered_path = path.clone();
+            let op = this
+                .update(cx, |this, cx| {
+                    let op = this.begin_cancellable_op();
+                    this.busy_label = Some("Inspecting project...".into());
+                    cx.notify();
+                    op
+                })
+                .unwrap_or_default();
             let result = cx
                 .background_executor()
                 .spawn(async move { backend::load_and_inspect_input(&path, requested_target) })
                 .await;
 
             let _ = this.update_in(cx, |this, window, cx| {
+                if this.busy_op_epoch != op {
+                    return; // cancelled by the user
+                }
+                this.busy_cancellable = false;
                 this.busy = false;
                 this.busy_label = None;
                 match result {
@@ -1001,12 +1048,19 @@ impl ConverterApp {
         if self.busy {
             return;
         }
+        if self.needs_discard_confirmation(cx) {
+            self.confirm_discard_then("Open Demo", window, cx, |this, window, cx| {
+                this.on_load_demo(window, cx)
+            });
+            return;
+        }
         self.busy = true;
         self.busy_label = Some("Loading demo project...".into());
         self.error_msg = None;
         let requested_target = self.current_settings(cx).default_target_format;
         cx.notify();
 
+        let op = self.begin_cancellable_op();
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -1014,6 +1068,10 @@ impl ConverterApp {
                 .await;
 
             let _ = this.update_in(cx, |this, window, cx| {
+                if this.busy_op_epoch != op {
+                    return; // cancelled by the user
+                }
+                this.busy_cancellable = false;
                 this.busy = false;
                 this.busy_label = None;
                 match result {
@@ -1028,4 +1086,58 @@ impl ConverterApp {
         .detach();
     }
 
+}
+
+/// The "Open Project" file dialog: every readable project format, starting in `start_dir`.
+fn open_project_dialog(start_dir: Option<PathBuf>) -> rfd::AsyncFileDialog {
+    let dialog = rfd::AsyncFileDialog::new()
+        .set_title("Open NLE Project")
+        .add_filter(
+            "NLE Projects",
+            &[
+                "prproj",
+                "prodset",
+                "drp",
+                "drt",
+                "fcpbundle",
+                "fcpxml",
+                "fcpxmld",
+                "avp",
+                "avb",
+                "kdenlive",
+                "fcproj",
+                "osp",
+                "mlt",
+                "otio",
+                "otiod",
+                "otioz",
+                "xml",
+                "edl",
+                "aaf",
+                "nleproject",
+                "nleprojz",
+                "json",
+            ],
+        )
+        .add_filter("Premiere Pro Project / Production", &["prproj", "prodset"])
+        .add_filter("DaVinci Resolve Project", &["drp", "drt"])
+        .add_filter(
+            "Final Cut Pro Library / XML",
+            &["fcpbundle", "fcpxml", "fcpxmld"],
+        )
+        .add_filter("Avid Media Composer Project / Bin", &["avp", "avb"])
+        .add_filter("Kdenlive Project", &["kdenlive"])
+        .add_filter("FilmCraft Project", &["fcproj"])
+        .add_filter("OpenShot Project", &["osp"])
+        .add_filter("Shotcut / MLT Project", &["mlt"])
+        .add_filter("CapCut Draft (draft_info.json)", &["json"])
+        .add_filter("OpenTimelineIO", &["otio", "otiod", "otioz"])
+        .add_filter("FCP7 XML (XMEML)", &["xml"])
+        .add_filter("CMX 3600 EDL", &["edl"])
+        .add_filter("AAF (Advanced Authoring Format)", &["aaf"])
+        .add_filter("Universal NLE Project", &["nleproject", "nleprojz"]);
+    match start_dir {
+        Some(dir) => dialog.set_directory(dir),
+        None => dialog,
+    }
 }

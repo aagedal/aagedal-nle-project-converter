@@ -541,3 +541,37 @@ fn xml_interchange_dispatch_routes_shotcut_mlt() {
     assert_eq!(p2.source_format, NleFormat::Shotcut);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn hostile_frame_values_do_not_panic() {
+    let big = i64::MAX.to_string();
+    let neg = i64::MIN.to_string();
+    for (a, b, c) in [
+        (big.as_str(), big.as_str(), big.as_str()),
+        (neg.as_str(), big.as_str(), neg.as_str()),
+        ("0", big.as_str(), "0"),
+        (big.as_str(), "0", big.as_str()),
+        ("1e300", "-1e300", "99999999999:00:00:00"),
+    ] {
+        let xml = format!(
+            r##"<mlt title="Shotcut"><profile width="1920" height="1080" frame_rate_num="25" frame_rate_den="1"/>
+  <producer id="p0" in="0" out="{a}"><property name="resource">/a.mp4</property><property name="mlt_service">avformat</property></producer>
+  <producer id="p1" in="0" out="{b}"><property name="resource">/b.mp4</property><property name="mlt_service">avformat</property></producer>
+  <tractor id="tr0" in="0" out="{b}"><property name="shotcut:transition">lumaMix</property>
+    <track producer="p0" in="{a}" out="{b}"/><track producer="p1" in="{c}" out="{b}"/>
+    <transition><property name="mlt_service">luma</property></transition></tractor>
+  <playlist id="pl0"><property name="shotcut:video">1</property>
+    <blank length="{a}"/>
+    <entry producer="p0" in="{c}" out="{a}"/>
+    <entry producer="tr0" in="{a}" out="{b}"/>
+    <entry producer="p1" in="{c}" out="{b}"/>
+    <entry producer="tr0" in="0" out="{b}"/>
+  </playlist>
+  <tractor id="main"><property name="shotcut">1</property>
+    <property name="shotcut:markers"/>
+    <track producer="pl0"/></tractor>
+</mlt>"##
+        );
+        let _ = crate::shotcut::reader::parse_shotcut_str(&xml, "x");
+    }
+}

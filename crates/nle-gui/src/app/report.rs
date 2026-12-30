@@ -8,6 +8,7 @@ use gpui_kit::{
         button::{Button, ButtonVariants as _},
         h_flex,
         scroll::ScrollableElement as _,
+        spinner::Spinner,
         v_flex,
     },
     prelude::FluentBuilder as _,
@@ -37,8 +38,17 @@ impl ConverterApp {
                     .text_color(theme::text())
                     .text_sm()
                     .font_weight(FontWeight::MEDIUM)
-                    .child(theme::status_dot(theme::accent()))
+                    .child(Spinner::new().small().color(theme::accent()))
                     .child(div().flex_1().min_w_0().child(label))
+                    .when(self.busy_cancellable, |row| {
+                        row.child(
+                            Button::new("cancel-busy")
+                                .small()
+                                .ghost()
+                                .label("Cancel")
+                                .on_click(cx.listener(|this, _, _, cx| this.cancel_busy_op(cx))),
+                        )
+                    })
                     .into_any_element(),
             );
         }

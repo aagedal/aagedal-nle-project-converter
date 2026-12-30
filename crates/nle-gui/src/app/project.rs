@@ -612,6 +612,12 @@ impl ConverterApp {
     }
 
     pub(super) fn reanalyze_effects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A selection change fixes the "select a sequence" error; don't leave it on screen.
+        if !self.selected_seq_ids.is_empty()
+            && self.error_msg.as_deref() == Some(super::conversion::NO_SEQUENCE_SELECTED_MSG)
+        {
+            self.error_msg = None;
+        }
         self.analysis_epoch = self.analysis_epoch.wrapping_add(1);
         let epoch = self.analysis_epoch;
         let Some(loaded) = self.loaded.as_ref() else {

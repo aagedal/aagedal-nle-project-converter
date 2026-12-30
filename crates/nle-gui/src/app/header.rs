@@ -405,6 +405,17 @@ impl ConverterApp {
                 insp.source_format.display_name().to_string()
             };
 
+            // Explain why the primary action is greyed out instead of leaving a dead button.
+            let convert_disabled_reason = if self.busy || direct_downgrade {
+                None
+            } else if self.selected_seq_ids.is_empty() {
+                Some("Select at least one sequence in the sidebar")
+            } else if self.analyzing_effects {
+                Some("Analyzing effects for the selected sequences…")
+            } else {
+                None
+            };
+
             (
                 h_flex()
                     .flex_1()
@@ -461,6 +472,7 @@ impl ConverterApp {
                                         && (self.analyzing_effects
                                             || self.selected_seq_ids.is_empty())),
                             )
+                            .when_some(convert_disabled_reason, |btn, reason| btn.tooltip(reason))
                             .when(show_hints, |btn| {
                                 btn.when_some(
                                     shortcut_hint_badge(CONVERT_KEYSTROKE, true),

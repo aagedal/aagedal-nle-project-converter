@@ -7,6 +7,9 @@ use nle_core::{ConversionOptions, NleFormat};
 use nle_effects::{EffectMappingPreset, MappingAction, UserEffectDecisions};
 use std::path::{Path, PathBuf};
 
+/// Shown when Convert is triggered with no sequence ticked; cleared once one is selected.
+pub(super) const NO_SEQUENCE_SELECTED_MSG: &str = "Select at least one sequence to convert.";
+
 impl ConverterApp {
     pub(super) fn on_convert(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
@@ -27,7 +30,7 @@ impl ConverterApp {
             return;
         };
         if self.selected_seq_ids.is_empty() {
-            self.error_msg = Some("Select at least one sequence to convert.".into());
+            self.error_msg = Some(NO_SEQUENCE_SELECTED_MSG.into());
             cx.notify();
             return;
         }

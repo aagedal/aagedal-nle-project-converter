@@ -914,10 +914,14 @@ impl ConverterApp {
                     return;
                 }
                 this.remember_directory(&picked, cx);
-                let _ = this.merge_inferred_relink_rules(vec![rule], window, cx);
+                let added = this.merge_inferred_relink_rules(vec![rule], window, cx);
                 this.media_relink_feedback = Some((
                     PillTone::Green,
-                    if is_folder_rule {
+                    if added == 0 {
+                        format!(
+                            "Located {kind_label} \"{media_name}\" — already covered by an existing relink rule."
+                        )
+                    } else if is_folder_rule {
                         format!(
                             "Located {kind_label} \"{media_name}\" — added {kind_label} folder prefix rule for sibling files."
                         )

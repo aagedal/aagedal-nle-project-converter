@@ -176,6 +176,48 @@ fn cli_convert_refuses_in_place_clobber_without_flag() {
 }
 
 #[test]
+fn cli_convert_refuses_existing_output_without_overwrite() {
+    let dir = std::env::temp_dir().join(format!(
+        "aagedal_cli_overwrite_guard_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let prproj = dir.join("demo.prproj");
+    nle_premiere::write_sample_prproj(&prproj).expect("write demo");
+    let existing = dir.join("existing.drp");
+    std::fs::write(&existing, b"earlier output").unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_nle-convert");
+    let run = |extra: &[&str]| {
+        std::process::Command::new(bin)
+            .args(["convert", prproj.to_str().unwrap(), "-o", existing.to_str().unwrap()])
+            .args(extra)
+            .output()
+            .expect("run nle-convert")
+    };
+
+    let out = run(&[]);
+    assert!(!out.status.success(), "convert must refuse an existing output");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Refusing to overwrite existing output") && stderr.contains("--overwrite"),
+        "unexpected stderr: {stderr}"
+    );
+    assert_eq!(std::fs::read(&existing).unwrap(), b"earlier output");
+
+    let out = run(&["--overwrite"]);
+    assert!(
+        out.status.success(),
+        "convert --overwrite failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_ne!(std::fs::read(&existing).unwrap(), b"earlier output");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn cli_downgrade_prproj_production_and_convert_premiere_version() {
     let dir = std::env::temp_dir().join(format!(
         "aagedal_cli_premiere_downgrade_{}",

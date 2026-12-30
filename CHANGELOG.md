@@ -13,6 +13,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Preserves `shotcut:video`/`shotcut:audio` playlists with names and locks, track hide/mute, video-track clip audio ↔ linked companion audio tracks, `lumaMix` transition tractors ↔ centered dissolves/wipes with audio crossfades, `timewarp` constant speed/reverse, Freeze Frame, Fade In/Out Video & Audio, Gain/Volume, Balance, Opacity, Size/Position/Rotate (`affine`), Crop, Flip, `dynamictext`/`qtext` titles, color clips, bin media, and `shotcut:markers`.
   - Added `NleFormat::Shotcut` with integration across `nle-pipeline`, `nle-cli`, `nle-mcp`, `nle-draft`, `nle-gui` and the macOS `.app` document types. `.mlt` and `.xml` inputs are sniffed to route Shotcut vs. Kdenlive MLT documents.
 
+### Changed
+- **`convert` no longer silently replaces an existing output**: `nle-convert convert` now refuses when `-o/--output` already exists unless `--overwrite` is passed (matching `downgrade`), and the MCP `convert_project` tool gains the same `overwrite` argument (default `false`). Scripts that re-run conversions into the same path need to add `--overwrite`.
+- **Clearer CLI errors**: errors print as `error: …` instead of a Debug-quoted `Error: "…"`, unreadable or missing inputs name the offending path, and `convert`'s `<INPUT>` / `--output` arguments now have help text.
+- **GUI**: the disabled Convert button explains why via a tooltip (no sequence selected / effects still analyzing), the "Select at least one sequence" error clears once a sequence is ticked, and Locate no longer claims to add a relink rule when an existing rule already covers the file.
+
+### Fixed
+- **Shotcut/Kdenlive reader overflow on hostile time values**: MLT `in`/`out`/`length` values are clamped to ±2⁴⁰ frames and the Shotcut playlist cursor is bounded, so extreme values no longer panic (debug) or wrap clip positions (release).
+
 ## [0.9.5] - 2026-12-10
 
 ### Added

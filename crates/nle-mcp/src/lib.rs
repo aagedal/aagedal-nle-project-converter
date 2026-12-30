@@ -927,6 +927,7 @@ pub fn list_tools() -> Vec<Value> {
                 "properties": {
                     "input_path": { "type": "string" },
                     "output_path": { "type": "string" },
+                    "overwrite": { "type": "boolean", "default": false, "description": "Allow replacing an existing file at output_path (never overwrites input_path in place)." },
                     "sequences": { "type": "array", "items": { "type": "string" } },
                     "project_name": { "type": "string" },
                     "relink": {
@@ -1525,6 +1526,12 @@ fn tool_convert_project(args: &Value, config: &McpServerConfig) -> Result<Value,
         return Err(format!(
             "Refusing to overwrite input project '{}' in place; specify a different 'output_path'",
             input_path.display()
+        ));
+    }
+    if !bool_arg(args, "overwrite", false)? && output_path.exists() {
+        return Err(format!(
+            "Refusing to overwrite existing output '{}'; set overwrite=true to replace it or choose a different 'output_path'",
+            output_path.display()
         ));
     }
     let out_ext = output_path

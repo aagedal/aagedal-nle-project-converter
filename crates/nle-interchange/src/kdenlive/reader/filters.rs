@@ -12,7 +12,7 @@ use roxmltree::Node;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-pub(super) fn parse_filters_on_node(node: Node<'_, '_>) -> Vec<RawMltFilter> {
+pub(crate) fn parse_filters_on_node(node: Node<'_, '_>) -> Vec<RawMltFilter> {
     let mut out = Vec::new();
     for fnode in node
         .children()
@@ -44,7 +44,7 @@ pub(super) fn parse_filters_on_node(node: Node<'_, '_>) -> Vec<RawMltFilter> {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn apply_clip_filters(
+pub(crate) fn apply_clip_filters(
     clip: &mut Clip,
     filters: &[RawMltFilter],
     entry_in_frame: i64,
@@ -497,13 +497,13 @@ pub(super) fn apply_clip_filters(
     }
 }
 
-pub(super) fn parse_first_mlt_scalar(raw: &str, entry_in_sec: f64, seq_fps: Rational) -> Option<f64> {
+pub(crate) fn parse_first_mlt_scalar(raw: &str, entry_in_sec: f64, seq_fps: Rational) -> Option<f64> {
     parse_mlt_scalar_keyframes(raw, entry_in_sec, seq_fps)
         .first()
         .map(|k| k.value)
 }
 
-pub(super) fn is_kdenlive_structured_color_filter(
+pub(crate) fn is_kdenlive_structured_color_filter(
     svc: &str,
     kid: &str,
     props: &BTreeMap<String, String>,
@@ -554,7 +554,7 @@ pub(super) fn is_kdenlive_structured_color_filter(
     }
 }
 
-pub(super) fn apply_kdenlive_color_filter(
+pub(crate) fn apply_kdenlive_color_filter(
     grade: &mut LumetriData,
     f: &RawMltFilter,
     svc: &str,
@@ -764,7 +764,7 @@ pub(super) fn apply_kdenlive_color_filter(
     }
 }
 
-pub(super) fn apply_qtcrop_rect(
+pub(crate) fn apply_qtcrop_rect(
     clip: &mut Clip,
     rect_raw: &str,
     entry_in_sec: f64,
@@ -833,7 +833,7 @@ pub(super) fn apply_qtcrop_rect(
     }
 }
 
-pub(super) fn apply_qtblend_transform(
+pub(crate) fn apply_qtblend_transform(
     clip: &mut Clip,
     f: &RawMltFilter,
     entry_in_sec: f64,
@@ -1013,7 +1013,7 @@ pub(super) fn apply_qtblend_transform(
     }
 }
 
-pub(super) fn map_qtblend_compositing(code: i64) -> Option<BlendMode> {
+pub(crate) fn map_qtblend_compositing(code: i64) -> Option<BlendMode> {
     // MLT qtblend `compositing` maps directly to Qt QPainter::CompositionMode
     match code {
         0 => Some(BlendMode::Normal),
@@ -1033,7 +1033,7 @@ pub(super) fn map_qtblend_compositing(code: i64) -> Option<BlendMode> {
     }
 }
 
-pub(super) fn parse_mlt_keyframe_segments<'a>(
+pub(crate) fn parse_mlt_keyframe_segments<'a>(
     raw: &'a str,
     entry_in_sec: f64,
     fps: Rational,
@@ -1096,7 +1096,7 @@ pub(super) fn parse_mlt_keyframe_segments<'a>(
     out
 }
 
-pub(super) fn parse_mlt_scalar_keyframes(
+pub(crate) fn parse_mlt_scalar_keyframes(
     raw: &str,
     entry_in_sec: f64,
     fps: Rational,
@@ -1111,7 +1111,7 @@ pub(super) fn parse_mlt_scalar_keyframes(
     out
 }
 
-pub(super) fn parse_mlt_time_map(raw: &str, fps: Rational) -> Vec<SpeedKeyframe> {
+pub(crate) fn parse_mlt_time_map(raw: &str, fps: Rational) -> Vec<SpeedKeyframe> {
     let mut knots = Vec::new();
     for seg in raw.split(';').map(str::trim).filter(|s| !s.is_empty()) {
         let Some(eq_idx) = seg.find('=') else {
@@ -1129,7 +1129,7 @@ pub(super) fn parse_mlt_time_map(raw: &str, fps: Rational) -> Vec<SpeedKeyframe>
     knots
 }
 
-pub(super) fn classify_kdenlive_effect(match_name: &str, track_kind: TrackKind) -> (String, EffectCategory) {
+pub(crate) fn classify_kdenlive_effect(match_name: &str, track_kind: TrackKind) -> (String, EffectCategory) {
     let lower = match_name.to_ascii_lowercase();
     let (friendly, cat) = match lower.as_str() {
         "avfilter.gblur" | "frei0r.iirblur" | "frei0r.squareblur" | "box_blur" => {
@@ -1184,7 +1184,7 @@ pub(super) fn classify_kdenlive_effect(match_name: &str, track_kind: TrackKind) 
     (friendly.to_string(), cat)
 }
 
-pub(super) fn map_mlt_transition(
+pub(crate) fn map_mlt_transition(
     mlt_service: &str,
     kdenlive_id: &str,
     resource: &str,
@@ -1230,7 +1230,7 @@ pub(super) fn map_mlt_transition(
 
 /// Parse an MLT `color` producer `resource` string (e.g. `0xRRGGBBAA`, `#RRGGBB`, `#AARRGGBB`,
 /// or a named CSS color) into `SolidColorData`.
-pub(super) fn parse_mlt_color_resource(raw: &str) -> SolidColorData {
+pub(crate) fn parse_mlt_color_resource(raw: &str) -> SolidColorData {
     let s = raw.trim();
     if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
         if hex.is_ascii()

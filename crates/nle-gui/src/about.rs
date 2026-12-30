@@ -203,7 +203,7 @@ impl Render for AboutWindow {
                                             .text_color(theme::muted())
                                             .text_center()
                                             .child(
-                                                "Direct native project conversion between Adobe Premiere Pro, DaVinci Resolve, Final Cut Pro, Avid Media Composer, CapCut, Kdenlive, FilmCraft, OpenShot, OpenTimelineIO, FCP7 XML, CMX 3600 EDL, and AAF — 100% local, zero cloud dependencies.",
+                                                "Direct native project conversion between Adobe Premiere Pro, DaVinci Resolve, Final Cut Pro, Avid Media Composer, CapCut, Kdenlive, FilmCraft, OpenShot, Shotcut, OpenTimelineIO, FCP7 XML, CMX 3600 EDL, and AAF — 100% local, zero cloud dependencies.",
                                             ),
                                     ),
                             )
@@ -253,6 +253,10 @@ impl Render for AboutWindow {
                                             ))
                                             .child(theme::pill(
                                                 "OpenShot (.osp)",
+                                                PillTone::Neutral,
+                                            ))
+                                            .child(theme::pill(
+                                                "Shotcut (.mlt)",
                                                 PillTone::Neutral,
                                             ))
                                             .child(theme::pill(

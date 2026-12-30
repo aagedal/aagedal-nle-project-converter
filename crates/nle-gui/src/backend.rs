@@ -25,6 +25,7 @@ pub const SUPPORTED_TARGETS: &[(NleFormat, &str)] = &[
     (NleFormat::Kdenlive, "Kdenlive (.kdenlive)"),
     (NleFormat::FilmCraft, "FilmCraft (.fcproj)"),
     (NleFormat::OpenShot, "OpenShot (.osp)"),
+    (NleFormat::Shotcut, "Shotcut (.mlt)"),
     (NleFormat::OpenTimelineIo, "OpenTimelineIO (.otio)"),
     (NleFormat::Fcp7Xml, "FCP7 XML (.xml — Premiere / Resolve)"),
     (NleFormat::Edl, "CMX 3600 EDL (.edl)"),

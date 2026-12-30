@@ -3,17 +3,17 @@ use roxmltree::Node;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone)]
-pub(super) struct MltProfile {
-    pub(super) width: u32,
-    pub(super) height: u32,
-    pub(super) frame_rate: Rational,
-    pub(super) interlaced: bool,
-    pub(super) pixel_aspect_ratio: Option<f64>,
-    pub(super) color_space: Option<String>,
-    pub(super) description: String,
+pub(crate) struct MltProfile {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) frame_rate: Rational,
+    pub(crate) interlaced: bool,
+    pub(crate) pixel_aspect_ratio: Option<f64>,
+    pub(crate) color_space: Option<String>,
+    pub(crate) description: String,
 }
 
-pub(super) fn parse_profile(root: Node<'_, '_>) -> MltProfile {
+pub(crate) fn parse_profile(root: Node<'_, '_>) -> MltProfile {
     let mut profile = MltProfile {
         width: 1920,
         height: 1080,
@@ -83,7 +83,7 @@ pub(super) fn parse_profile(root: Node<'_, '_>) -> MltProfile {
     profile
 }
 
-pub(super) fn map_mlt_colorspace(raw: &str) -> Option<String> {
+pub(crate) fn map_mlt_colorspace(raw: &str) -> Option<String> {
     match raw.trim() {
         "709" => Some("Rec. 709".to_string()),
         "601" => Some("Rec. 601".to_string()),
@@ -93,7 +93,7 @@ pub(super) fn map_mlt_colorspace(raw: &str) -> Option<String> {
     }
 }
 
-pub(super) fn parse_f64_locale(s: &str) -> Option<f64> {
+pub(crate) fn parse_f64_locale(s: &str) -> Option<f64> {
     let trimmed = s.trim();
     if trimmed.is_empty() {
         return None;
@@ -167,7 +167,7 @@ pub(crate) fn parse_mlt_time_to_frames(raw: &str, fps: Rational) -> Option<i64> 
 }
 
 
-pub(super) fn collect_props(node: Node<'_, '_>) -> BTreeMap<String, String> {
+pub(crate) fn collect_props(node: Node<'_, '_>) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     for child in node
         .children()
@@ -180,7 +180,7 @@ pub(super) fn collect_props(node: Node<'_, '_>) -> BTreeMap<String, String> {
     map
 }
 
-pub(super) fn get_prop(node: Node<'_, '_>, prop_name: &str) -> Option<String> {
+pub(crate) fn get_prop(node: Node<'_, '_>, prop_name: &str) -> Option<String> {
     node.children()
         .find(|n| {
             n.is_element()
@@ -190,7 +190,7 @@ pub(super) fn get_prop(node: Node<'_, '_>, prop_name: &str) -> Option<String> {
         .map(|n| n.text().unwrap_or("").to_string())
 }
 
-pub(super) fn has_prop_prefix(node: Node<'_, '_>, prefix: &str) -> bool {
+pub(crate) fn has_prop_prefix(node: Node<'_, '_>, prefix: &str) -> bool {
     node.children().any(|n| {
         n.is_element()
             && n.has_tag_name("property")

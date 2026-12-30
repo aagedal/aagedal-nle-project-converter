@@ -706,6 +706,7 @@ pub fn nleproject_json_schema() -> Value {
                     "kdenlive",
                     "film_craft",
                     "open_shot",
+                    "shotcut",
                     "fcp7_xml",
                     "open_timeline_io",
                     "edl",

@@ -2941,6 +2941,11 @@ pub fn known_items_for_nle(
                 ("Constant Gain", "constant_gain", true),
                 ("Exponential Fade", "exponential_fade", true),
             ],
+            NleFormat::Shotcut => &[
+                ("Dissolve", "luma", false),
+                ("Wipe", "luma", false),
+                ("Audio Crossfade", "mix", true),
+            ],
             NleFormat::OpenShot => &[
                 ("Fade (Cross Dissolve)", "fade", false),
                 ("Wipe", "wipe", false),

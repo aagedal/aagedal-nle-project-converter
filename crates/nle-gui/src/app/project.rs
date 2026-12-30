@@ -867,6 +867,7 @@ impl ConverterApp {
                             "kdenlive",
                             "fcproj",
                             "osp",
+                            "mlt",
                             "otio",
                             "otiod",
                             "otioz",
@@ -888,6 +889,7 @@ impl ConverterApp {
                     .add_filter("Kdenlive Project", &["kdenlive"])
                     .add_filter("FilmCraft Project", &["fcproj"])
                     .add_filter("OpenShot Project", &["osp"])
+                    .add_filter("Shotcut Project", &["mlt"])
                     .add_filter("CapCut Draft (draft_info.json)", &["json"])
                     .add_filter("OpenTimelineIO", &["otio", "otiod", "otioz"])
                     .add_filter("FCP7 XML (XMEML)", &["xml"])

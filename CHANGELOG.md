@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Shotcut (`.mlt`) Project Format Read & Write Support**:
+  - Added a pure-Rust Shotcut MLT XML reader and writer in `crates/nle-interchange/src/shotcut/`, reusing the Kdenlive MLT producer, filter and profile parsers (the per-entry clip builder is now shared as `build_entry_clip`).
+  - Preserves `shotcut:video`/`shotcut:audio` playlists with names and locks, track hide/mute, video-track clip audio ↔ linked companion audio tracks, `lumaMix` transition tractors ↔ centered dissolves/wipes with audio crossfades, `timewarp` constant speed/reverse, Freeze Frame, Fade In/Out Video & Audio, Gain/Volume, Balance, Opacity, Size/Position/Rotate (`affine`), Crop, Flip, `dynamictext`/`qtext` titles, color clips, bin media, and `shotcut:markers`.
+  - Added `NleFormat::Shotcut` with integration across `nle-pipeline`, `nle-cli`, `nle-mcp`, `nle-draft`, `nle-gui` and the macOS `.app` document types. `.mlt` and `.xml` inputs are sniffed to route Shotcut vs. Kdenlive MLT documents.
+
 ## [0.9.5] - 2026-12-10
 
 ### Added

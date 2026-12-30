@@ -7,7 +7,7 @@ use roxmltree::Document;
 use serde_json::Value;
 use std::collections::HashMap;
 
-pub(super) fn shift_scalar_keyframes_left(kfs: &mut Vec<ScalarKeyframe>, delta_sec: f64) {
+pub(crate) fn shift_scalar_keyframes_left(kfs: &mut Vec<ScalarKeyframe>, delta_sec: f64) {
     if kfs.is_empty() {
         return;
     }
@@ -52,7 +52,7 @@ pub(super) fn shift_scalar_keyframes_left(kfs: &mut Vec<ScalarKeyframe>, delta_s
     *kfs = out;
 }
 
-pub(super) fn shift_point_keyframes_left(kfs: &mut Vec<PointKeyframe>, delta_sec: f64) {
+pub(crate) fn shift_point_keyframes_left(kfs: &mut Vec<PointKeyframe>, delta_sec: f64) {
     if kfs.is_empty() {
         return;
     }
@@ -99,7 +99,7 @@ pub(super) fn shift_point_keyframes_left(kfs: &mut Vec<PointKeyframe>, delta_sec
     *kfs = out;
 }
 
-pub(super) fn shift_speed_keyframes_left(kfs: &mut Vec<SpeedKeyframe>, delta_sec: f64) {
+pub(crate) fn shift_speed_keyframes_left(kfs: &mut Vec<SpeedKeyframe>, delta_sec: f64) {
     if kfs.is_empty() {
         return;
     }
@@ -146,7 +146,7 @@ pub(super) fn shift_speed_keyframes_left(kfs: &mut Vec<SpeedKeyframe>, delta_sec
     *kfs = out;
 }
 
-pub(super) fn shift_mask_keyframes_left(kfs: &mut Vec<nle_core::MaskKeyframe>, delta_sec: f64) {
+pub(crate) fn shift_mask_keyframes_left(kfs: &mut Vec<nle_core::MaskKeyframe>, delta_sec: f64) {
     if kfs.is_empty() {
         return;
     }
@@ -201,7 +201,7 @@ pub(super) fn shift_mask_keyframes_left(kfs: &mut Vec<nle_core::MaskKeyframe>, d
     *kfs = out;
 }
 
-pub(super) fn shift_clip_keyframes_left(clip: &mut Clip, delta_sec: f64, delta_src_frames: i64) {
+pub(crate) fn shift_clip_keyframes_left(clip: &mut Clip, delta_sec: f64, delta_src_frames: i64) {
     if delta_src_frames > 0 {
         clip.markers.retain_mut(|m| {
             if m.frame < delta_src_frames {
@@ -278,7 +278,7 @@ pub(super) fn shift_clip_keyframes_left(clip: &mut Clip, delta_sec: f64, delta_s
     }
 }
 
-pub(super) fn apply_kdenlive_groups(
+pub(crate) fn apply_kdenlive_groups(
     raw_json: &str,
     group_track_to_loc: &HashMap<usize, (TrackKind, usize)>,
     clip_pre_trim_start: &HashMap<String, i64>,
@@ -330,7 +330,7 @@ pub(super) fn apply_kdenlive_groups(
     }
 }
 
-pub(super) fn collect_group_leaves(val: &Value, out: &mut Vec<(usize, i64)>) {
+pub(crate) fn collect_group_leaves(val: &Value, out: &mut Vec<(usize, i64)>) {
     if let Some(children) = val.get("children").and_then(|c| c.as_array()) {
         for ch in children {
             collect_group_leaves(ch, out);
@@ -351,7 +351,7 @@ pub(super) fn collect_group_leaves(val: &Value, out: &mut Vec<(usize, i64)>) {
 
 // ── Markers & Guide Categories ───────────────────────────────────────────────
 
-pub(super) fn default_guide_colors() -> HashMap<i64, String> {
+pub(crate) fn default_guide_colors() -> HashMap<i64, String> {
     let mut m = HashMap::new();
     m.insert(0, "Purple".to_string());
     m.insert(1, "Blue".to_string());
@@ -365,7 +365,7 @@ pub(super) fn default_guide_colors() -> HashMap<i64, String> {
     m
 }
 
-pub(super) fn parse_guide_categories(raw_json: &str, colors: &mut HashMap<i64, String>) {
+pub(crate) fn parse_guide_categories(raw_json: &str, colors: &mut HashMap<i64, String>) {
     let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(raw_json) else {
         return;
     };
@@ -379,7 +379,7 @@ pub(super) fn parse_guide_categories(raw_json: &str, colors: &mut HashMap<i64, S
     }
 }
 
-pub(super) fn hex_to_marker_color_name(hex: &str) -> String {
+pub(crate) fn hex_to_marker_color_name(hex: &str) -> String {
     let h = hex.trim().trim_start_matches('#');
     if h.len() == 6
         && h.is_ascii()
@@ -394,7 +394,7 @@ pub(super) fn hex_to_marker_color_name(hex: &str) -> String {
     "Blue".to_string()
 }
 
-pub(super) fn rgb_to_marker_color_name(r: u8, g: u8, b: u8) -> &'static str {
+pub(crate) fn rgb_to_marker_color_name(r: u8, g: u8, b: u8) -> &'static str {
     let (rf, gf, bf) = (r as f64, g as f64, b as f64);
     let palette: &[(&str, f64, f64, f64)] = &[
         ("Purple", 155.0, 89.0, 182.0),
@@ -417,7 +417,7 @@ pub(super) fn rgb_to_marker_color_name(r: u8, g: u8, b: u8) -> &'static str {
         .unwrap_or("Blue")
 }
 
-pub(super) fn parse_markers_json(
+pub(crate) fn parse_markers_json(
     raw_json: &str,
     guide_colors: &HashMap<i64, String>,
     scope: MarkerScope,
@@ -465,7 +465,7 @@ pub(super) fn parse_markers_json(
 
 // ── Kdenlive Title XML (`<kdenlivetitle>`) ───────────────────────────────────
 
-pub(super) fn parse_kdenlive_title_xml(xmldata: &str) -> Option<TitleData> {
+pub(crate) fn parse_kdenlive_title_xml(xmldata: &str) -> Option<TitleData> {
     let cleaned = nle_core::strip_safe_xml_doctype(xmldata.trim()).ok()?;
     let doc = Document::parse_with_options(&cleaned, crate::SAFE_XML_OPTIONS).ok()?;
     let root = doc.root_element();
@@ -601,7 +601,7 @@ pub(super) fn parse_kdenlive_title_xml(xmldata: &str) -> Option<TitleData> {
     })
 }
 
-pub(super) fn parse_rgba_csv(s: &str) -> Option<[u8; 4]> {
+pub(crate) fn parse_rgba_csv(s: &str) -> Option<[u8; 4]> {
     let parts: Vec<u8> = s
         .split(',')
         .filter_map(|p| p.trim().parse::<u8>().ok())

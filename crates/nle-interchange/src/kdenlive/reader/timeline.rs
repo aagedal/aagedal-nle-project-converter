@@ -16,7 +16,7 @@ use roxmltree::Node;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
-pub(super) fn identify_sequence_tractors(
+pub(crate) fn identify_sequence_tractors(
     tractors: &HashMap<String, Node<'_, '_>>,
     tractor_order: &[String],
     producers: &HashMap<String, ProducerInfo>,
@@ -101,7 +101,7 @@ pub(super) fn identify_sequence_tractors(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn parse_sequence_tractor(
+pub(crate) fn parse_sequence_tractor(
     seq_node: Node<'_, '_>,
     seq_id: &str,
     seq_name: &str,
@@ -426,7 +426,7 @@ pub(super) fn parse_sequence_tractor(
     seq
 }
 
-pub(super) fn is_audio_track_tractor(track_tractor: Node<'_, '_>) -> bool {
+pub(crate) fn is_audio_track_tractor(track_tractor: Node<'_, '_>) -> bool {
     if get_prop(track_tractor, "kdenlive:audio_track").as_deref() == Some("1") {
         return true;
     }
@@ -446,7 +446,7 @@ pub(super) fn is_audio_track_tractor(track_tractor: Node<'_, '_>) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn parse_track_tractor(
+pub(crate) fn parse_track_tractor(
     track_tractor: Node<'_, '_>,
     kind: TrackKind,
     seq_hide: &str,
@@ -711,7 +711,7 @@ pub(super) fn parse_track_tractor(
     }
 }
 
-pub(super) fn infer_track_audio_channels(
+pub(crate) fn infer_track_audio_channels(
     clips: &[Clip],
     producers: &HashMap<String, ProducerInfo>,
     doc_audio_channels: u32,
@@ -741,7 +741,7 @@ pub(super) fn infer_track_audio_channels(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn parse_playlist_clips(
+pub(crate) fn parse_playlist_clips(
     pl_node: Node<'_, '_>,
     kind: TrackKind,
     profile: &MltProfile,
@@ -757,7 +757,6 @@ pub(super) fn parse_playlist_clips(
     next_clip_uid: &mut usize,
 ) -> Vec<Clip> {
     let seq_fps = profile.frame_rate;
-    let seq_fps_f = seq_fps.as_f64().max(1.0);
     let mut clips = Vec::new();
     let mut cursor_frame = 0i64;
 
@@ -795,276 +794,27 @@ pub(super) fn parse_playlist_clips(
                 let end_frame = start_frame.saturating_add(dur_f);
                 cursor_frame = end_frame;
 
-                let entry_props = collect_props(child);
-                let mut enabled = entry_props
-                    .get("kdenlive:disabled")
-                    .map(|v| v != "1" && !v.eq_ignore_ascii_case("true"))
-                    .unwrap_or(true);
-                if enabled
-                    && let Some(pinfo) = pinfo_opt
-                {
-                    // Kdenlive native disabled clip detection (`meltBuilder.cpp:755-763`):
-                    // video clip disabled when `set.test_image=1` or `video_index=-1`;
-                    // audio clip disabled when `set.test_audio=1` or `audio_index=-1`.
-                    let is_avformat = pinfo.mlt_service.to_ascii_lowercase().contains("avformat");
-                    match kind {
-                        TrackKind::Video => {
-                            if pinfo.set_test_image
-                                || (is_avformat && pinfo.video_index == Some(-1))
-                            {
-                                enabled = false;
-                            }
-                        }
-                        TrackKind::Audio => {
-                            if pinfo.set_test_audio
-                                || (is_avformat && pinfo.audio_index == Some(-1))
-                            {
-                                enabled = false;
-                            }
-                        }
-                    }
-                }
-
-                let clip_id = format!("kdenlive-clip-{}", *next_clip_uid);
-                *next_clip_uid += 1;
-
-                // Check nested sequence tractor reference
-                if seq_tractor_id_set.contains(prod_id) {
-                    let target_seq_id = seq_id_by_tractor
-                        .get(prod_id)
-                        .cloned()
-                        .unwrap_or_else(|| prod_id.to_string());
-                    let target_seq_name = seq_name_by_tractor
-                        .get(prod_id)
-                        .cloned()
-                        .unwrap_or_else(|| prod_id.to_string());
-                    let mut clip = Clip {
-                        id: clip_id,
-                        name: target_seq_name,
-                        media_id: target_seq_id,
-                        media_path: String::new(),
-                        media_kind: if kind == TrackKind::Audio {
-                            MediaKind::Audio
-                        } else {
-                            MediaKind::Video
-                        },
-                        source_kind: ClipSourceKind::NestedSequence,
-                        start_frame,
-                        end_frame,
-                        source_in_frame: in_f,
-                        source_out_frame: out_f.saturating_add(1),
-                        source_fps: seq_fps,
-                        source_width: profile.width,
-                        source_height: profile.height,
-                        enabled,
-                        audio_channel: if kind == TrackKind::Audio { 1 } else { 0 },
-                        ..Default::default()
-                    };
-                    let entry_filters = parse_filters_on_node(child);
-                    apply_clip_filters(
-                        &mut clip,
-                        &entry_filters,
-                        in_f,
-                        dur_f,
-                        seq_fps,
-                        profile.width,
-                        profile.height,
-                        kind,
-                    );
-                    clips.push(clip);
-                    continue;
-                }
-
-                let Some(pinfo) = pinfo_opt else {
-                    continue;
-                };
-                if pinfo.is_black_track {
-                    continue;
-                }
-
-                // Determine source_kind, media_id, media_path, title_data, solid_color
-                let (source_kind, media_id, media_path, title_data, solid_color) =
-                    if pinfo.is_title() {
-                        (
-                            ClipSourceKind::Title,
-                            String::new(),
-                            String::new(),
-                            pinfo.title_data.clone(),
-                            None,
-                        )
-                    } else if pinfo.is_color_clip() {
-                        (
-                            ClipSourceKind::SolidColor,
-                            String::new(),
-                            String::new(),
-                            None,
-                            Some(pinfo.solid_color.unwrap_or_default()),
-                        )
-                    } else if pinfo.is_real_media() {
-                        let aid = register_media_asset(
-                            pinfo,
-                            profile.frame_rate,
-                            media_assets,
-                            asset_id_by_kdenlive_id,
-                            asset_id_by_path,
-                        );
-                        (
-                            ClipSourceKind::Media,
-                            aid,
-                            pinfo.resolved_path.clone(),
-                            None,
-                            None,
-                        )
-                    } else {
-                        continue;
-                    };
-
-                let source_fps = pinfo.frame_rate;
-                let src_fps_f = source_fps.as_f64().max(1.0);
-                let fps_ratio = src_fps_f / seq_fps_f;
-
-                let mut source_in_frame = ((in_f as f64) * fps_ratio).round() as i64;
-                let mut source_out_frame =
-                    ((out_f.saturating_add(1) as f64) * fps_ratio).round() as i64;
-                let mut speed_percent = 100.0_f64;
-                let mut reversed = false;
-                let mut speed_keyframes: Vec<SpeedKeyframe> = Vec::new();
-                let mut retime_interpolation = RetimeInterpolation::Default;
-                let mut maintain_audio_pitch = pinfo.warp_pitch;
-
-                // Constant speed (`timewarp`)
-                if let Some(spd) = pinfo.warp_speed {
-                    speed_percent = spd.abs() * 100.0;
-                    reversed = spd < 0.0;
-                    let abs_spd = spd.abs();
-                    if abs_spd > 1e-6 {
-                        if spd > 0.0 {
-                            source_in_frame = ((in_f as f64) * abs_spd * fps_ratio).round() as i64;
-                            source_out_frame = ((out_f.saturating_add(1) as f64)
-                                * abs_spd
-                                * fps_ratio)
-                                .round() as i64;
-                        } else {
-                            // Reverse timewarp: map from end of source media if length known
-                            let total_src = ((pinfo.length_frames as f64) * abs_spd * fps_ratio)
-                                .round() as i64;
-                            let span = ((dur_f as f64) * abs_spd * fps_ratio).round() as i64;
-                            let offset_from_end =
-                                ((in_f as f64) * abs_spd * fps_ratio).round() as i64;
-                            source_out_frame = total_src.saturating_sub(offset_from_end).max(span);
-                            source_in_frame = source_out_frame.saturating_sub(span).max(0);
-                        }
-                    } else {
-                        // Freeze frame (speed == 0)
-                        source_out_frame = source_in_frame;
-                    }
-                }
-
-                // Variable speed ramp (`<link>` `timeremap`)
-                if let Some(tr_link) = &pinfo.timeremap {
-                    let knots = parse_mlt_time_map(&tr_link.time_map_raw, seq_fps);
-                    let in_sec = in_f as f64 / seq_fps_f;
-                    let dur_sec = dur_f as f64 / seq_fps_f;
-                    if let Some(sliced) = slice_speed_curve(&knots, in_sec, dur_sec) {
-                        speed_percent = sliced.speed_percent;
-                        reversed = sliced.reversed;
-                        speed_keyframes = sliced.speed_keyframes;
-                        source_in_frame = (sliced.source_min_sec * src_fps_f).round() as i64;
-                        source_out_frame = (sliced.source_max_sec * src_fps_f).round() as i64;
-                    }
-                    retime_interpolation = tr_link.image_mode;
-                    if tr_link.pitch.is_some() {
-                        maintain_audio_pitch = tr_link.pitch;
-                    }
-                }
-
-                // Attach bin clip markers that fall inside this clip's source range
-                let mut clip_markers = Vec::new();
-                if let Some(kid) = entry_props
-                    .get("kdenlive:id")
-                    .or(pinfo.kdenlive_id.as_ref())
-                    && let Some(bms) = bin_markers_by_kdenlive_id.get(kid)
-                {
-                    let src_lo = source_in_frame.min(source_out_frame);
-                    let src_hi = source_in_frame.max(source_out_frame);
-                    for bm in bms {
-                        if bm.frame >= src_lo && bm.frame <= src_hi {
-                            let mut m = bm.clone();
-                            m.frame = bm.frame.saturating_sub(src_lo);
-                            clip_markers.push(m);
-                        }
-                    }
-                }
-
-                let media_kind = if kind == TrackKind::Audio {
-                    MediaKind::Audio
-                } else {
-                    pinfo.media_kind()
-                };
-
-                let label_name = pinfo.tag_color.clone().or_else(|| {
-                    entry_props
-                        .get("kdenlive:id")
-                        .or(pinfo.kdenlive_id.as_ref())
-                        .and_then(|kid| bin_tags_by_kdenlive_id.get(kid).cloned())
-                });
-
-                let mut clip = Clip {
-                    id: clip_id,
-                    name: pinfo.display_name(),
-                    media_id,
-                    media_path,
-                    media_kind,
-                    source_kind,
-                    start_frame,
-                    end_frame,
-                    source_in_frame,
-                    source_out_frame,
-                    source_fps,
-                    source_width: if pinfo.width > 0 {
-                        pinfo.width
-                    } else {
-                        profile.width
-                    },
-                    source_height: if pinfo.height > 0 {
-                        pinfo.height
-                    } else {
-                        profile.height
-                    },
-                    speed_percent,
-                    reversed,
-                    speed_keyframes,
-                    retime_interpolation,
-                    maintain_audio_pitch,
-                    enabled,
-                    audio_channel: if kind == TrackKind::Audio {
-                        pinfo.selected_audio_channel.max(1)
-                    } else {
-                        0
-                    },
-                    audio_source_channels: Vec::new(),
-                    label_name,
-                    markers: clip_markers,
-                    title_data,
-                    solid_color,
-                    ..Default::default()
-                };
-
-                // Apply producer-level and entry-level filters
-                let mut all_filters = pinfo.filters.clone();
-                all_filters.extend(parse_filters_on_node(child));
-                apply_clip_filters(
-                    &mut clip,
-                    &all_filters,
+                if let Some(clip) = build_entry_clip(
+                    child,
+                    prod_id,
                     in_f,
-                    dur_f,
-                    seq_fps,
-                    profile.width,
-                    profile.height,
+                    out_f,
+                    start_frame,
                     kind,
-                );
-
-                clips.push(clip);
+                    profile,
+                    producers,
+                    seq_tractor_id_set,
+                    seq_id_by_tractor,
+                    seq_name_by_tractor,
+                    bin_markers_by_kdenlive_id,
+                    bin_tags_by_kdenlive_id,
+                    media_assets,
+                    asset_id_by_kdenlive_id,
+                    asset_id_by_path,
+                    next_clip_uid,
+                ) {
+                    clips.push(clip);
+                }
             }
             _ => {}
         }
@@ -1073,3 +823,302 @@ pub(super) fn parse_playlist_clips(
     clips
 }
 
+
+
+/// Build one canonical [`Clip`] from an MLT playlist `<entry>` (or a `<track>` node carrying
+/// `producer`/`in`/`out`) placed at `start_frame` on the sequence timeline. `in_f`/`out_f` are
+/// inclusive producer frames in the profile frame rate. Returns `None` for skipped producers
+/// (black track, unknown or non-media producers).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_entry_clip(
+    child: Node<'_, '_>,
+    prod_id: &str,
+    in_f: i64,
+    out_f: i64,
+    start_frame: i64,
+    kind: TrackKind,
+    profile: &MltProfile,
+    producers: &HashMap<String, ProducerInfo>,
+    seq_tractor_id_set: &HashSet<String>,
+    seq_id_by_tractor: &HashMap<String, String>,
+    seq_name_by_tractor: &HashMap<String, String>,
+    bin_markers_by_kdenlive_id: &HashMap<String, Vec<Marker>>,
+    bin_tags_by_kdenlive_id: &HashMap<String, String>,
+    media_assets: &mut Vec<MediaAsset>,
+    asset_id_by_kdenlive_id: &mut HashMap<String, String>,
+    asset_id_by_path: &mut HashMap<String, String>,
+    next_clip_uid: &mut usize,
+) -> Option<Clip> {
+    let seq_fps = profile.frame_rate;
+    let seq_fps_f = seq_fps.as_f64().max(1.0);
+    let pinfo_opt = producers.get(prod_id);
+    let dur_f = out_f.saturating_sub(in_f).saturating_add(1).max(0);
+    let end_frame = start_frame.saturating_add(dur_f);
+    let entry_props = collect_props(child);
+    let mut enabled = entry_props
+        .get("kdenlive:disabled")
+        .map(|v| v != "1" && !v.eq_ignore_ascii_case("true"))
+        .unwrap_or(true);
+    if enabled
+        && let Some(pinfo) = pinfo_opt
+    {
+        // Kdenlive native disabled clip detection (`meltBuilder.cpp:755-763`):
+        // video clip disabled when `set.test_image=1` or `video_index=-1`;
+        // audio clip disabled when `set.test_audio=1` or `audio_index=-1`.
+        let is_avformat = pinfo.mlt_service.to_ascii_lowercase().contains("avformat");
+        match kind {
+            TrackKind::Video => {
+                if pinfo.set_test_image
+                    || (is_avformat && pinfo.video_index == Some(-1))
+                {
+                    enabled = false;
+                }
+            }
+            TrackKind::Audio => {
+                if pinfo.set_test_audio
+                    || (is_avformat && pinfo.audio_index == Some(-1))
+                {
+                    enabled = false;
+                }
+            }
+        }
+    }
+
+    let clip_id = format!("kdenlive-clip-{}", *next_clip_uid);
+    *next_clip_uid += 1;
+
+    // Check nested sequence tractor reference
+    if seq_tractor_id_set.contains(prod_id) {
+        let target_seq_id = seq_id_by_tractor
+            .get(prod_id)
+            .cloned()
+            .unwrap_or_else(|| prod_id.to_string());
+        let target_seq_name = seq_name_by_tractor
+            .get(prod_id)
+            .cloned()
+            .unwrap_or_else(|| prod_id.to_string());
+        let mut clip = Clip {
+            id: clip_id,
+            name: target_seq_name,
+            media_id: target_seq_id,
+            media_path: String::new(),
+            media_kind: if kind == TrackKind::Audio {
+                MediaKind::Audio
+            } else {
+                MediaKind::Video
+            },
+            source_kind: ClipSourceKind::NestedSequence,
+            start_frame,
+            end_frame,
+            source_in_frame: in_f,
+            source_out_frame: out_f.saturating_add(1),
+            source_fps: seq_fps,
+            source_width: profile.width,
+            source_height: profile.height,
+            enabled,
+            audio_channel: if kind == TrackKind::Audio { 1 } else { 0 },
+            ..Default::default()
+        };
+        let entry_filters = parse_filters_on_node(child);
+        apply_clip_filters(
+            &mut clip,
+            &entry_filters,
+            in_f,
+            dur_f,
+            seq_fps,
+            profile.width,
+            profile.height,
+            kind,
+        );
+        return Some(clip);
+    }
+
+    let pinfo = pinfo_opt?;
+    if pinfo.is_black_track {
+        return None;
+    }
+
+    // Determine source_kind, media_id, media_path, title_data, solid_color
+    let (source_kind, media_id, media_path, title_data, solid_color) =
+        if pinfo.is_title() {
+            (
+                ClipSourceKind::Title,
+                String::new(),
+                String::new(),
+                pinfo.title_data.clone(),
+                None,
+            )
+        } else if pinfo.is_color_clip() {
+            (
+                ClipSourceKind::SolidColor,
+                String::new(),
+                String::new(),
+                None,
+                Some(pinfo.solid_color.unwrap_or_default()),
+            )
+        } else if pinfo.is_real_media() {
+            let aid = register_media_asset(
+                pinfo,
+                profile.frame_rate,
+                media_assets,
+                asset_id_by_kdenlive_id,
+                asset_id_by_path,
+            );
+            (
+                ClipSourceKind::Media,
+                aid,
+                pinfo.resolved_path.clone(),
+                None,
+                None,
+            )
+        } else {
+            return None;
+        };
+
+    let source_fps = pinfo.frame_rate;
+    let src_fps_f = source_fps.as_f64().max(1.0);
+    let fps_ratio = src_fps_f / seq_fps_f;
+
+    let mut source_in_frame = ((in_f as f64) * fps_ratio).round() as i64;
+    let mut source_out_frame =
+        ((out_f.saturating_add(1) as f64) * fps_ratio).round() as i64;
+    let mut speed_percent = 100.0_f64;
+    let mut reversed = false;
+    let mut speed_keyframes: Vec<SpeedKeyframe> = Vec::new();
+    let mut retime_interpolation = RetimeInterpolation::Default;
+    let mut maintain_audio_pitch = pinfo.warp_pitch;
+
+    // Constant speed (`timewarp`)
+    if let Some(spd) = pinfo.warp_speed {
+        speed_percent = spd.abs() * 100.0;
+        reversed = spd < 0.0;
+        let abs_spd = spd.abs();
+        if abs_spd > 1e-6 {
+            if spd > 0.0 {
+                source_in_frame = ((in_f as f64) * abs_spd * fps_ratio).round() as i64;
+                source_out_frame = ((out_f.saturating_add(1) as f64)
+                    * abs_spd
+                    * fps_ratio)
+                    .round() as i64;
+            } else {
+                // Reverse timewarp: map from end of source media if length known
+                let total_src = ((pinfo.length_frames as f64) * abs_spd * fps_ratio)
+                    .round() as i64;
+                let span = ((dur_f as f64) * abs_spd * fps_ratio).round() as i64;
+                let offset_from_end =
+                    ((in_f as f64) * abs_spd * fps_ratio).round() as i64;
+                source_out_frame = total_src.saturating_sub(offset_from_end).max(span);
+                source_in_frame = source_out_frame.saturating_sub(span).max(0);
+            }
+        } else {
+            // Freeze frame (speed == 0)
+            source_out_frame = source_in_frame;
+        }
+    }
+
+    // Variable speed ramp (`<link>` `timeremap`)
+    if let Some(tr_link) = &pinfo.timeremap {
+        let knots = parse_mlt_time_map(&tr_link.time_map_raw, seq_fps);
+        let in_sec = in_f as f64 / seq_fps_f;
+        let dur_sec = dur_f as f64 / seq_fps_f;
+        if let Some(sliced) = slice_speed_curve(&knots, in_sec, dur_sec) {
+            speed_percent = sliced.speed_percent;
+            reversed = sliced.reversed;
+            speed_keyframes = sliced.speed_keyframes;
+            source_in_frame = (sliced.source_min_sec * src_fps_f).round() as i64;
+            source_out_frame = (sliced.source_max_sec * src_fps_f).round() as i64;
+        }
+        retime_interpolation = tr_link.image_mode;
+        if tr_link.pitch.is_some() {
+            maintain_audio_pitch = tr_link.pitch;
+        }
+    }
+
+    // Attach bin clip markers that fall inside this clip's source range
+    let mut clip_markers = Vec::new();
+    if let Some(kid) = entry_props
+        .get("kdenlive:id")
+        .or(pinfo.kdenlive_id.as_ref())
+        && let Some(bms) = bin_markers_by_kdenlive_id.get(kid)
+    {
+        let src_lo = source_in_frame.min(source_out_frame);
+        let src_hi = source_in_frame.max(source_out_frame);
+        for bm in bms {
+            if bm.frame >= src_lo && bm.frame <= src_hi {
+                let mut m = bm.clone();
+                m.frame = bm.frame.saturating_sub(src_lo);
+                clip_markers.push(m);
+            }
+        }
+    }
+
+    let media_kind = if kind == TrackKind::Audio {
+        MediaKind::Audio
+    } else {
+        pinfo.media_kind()
+    };
+
+    let label_name = pinfo.tag_color.clone().or_else(|| {
+        entry_props
+            .get("kdenlive:id")
+            .or(pinfo.kdenlive_id.as_ref())
+            .and_then(|kid| bin_tags_by_kdenlive_id.get(kid).cloned())
+    });
+
+    let mut clip = Clip {
+        id: clip_id,
+        name: pinfo.display_name(),
+        media_id,
+        media_path,
+        media_kind,
+        source_kind,
+        start_frame,
+        end_frame,
+        source_in_frame,
+        source_out_frame,
+        source_fps,
+        source_width: if pinfo.width > 0 {
+            pinfo.width
+        } else {
+            profile.width
+        },
+        source_height: if pinfo.height > 0 {
+            pinfo.height
+        } else {
+            profile.height
+        },
+        speed_percent,
+        reversed,
+        speed_keyframes,
+        retime_interpolation,
+        maintain_audio_pitch,
+        enabled,
+        audio_channel: if kind == TrackKind::Audio {
+            pinfo.selected_audio_channel.max(1)
+        } else {
+            0
+        },
+        audio_source_channels: Vec::new(),
+        label_name,
+        markers: clip_markers,
+        title_data,
+        solid_color,
+        ..Default::default()
+    };
+
+    // Apply producer-level and entry-level filters
+    let mut all_filters = pinfo.filters.clone();
+    all_filters.extend(parse_filters_on_node(child));
+    apply_clip_filters(
+        &mut clip,
+        &all_filters,
+        in_f,
+        dur_f,
+        seq_fps,
+        profile.width,
+        profile.height,
+        kind,
+    );
+
+    Some(clip)
+}

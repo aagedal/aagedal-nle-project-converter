@@ -10,6 +10,7 @@ pub mod kdenlive;
 pub mod nleproject;
 pub mod openshot;
 pub mod otio;
+pub mod shotcut;
 
 /// Hardened `roxmltree` parsing options used alongside [`nle_core::strip_safe_xml_doctype`]:
 /// DTD expansion is completely disabled (`allow_dtd: false`) and node count is bounded to
@@ -92,6 +93,10 @@ pub use openshot::{
     LIBOPENSHOT_VERSION, OPENSHOT_QT_VERSION, OpenShotReader, OpenShotWriter, encode_openshot_str,
     parse_openshot_str, read_openshot_file, write_openshot_file,
 };
+pub use shotcut::{
+    ShotcutReader, ShotcutWriter, encode_shotcut_str, is_shotcut_mlt_str, parse_shotcut_str,
+    read_shotcut_file, write_shotcut_file,
+};
 pub use otio::{
     OtioReader, OtioWriter, extract_otioz_media, parse_otio_str, read_otio_file, write_otio_file,
 };
@@ -150,7 +155,7 @@ fn sniff_xml_root_tag(raw: &str) -> Option<&str> {
     None
 }
 
-/// Read an `.xml` interchange file, auto-detecting FCP7 XMEML (`<xmeml>`), Final Cut Pro XML (`<fcpxml>`), or Kdenlive MLT (`<mlt>`).
+/// Read an `.xml` interchange file, auto-detecting FCP7 XMEML (`<xmeml>`), Final Cut Pro XML (`<fcpxml>`), or MLT (`<mlt>`, Shotcut or Kdenlive).
 pub fn read_xml_interchange_file(path: &std::path::Path) -> nle_core::NleResult<nle_core::Project> {
     let raw = read_file_string_bounded(path, ".xml interchange file")?;
     let default_name = path
@@ -164,10 +169,13 @@ pub fn read_xml_interchange_file(path: &std::path::Path) -> nle_core::NleResult<
     let mut project = match root_tag {
         "xmeml" => parse_fcp7_xml_str(&raw, default_name)?,
         "fcpxml" => parse_fcpxml_str(&raw, default_name)?,
+        "mlt" if shotcut::is_shotcut_mlt_str(&raw) => {
+            shotcut::reader::parse_shotcut_str_with_base(&raw, default_name, Some(path))?
+        }
         "mlt" => kdenlive::reader::parse_kdenlive_str_with_base(&raw, default_name, Some(path))?,
         other => {
             return Err(nle_core::NleError::InvalidFormat(format!(
-                "Unsupported XML root element <{other}>. Expected <xmeml> (FCP7 XML), <fcpxml> (Final Cut Pro XML), or <mlt> (Kdenlive)."
+                "Unsupported XML root element <{other}>. Expected <xmeml> (FCP7 XML), <fcpxml> (Final Cut Pro XML), or <mlt> (Shotcut / Kdenlive)."
             )));
         }
     };

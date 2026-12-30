@@ -205,6 +205,14 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
     </dict>
     <dict>
       <key>CFBundleTypeName</key>
+      <string>Shotcut Project</string>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>CFBundleTypeExtensions</key>
+      <array><string>mlt</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key>
       <string>OpenTimelineIO Project</string>
       <key>CFBundleTypeRole</key>
       <string>Viewer</string>

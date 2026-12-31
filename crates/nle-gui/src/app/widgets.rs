@@ -17,7 +17,9 @@ pub(super) struct SidebarPane {
 impl Render for SidebarPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(app) = self.app.upgrade() {
-            app.update(cx, |this, cx| this.render_sidebar(window, cx).into_any_element())
+            app.update(cx, |this, cx| {
+                this.render_sidebar(window, cx).into_any_element()
+            })
         } else {
             div().into_any_element()
         }
@@ -41,8 +43,6 @@ impl Render for MainHeaderPane {
         }
     }
 }
-
-
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct MediaTimelineItem {
@@ -122,7 +122,9 @@ pub(super) fn premiere_version_items(current_version: Option<u32>) -> Vec<Premie
     items
 }
 
-pub(super) fn premiere_production_version_items(current_version: Option<u32>) -> Vec<PremiereVersionItem> {
+pub(super) fn premiere_production_version_items(
+    current_version: Option<u32>,
+) -> Vec<PremiereVersionItem> {
     let mut items = Vec::new();
     if let Some(cur) = current_version
         && nle_pipeline::release_for_project_version(cur).is_none()
@@ -167,7 +169,6 @@ impl SelectItem for EffectActionItem {
         &self.action
     }
 }
-
 
 pub(super) fn target_items() -> Vec<TargetFormatItem> {
     SUPPORTED_TARGETS
@@ -217,4 +218,3 @@ pub(super) fn effect_action_items(fx: &DetectedEffectGroup) -> Vec<EffectActionI
     });
     items
 }
-

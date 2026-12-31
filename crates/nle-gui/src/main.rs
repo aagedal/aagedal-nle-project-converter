@@ -189,140 +189,138 @@ fn main() {
         }
     });
     app.run(move |cx| {
-            gpui_kit::init(cx);
-            assets::install_platform_app_icon();
-            let loaded_settings = AppSettings::load();
-            theme::apply_appearance(loaded_settings.appearance, None, cx);
-            cx.set_global(AppSettingsGlobal(loaded_settings));
+        gpui_kit::init(cx);
+        assets::install_platform_app_icon();
+        let loaded_settings = AppSettings::load();
+        theme::apply_appearance(loaded_settings.appearance, None, cx);
+        cx.set_global(AppSettingsGlobal(loaded_settings));
 
-            // Global application actions
-            cx.on_action(|_: &Quit, cx| {
-                // Route through the main window so unsaved work can be confirmed first.
-                if let Some((handle, view)) = cx
-                    .try_global::<MainWindowRef>()
-                    .map(|m| (m.handle, m.view.clone()))
-                {
-                    let routed = cx.update_window(handle, |_, window, cx| {
-                        view.update(cx, |app, cx| app.request_quit(window, cx));
-                    });
-                    if routed.is_ok() {
-                        return;
-                    }
+        // Global application actions
+        cx.on_action(|_: &Quit, cx| {
+            // Route through the main window so unsaved work can be confirmed first.
+            if let Some((handle, view)) = cx
+                .try_global::<MainWindowRef>()
+                .map(|m| (m.handle, m.view.clone()))
+            {
+                let routed = cx.update_window(handle, |_, window, cx| {
+                    view.update(cx, |app, cx| app.request_quit(window, cx));
+                });
+                if routed.is_ok() {
+                    return;
+                }
+            }
+            let _ = settings::flush_queued_settings_save();
+            cx.quit();
+        });
+        cx.on_action(|_: &HideApp, cx| cx.hide());
+        cx.on_action(|_: &HideOtherApps, cx| cx.hide_other_apps());
+        cx.on_action(|_: &OpenAbout, cx| about::open_about_window(cx));
+        cx.on_action(|_: &OpenTerminology, cx| terminology::open_terminology_window(cx));
+
+        // Global fallbacks for main-window actions (e.g. triggered from menu bar while About is focused)
+        cx.on_action(|_: &OpenSettings, cx| {
+            dispatch_to_main_window(cx, |app, window, cx| {
+                app.toggle_settings_in_window(window, cx)
+            });
+        });
+        cx.on_action(|_: &OpenShortcuts, cx| {
+            dispatch_to_main_window(cx, |app, window, cx| {
+                app.open_settings_section(SettingsSection::Shortcuts, window, cx)
+            });
+        });
+        cx.on_action(|_: &OpenProject, cx| {
+            dispatch_to_main_window(cx, |app, window, cx| app.trigger_open_file(window, cx));
+        });
+        cx.on_action(|_: &OpenProjectFolder, cx| {
+            dispatch_to_main_window(cx, |app, window, cx| app.trigger_open_folder(window, cx));
+        });
+        cx.on_action(|_: &OpenCapCutProjects, cx| {
+            dispatch_to_main_window(cx, |app, window, cx| {
+                app.trigger_open_capcut_overlay(window, cx)
+            });
+        });
+        cx.on_action(|_: &LoadDemoProject, cx| {
+            dispatch_to_main_window(cx, |app, window, cx| app.trigger_load_demo(window, cx));
+        });
+        cx.on_action(|_: &ConvertProject, cx| {
+            dispatch_to_main_window(cx, |app, window, cx| app.trigger_convert(window, cx));
+        });
+        cx.on_action(|_: &CloseProject, cx| {
+            dispatch_to_main_window(cx, |app, window, cx| app.trigger_close_project(window, cx));
+        });
+        cx.on_action(|_: &LoadEffectPreset, cx| {
+            dispatch_to_main_window(cx, |app, window, cx| app.trigger_load_preset(window, cx));
+        });
+        cx.on_action(|_: &SaveEffectPreset, cx| {
+            dispatch_to_main_window(cx, |app, window, cx| app.trigger_save_preset(window, cx));
+        });
+        cx.on_action(|_: &SelectAllSequences, cx| {
+            dispatch_to_main_window(cx, |app, window, cx| {
+                app.trigger_select_all_sequences(window, cx)
+            });
+        });
+        cx.on_action(|_: &SelectNonEmptySequences, cx| {
+            dispatch_to_main_window(cx, |app, window, cx| {
+                app.trigger_select_non_empty_sequences(window, cx)
+            });
+        });
+        cx.on_action(|_: &DeselectAllSequences, cx| {
+            dispatch_to_main_window(cx, |app, window, cx| {
+                app.trigger_deselect_all_sequences(window, cx)
+            });
+        });
+        cx.on_action(|_: &ApplyRecommendedEffects, cx| {
+            dispatch_to_main_window(cx, |app, window, cx| {
+                app.trigger_apply_recommended_effects(window, cx)
+            });
+        });
+        cx.on_action(|_: &RevealOutput, cx| {
+            dispatch_to_main_window(cx, |app, _, cx| app.trigger_reveal_output(cx));
+        });
+        cx.on_action(|_: &CopyConversionLog, cx| {
+            dispatch_to_main_window(cx, |app, _, cx| app.trigger_copy_conversion_log(cx));
+        });
+
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                if let Some(view) = cx.try_global::<MainWindowRef>().map(|m| m.view.clone()) {
+                    view.update(cx, |app, cx| app.enqueue_pending_settings_for_quit(cx));
                 }
                 let _ = settings::flush_queued_settings_save();
                 cx.quit();
-            });
-            cx.on_action(|_: &HideApp, cx| cx.hide());
-            cx.on_action(|_: &HideOtherApps, cx| cx.hide_other_apps());
-            cx.on_action(|_: &OpenAbout, cx| about::open_about_window(cx));
-            cx.on_action(|_: &OpenTerminology, cx| terminology::open_terminology_window(cx));
-
-            // Global fallbacks for main-window actions (e.g. triggered from menu bar while About is focused)
-            cx.on_action(|_: &OpenSettings, cx| {
-                dispatch_to_main_window(cx, |app, window, cx| {
-                    app.toggle_settings_in_window(window, cx)
-                });
-            });
-            cx.on_action(|_: &OpenShortcuts, cx| {
-                dispatch_to_main_window(cx, |app, window, cx| {
-                    app.open_settings_section(SettingsSection::Shortcuts, window, cx)
-                });
-            });
-            cx.on_action(|_: &OpenProject, cx| {
-                dispatch_to_main_window(cx, |app, window, cx| app.trigger_open_file(window, cx));
-            });
-            cx.on_action(|_: &OpenProjectFolder, cx| {
-                dispatch_to_main_window(cx, |app, window, cx| app.trigger_open_folder(window, cx));
-            });
-            cx.on_action(|_: &OpenCapCutProjects, cx| {
-                dispatch_to_main_window(cx, |app, window, cx| {
-                    app.trigger_open_capcut_overlay(window, cx)
-                });
-            });
-            cx.on_action(|_: &LoadDemoProject, cx| {
-                dispatch_to_main_window(cx, |app, window, cx| app.trigger_load_demo(window, cx));
-            });
-            cx.on_action(|_: &ConvertProject, cx| {
-                dispatch_to_main_window(cx, |app, window, cx| app.trigger_convert(window, cx));
-            });
-            cx.on_action(|_: &CloseProject, cx| {
-                dispatch_to_main_window(cx, |app, window, cx| {
-                    app.trigger_close_project(window, cx)
-                });
-            });
-            cx.on_action(|_: &LoadEffectPreset, cx| {
-                dispatch_to_main_window(cx, |app, window, cx| app.trigger_load_preset(window, cx));
-            });
-            cx.on_action(|_: &SaveEffectPreset, cx| {
-                dispatch_to_main_window(cx, |app, window, cx| app.trigger_save_preset(window, cx));
-            });
-            cx.on_action(|_: &SelectAllSequences, cx| {
-                dispatch_to_main_window(cx, |app, window, cx| {
-                    app.trigger_select_all_sequences(window, cx)
-                });
-            });
-            cx.on_action(|_: &SelectNonEmptySequences, cx| {
-                dispatch_to_main_window(cx, |app, window, cx| {
-                    app.trigger_select_non_empty_sequences(window, cx)
-                });
-            });
-            cx.on_action(|_: &DeselectAllSequences, cx| {
-                dispatch_to_main_window(cx, |app, window, cx| {
-                    app.trigger_deselect_all_sequences(window, cx)
-                });
-            });
-            cx.on_action(|_: &ApplyRecommendedEffects, cx| {
-                dispatch_to_main_window(cx, |app, window, cx| {
-                    app.trigger_apply_recommended_effects(window, cx)
-                });
-            });
-            cx.on_action(|_: &RevealOutput, cx| {
-                dispatch_to_main_window(cx, |app, _, cx| app.trigger_reveal_output(cx));
-            });
-            cx.on_action(|_: &CopyConversionLog, cx| {
-                dispatch_to_main_window(cx, |app, _, cx| app.trigger_copy_conversion_log(cx));
-            });
-
-            cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
-                    if let Some(view) = cx.try_global::<MainWindowRef>().map(|m| m.view.clone()) {
-                        view.update(cx, |app, cx| app.enqueue_pending_settings_for_quit(cx));
-                    }
-                    let _ = settings::flush_queued_settings_save();
-                    cx.quit();
-                }
-            })
-            .detach();
-
-            actions::bind_default_keys(cx);
-            cx.set_menus(actions::build_app_menus());
-
-            let Some((handle, view)) = open_main_window(cx) else {
-                cx.quit();
-                return;
-            };
-            cx.set_global(MainWindowRef {
-                handle,
-                view: view.clone(),
-            });
-            MAIN_ASYNC_APP.with(|cell| {
-                *cell.borrow_mut() = Some(cx.to_async());
-            });
-
-            // Open any project passed via Finder "Open With" during cold launch or via CLI arg.
-            let startup_path = PENDING_OPEN_PATHS
-                .lock()
-                .ok()
-                .and_then(|mut q| q.drain(..).next())
-                .or(initial_cli_path);
-            if let Some(path) = startup_path {
-                let _ = cx.update_window(handle, |_, window, cx| {
-                    view.update(cx, |app, cx| app.trigger_open_path(path, window, cx));
-                });
             }
+        })
+        .detach();
 
-            cx.activate(true);
+        actions::bind_default_keys(cx);
+        cx.set_menus(actions::build_app_menus());
+
+        let Some((handle, view)) = open_main_window(cx) else {
+            cx.quit();
+            return;
+        };
+        cx.set_global(MainWindowRef {
+            handle,
+            view: view.clone(),
         });
+        MAIN_ASYNC_APP.with(|cell| {
+            *cell.borrow_mut() = Some(cx.to_async());
+        });
+
+        // Open any project passed via Finder "Open With" during cold launch or via CLI arg.
+        let startup_path = PENDING_OPEN_PATHS
+            .lock()
+            .ok()
+            .and_then(|mut q| q.drain(..).next())
+            .or(initial_cli_path);
+        if let Some(path) = startup_path {
+            let _ = cx.update_window(handle, |_, window, cx| {
+                view.update(cx, |app, cx| app.trigger_open_path(path, window, cx));
+            });
+        }
+
+        cx.activate(true);
+    });
 }
 
 #[cfg(test)]
@@ -349,7 +347,10 @@ mod tests {
             Some(PathBuf::from("/Users/editor/Show.drp"))
         );
         assert_eq!(open_url_to_path("file://127.0.0.1"), None);
-        assert_eq!(open_url_to_path("file://remote.example/share/Show.drp"), None);
+        assert_eq!(
+            open_url_to_path("file://remote.example/share/Show.drp"),
+            None
+        );
         assert_eq!(open_url_to_path("https://example.com/Show.drp"), None);
         assert_eq!(
             open_url_to_path("/Volumes/RAID/Show.drp"),

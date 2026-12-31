@@ -225,7 +225,11 @@ impl ConverterApp {
         .detach();
     }
 
-    pub(super) fn on_direct_premiere_downgrade(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_direct_premiere_downgrade(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(loaded) = self.loaded.as_ref() else {
             return;
         };
@@ -570,7 +574,10 @@ impl ConverterApp {
             return;
         }
         if self.analyzing_effects {
-            self.set_toast("Effect analysis is still running — save the preset when it finishes.", cx);
+            self.set_toast(
+                "Effect analysis is still running — save the preset when it finishes.",
+                cx,
+            );
             return;
         }
         let Some(loaded) = self.loaded.as_ref() else {
@@ -661,7 +668,10 @@ impl ConverterApp {
             return;
         }
         if self.analyzing_effects {
-            self.set_toast("Effect analysis is still running — load the preset when it finishes.", cx);
+            self.set_toast(
+                "Effect analysis is still running — load the preset when it finishes.",
+                cx,
+            );
             return;
         }
         let epoch = self.project_epoch;
@@ -788,5 +798,4 @@ impl ConverterApp {
         })
         .detach();
     }
-
 }

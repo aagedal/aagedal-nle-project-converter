@@ -19,31 +19,36 @@ use gpui_kit::{
 use nle_effects::CrossNlePluginSummary;
 
 impl SettingsView {
-    pub(super) fn render_general_section(&self, settings: &AppSettings, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_general_section(
+        &self,
+        settings: &AppSettings,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let mono = cx.theme().mono_font_family.clone();
         let config_path_display = AppSettings::settings_path()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Unavailable".to_string());
         let config_path_reveal = AppSettings::settings_path();
 
-        let appearance_control = theme::segmented_track().children(
-            AppAppearance::ALL.iter().enumerate().map(|(idx, &(mode, label))| {
-                let active = settings.appearance == mode;
-                theme::segment_item(("set-appearance", idx), label, active).on_click(
-                    cx.listener(move |this, _, _window, cx| {
-                        let current = cx
-                            .try_global::<AppSettingsGlobal>()
-                            .map(|g| g.0.appearance)
-                            .unwrap_or_default();
-                        if current == mode {
-                            return;
-                        }
-                        this.mutate_settings(cx, |s| s.appearance = mode);
-                        theme::apply_appearance(mode, None, cx);
-                    }),
-                )
-            }),
-        );
+        let appearance_control =
+            theme::segmented_track().children(AppAppearance::ALL.iter().enumerate().map(
+                |(idx, &(mode, label))| {
+                    let active = settings.appearance == mode;
+                    theme::segment_item(("set-appearance", idx), label, active).on_click(
+                        cx.listener(move |this, _, _window, cx| {
+                            let current = cx
+                                .try_global::<AppSettingsGlobal>()
+                                .map(|g| g.0.appearance)
+                                .unwrap_or_default();
+                            if current == mode {
+                                return;
+                            }
+                            this.mutate_settings(cx, |s| s.appearance = mode);
+                            theme::apply_appearance(mode, None, cx);
+                        }),
+                    )
+                },
+            ));
 
         v_flex()
             .w_full()
@@ -258,7 +263,11 @@ impl SettingsView {
         )
     }
 
-    pub(super) fn render_relinking_section(&self, settings: &AppSettings, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_relinking_section(
+        &self,
+        settings: &AppSettings,
+        cx: &mut Context<Self>,
+    ) -> Div {
         v_flex().w_full().gap(px(16.)).child(
             self.render_card(
                 "Default Media Path Prefix Rewrite",
@@ -480,10 +489,7 @@ impl SettingsView {
                     .child(v_flex().gap(px(4.)).children(host_rows))
             });
 
-            v_flex()
-                .w_full()
-                .children(cards)
-                .into_any_element()
+            v_flex().w_full().children(cards).into_any_element()
         };
 
         v_flex().w_full().gap(px(16.)).child(

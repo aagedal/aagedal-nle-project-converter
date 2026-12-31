@@ -574,11 +574,7 @@ pub fn apply_appearance(
         c.button_primary_foreground = accent_fg();
 
         c.secondary = surface_subtle();
-        c.secondary_hover = if dark {
-            hex(0x303030)
-        } else {
-            hex(0xebebeb)
-        };
+        c.secondary_hover = if dark { hex(0x303030) } else { hex(0xebebeb) };
         c.secondary_active = if dark {
             hex(0x3a3a3a)
         } else {
@@ -623,12 +619,18 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn resolve_is_dark_respects_system_light_and_dark() {
-        assert!(!resolve_is_dark(AppAppearance::Light, WindowAppearance::Dark));
+        assert!(!resolve_is_dark(
+            AppAppearance::Light,
+            WindowAppearance::Dark
+        ));
         assert!(!resolve_is_dark(
             AppAppearance::Light,
             WindowAppearance::VibrantDark
         ));
-        assert!(resolve_is_dark(AppAppearance::Dark, WindowAppearance::Light));
+        assert!(resolve_is_dark(
+            AppAppearance::Dark,
+            WindowAppearance::Light
+        ));
         assert!(resolve_is_dark(
             AppAppearance::Dark,
             WindowAppearance::VibrantLight
@@ -657,7 +659,15 @@ mod tests {
         let b = a.next();
         let c = b.next();
         let d = c.next();
-        assert_eq!((a, b, c, d), (AppAppearance::System, AppAppearance::Light, AppAppearance::Dark, AppAppearance::System));
+        assert_eq!(
+            (a, b, c, d),
+            (
+                AppAppearance::System,
+                AppAppearance::Light,
+                AppAppearance::Dark,
+                AppAppearance::System
+            )
+        );
     }
 
     #[::core::prelude::v1::test]

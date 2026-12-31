@@ -50,8 +50,8 @@ fn demo_load_convert_and_preset_roundtrip() {
     assert!(drp_path.exists());
 
     // Reload the written .drp through the same disk loader
-    let reloaded = load_and_inspect_project(&drp_path, NleFormat::DaVinciResolve)
-        .expect("reload written drp");
+    let reloaded =
+        load_and_inspect_project(&drp_path, NleFormat::DaVinciResolve).expect("reload written drp");
     assert_eq!(reloaded.inspection.source_format, NleFormat::DaVinciResolve);
     assert_eq!(reloaded.effect_plan.target_format, NleFormat::PremierePro);
 
@@ -126,8 +126,7 @@ fn demo_load_convert_and_preset_roundtrip() {
         target_format: NleFormat::OpenTimelineIo,
         ..Default::default()
     };
-    run_conversion(&loaded.project, &otio_path, otio_opts, &decisions)
-        .expect("convert to otio");
+    run_conversion(&loaded.project, &otio_path, otio_opts, &decisions).expect("convert to otio");
     let reloaded_otio = load_and_inspect_project(&otio_path, NleFormat::OpenTimelineIo)
         .expect("reload written otio");
     assert_eq!(
@@ -147,8 +146,8 @@ fn demo_load_convert_and_preset_roundtrip() {
     };
     run_conversion(&loaded.project, &fcp7_path, fcp7_opts, &decisions)
         .expect("convert to fcp7 xml");
-    let reloaded_fcp7 = load_and_inspect_project(&fcp7_path, NleFormat::Fcp7Xml)
-        .expect("reload written fcp7 xml");
+    let reloaded_fcp7 =
+        load_and_inspect_project(&fcp7_path, NleFormat::Fcp7Xml).expect("reload written fcp7 xml");
     assert_eq!(reloaded_fcp7.inspection.source_format, NleFormat::Fcp7Xml);
     assert_eq!(
         reloaded_fcp7.effect_plan.target_format,
@@ -198,14 +197,10 @@ fn demo_load_convert_and_preset_roundtrip() {
         target_format: NleFormat::OpenShot,
         ..Default::default()
     };
-    run_conversion(&loaded.project, &osp_path, osp_opts, &decisions)
-        .expect("convert to openshot");
-    let reloaded_osp = load_and_inspect_project(&osp_path, NleFormat::OpenShot)
-        .expect("reload written openshot");
-    assert_eq!(
-        reloaded_osp.inspection.source_format,
-        NleFormat::OpenShot
-    );
+    run_conversion(&loaded.project, &osp_path, osp_opts, &decisions).expect("convert to openshot");
+    let reloaded_osp =
+        load_and_inspect_project(&osp_path, NleFormat::OpenShot).expect("reload written openshot");
+    assert_eq!(reloaded_osp.inspection.source_format, NleFormat::OpenShot);
     assert_eq!(reloaded_osp.inspection.sequences.len(), 1);
 
     // Verify direct Premiere Pro .prproj & Production downgrade helpers
@@ -224,14 +219,9 @@ fn demo_load_convert_and_preset_roundtrip() {
     let ir_preview = preview_project_premiere_compatibility(&loaded_pr.project, 27);
     assert!(ir_preview.loss_count >= 1);
     let dg_pr = dir.join("gui_demo_2025.prproj");
-    let dg_rep = run_direct_premiere_downgrade(
-        &demo_pr,
-        &dg_pr,
-        43,
-        true,
-        Some(&loaded_pr.inspection),
-    )
-    .expect("direct downgrade prproj");
+    let dg_rep =
+        run_direct_premiere_downgrade(&demo_pr, &dg_pr, 43, true, Some(&loaded_pr.inspection))
+            .expect("direct downgrade prproj");
     assert_eq!(dg_rep.target_format, NleFormat::PremierePro);
     assert_eq!(
         nle_pipeline::inspect_premiere_version(&dg_pr)
@@ -287,10 +277,7 @@ fn infer_relink_rule_extracts_folder_prefix_and_falls_back_to_exact_file() {
     assert_eq!(r2.from_prefix, "D:/Footage");
     assert_eq!(r2.to_prefix, "/Volumes/SSD");
 
-    let r3 = infer_relink_rule(
-        "/Volumes/Old/Clip01.mov",
-        "/Volumes/New/Clip01_renamed.mov",
-    );
+    let r3 = infer_relink_rule("/Volumes/Old/Clip01.mov", "/Volumes/New/Clip01_renamed.mov");
     assert_eq!(r3.from_prefix, "/Volumes/Old/Clip01.mov");
     assert_eq!(r3.to_prefix, "/Volumes/New/Clip01_renamed.mov");
 }
@@ -316,10 +303,8 @@ fn sequence_media_index_maps_demo_project_timelines() {
 
 #[test]
 fn folder_search_finds_moved_reorganized_and_disambiguated_media() {
-    let root = std::env::temp_dir().join(format!(
-        "aagedal_nle_folder_search_{}",
-        std::process::id()
-    ));
+    let root =
+        std::env::temp_dir().join(format!("aagedal_nle_folder_search_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let cam_a = root.join("CamA");
     let cam_b = root.join("CamB");
@@ -376,15 +361,26 @@ fn folder_search_finds_moved_reorganized_and_disambiguated_media() {
     let verified = verify_relinked_media_paths_detailed(&items, &row_rules);
 
     // Verify duplicate filename A001.mov disambiguated to CamA vs CamB accurately
+    // Relinked paths use forward slashes on every OS; compare separator-agnostically.
+    let slashes = |p: &str| p.replace('\\', "/");
     let (p1, ok1) = verified.media_status.get("m1").unwrap();
     assert!(*ok1);
-    assert_eq!(p1.as_deref(), Some(file_a1.to_string_lossy().as_ref()));
+    assert_eq!(
+        p1.as_deref().map(slashes),
+        Some(slashes(&file_a1.to_string_lossy()))
+    );
     let (p3, ok3) = verified.media_status.get("m3").unwrap();
     assert!(*ok3);
-    assert_eq!(p3.as_deref(), Some(file_b1.to_string_lossy().as_ref()));
+    assert_eq!(
+        p3.as_deref().map(slashes),
+        Some(slashes(&file_b1.to_string_lossy()))
+    );
     let (p4, ok4) = verified.media_status.get("m4").unwrap();
     assert!(*ok4);
-    assert_eq!(p4.as_deref(), Some(file_extra.to_string_lossy().as_ref()));
+    assert_eq!(
+        p4.as_deref().map(slashes),
+        Some(slashes(&file_extra.to_string_lossy()))
+    );
     let (p5, ok5) = verified.media_status.get("m5").unwrap();
     assert!(!*ok5);
     assert!(p5.is_none());
@@ -459,11 +455,8 @@ fn proxy_only_relink_verification_does_not_touch_hires_media() {
         proxy_dir.to_string_lossy().as_ref(),
         RelinkTarget::Proxy,
     );
-    let res = verify_relinked_media_paths_with_proxies(
-        &hires_items,
-        &proxy_items,
-        &[Some(proxy_rule)],
-    );
+    let res =
+        verify_relinked_media_paths_with_proxies(&hires_items, &proxy_items, &[Some(proxy_rule)]);
 
     // HiRes remains untouched & missing; Proxy is relinked & verified on disk
     assert_eq!(res.media_status.get("m1"), Some(&(None, false)));

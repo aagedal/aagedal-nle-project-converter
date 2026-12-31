@@ -37,7 +37,10 @@ pub(super) fn format_conversion_log(rep: &ConversionReport) -> String {
         .join("\n")
 }
 
-pub(super) fn shortcut_hint_badge(keystroke: &'static str, on_primary: bool) -> Option<impl IntoElement> {
+pub(super) fn shortcut_hint_badge(
+    keystroke: &'static str,
+    on_primary: bool,
+) -> Option<impl IntoElement> {
     Keystroke::parse(keystroke).ok().map(|s| {
         let mut kbd = Kbd::new(s)
             .ml(px(4.))
@@ -51,9 +54,7 @@ pub(super) fn shortcut_hint_badge(keystroke: &'static str, on_primary: bool) -> 
                 .bg(theme::with_alpha(fg, 0.14))
                 .text_color(theme::with_alpha(fg, 0.85));
         } else {
-            kbd = kbd
-                .bg(theme::surface_subtle())
-                .text_color(theme::muted());
+            kbd = kbd.bg(theme::surface_subtle()).text_color(theme::muted());
         }
         kbd
     })
@@ -145,7 +146,6 @@ pub(super) fn format_timeline_spec(seq: &nle_core::SequenceSummary) -> String {
     base
 }
 
-
 pub(super) fn find_matching_effect_action_index(
     items: &[EffectActionItem],
     action: &MappingAction,
@@ -185,7 +185,10 @@ pub(super) fn resolve_reanalyzed_effect_decisions(
     prev_defaults: &BTreeMap<String, MappingAction>,
     _prev_custom_matched: &HashSet<String>,
     preserve_off_plan: bool,
-) -> (BTreeMap<String, MappingAction>, BTreeMap<String, MappingAction>) {
+) -> (
+    BTreeMap<String, MappingAction>,
+    BTreeMap<String, MappingAction>,
+) {
     let mut next_actions = BTreeMap::new();
     let mut next_defaults = BTreeMap::new();
     if preserve_off_plan {
@@ -233,7 +236,6 @@ pub(super) fn resolve_reanalyzed_effect_decisions(
     }
     (next_actions, next_defaults)
 }
-
 
 pub(super) fn format_capcut_duration_us(duration_us: u64) -> String {
     if duration_us == 0 {
@@ -289,11 +291,19 @@ pub(super) fn format_capcut_modified_us(modified_us: u64) -> String {
     format!("{year:04}-{m:02}-{d:02}")
 }
 
-pub(super) fn ensure_file_extension(path: PathBuf, expected_exts: &[&str], default_ext: &str) -> PathBuf {
+pub(super) fn ensure_file_extension(
+    path: PathBuf,
+    expected_exts: &[&str],
+    default_ext: &str,
+) -> PathBuf {
     let matches_expected = path
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|cur| expected_exts.iter().any(|exp| cur.eq_ignore_ascii_case(exp)));
+        .is_some_and(|cur| {
+            expected_exts
+                .iter()
+                .any(|exp| cur.eq_ignore_ascii_case(exp))
+        });
     if matches_expected {
         return path;
     }
@@ -302,4 +312,3 @@ pub(super) fn ensure_file_extension(path: PathBuf, expected_exts: &[&str], defau
     os.push(default_ext);
     PathBuf::from(os)
 }
-

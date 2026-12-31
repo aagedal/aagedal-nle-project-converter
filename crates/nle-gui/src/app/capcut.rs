@@ -139,7 +139,6 @@ impl ConverterApp {
         self.open_project_path(entry.draft_dir, window, cx);
     }
 
-
     pub(super) fn render_capcut_overlay(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let mono = cx.theme().mono_font_family.clone();
         let query = self

@@ -357,10 +357,8 @@ mod tests {
     fn custom_mapping_rules_upsert_remove_and_roundtrip() {
         use nle_effects::MappingAction;
 
-        let dir = std::env::temp_dir().join(format!(
-            "aagedal_nle_custom_rules_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("aagedal_nle_custom_rules_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("settings.json");
 

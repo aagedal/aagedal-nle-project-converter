@@ -21,7 +21,11 @@ use nle_core::EffectCategory;
 use nle_effects::{CustomMappingRule, MappingFidelity};
 
 impl ConverterApp {
-    pub(super) fn render_workspace(&self, loaded: &LoadedProject, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_workspace(
+        &self,
+        loaded: &LoadedProject,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let plan = &loaded.effect_plan;
         let mono = cx.theme().mono_font_family.clone();
 
@@ -302,10 +306,7 @@ impl ConverterApp {
                 } else {
                     String::new()
                 };
-                (
-                    cross_plugins.len(),
-                    format!("{}{more}", names.join(", ")),
-                )
+                (cross_plugins.len(), format!("{}{more}", names.join(", ")))
             });
         let fx_info_open = self.is_info_open("fx_mapping_help");
         // While the plan is being recomputed the rows below are stale, and the bulk/preset
@@ -591,15 +592,12 @@ impl ConverterApp {
         let mono = cx.theme().mono_font_family.clone();
         if self.downgrade_preview_loading && self.downgrade_preview.is_none() {
             return Some(
-                theme::card()
-                    .px(px(18.))
-                    .py(px(12.))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme::muted())
-                            .child("Scanning project for Premiere Pro version compatibility..."),
-                    ),
+                theme::card().px(px(18.)).py(px(12.)).child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::muted())
+                        .child("Scanning project for Premiere Pro version compatibility..."),
+                ),
             );
         }
 
@@ -741,9 +739,7 @@ impl ConverterApp {
             .collect();
 
         let no_issues = preview.loss_count == 0 && preview.partial_count == 0;
-        let scanning_note = self
-            .downgrade_preview_loading
-            .then_some("Updating...");
+        let scanning_note = self.downgrade_preview_loading.then_some("Updating...");
 
         Some(
             theme::card()
@@ -812,7 +808,10 @@ impl ConverterApp {
                                         })
                                         .when(preview.auto_handled_count > 0, |row| {
                                             row.child(theme::pill(
-                                                format!("{} Auto-Handled", preview.auto_handled_count),
+                                                format!(
+                                                    "{} Auto-Handled",
+                                                    preview.auto_handled_count
+                                                ),
                                                 PillTone::Green,
                                             ))
                                         })
@@ -960,5 +959,4 @@ impl ConverterApp {
                 col.child(card)
             })
     }
-
 }

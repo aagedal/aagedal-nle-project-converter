@@ -3,8 +3,8 @@ use super::helpers::{
     find_matching_effect_action_index, format_conversion_log, resolve_reanalyzed_effect_decisions,
 };
 use super::state::{
-    ActivePage, BulkEffectMode, EffectFilter, MediaLinkTab, MediaStatusFilter,
-    MediaTimelineFilter, SequenceSortOrder, non_empty_sequence_ids,
+    ActivePage, BulkEffectMode, EffectFilter, MediaLinkTab, MediaStatusFilter, MediaTimelineFilter,
+    SequenceSortOrder, non_empty_sequence_ids,
 };
 use super::widgets::{
     EffectActionItem, PremiereVersionItem, effect_action_items, premiere_production_version_items,
@@ -27,7 +27,12 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 impl ConverterApp {
-    pub fn trigger_open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn trigger_open_path(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.open_project_path(path, window, cx);
     }
 
@@ -38,7 +43,6 @@ impl ConverterApp {
     pub fn trigger_open_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.on_open_folder(window, cx);
     }
-
 
     pub fn trigger_load_demo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.on_load_demo(window, cx);
@@ -205,7 +209,6 @@ impl ConverterApp {
         cx.write_to_clipboard(ClipboardItem::new_string(log_text));
         self.set_toast("Copied conversion log to clipboard", cx);
     }
-
 
     pub(super) fn apply_loaded_project(
         &mut self,
@@ -416,9 +419,8 @@ impl ConverterApp {
             .iter()
             .position(|item| item.version == selected_version)
             .unwrap_or(0);
-        let select = cx.new(|cx| {
-            SelectState::new(items, Some(IndexPath::default().row(row)), window, cx)
-        });
+        let select =
+            cx.new(|cx| SelectState::new(items, Some(IndexPath::default().row(row)), window, cx));
         let sub = cx.subscribe_in(
             &select,
             window,
@@ -451,9 +453,8 @@ impl ConverterApp {
             .iter()
             .position(|item| item.version == selected_version)
             .unwrap_or(0);
-        let select = cx.new(|cx| {
-            SelectState::new(items, Some(IndexPath::default().row(row)), window, cx)
-        });
+        let select =
+            cx.new(|cx| SelectState::new(items, Some(IndexPath::default().row(row)), window, cx));
         let sub = cx.subscribe_in(
             &select,
             window,
@@ -482,9 +483,7 @@ impl ConverterApp {
     ) {
         match input {
             LoadedInput::Project(payload) => self.apply_loaded_project(*payload, window, cx),
-            LoadedInput::PremiereProduction(prod) => {
-                self.apply_loaded_production(prod, window, cx)
-            }
+            LoadedInput::PremiereProduction(prod) => self.apply_loaded_production(prod, window, cx),
         }
     }
 
@@ -523,7 +522,11 @@ impl ConverterApp {
                 .is_some_and(|src_v| self.premiere_target_version < src_v)
     }
 
-    pub(super) fn refresh_downgrade_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn refresh_downgrade_preview(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.downgrade_preview_epoch = self.downgrade_preview_epoch.wrapping_add(1);
         let epoch = self.downgrade_preview_epoch;
 
@@ -832,7 +835,12 @@ impl ConverterApp {
         cx.notify();
     }
 
-    pub(super) fn open_project_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_project_path(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.open_project_path_with_toast(path, None, window, cx);
     }
 
@@ -1085,7 +1093,6 @@ impl ConverterApp {
         })
         .detach();
     }
-
 }
 
 /// The "Open Project" file dialog: every readable project format, starting in `start_dir`.

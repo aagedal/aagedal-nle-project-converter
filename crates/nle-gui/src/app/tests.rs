@@ -7,7 +7,9 @@ use super::helpers::{
 use super::state::{SequenceSortOrder, non_empty_sequence_ids, visible_sequence_indices};
 use super::widgets::effect_action_items;
 use crate::settings::DefaultEffectPolicy;
-use nle_core::{EffectCategory, NleFormat, Rational, Sequence, SequenceKind, SequenceSummary, TrackKind};
+use nle_core::{
+    EffectCategory, NleFormat, Rational, Sequence, SequenceKind, SequenceSummary, TrackKind,
+};
 use nle_effects::{
     DetectedEffectGroup, EffectMappingPlan, MappingAction, MappingFidelity, TargetEffectOption,
 };
@@ -20,7 +22,10 @@ fn capcut_duration_and_date_formatters() {
     assert_eq!(format_capcut_duration_us(423_433_333), "07:03");
     assert_eq!(format_capcut_duration_us(3_661_000_000), "01:01:01");
     assert_eq!(format_capcut_modified_us(0), "");
-    assert_eq!(format_capcut_modified_us(1_700_000_000_000_000), "2023-11-14");
+    assert_eq!(
+        format_capcut_modified_us(1_700_000_000_000_000),
+        "2023-11-14"
+    );
 }
 
 #[test]
@@ -30,7 +35,11 @@ fn ensure_file_extension_appends_to_dotted_filenames() {
         PathBuf::from("/tmp/Episode_v1.2.drp")
     );
     assert_eq!(
-        ensure_file_extension(PathBuf::from("/tmp/Episode_v1.2.DRP"), &["drp", "drt"], "drp"),
+        ensure_file_extension(
+            PathBuf::from("/tmp/Episode_v1.2.DRP"),
+            &["drp", "drt"],
+            "drp"
+        ),
         PathBuf::from("/tmp/Episode_v1.2.DRP")
     );
     assert_eq!(
@@ -100,7 +109,10 @@ fn timeline_spec_formats_resolution_fps_scan_and_color_space() {
     };
     assert_eq!(format_timeline_spec(&no_cs_seq), "1920x1080@50p");
 
-    assert_eq!(compact_color_space_label("9-16-9 (Rec. 2020 PQ)"), "Rec.2020 PQ");
+    assert_eq!(
+        compact_color_space_label("9-16-9 (Rec. 2020 PQ)"),
+        "Rec.2020 PQ"
+    );
     assert_eq!(compact_color_space_label("ACEScct"), "ACEScct");
 }
 
@@ -146,7 +158,10 @@ fn effect_action_items_inherits_add_review_marker_false_from_default_action() {
     );
     let items = effect_action_items(&fx);
     assert_eq!(items[0].action, custom_action);
-    assert_eq!(find_matching_effect_action_index(&items, &custom_action), Some(0));
+    assert_eq!(
+        find_matching_effect_action_index(&items, &custom_action),
+        Some(0)
+    );
 
     // Even if queried with add_review_marker: true, matching by (id, display_name) finds index 0.
     let marker_true = MappingAction::MapToEquivalent {
@@ -154,7 +169,10 @@ fn effect_action_items_inherits_add_review_marker_false_from_default_action() {
         target_display_name: "Push Right (Motion Blur)".into(),
         add_review_marker: true,
     };
-    assert_eq!(find_matching_effect_action_index(&items, &marker_true), Some(0));
+    assert_eq!(
+        find_matching_effect_action_index(&items, &marker_true),
+        Some(0)
+    );
 }
 
 #[test]
@@ -193,7 +211,11 @@ fn reanalyzed_decisions_adopt_added_and_removed_custom_rules_but_keep_manual_ove
         source_format: NleFormat::PremierePro,
         target_format: NleFormat::DaVinciResolve,
         selected_sequence_ids: vec!["s1".into()],
-        effects: vec![sample_effect_group("blur", custom_action.clone(), targets.clone())],
+        effects: vec![sample_effect_group(
+            "blur",
+            custom_action.clone(),
+            targets.clone(),
+        )],
         native_auto_count: 0,
         needs_user_review_count: 1,
         unmapped_count: 0,
@@ -307,11 +329,8 @@ fn reanalyzed_decisions_adopt_added_and_removed_custom_rules_but_keep_manual_ove
     // 5. Switching target format from EDL (PlaceMarkerOnly default) back to Resolve
     //    must adopt NativeConvert for untouched Motion/Lumetri effects instead of sticking on PlaceMarkerOnly,
     //    and drop stale off-plan keys from the previous target format.
-    let mut motion_native = sample_effect_group(
-        "ae.adbe motion",
-        MappingAction::NativeConvert,
-        Vec::new(),
-    );
+    let mut motion_native =
+        sample_effect_group("ae.adbe motion", MappingAction::NativeConvert, Vec::new());
     motion_native.fidelity = MappingFidelity::NativeAutomatic;
     let resolve_plan = EffectMappingPlan {
         source_format: NleFormat::PremierePro,
@@ -323,10 +342,7 @@ fn reanalyzed_decisions_adopt_added_and_removed_custom_rules_but_keep_manual_ove
         unmapped_count: 0,
     };
     let edl_defaults = BTreeMap::from([
-        (
-            "ae.adbe motion".to_string(),
-            MappingAction::PlaceMarkerOnly,
-        ),
+        ("ae.adbe motion".to_string(), MappingAction::PlaceMarkerOnly),
         ("stale.edl.fx".to_string(), MappingAction::Skip),
     ]);
     let (back_to_resolve, _) = resolve_reanalyzed_effect_decisions(
@@ -454,15 +470,30 @@ fn sequence_sort_order_cycles_and_sorts_by_true_duration_across_frame_rates() {
     ];
 
     assert_eq!(
-        visible_sequence_indices(&summaries, &project_seqs, "", SequenceSortOrder::ProjectOrder),
+        visible_sequence_indices(
+            &summaries,
+            &project_seqs,
+            "",
+            SequenceSortOrder::ProjectOrder
+        ),
         vec![0, 1, 2, 3, 4]
     );
     assert_eq!(
-        visible_sequence_indices(&summaries, &project_seqs, "", SequenceSortOrder::DurationDesc),
+        visible_sequence_indices(
+            &summaries,
+            &project_seqs,
+            "",
+            SequenceSortOrder::DurationDesc
+        ),
         vec![1, 2, 4, 0, 3]
     );
     assert_eq!(
-        visible_sequence_indices(&summaries, &project_seqs, "", SequenceSortOrder::DurationAsc),
+        visible_sequence_indices(
+            &summaries,
+            &project_seqs,
+            "",
+            SequenceSortOrder::DurationAsc
+        ),
         vec![0, 3, 2, 4, 1]
     );
 
@@ -492,10 +523,14 @@ fn unsaved_work_counts_only_customized_decisions_and_phrases_prompt() {
     assert_eq!(unsaved_work_message(0, 0), None);
     assert_eq!(
         unsaved_work_message(1, 0).as_deref(),
-        Some("This discards 1 customized effect mapping not yet used for a conversion or saved as a preset.")
+        Some(
+            "This discards 1 customized effect mapping not yet used for a conversion or saved as a preset."
+        )
     );
     assert_eq!(
         unsaved_work_message(2, 3).as_deref(),
-        Some("This discards 2 customized effect mappings and 3 media relink rules not yet used for a conversion or saved as a preset.")
+        Some(
+            "This discards 2 customized effect mappings and 3 media relink rules not yet used for a conversion or saved as a preset."
+        )
     );
 }

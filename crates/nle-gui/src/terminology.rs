@@ -3,11 +3,7 @@ use crate::settings::{AppAppearance, AppSettingsGlobal};
 use crate::theme::{self, PillTone};
 use gpui_kit::{
     component::{
-        IconName, Sizable as _,
-        button::Button,
-        h_flex,
-        scroll::ScrollableElement as _,
-        v_flex,
+        IconName, Sizable as _, button::Button, h_flex, scroll::ScrollableElement as _, v_flex,
     },
     prelude::FluentBuilder as _,
     *,

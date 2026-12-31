@@ -138,8 +138,11 @@ impl ConverterApp {
         )
     }
 
-
-    pub(super) fn render_main_header(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_main_header(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let show_hints = self.current_settings(cx).show_shortcut_hints;
         let in_settings = self.active_page == ActivePage::Settings;
         let media_link_active =
@@ -274,7 +277,10 @@ impl ConverterApp {
                     .into_any_element(),
             )
         } else if media_link_active {
-            let loaded = self.loaded.as_ref().expect("media link requires loaded project");
+            let loaded = self
+                .loaded
+                .as_ref()
+                .expect("media link requires loaded project");
             let insp = &loaded.inspection;
             let is_proxy = self.media_link_tab.is_proxy();
             (
@@ -476,8 +482,7 @@ impl ConverterApp {
                                 !self.busy
                                     && !self.convert_after_analysis
                                     && !direct_downgrade
-                                    && (self.analyzing_effects
-                                        || self.selected_seq_ids.is_empty()),
+                                    && (self.analyzing_effects || self.selected_seq_ids.is_empty()),
                             )
                             .when_some(convert_disabled_reason, |btn, reason| btn.tooltip(reason))
                             .when(show_hints, |btn| {
@@ -619,5 +624,4 @@ impl ConverterApp {
                     .when_some(win_controls, |row, ctrls| row.child(ctrls)),
             )
     }
-
 }

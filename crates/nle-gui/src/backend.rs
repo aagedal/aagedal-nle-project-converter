@@ -7,11 +7,11 @@ use nle_core::{
 use nle_effects::{
     EffectMappingPlan, EffectMappingPreset, UserEffectDecisions, analyze_project_effects,
 };
+pub use nle_pipeline::{CapCutDiscoveryResult, CapCutProjectEntry};
 use nle_pipeline::{
     ConversionPipelineParams, EffectPolicy, PremiereDowngradeOutcome, PremiereDowngradePreview,
     PremiereVersionInfo,
 };
-pub use nle_pipeline::{CapCutDiscoveryResult, CapCutProjectEntry};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -389,7 +389,14 @@ pub fn run_conversion(
     options: ConversionOptions,
     decisions: &UserEffectDecisions,
 ) -> Result<ConversionReport, String> {
-    run_conversion_owned(source_project.clone(), output_path, options, decisions, None, false)
+    run_conversion_owned(
+        source_project.clone(),
+        output_path,
+        options,
+        decisions,
+        None,
+        false,
+    )
 }
 
 pub fn run_conversion_owned(
@@ -450,12 +457,11 @@ pub fn detect_common_media_prefix(project: &Project) -> Option<String> {
 /// through nested sequences, compound clips, and multicam clips) and vice versa.
 pub fn build_sequence_media_index(
     project: &Project,
-) -> (HashMap<String, HashSet<String>>, HashMap<String, Vec<String>>) {
-    let media_ids: HashSet<&str> = project
-        .media_assets
-        .iter()
-        .map(|m| m.id.as_str())
-        .collect();
+) -> (
+    HashMap<String, HashSet<String>>,
+    HashMap<String, Vec<String>>,
+) {
+    let media_ids: HashSet<&str> = project.media_assets.iter().map(|m| m.id.as_str()).collect();
     let seq_by_id: HashMap<&str, &nle_core::Sequence> = project
         .sequences
         .iter()
@@ -843,8 +849,14 @@ fn compact_inferred_rules(
             continue;
         }
         let key = (
-            rule.from_prefix.trim().replace('\\', "/").to_ascii_lowercase(),
-            rule.to_prefix.trim().replace('\\', "/").to_ascii_lowercase(),
+            rule.from_prefix
+                .trim()
+                .replace('\\', "/")
+                .to_ascii_lowercase(),
+            rule.to_prefix
+                .trim()
+                .replace('\\', "/")
+                .to_ascii_lowercase(),
         );
         if !seen_rule_keys.insert(key) {
             continue;

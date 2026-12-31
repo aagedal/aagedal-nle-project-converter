@@ -3,8 +3,7 @@ use nle_core::NleFormat;
 
 #[test]
 fn resolve_target_effect_id_maps_display_names_and_leaf_names_to_canonical_ids() {
-    let (id, display) =
-        resolve_target_effect_id(NleFormat::DaVinciResolve, false, "Gaussian Blur");
+    let (id, display) = resolve_target_effect_id(NleFormat::DaVinciResolve, false, "Gaussian Blur");
     assert_eq!(id, "resolve.ofx.gaussian_blur");
     assert_eq!(display, "Resolve FX Blur → Gaussian Blur");
 

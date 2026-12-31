@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Aagedal NLE Project Converter
+Comment=Convert projects between Premiere Pro, DaVinci Resolve, Final Cut Pro, Kdenlive, Shotcut and more
+Exec=aagedal-nle-converter %f
+Icon=aagedal-nle-converter
+Terminal=false
+Categories=AudioVideo;Video;

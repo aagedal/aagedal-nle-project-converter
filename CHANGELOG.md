@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-31
+
+### Added
+- **Linux and Windows desktop GUI builds**: releases now include the GPUI desktop app for Linux (`x86_64-unknown-linux-gnu` `.tar.gz`, with a `.desktop` entry and icon) and Windows (`x86_64-pc-windows-msvc` `.zip`, with the app icon embedded in the `.exe`), next to the existing CLI & MCP archives. CI now builds, tests and lints `nle-gui` on Ubuntu and Windows. These builds are unsigned and less tested than the macOS app.
+
+### Fixed
+- **Writer overflow on corrupt or hostile timing values** ([#70](https://github.com/aagedal/aagedal-nle-project-converter/pull/70)): loaded projects are now passed through `nle_core::clamp_project_timing`, which bounds frame (±2²⁸), tick (±2⁵⁸) and keyframe-time (±10⁷ s) fields and resets absurd frame rates to 25 fps. Out-of-range values from damaged files no longer panic (debug) or produce wrapped garbage timecodes (release) in the Resolve, EDL, Shotcut, OTIO, FCPXML, FCP7 XML and Kdenlive writers. Applied once in `nle_pipeline::load_project`, so the CLI, GUI and MCP server are all covered; real-world projects are unaffected.
+
 ## [0.10.0] - 2026-12-30
 
 ### Added
@@ -276,7 +284,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Pure-Rust Final Cut Pro `.fcpbundle` & FCPXML reader and FCPXML 1.11 writer.
   - App icon, keyboard shortcuts, About window, Settings page, macOS `.app`/`.dmg`/`.zip` packaging, and GitHub Actions CI & release workflows.
 
-[Unreleased]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.10.1...HEAD
+[0.10.1]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.9.5...v0.10.0
 [0.9.5]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.9.1...v0.9.5
 [0.9.1]: https://github.com/aagedal/aagedal-nle-project-converter/compare/v0.9.0...v0.9.1

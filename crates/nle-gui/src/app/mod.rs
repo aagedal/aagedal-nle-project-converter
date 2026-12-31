@@ -164,7 +164,6 @@ pub struct ConverterApp {
     cross_plugins: Option<Vec<CrossNlePluginSummary>>,
 }
 
-
 impl ConverterApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
@@ -261,32 +260,22 @@ impl ConverterApp {
                 .placeholder("To prefix (e.g. /Volumes/Edit)")
                 .default_value(initial_relink_to)
         });
-        let output_name_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Output project name")
-        });
-        let seq_search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Filter sequences...")
-        });
-        let effect_search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Filter effects or match names...")
-        });
-        let media_search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Search filename or path...")
-        });
-        let capcut_search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Filter CapCut projects...")
-        });
+        let output_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Output project name"));
+        let seq_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter sequences..."));
+        let effect_search_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder("Filter effects or match names..."));
+        let media_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search filename or path..."));
+        let capcut_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter CapCut projects..."));
         let media_timeline_items = vec![MediaTimelineItem {
             filter: MediaTimelineFilter::All,
             label: "All Project Media".into(),
         }];
         let media_timeline_select = cx.new(|cx| {
-            SelectState::new(
-                media_timeline_items,
-                Some(IndexPath::default()),
-                window,
-                cx,
-            )
+            SelectState::new(media_timeline_items, Some(IndexPath::default()), window, cx)
         });
 
         let settings_view = cx.new(|cx| SettingsView::new(window, cx));
@@ -653,7 +642,6 @@ impl ConverterApp {
         cx.notify();
     }
 
-
     fn current_settings(&self, cx: &App) -> AppSettings {
         cx.try_global::<AppSettingsGlobal>()
             .map(|g| g.0.clone())
@@ -726,7 +714,6 @@ impl ConverterApp {
         }
     }
 
-
     pub fn enqueue_pending_settings_for_quit(&mut self, cx: &mut Context<Self>) {
         self.settings_view
             .update(cx, |view, cx| view.enqueue_pending_settings_sync(cx));
@@ -772,7 +759,6 @@ impl ConverterApp {
         cx.notify();
     }
 
-
     fn toggle_info(&mut self, key: &str, cx: &mut Context<Self>) {
         if !self.expanded_info.remove(key) {
             self.expanded_info.insert(key.to_string());
@@ -796,7 +782,6 @@ impl ConverterApp {
             .text_color(theme::muted())
             .child(text.into())
     }
-
 }
 
 impl Render for ConverterApp {
@@ -831,9 +816,9 @@ impl Render for ConverterApp {
                 ActivePage::Settings => self.settings_view.clone().into_any_element(),
                 ActivePage::Converter => match (&self.loaded, &self.loaded_production) {
                     (Some(loaded), _) => self.render_workspace(loaded, cx).into_any_element(),
-                    (None, Some(prod)) => {
-                        self.render_production_workspace(prod, cx).into_any_element()
-                    }
+                    (None, Some(prod)) => self
+                        .render_production_workspace(prod, cx)
+                        .into_any_element(),
                     (None, None) => self.render_hero(cx).into_any_element(),
                 },
             };
@@ -960,14 +945,16 @@ impl Render for ConverterApp {
                     this.trigger_select_all_sequences(window, cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &SelectNonEmptySequences, window, cx| {
-                if this.active_page == ActivePage::Converter
-                    && !this.show_media_link_overlay
-                    && !this.show_capcut_overlay
-                {
-                    this.trigger_select_non_empty_sequences(window, cx);
-                }
-            }))
+            .on_action(
+                cx.listener(|this, _: &SelectNonEmptySequences, window, cx| {
+                    if this.active_page == ActivePage::Converter
+                        && !this.show_media_link_overlay
+                        && !this.show_capcut_overlay
+                    {
+                        this.trigger_select_non_empty_sequences(window, cx);
+                    }
+                }),
+            )
             .on_action(cx.listener(|this, _: &DeselectAllSequences, window, cx| {
                 if this.active_page == ActivePage::Converter
                     && !this.show_media_link_overlay
@@ -1059,4 +1046,3 @@ impl Render for ConverterApp {
             .child(main_plane)
     }
 }
-

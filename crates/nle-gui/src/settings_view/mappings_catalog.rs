@@ -4,12 +4,8 @@ use crate::settings::AppSettings;
 use crate::theme::{self, PillTone};
 use gpui_kit::{
     component::{
-        ActiveTheme as _, Sizable as _,
-        button::Button,
-        h_flex,
-        input::Input,
-        scroll::ScrollableElement as _,
-        v_flex,
+        ActiveTheme as _, Sizable as _, button::Button, h_flex, input::Input,
+        scroll::ScrollableElement as _, v_flex,
     },
     prelude::FluentBuilder as _,
     *,
@@ -37,8 +33,14 @@ impl SettingsView {
             .iter()
             .filter(|item| {
                 search_query.is_empty()
-                    || item.display_name.to_ascii_lowercase().contains(&search_query)
-                    || item.match_pattern.to_ascii_lowercase().contains(&search_query)
+                    || item
+                        .display_name
+                        .to_ascii_lowercase()
+                        .contains(&search_query)
+                    || item
+                        .match_pattern
+                        .to_ascii_lowercase()
+                        .contains(&search_query)
                     || item.kind_label.to_ascii_lowercase().contains(&search_query)
                     || item
                         .builtin_target
@@ -269,7 +271,6 @@ impl SettingsView {
             .iter()
             .filter(|r| r.is_transition == is_transition)
             .collect();
-
 
         self
             .render_card(

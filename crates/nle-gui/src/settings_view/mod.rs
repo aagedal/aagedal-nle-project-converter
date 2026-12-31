@@ -24,8 +24,8 @@ use gpui_kit::{
 use nle_core::NleFormat;
 use nle_effects::{CrossNlePluginSummary, InstalledPluginRegistry};
 use types::{
-    CustomActionKind, FcpNoteMappingOption, MAPPING_SOURCE_NLES, MAPPING_TARGET_NLES,
-    PolicyOption, TargetOption, fcp_note_mapping_options, policy_options, target_options,
+    CustomActionKind, FcpNoteMappingOption, MAPPING_SOURCE_NLES, MAPPING_TARGET_NLES, PolicyOption,
+    TargetOption, fcp_note_mapping_options, policy_options, target_options,
 };
 
 pub struct SettingsView {
@@ -345,7 +345,9 @@ impl SettingsView {
         self.active_section = section;
         self.save_feedback = None;
         self.save_error = None;
-        if section == SettingsSection::Plugins && self.all_plugins.is_none() && !self.plugins_scanning
+        if section == SettingsSection::Plugins
+            && self.all_plugins.is_none()
+            && !self.plugins_scanning
         {
             self.load_plugins_snapshot(false, cx);
         }
@@ -398,7 +400,11 @@ impl SettingsView {
         }
     }
 
-    fn mutate_settings_in_memory(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut AppSettings)) {
+    fn mutate_settings_in_memory(
+        &mut self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut AppSettings),
+    ) {
         let global = cx.global_mut::<AppSettingsGlobal>();
         f(&mut global.0);
         self.dirty_settings = true;
@@ -529,25 +535,21 @@ impl SettingsView {
     }
 
     fn render_card(&self, title: impl Into<SharedString>, subtitle: Option<&'static str>) -> Div {
-        theme::card()
-            .px(px(18.))
-            .py(px(16.))
-            .gap(px(2.))
-            .child(
-                v_flex()
-                    .pb(px(10.))
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::text())
-                            .child(title.into()),
-                    )
-                    .when_some(subtitle, |col, sub| {
-                        col.child(div().text_xs().text_color(theme::muted()).child(sub))
-                    }),
-            )
+        theme::card().px(px(18.)).py(px(16.)).gap(px(2.)).child(
+            v_flex()
+                .pb(px(10.))
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text())
+                        .child(title.into()),
+                )
+                .when_some(subtitle, |col, sub| {
+                    col.child(div().text_xs().text_color(theme::muted()).child(sub))
+                }),
+        )
     }
 }
 
@@ -560,9 +562,7 @@ impl Render for SettingsView {
             SettingsSection::ConversionDefaults => {
                 self.render_conversion_defaults_section(&settings, cx)
             }
-            SettingsSection::EffectMappings => {
-                self.render_mappings_section(&settings, false, cx)
-            }
+            SettingsSection::EffectMappings => self.render_mappings_section(&settings, false, cx),
             SettingsSection::TransitionMappings => {
                 self.render_mappings_section(&settings, true, cx)
             }
@@ -703,4 +703,3 @@ impl Render for SettingsView {
             .child(section_body)
     }
 }
-

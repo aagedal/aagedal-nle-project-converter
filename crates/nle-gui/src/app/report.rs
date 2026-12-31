@@ -254,7 +254,11 @@ impl ConverterApp {
             )
     }
 
-    pub(super) fn render_report_panel(&self, rep: &ConversionReport, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_report_panel(
+        &self,
+        rep: &ConversionReport,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let out_path_reveal = rep.output_path.clone();
         let mono = cx.theme().mono_font_family.clone();
         let warn_count = rep
@@ -415,11 +419,7 @@ impl ConverterApp {
                                 },
                                 &mono,
                             ))
-                            .child(self.stat_box(
-                                rep.markers_written.to_string(),
-                                "Markers",
-                                &mono,
-                            ))
+                            .child(self.stat_box(rep.markers_written.to_string(), "Markers", &mono))
                             .child(self.stat_box(
                                 rep.effect_markers_injected.to_string(),
                                 "FX Markers",
@@ -485,14 +485,14 @@ impl ConverterApp {
                                                         sev_filter == Some(Severity::Warning),
                                                     )
                                                     .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.report_severity_filter =
-                                                            if this.report_severity_filter
-                                                                == Some(Severity::Warning)
-                                                            {
-                                                                None
-                                                            } else {
-                                                                Some(Severity::Warning)
-                                                            };
+                                                        this.report_severity_filter = if this
+                                                            .report_severity_filter
+                                                            == Some(Severity::Warning)
+                                                        {
+                                                            None
+                                                        } else {
+                                                            Some(Severity::Warning)
+                                                        };
                                                         cx.notify();
                                                     })),
                                                 )
@@ -505,14 +505,14 @@ impl ConverterApp {
                                                         sev_filter == Some(Severity::Error),
                                                     )
                                                     .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.report_severity_filter =
-                                                            if this.report_severity_filter
-                                                                == Some(Severity::Error)
-                                                            {
-                                                                None
-                                                            } else {
-                                                                Some(Severity::Error)
-                                                            };
+                                                        this.report_severity_filter = if this
+                                                            .report_severity_filter
+                                                            == Some(Severity::Error)
+                                                        {
+                                                            None
+                                                        } else {
+                                                            Some(Severity::Error)
+                                                        };
                                                         cx.notify();
                                                     })),
                                                 )
@@ -559,5 +559,4 @@ impl ConverterApp {
                     }),
             )
     }
-
 }

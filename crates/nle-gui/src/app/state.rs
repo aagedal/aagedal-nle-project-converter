@@ -129,12 +129,18 @@ pub(super) fn visible_sequence_indices(
             let fps_b = sequence_frame_rate(seq_b, project_sequences.get(b));
             let dur_ord = match sort_order {
                 SequenceSortOrder::ProjectOrder => std::cmp::Ordering::Equal,
-                SequenceSortOrder::DurationDesc => {
-                    compare_sequence_durations(seq_b.duration_frames, fps_b, seq_a.duration_frames, fps_a)
-                }
-                SequenceSortOrder::DurationAsc => {
-                    compare_sequence_durations(seq_a.duration_frames, fps_a, seq_b.duration_frames, fps_b)
-                }
+                SequenceSortOrder::DurationDesc => compare_sequence_durations(
+                    seq_b.duration_frames,
+                    fps_b,
+                    seq_a.duration_frames,
+                    fps_a,
+                ),
+                SequenceSortOrder::DurationAsc => compare_sequence_durations(
+                    seq_a.duration_frames,
+                    fps_a,
+                    seq_b.duration_frames,
+                    fps_b,
+                ),
             };
             dur_ord.then_with(|| a.cmp(&b))
         });
@@ -238,5 +244,5 @@ pub(super) struct MediaLinkCache {
     pub(super) scoped_missing: usize,
 }
 
-pub(super) type MediaCountsCacheEntry = (u64, u64, bool, (usize, usize, usize), (usize, usize, usize));
-
+pub(super) type MediaCountsCacheEntry =
+    (u64, u64, bool, (usize, usize, usize), (usize, usize, usize));

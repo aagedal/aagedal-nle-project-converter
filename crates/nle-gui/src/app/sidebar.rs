@@ -47,11 +47,11 @@ impl ConverterApp {
                 el.text_color(theme::sidebar_text())
                     .hover(|s| s.bg(theme::surface_hover()).text_color(theme::text()))
             })
-            .child(
-                Icon::new(icon)
-                    .small()
-                    .text_color(if active { theme::text() } else { theme::muted() }),
-            )
+            .child(Icon::new(icon).small().text_color(if active {
+                theme::text()
+            } else {
+                theme::muted()
+            }))
             .child(
                 div()
                     .flex_1()
@@ -68,8 +68,11 @@ impl ConverterApp {
             .when_some(trailing, |row, el| row.child(el))
     }
 
-
-    pub(super) fn render_sidebar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_sidebar(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let settings = self.current_settings(cx);
         let in_settings = self.active_page == ActivePage::Settings;
         let show_hints = settings.show_shortcut_hints;
@@ -99,8 +102,7 @@ impl ConverterApp {
                     .items_center()
                     .gap(px(2.))
                     .when(
-                        !in_settings
-                            && (self.loaded.is_some() || self.loaded_production.is_some()),
+                        !in_settings && (self.loaded.is_some() || self.loaded_production.is_some()),
                         |row| {
                             row.child(
                                 Button::new("sidebar-quick-open")
@@ -218,22 +220,16 @@ impl ConverterApp {
                                         })),
                                 ),
                         )
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(theme::muted())
-                                .child(if prod.is_folder {
-                                    format!(
-                                        "{} · {} .prproj file(s)",
-                                        prod.version_info.release_label, prod.prproj_count
-                                    )
-                                } else {
-                                    format!(
-                                        "{} · .prodset settings",
-                                        prod.version_info.release_label
-                                    )
-                                }),
-                        ),
+                        .child(div().text_size(px(11.5)).text_color(theme::muted()).child(
+                            if prod.is_folder {
+                                format!(
+                                    "{} · {} .prproj file(s)",
+                                    prod.version_info.release_label, prod.prproj_count
+                                )
+                            } else {
+                                format!("{} · .prodset settings", prod.version_info.release_label)
+                            },
+                        )),
                 )
                 .child(theme::separator())
                 .child(
@@ -248,9 +244,11 @@ impl ConverterApp {
                                 false,
                                 None,
                             )
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.on_open_file(window, cx);
-                            })),
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.on_open_file(window, cx);
+                                },
+                            )),
                         )
                         .child(
                             Self::sidebar_nav_row(
@@ -260,9 +258,11 @@ impl ConverterApp {
                                 self.show_capcut_overlay,
                                 None,
                             )
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.trigger_open_capcut_overlay(window, cx);
-                            })),
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.trigger_open_capcut_overlay(window, cx);
+                                },
+                            )),
                         ),
                 )
                 .into_any_element()
@@ -356,9 +356,11 @@ impl ConverterApp {
                                     .flatten()
                                     .map(|el| el.into_any_element()),
                             )
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.on_open_file(window, cx);
-                            })),
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.on_open_file(window, cx);
+                                },
+                            )),
                         )
                         .child(
                             Self::sidebar_nav_row(
@@ -368,9 +370,11 @@ impl ConverterApp {
                                 false,
                                 None,
                             )
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.on_open_folder(window, cx);
-                            })),
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.on_open_folder(window, cx);
+                                },
+                            )),
                         )
                         .child(
                             Self::sidebar_nav_row(
@@ -383,9 +387,11 @@ impl ConverterApp {
                                     .flatten()
                                     .map(|el| el.into_any_element()),
                             )
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.trigger_open_capcut_overlay(window, cx);
-                            })),
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.trigger_open_capcut_overlay(window, cx);
+                                },
+                            )),
                         ),
                 )
                 .when(!recent_projects.is_empty(), |col| {
@@ -512,5 +518,4 @@ impl ConverterApp {
             )
             .child(footer)
     }
-
 }

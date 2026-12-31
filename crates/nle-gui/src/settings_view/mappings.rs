@@ -28,7 +28,11 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let kind_word = if is_transition { "transition" } else { "effect" };
+        let kind_word = if is_transition {
+            "transition"
+        } else {
+            "effect"
+        };
         let source_pattern = self.map_source_input.read(cx).value().trim().to_string();
         if source_pattern.is_empty() {
             self.save_error = Some(if is_transition {
@@ -117,8 +121,13 @@ impl SettingsView {
         all_known
             .iter()
             .filter(|item| {
-                item.display_name.to_ascii_lowercase().contains(&source_typed)
-                    || item.match_pattern.to_ascii_lowercase().contains(&source_typed)
+                item.display_name
+                    .to_ascii_lowercase()
+                    .contains(&source_typed)
+                    || item
+                        .match_pattern
+                        .to_ascii_lowercase()
+                        .contains(&source_typed)
                     || item.kind_label.to_ascii_lowercase().contains(&source_typed)
             })
             .take(6)
@@ -126,11 +135,7 @@ impl SettingsView {
             .collect()
     }
 
-    fn compute_target_suggestions(
-        &self,
-        is_transition: bool,
-        cx: &App,
-    ) -> Vec<(String, String)> {
+    fn compute_target_suggestions(&self, is_transition: bool, cx: &App) -> Vec<(String, String)> {
         if self.map_target_suggest_dismissed {
             return Vec::new();
         }
@@ -261,7 +266,6 @@ impl SettingsView {
         cx.notify();
     }
 
-
     pub(super) fn render_mappings_section(
         &self,
         settings: &AppSettings,
@@ -315,190 +319,394 @@ impl SettingsView {
         let source_active_idx = if source_suggestions.is_empty() {
             0
         } else {
-            self.map_source_suggest_idx.min(source_suggestions.len() - 1)
+            self.map_source_suggest_idx
+                .min(source_suggestions.len() - 1)
         };
         let target_suggestions = self.compute_target_suggestions(is_transition, cx);
         let target_active_idx = if target_suggestions.is_empty() {
             0
         } else {
-            self.map_target_suggest_idx.min(target_suggestions.len() - 1)
+            self.map_target_suggest_idx
+                .min(target_suggestions.len() - 1)
         };
 
-        self
-            .render_card(card_title, Some(card_desc))
-            .child(
-                v_flex()
-                    .w_full()
-                    .gap(px(12.))
-                    .pt(px(4.))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(150.))
-                                    .child(Select::new(&self.map_source_select).small()),
+        self.render_card(card_title, Some(card_desc)).child(
+            v_flex()
+                .w_full()
+                .gap(px(12.))
+                .pt(px(4.))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(150.))
+                                .child(Select::new(&self.map_source_select).small()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::muted())
+                                .child("→"),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(150.))
+                                .child(Select::new(&self.map_target_select).small()),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::muted())
+                                .child(source_label),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .capture_action(cx.listener(move |this, _: &MoveDown, _, cx| {
+                                    let known = known_items_for_nle(
+                                        this.map_source_nle,
+                                        this.map_target_nle,
+                                        is_transition,
+                                    );
+                                    let suggestions = this.compute_source_suggestions(&known, cx);
+                                    if suggestions.is_empty() {
+                                        return;
+                                    }
+                                    this.map_source_suggest_idx =
+                                        (this.map_source_suggest_idx + 1) % suggestions.len();
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }))
+                                .capture_action(cx.listener(move |this, _: &MoveUp, _, cx| {
+                                    let known = known_items_for_nle(
+                                        this.map_source_nle,
+                                        this.map_target_nle,
+                                        is_transition,
+                                    );
+                                    let suggestions = this.compute_source_suggestions(&known, cx);
+                                    if suggestions.is_empty() {
+                                        return;
+                                    }
+                                    this.map_source_suggest_idx =
+                                        if this.map_source_suggest_idx == 0 {
+                                            suggestions.len() - 1
+                                        } else {
+                                            this.map_source_suggest_idx - 1
+                                        };
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }))
+                                .capture_action(cx.listener(move |this, _: &Enter, window, cx| {
+                                    let known = known_items_for_nle(
+                                        this.map_source_nle,
+                                        this.map_target_nle,
+                                        is_transition,
+                                    );
+                                    let suggestions = this.compute_source_suggestions(&known, cx);
+                                    if suggestions.is_empty() {
+                                        return;
+                                    }
+                                    let idx =
+                                        this.map_source_suggest_idx.min(suggestions.len() - 1);
+                                    let picked = suggestions[idx].clone();
+                                    this.apply_source_suggestion(
+                                        &picked,
+                                        is_transition,
+                                        window,
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
+                                }))
+                                .capture_action(cx.listener(move |this, _: &Escape, _, cx| {
+                                    let known = known_items_for_nle(
+                                        this.map_source_nle,
+                                        this.map_target_nle,
+                                        is_transition,
+                                    );
+                                    if this.compute_source_suggestions(&known, cx).is_empty() {
+                                        return;
+                                    }
+                                    this.map_source_suggest_dismissed = true;
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }))
+                                .capture_action(cx.listener(
+                                    move |this, _: &DismissOverlay, _, cx| {
+                                        let known = known_items_for_nle(
+                                            this.map_source_nle,
+                                            this.map_target_nle,
+                                            is_transition,
+                                        );
+                                        if this.compute_source_suggestions(&known, cx).is_empty() {
+                                            return;
+                                        }
+                                        this.map_source_suggest_dismissed = true;
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    },
+                                ))
+                                .child(Input::new(&self.map_source_input)),
+                        )
+                        .when(!source_suggestions.is_empty(), |col| {
+                            col.child(
+                                v_flex()
+                                    .w_full()
+                                    .rounded(px(theme::RADIUS_SM))
+                                    .bg(theme::surface())
+                                    .shadow(theme::shadow::popover())
+                                    .overflow_hidden()
+                                    .children(source_suggestions.into_iter().enumerate().map(
+                                        |(i, item)| {
+                                            let is_hi = i == source_active_idx;
+                                            let picked_item = item.clone();
+                                            let show_pat = !item
+                                                .match_pattern
+                                                .eq_ignore_ascii_case(&item.display_name);
+                                            let badge_text = item
+                                                .builtin_target
+                                                .as_ref()
+                                                .map(|b| format!("Built-in → {b}"))
+                                                .unwrap_or_else(|| "Unmapped".to_string());
+                                            let badge_tone = if item.builtin_target.is_some() {
+                                                PillTone::Neutral
+                                            } else {
+                                                PillTone::Amber
+                                            };
+                                            h_flex()
+                                                .id(("src-suggest", i))
+                                                .w_full()
+                                                .px(px(10.))
+                                                .py(px(7.))
+                                                .gap(px(8.))
+                                                .items_center()
+                                                .justify_between()
+                                                .cursor_pointer()
+                                                .when(i > 0, |row| {
+                                                    row.border_t_1()
+                                                        .border_color(theme::row_divider())
+                                                })
+                                                .when(is_hi, |row| {
+                                                    row.bg(theme::surface_selected())
+                                                })
+                                                .hover(|s| s.bg(theme::surface_hover()))
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.apply_source_suggestion(
+                                                            &picked_item,
+                                                            is_transition,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .child(
+                                                    h_flex()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .items_center()
+                                                        .gap(px(6.))
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_weight(if is_hi {
+                                                                    FontWeight::SEMIBOLD
+                                                                } else {
+                                                                    FontWeight::MEDIUM
+                                                                })
+                                                                .text_color(theme::text())
+                                                                .child(item.display_name.clone()),
+                                                        )
+                                                        .when(show_pat, |row| {
+                                                            row.child(
+                                                                div()
+                                                                    .font_family(mono.clone())
+                                                                    .text_size(px(10.5))
+                                                                    .text_color(theme::muted())
+                                                                    .truncate()
+                                                                    .child(
+                                                                        item.match_pattern.clone(),
+                                                                    ),
+                                                            )
+                                                        }),
+                                                )
+                                                .child(
+                                                    h_flex()
+                                                        .flex_shrink_0()
+                                                        .items_center()
+                                                        .gap(px(6.))
+                                                        .child(theme::pill(badge_text, badge_tone))
+                                                        .when(is_hi, |row| {
+                                                            row.child(
+                                                                div()
+                                                                    .text_size(px(10.5))
+                                                                    .text_color(theme::text())
+                                                                    .child("↵"),
+                                                            )
+                                                        }),
+                                                )
+                                        },
+                                    )),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::muted())
-                                    .child("→"),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(150.))
-                                    .child(Select::new(&self.map_target_select).small()),
-                            ),
-                    )
-                    .child(
+                        }),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::muted())
+                                .child("Default Action:"),
+                        )
+                        .child(
+                            Button::new("map-act-equiv")
+                                .small()
+                                .selected(self.map_action_kind == CustomActionKind::MapToEquivalent)
+                                .label("Map to Target Equivalent")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.map_action_kind = CustomActionKind::MapToEquivalent;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("map-act-marker")
+                                .small()
+                                .selected(self.map_action_kind == CustomActionKind::PlaceMarkerOnly)
+                                .label("Drop + Review Marker")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.map_action_kind = CustomActionKind::PlaceMarkerOnly;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("map-act-skip")
+                                .small()
+                                .selected(self.map_action_kind == CustomActionKind::Skip)
+                                .label("Skip")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.map_action_kind = CustomActionKind::Skip;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .when(is_map_to, |col| {
+                    col.child(
                         v_flex()
                             .w_full()
-                            .gap(px(4.))
+                            .gap(px(6.))
                             .child(
                                 div()
                                     .text_xs()
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme::muted())
-                                    .child(source_label),
+                                    .child(format!(
+                                        "Target {} {target_kind_label} Name",
+                                        self.map_target_nle.display_name()
+                                    )),
                             )
                             .child(
                                 div()
                                     .w_full()
                                     .capture_action(cx.listener(
                                         move |this, _: &MoveDown, _, cx| {
-                                            let known = known_items_for_nle(
-                                                this.map_source_nle,
-                                                this.map_target_nle,
-                                                is_transition,
-                                            );
                                             let suggestions =
-                                                this.compute_source_suggestions(&known, cx);
+                                                this.compute_target_suggestions(is_transition, cx);
                                             if suggestions.is_empty() {
                                                 return;
                                             }
-                                            this.map_source_suggest_idx =
-                                                (this.map_source_suggest_idx + 1)
+                                            this.map_target_suggest_idx =
+                                                (this.map_target_suggest_idx + 1)
                                                     % suggestions.len();
                                             cx.stop_propagation();
                                             cx.notify();
                                         },
                                     ))
                                     .capture_action(cx.listener(move |this, _: &MoveUp, _, cx| {
-                                        let known = known_items_for_nle(
-                                            this.map_source_nle,
-                                            this.map_target_nle,
-                                            is_transition,
-                                        );
                                         let suggestions =
-                                            this.compute_source_suggestions(&known, cx);
+                                            this.compute_target_suggestions(is_transition, cx);
                                         if suggestions.is_empty() {
                                             return;
                                         }
-                                        this.map_source_suggest_idx =
-                                            if this.map_source_suggest_idx == 0 {
+                                        this.map_target_suggest_idx =
+                                            if this.map_target_suggest_idx == 0 {
                                                 suggestions.len() - 1
                                             } else {
-                                                this.map_source_suggest_idx - 1
+                                                this.map_target_suggest_idx - 1
                                             };
                                         cx.stop_propagation();
                                         cx.notify();
                                     }))
                                     .capture_action(cx.listener(
                                         move |this, _: &Enter, window, cx| {
-                                            let known = known_items_for_nle(
-                                                this.map_source_nle,
-                                                this.map_target_nle,
-                                                is_transition,
-                                            );
                                             let suggestions =
-                                                this.compute_source_suggestions(&known, cx);
+                                                this.compute_target_suggestions(is_transition, cx);
                                             if suggestions.is_empty() {
                                                 return;
                                             }
                                             let idx = this
-                                                .map_source_suggest_idx
+                                                .map_target_suggest_idx
                                                 .min(suggestions.len() - 1);
-                                            let picked = suggestions[idx].clone();
-                                            this.apply_source_suggestion(
-                                                &picked,
-                                                is_transition,
-                                                window,
-                                                cx,
-                                            );
+                                            let picked = suggestions[idx].0.clone();
+                                            this.apply_target_suggestion(picked, window, cx);
                                             cx.stop_propagation();
                                         },
                                     ))
-                                    .capture_action(cx.listener(
-                                        move |this, _: &Escape, _, cx| {
-                                            let known = known_items_for_nle(
-                                                this.map_source_nle,
-                                                this.map_target_nle,
-                                                is_transition,
-                                            );
-                                            if this
-                                                .compute_source_suggestions(&known, cx)
-                                                .is_empty()
-                                            {
-                                                return;
-                                            }
-                                            this.map_source_suggest_dismissed = true;
-                                            cx.stop_propagation();
-                                            cx.notify();
-                                        },
-                                    ))
+                                    .capture_action(cx.listener(move |this, _: &Escape, _, cx| {
+                                        if this
+                                            .compute_target_suggestions(is_transition, cx)
+                                            .is_empty()
+                                        {
+                                            return;
+                                        }
+                                        this.map_target_suggest_dismissed = true;
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }))
                                     .capture_action(cx.listener(
                                         move |this, _: &DismissOverlay, _, cx| {
-                                            let known = known_items_for_nle(
-                                                this.map_source_nle,
-                                                this.map_target_nle,
-                                                is_transition,
-                                            );
                                             if this
-                                                .compute_source_suggestions(&known, cx)
+                                                .compute_target_suggestions(is_transition, cx)
                                                 .is_empty()
                                             {
                                                 return;
                                             }
-                                            this.map_source_suggest_dismissed = true;
+                                            this.map_target_suggest_dismissed = true;
                                             cx.stop_propagation();
                                             cx.notify();
                                         },
                                     ))
-                                    .child(Input::new(&self.map_source_input)),
+                                    .child(Input::new(&self.map_target_input)),
                             )
-                            .when(!source_suggestions.is_empty(), |col| {
-                                col.child(
+                            .when(!target_suggestions.is_empty(), |box_el| {
+                                box_el.child(
                                     v_flex()
                                         .w_full()
                                         .rounded(px(theme::RADIUS_SM))
                                         .bg(theme::surface())
                                         .shadow(theme::shadow::popover())
                                         .overflow_hidden()
-                                        .children(source_suggestions.into_iter().enumerate().map(
-                                            |(i, item)| {
-                                                let is_hi = i == source_active_idx;
-                                                let picked_item = item.clone();
-                                                let show_pat = !item
-                                                    .match_pattern
-                                                    .eq_ignore_ascii_case(&item.display_name);
-                                                let badge_text = item
-                                                    .builtin_target
-                                                    .as_ref()
-                                                    .map(|b| format!("Built-in → {b}"))
-                                                    .unwrap_or_else(|| "Unmapped".to_string());
-                                                let badge_tone = if item.builtin_target.is_some() {
-                                                    PillTone::Neutral
-                                                } else {
-                                                    PillTone::Amber
-                                                };
+                                        .children(target_suggestions.into_iter().enumerate().map(
+                                            |(i, (name, kind))| {
+                                                let is_hi = i == target_active_idx;
+                                                let pick = name.clone();
                                                 h_flex()
-                                                    .id(("src-suggest", i))
+                                                    .id(("tgt-suggest", i))
                                                     .w_full()
                                                     .px(px(10.))
                                                     .py(px(7.))
@@ -516,46 +724,23 @@ impl SettingsView {
                                                     .hover(|s| s.bg(theme::surface_hover()))
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
-                                                            this.apply_source_suggestion(
-                                                                &picked_item,
-                                                                is_transition,
+                                                            this.apply_target_suggestion(
+                                                                pick.clone(),
                                                                 window,
                                                                 cx,
                                                             );
                                                         },
                                                     ))
                                                     .child(
-                                                        h_flex()
-                                                            .flex_1()
-                                                            .min_w_0()
-                                                            .items_center()
-                                                            .gap(px(6.))
-                                                            .child(
-                                                                div()
-                                                                    .text_xs()
-                                                                    .font_weight(if is_hi {
-                                                                        FontWeight::SEMIBOLD
-                                                                    } else {
-                                                                        FontWeight::MEDIUM
-                                                                    })
-                                                                    .text_color(theme::text())
-                                                                    .child(
-                                                                        item.display_name.clone(),
-                                                                    ),
-                                                            )
-                                                            .when(show_pat, |row| {
-                                                                row.child(
-                                                                    div()
-                                                                        .font_family(mono.clone())
-                                                                        .text_size(px(10.5))
-                                                                        .text_color(theme::muted())
-                                                                        .truncate()
-                                                                        .child(
-                                                                            item.match_pattern
-                                                                                .clone(),
-                                                                        ),
-                                                                )
-                                                            }),
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(if is_hi {
+                                                                FontWeight::SEMIBOLD
+                                                            } else {
+                                                                FontWeight::MEDIUM
+                                                            })
+                                                            .text_color(theme::text())
+                                                            .child(name),
                                                     )
                                                     .child(
                                                         h_flex()
@@ -563,7 +748,8 @@ impl SettingsView {
                                                             .items_center()
                                                             .gap(px(6.))
                                                             .child(theme::pill(
-                                                                badge_text, badge_tone,
+                                                                kind,
+                                                                PillTone::Neutral,
                                                             ))
                                                             .when(is_hi, |row| {
                                                                 row.child(
@@ -577,307 +763,83 @@ impl SettingsView {
                                             },
                                         )),
                                 )
+                            })
+                            .when(!quick_targets.is_empty(), |box_el| {
+                                box_el.child(
+                                    h_flex()
+                                        .w_full()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(theme::muted())
+                                                .child("Quick pick:"),
+                                        )
+                                        .children(quick_targets.iter().enumerate().map(
+                                            |(i, &preset)| {
+                                                Button::new(("quick-target", i))
+                                                    .xsmall()
+                                                    .label(preset)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.apply_target_suggestion(
+                                                                preset.to_string(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                            },
+                                        )),
+                                )
                             }),
                     )
                     .child(
-                        h_flex()
+                        v_flex()
                             .w_full()
-                            .items_center()
-                            .flex_wrap()
-                            .gap(px(6.))
+                            .gap(px(4.))
                             .child(
                                 div()
                                     .text_xs()
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme::muted())
-                                    .child("Default Action:"),
+                                    .child("Optional Reminder Note (included in review marker)"),
+                            )
+                            .child(Input::new(&self.map_note_input)),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div().text_xs().text_color(theme::muted()).child(
+                                    "Place a purple review marker on the timeline when mapped",
+                                ),
                             )
                             .child(
-                                Button::new("map-act-equiv")
-                                    .small()
-                                    .selected(
-                                        self.map_action_kind == CustomActionKind::MapToEquivalent,
-                                    )
-                                    .label("Map to Target Equivalent")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.map_action_kind = CustomActionKind::MapToEquivalent;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("map-act-marker")
-                                    .small()
-                                    .selected(
-                                        self.map_action_kind == CustomActionKind::PlaceMarkerOnly,
-                                    )
-                                    .label("Drop + Review Marker")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.map_action_kind = CustomActionKind::PlaceMarkerOnly;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("map-act-skip")
-                                    .small()
-                                    .selected(self.map_action_kind == CustomActionKind::Skip)
-                                    .label("Skip")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.map_action_kind = CustomActionKind::Skip;
+                                Switch::new("map-add-marker")
+                                    .checked(self.map_add_marker)
+                                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                        this.map_add_marker = *checked;
                                         cx.notify();
                                     })),
                             ),
                     )
-                    .when(is_map_to, |col| {
-                        col.child(
-                            v_flex()
-                                .w_full()
-                                .gap(px(6.))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme::muted())
-                                        .child(format!(
-                                            "Target {} {target_kind_label} Name",
-                                            self.map_target_nle.display_name()
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .capture_action(cx.listener(
-                                            move |this, _: &MoveDown, _, cx| {
-                                                let suggestions = this
-                                                    .compute_target_suggestions(is_transition, cx);
-                                                if suggestions.is_empty() {
-                                                    return;
-                                                }
-                                                this.map_target_suggest_idx =
-                                                    (this.map_target_suggest_idx + 1)
-                                                        % suggestions.len();
-                                                cx.stop_propagation();
-                                                cx.notify();
-                                            },
-                                        ))
-                                        .capture_action(cx.listener(
-                                            move |this, _: &MoveUp, _, cx| {
-                                                let suggestions = this
-                                                    .compute_target_suggestions(is_transition, cx);
-                                                if suggestions.is_empty() {
-                                                    return;
-                                                }
-                                                this.map_target_suggest_idx =
-                                                    if this.map_target_suggest_idx == 0 {
-                                                        suggestions.len() - 1
-                                                    } else {
-                                                        this.map_target_suggest_idx - 1
-                                                    };
-                                                cx.stop_propagation();
-                                                cx.notify();
-                                            },
-                                        ))
-                                        .capture_action(cx.listener(
-                                            move |this, _: &Enter, window, cx| {
-                                                let suggestions = this
-                                                    .compute_target_suggestions(is_transition, cx);
-                                                if suggestions.is_empty() {
-                                                    return;
-                                                }
-                                                let idx = this
-                                                    .map_target_suggest_idx
-                                                    .min(suggestions.len() - 1);
-                                                let picked = suggestions[idx].0.clone();
-                                                this.apply_target_suggestion(picked, window, cx);
-                                                cx.stop_propagation();
-                                            },
-                                        ))
-                                        .capture_action(cx.listener(
-                                            move |this, _: &Escape, _, cx| {
-                                                if this
-                                                    .compute_target_suggestions(is_transition, cx)
-                                                    .is_empty()
-                                                {
-                                                    return;
-                                                }
-                                                this.map_target_suggest_dismissed = true;
-                                                cx.stop_propagation();
-                                                cx.notify();
-                                            },
-                                        ))
-                                        .capture_action(cx.listener(
-                                            move |this, _: &DismissOverlay, _, cx| {
-                                                if this
-                                                    .compute_target_suggestions(is_transition, cx)
-                                                    .is_empty()
-                                                {
-                                                    return;
-                                                }
-                                                this.map_target_suggest_dismissed = true;
-                                                cx.stop_propagation();
-                                                cx.notify();
-                                            },
-                                        ))
-                                        .child(Input::new(&self.map_target_input)),
-                                )
-                                .when(!target_suggestions.is_empty(), |box_el| {
-                                    box_el.child(
-                                        v_flex()
-                                            .w_full()
-                                            .rounded(px(theme::RADIUS_SM))
-                                            .bg(theme::surface())
-                                            .shadow(theme::shadow::popover())
-                                            .overflow_hidden()
-                                            .children(
-                                                target_suggestions.into_iter().enumerate().map(
-                                                    |(i, (name, kind))| {
-                                                        let is_hi = i == target_active_idx;
-                                                        let pick = name.clone();
-                                                        h_flex()
-                                                            .id(("tgt-suggest", i))
-                                                            .w_full()
-                                                            .px(px(10.))
-                                                            .py(px(7.))
-                                                            .gap(px(8.))
-                                                            .items_center()
-                                                            .justify_between()
-                                                            .cursor_pointer()
-                                                            .when(i > 0, |row| {
-                                                                row.border_t_1().border_color(
-                                                                    theme::row_divider(),
-                                                                )
-                                                            })
-                                                            .when(is_hi, |row| {
-                                                                row.bg(theme::surface_selected())
-                                                            })
-                                                            .hover(|s| {
-                                                                s.bg(theme::surface_hover())
-                                                            })
-                                                            .on_click(cx.listener(
-                                                                move |this, _, window, cx| {
-                                                                    this.apply_target_suggestion(
-                                                                        pick.clone(),
-                                                                        window,
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            ))
-                                                            .child(
-                                                                div()
-                                                                    .text_xs()
-                                                                    .font_weight(if is_hi {
-                                                                        FontWeight::SEMIBOLD
-                                                                    } else {
-                                                                        FontWeight::MEDIUM
-                                                                    })
-                                                                    .text_color(theme::text())
-                                                                    .child(name),
-                                                            )
-                                                            .child(
-                                                                h_flex()
-                                                                    .flex_shrink_0()
-                                                                    .items_center()
-                                                                    .gap(px(6.))
-                                                                    .child(theme::pill(
-                                                                        kind,
-                                                                        PillTone::Neutral,
-                                                                    ))
-                                                                    .when(is_hi, |row| {
-                                                                        row.child(
-                                                                            div()
-                                                                                .text_size(px(10.5))
-                                                                                .text_color(
-                                                                                    theme::text(),
-                                                                                )
-                                                                                .child("↵"),
-                                                                        )
-                                                                    }),
-                                                            )
-                                                    },
-                                                ),
-                                            ),
-                                    )
-                                })
-                                .when(!quick_targets.is_empty(), |box_el| {
-                                    box_el.child(
-                                        h_flex()
-                                            .w_full()
-                                            .flex_wrap()
-                                            .items_center()
-                                            .gap(px(6.))
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.))
-                                                    .text_color(theme::muted())
-                                                    .child("Quick pick:"),
-                                            )
-                                            .children(quick_targets.iter().enumerate().map(
-                                                |(i, &preset)| {
-                                                    Button::new(("quick-target", i))
-                                                        .xsmall()
-                                                        .label(preset)
-                                                        .on_click(cx.listener(
-                                                            move |this, _, window, cx| {
-                                                                this.apply_target_suggestion(
-                                                                    preset.to_string(),
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        ))
-                                                },
-                                            )),
-                                    )
-                                }),
-                        )
-                        .child(
-                            v_flex()
-                                .w_full()
-                                .gap(px(4.))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme::muted())
-                                        .child("Optional Reminder Note (included in review marker)"),
-                                )
-                                .child(Input::new(&self.map_note_input)),
-                        )
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme::muted())
-                                        .child("Place a purple review marker on the timeline when mapped"),
-                                )
-                                .child(
-                                    Switch::new("map-add-marker")
-                                        .checked(self.map_add_marker)
-                                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                                            this.map_add_marker = *checked;
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
-                    })
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .justify_end()
-                            .pt(px(2.))
-                            .child(
-                                Button::new("map-add-rule-btn")
-                                    .primary()
-                                    .small()
-                                    .label(format!("Save Default {target_kind_label} Mapping"))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.on_add_custom_mapping_rule(is_transition, window, cx);
-                                    })),
-                            ),
+                })
+                .child(
+                    h_flex().w_full().justify_end().pt(px(2.)).child(
+                        Button::new("map-add-rule-btn")
+                            .primary()
+                            .small()
+                            .label(format!("Save Default {target_kind_label} Mapping"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.on_add_custom_mapping_rule(is_transition, window, cx);
+                            })),
                     ),
-            )
+                ),
+        )
     }
 }

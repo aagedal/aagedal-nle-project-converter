@@ -44,11 +44,7 @@ pub(super) fn resolve_target_effect_id(
                 return (target.id.clone(), target.display_name.clone());
             }
             if best_leaf_match.is_none() {
-                let leaf = target
-                    .display_name
-                    .rsplit('→')
-                    .next()
-                    .map_or("", str::trim);
+                let leaf = target.display_name.rsplit('→').next().map_or("", str::trim);
                 if !leaf.is_empty() && leaf.eq_ignore_ascii_case(trimmed) {
                     best_leaf_match = Some((&target.id, &target.display_name));
                 }

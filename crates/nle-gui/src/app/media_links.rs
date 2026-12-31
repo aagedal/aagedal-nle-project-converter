@@ -306,14 +306,14 @@ impl ConverterApp {
             .value()
             .trim()
             .to_ascii_lowercase();
-        let selected_seq_ids = if self.media_timeline_filter == MediaTimelineFilter::SelectedTimelines
-        {
-            let mut ids: Vec<String> = self.selected_seq_ids.iter().cloned().collect();
-            ids.sort();
-            ids
-        } else {
-            Vec::new()
-        };
+        let selected_seq_ids =
+            if self.media_timeline_filter == MediaTimelineFilter::SelectedTimelines {
+                let mut ids: Vec<String> = self.selected_seq_ids.iter().cloned().collect();
+                ids.sort();
+                ids
+            } else {
+                Vec::new()
+            };
         let key = MediaLinkCacheKey {
             project_epoch: self.project_epoch,
             verify_epoch: self.media_verify_epoch,
@@ -333,8 +333,10 @@ impl ConverterApp {
         }
 
         let insp = &loaded.inspection;
-        let ((hires_linked, hires_missing, hires_relinked), (proxy_linked, proxy_missing, proxy_relinked)) =
-            self.cached_effective_media_counts(loaded);
+        let (
+            (hires_linked, hires_missing, hires_relinked),
+            (proxy_linked, proxy_missing, proxy_relinked),
+        ) = self.cached_effective_media_counts(loaded);
         let (total_linked, total_missing, relinked_verified) = if is_proxy {
             (proxy_linked, proxy_missing, proxy_relinked)
         } else {
@@ -394,7 +396,8 @@ impl ConverterApp {
                 && !orig_path_str
                     .to_ascii_lowercase()
                     .contains(&key.search_query)
-                && !rewritten_opt.is_some_and(|p| p.to_ascii_lowercase().contains(&key.search_query))
+                && !rewritten_opt
+                    .is_some_and(|p| p.to_ascii_lowercase().contains(&key.search_query))
             {
                 continue;
             }
@@ -416,37 +419,39 @@ impl ConverterApp {
                 ("Missing", PillTone::Amber)
             };
 
-            let (companion_badge, companion_tip_line): (Option<(SharedString, PillTone)>, Option<String>) =
-                if is_proxy {
-                    let (lbl, tone) = if hires_exists {
-                        (SharedString::from("HiRes ✓"), PillTone::Green)
-                    } else {
-                        (SharedString::from("HiRes ✗"), PillTone::Neutral)
-                    };
-                    let tip = if m.path.is_empty() {
-                        "HiRes: (none)".to_string()
-                    } else if let Some(rw) = hires_rw {
-                        format!("HiRes (relinked): {rw}")
-                    } else {
-                        format!("HiRes: {}", m.path)
-                    };
-                    (Some((lbl, tone)), Some(tip))
-                } else if let Some((prw, pex)) = proxy_status {
-                    let (lbl, tone) = if pex {
-                        (SharedString::from("Proxy ✓"), PillTone::Green)
-                    } else {
-                        (SharedString::from("Proxy ✗"), PillTone::Neutral)
-                    };
-                    let ppath = prw.or(m.proxy_path.as_deref()).unwrap_or("(none)");
-                    let tip = if prw.is_some() {
-                        format!("Proxy (relinked): {ppath}")
-                    } else {
-                        format!("Proxy: {ppath}")
-                    };
-                    (Some((lbl, tone)), Some(tip))
+            let (companion_badge, companion_tip_line): (
+                Option<(SharedString, PillTone)>,
+                Option<String>,
+            ) = if is_proxy {
+                let (lbl, tone) = if hires_exists {
+                    (SharedString::from("HiRes ✓"), PillTone::Green)
                 } else {
-                    (None, None)
+                    (SharedString::from("HiRes ✗"), PillTone::Neutral)
                 };
+                let tip = if m.path.is_empty() {
+                    "HiRes: (none)".to_string()
+                } else if let Some(rw) = hires_rw {
+                    format!("HiRes (relinked): {rw}")
+                } else {
+                    format!("HiRes: {}", m.path)
+                };
+                (Some((lbl, tone)), Some(tip))
+            } else if let Some((prw, pex)) = proxy_status {
+                let (lbl, tone) = if pex {
+                    (SharedString::from("Proxy ✓"), PillTone::Green)
+                } else {
+                    (SharedString::from("Proxy ✗"), PillTone::Neutral)
+                };
+                let ppath = prw.or(m.proxy_path.as_deref()).unwrap_or("(none)");
+                let tip = if prw.is_some() {
+                    format!("Proxy (relinked): {ppath}")
+                } else {
+                    format!("Proxy: {ppath}")
+                };
+                (Some((lbl, tone)), Some(tip))
+            } else {
+                (None, None)
+            };
 
             let seq_names = loaded
                 .media_sequence_names
@@ -547,5 +552,4 @@ impl ConverterApp {
             scoped_missing,
         });
     }
-
 }

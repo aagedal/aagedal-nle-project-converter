@@ -16,7 +16,12 @@ use nle_core::{PathRelinkRule, RelinkTarget};
 use std::path::{Path, PathBuf};
 
 impl ConverterApp {
-    pub(super) fn on_browse_relink_to(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_browse_relink_to(
+        &mut self,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(to_input) = self.relink_rows.get(idx).map(|r| r.to.clone()) else {
             return;
         };
@@ -57,7 +62,6 @@ impl ConverterApp {
         })
         .detach();
     }
-
 
     pub(super) fn add_relink_row(
         &mut self,
@@ -124,7 +128,12 @@ impl ConverterApp {
         }
     }
 
-    pub(super) fn remove_relink_row(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn remove_relink_row(
+        &mut self,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.relink_rows.len() <= 1 || idx >= self.relink_rows.len() {
             return;
         }
@@ -236,7 +245,11 @@ impl ConverterApp {
                 if from_prefix.trim().is_empty() || to_prefix.trim().is_empty() {
                     None
                 } else {
-                    Some(PathRelinkRule::with_target(from_prefix, to_prefix, r.target))
+                    Some(PathRelinkRule::with_target(
+                        from_prefix,
+                        to_prefix,
+                        r.target,
+                    ))
                 }
             })
             .collect()
@@ -246,7 +259,11 @@ impl ConverterApp {
         self.row_relink_rules(cx).into_iter().flatten().collect()
     }
 
-    pub(super) fn rebuild_media_timeline_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn rebuild_media_timeline_select(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let mut items = Vec::new();
         if let Some(loaded) = self.loaded.as_ref() {
             let total_media = loaded.inspection.media_preview.len();
@@ -296,9 +313,7 @@ impl ConverterApp {
         }
 
         self.media_timeline_filter = MediaTimelineFilter::All;
-        let select = cx.new(|cx| {
-            SelectState::new(items, Some(IndexPath::default()), window, cx)
-        });
+        let select = cx.new(|cx| SelectState::new(items, Some(IndexPath::default()), window, cx));
         let sub = cx.subscribe_in(
             &select,
             window,
@@ -390,7 +405,10 @@ impl ConverterApp {
         .detach();
     }
 
-    pub(super) fn media_effective_status(&self, media: &nle_core::MediaSummary) -> (Option<&str>, bool) {
+    pub(super) fn media_effective_status(
+        &self,
+        media: &nle_core::MediaSummary,
+    ) -> (Option<&str>, bool) {
         if let Some((rewritten, exists)) = self.media_relink_status.get(&media.id) {
             (rewritten.as_deref(), *exists)
         } else {
@@ -437,7 +455,8 @@ impl ConverterApp {
     pub(super) fn reset_media_link_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.media_status_filter = MediaStatusFilter::All;
         self.media_timeline_filter = MediaTimelineFilter::All;
-        self.media_list_view.update(cx, |list, cx| list.scroll_to_top(cx));
+        self.media_list_view
+            .update(cx, |list, cx| list.scroll_to_top(cx));
         self.media_timeline_select.update(cx, |s, cx| {
             s.set_selected_value(&MediaTimelineFilter::All, window, cx);
         });
@@ -487,7 +506,11 @@ impl ConverterApp {
         (linked, missing, relinked_verified)
     }
 
-    pub(super) fn media_matches_timeline_filter(&self, loaded: &LoadedProject, media_id: &str) -> bool {
+    pub(super) fn media_matches_timeline_filter(
+        &self,
+        loaded: &LoadedProject,
+        media_id: &str,
+    ) -> bool {
         match &self.media_timeline_filter {
             MediaTimelineFilter::All => true,
             MediaTimelineFilter::SelectedTimelines => self.selected_seq_ids.iter().any(|sid| {
@@ -586,16 +609,21 @@ impl ConverterApp {
                     )
                     .is_some()
                 });
-                let usable_empty_idx = self.relink_rows.iter().position(|r| {
-                    r.from.read(cx).value().trim().is_empty()
-                        && r.to.read(cx).value().trim().is_empty()
-                })
-                .filter(|&empty_idx| shadow_idx.is_none_or(|s| empty_idx < s));
+                let usable_empty_idx = self
+                    .relink_rows
+                    .iter()
+                    .position(|r| {
+                        r.from.read(cx).value().trim().is_empty()
+                            && r.to.read(cx).value().trim().is_empty()
+                    })
+                    .filter(|&empty_idx| shadow_idx.is_none_or(|s| empty_idx < s));
                 if let Some(empty_idx) = usable_empty_idx {
                     self.relink_rows[empty_idx].target = rule.target;
                     let rf = self.relink_rows[empty_idx].from.clone();
                     let rt = self.relink_rows[empty_idx].to.clone();
-                    rf.update(cx, |i, cx| i.set_value(rule.from_prefix.clone(), window, cx));
+                    rf.update(cx, |i, cx| {
+                        i.set_value(rule.from_prefix.clone(), window, cx)
+                    });
                     rt.update(cx, |i, cx| i.set_value(rule.to_prefix.clone(), window, cx));
                     if let Some(slot) = replaceable_row.get_mut(empty_idx) {
                         *slot = false;
@@ -618,7 +646,11 @@ impl ConverterApp {
         added
     }
 
-    pub(super) fn on_search_folder_for_media(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_search_folder_for_media(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.media_folder_scanning || self.media_folder_dialog_open {
             return;
         }
@@ -936,5 +968,4 @@ impl ConverterApp {
         })
         .detach();
     }
-
 }

@@ -43,3 +43,31 @@ jobs:
         run: cargo test --workspace --exclude nle-gui
       - name: Run core & CLI clippy
         run: cargo clippy --workspace --exclude nle-gui --all-targets -- -D warnings
+
+  cross-platform-gui:
+    name: ${{ matrix.os }} (Desktop GUI)
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install GPUI system dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev \
+            libvulkan-dev libasound2-dev libssl-dev
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: gui
+      - name: Run GUI tests
+        run: cargo test -p nle-gui
+      - name: Run GUI clippy
+        run: cargo clippy -p nle-gui --all-targets -- -D warnings

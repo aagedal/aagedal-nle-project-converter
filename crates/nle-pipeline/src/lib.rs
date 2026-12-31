@@ -135,7 +135,16 @@ pub fn resolve_selected_sequences(
 }
 
 /// Load any supported NLE project file or bundle directory into the canonical [`Project`] IR.
+///
+/// Timeline coordinates are clamped with [`nle_core::clamp_project_timing`] so corrupt or hostile
+/// inputs with saturated frame/tick values cannot overflow writer arithmetic later.
 pub fn load_project(path: &Path) -> Result<Project, String> {
+    let mut project = read_project(path)?;
+    nle_core::clamp_project_timing(&mut project);
+    Ok(project)
+}
+
+fn read_project(path: &Path) -> Result<Project, String> {
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
@@ -710,6 +719,48 @@ mod tests {
             effective_target_for(NleFormat::PremierePro, NleFormat::FinalCutPro),
             NleFormat::FinalCutPro
         );
+    }
+
+    #[test]
+    fn load_project_clamps_saturated_timing_so_every_writer_survives() {
+        let dir = std::env::temp_dir().join(format!("nle_pipeline_clamp_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut project = load_demo_project().unwrap();
+        let seq = &mut project.sequences[0];
+        seq.start_tc_frame = i64::MAX;
+        let clip = seq
+            .video_tracks
+            .iter_mut()
+            .flat_map(|t| t.clips.iter_mut())
+            .next()
+            .expect("demo project has a video clip");
+        clip.start_frame = i64::MAX - 10;
+        clip.end_frame = i64::MAX;
+        clip.source_fps = nle_core::Rational {
+            num: i64::MAX,
+            den: 1,
+        };
+        let src = dir.join("hostile.nleproject");
+        write_project(&project, NleFormat::NleProject, &src, &ConversionOptions::default())
+            .unwrap();
+
+        let loaded = load_project(&src).unwrap();
+        let seq = &loaded.sequences[0];
+        assert_eq!(seq.start_tc_frame, nle_core::sanitize::MAX_TIMELINE_FRAMES);
+        let clip = seq.video_tracks.iter().flat_map(|t| &t.clips).next().unwrap();
+        assert_eq!(clip.end_frame, nle_core::sanitize::MAX_TIMELINE_FRAMES);
+        assert_eq!(clip.source_fps, nle_core::Rational::default());
+
+        for ext in [
+            "prproj", "drp", "fcpxml", "kdenlive", "fcproj", "osp", "mlt", "otio", "xml", "edl",
+            "aaf", "nleprojz",
+        ] {
+            let fmt = writable_format_from_ext(ext).unwrap();
+            let out = dir.join(format!("out.{ext}"));
+            // Must not panic (debug overflow checks); an Err for unrepresentable input is fine.
+            let _ = write_project(&loaded, fmt, &out, &ConversionOptions::default());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -5,6 +5,7 @@ pub mod mask;
 pub mod model;
 pub mod probe;
 pub mod report;
+pub mod sanitize;
 pub mod time;
 pub mod url;
 pub mod xml;
@@ -23,6 +24,7 @@ pub use probe::{
     probe_mov_mp4_rotation, with_local_media_probe_roots,
 };
 pub use report::*;
+pub use sanitize::clamp_project_timing;
 pub use time::{
     ADOBE_TICKS_PER_SECOND, Rational, convert_frames, frames_to_timecode,
     frames_to_timecode_with_df, timecode_to_frames,

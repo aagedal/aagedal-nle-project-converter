@@ -68,7 +68,7 @@ pub struct LoadedPremiereProduction {
 #[derive(Debug, Clone)]
 pub enum LoadedInput {
     Project(Box<LoadedProject>),
-    PremiereProduction(LoadedPremiereProduction),
+    PremiereProduction(Box<LoadedPremiereProduction>),
 }
 
 pub fn load_project_from_disk(path: &Path) -> Result<Project, String> {
@@ -148,13 +148,15 @@ pub fn load_and_inspect_input(
                 .unwrap_or("Production Settings")
                 .to_string()
         };
-        return Ok(LoadedInput::PremiereProduction(LoadedPremiereProduction {
-            name,
-            source_path: path.to_path_buf(),
-            is_folder: is_production_dir,
-            version_info,
-            prproj_count,
-        }));
+        return Ok(LoadedInput::PremiereProduction(Box::new(
+            LoadedPremiereProduction {
+                name,
+                source_path: path.to_path_buf(),
+                is_folder: is_production_dir,
+                version_info,
+                prproj_count,
+            },
+        )));
     }
 
     load_and_inspect_project(path, requested_target).map(|p| LoadedInput::Project(Box::new(p)))

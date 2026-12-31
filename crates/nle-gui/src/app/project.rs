@@ -483,7 +483,9 @@ impl ConverterApp {
     ) {
         match input {
             LoadedInput::Project(payload) => self.apply_loaded_project(*payload, window, cx),
-            LoadedInput::PremiereProduction(prod) => self.apply_loaded_production(prod, window, cx),
+            LoadedInput::PremiereProduction(prod) => {
+                self.apply_loaded_production(*prod, window, cx)
+            }
         }
     }
 
